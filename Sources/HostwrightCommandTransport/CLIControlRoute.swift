@@ -447,7 +447,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch operation {
         case "extension":
             return value(1) ?? operation
-        case "node":
+        case "node" where value(1) == "join":
             return normalizedOperation(arguments)
         case "registry":
             guard let first = value(1) else { return operation }

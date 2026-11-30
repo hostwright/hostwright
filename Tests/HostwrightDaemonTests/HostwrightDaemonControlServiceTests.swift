@@ -4,7 +4,7 @@ import Foundation
 import Security
 import XCTest
 @testable import HostwrightCLI
-import HostwrightCluster
+@testable import HostwrightCluster
 import HostwrightSecrets
 @testable import HostwrightControl
 @testable import HostwrightControlPlane
@@ -1136,6 +1136,14 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
   }
 
   func testProtectedNodeJoinThroughWorkerAndControlDaemons() throws {
+    try exerciseWorkerRemoval(connected: false)
+  }
+
+  func testRemovingConnectedWorkerFencesLiveStreamAndRejectsReconnect() throws {
+    try exerciseWorkerRemoval(connected: true)
+  }
+
+  private func exerciseWorkerRemoval(connected: Bool) throws {
     try withPrivateHome { controlHome in
       try withPrivateHome { workerHome in
         let controlKeychain = try makeClusterKeychain(in: controlHome)
@@ -1230,6 +1238,65 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         let refreshed = try waitForHeartbeat(after: priorReceipt)
         XCTAssertGreaterThan(refreshed["lastHeartbeatAtMilliseconds"] as? Int64 ?? 0, priorReceipt)
         XCTAssertEqual(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential(), credential)
+
+        if connected {
+          let service = try XCTUnwrap(control.service as? HostwrightDaemonControlService)
+          let removals = ClusterWorkerRemovalRepository(store: controlStore)
+          let workerUUID = token.invitation.workerNodeUUID
+          let link = try XCTUnwrap(service.clusterControlLinks.link(for: workerUUID))
+          let openStream = try hostwrightWaitForAsync {
+            let stream = try await link.session.openStream()
+            try await stream.sendFrame(Data([2]), maximumPayloadBytes: 1)
+            return stream
+          }
+          defer { openStream.cancel() }
+          let activeRead = Task {
+            try await withQUICTimeout(.seconds(4)) {
+              try await openStream.receiveFrame(maximumPayloadBytes: 1)
+            }
+          }
+          defer { activeRead.cancel() }
+          let removed = try runClusterCLI(
+            ["node", "remove", node, "--json"], client: controlClient, home: controlHome,
+            requestID: "remove-with-live-stream"
+          )
+          XCTAssertEqual(removed.exitCode, 0, removed.standardError)
+          let removal = try XCTUnwrap(removals.removal(for: workerUUID))
+          XCTAssertEqual((try clusterJSON(removed))["condition"] as? String, "Revoked")
+          XCTAssertNil(service.clusterControlLinks.link(for: workerUUID))
+          do {
+            let frame = try hostwrightWaitForAsync { try await activeRead.value }
+            XCTAssertNil(frame, "The previously opened stream returned a frame after the worker was revoked")
+          } catch ClusterQUICLinkError.timedOut {
+            XCTFail("Revocation left the previously opened stream alive")
+          } catch ClusterQUICLinkError.closed {
+            // Cancellation of the native connection is also a terminal result.
+          }
+          XCTAssertThrowsError(try hostwrightWaitForAsync { try await link.session.openStream() }) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+          }
+          let revokedAuthority = try XCTUnwrap(removals.controlAuthority())
+          let removedEpoch = try XCTUnwrap((try clusterJSON(removed))["membershipEpoch"] as? Int64)
+          XCTAssertEqual(revokedAuthority.membershipEpoch, removedEpoch)
+          XCTAssertThrowsError(try hostwrightWaitForAsync {
+            try await DaemonClusterHeartbeats.connect(
+              link.target, authority: revokedAuthority, enrollment: authority, authorityRepository: removals
+            )
+          }) {
+            XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied)
+          }
+          let resets = ClusterWorkerResetRepository(store: workerStore)
+          let deadline = ContinuousClock.now + .seconds(10)
+          while try resets.status()?.completed != true, ContinuousClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.1)
+          }
+          let reset = try XCTUnwrap(try resets.status())
+          XCTAssertEqual(reset.id, removal.id)
+          XCTAssertTrue(reset.completed)
+          XCTAssertThrowsError(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential())
+          XCTAssertEqual(try readRosterNode()["condition"] as? String, "Revoked")
+          return
+        }
 
         control.service.stop()
         let preview = try runClusterCLI(

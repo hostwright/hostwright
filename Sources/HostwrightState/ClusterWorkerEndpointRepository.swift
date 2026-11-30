@@ -13,6 +13,19 @@ package struct ClusterWorkerEndpointRepository: Sendable {
         self.store = store
     }
 
+    package func endpoint(for node: UUID) throws -> Endpoint? {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            guard let row = try connection.query(
+                """
+                SELECT address, server_certificate_sha256 FROM cluster_nodes
+                WHERE role = 'worker' AND node_uuid = ? AND revoked_at_ms IS NULL
+                """,
+                bindings: [.text(node.uuidString.lowercased())]
+            ).first, let address = row[0], let digest = row[1] else { return nil }
+            return Endpoint(nodeUUID: node, address: address, serverSHA256: digest)
+        }
+    }
+
     package func activeEndpoints(
         generation: Int64, after cursor: UUID?, limit: Int, now: Date
     ) throws -> [Endpoint] {

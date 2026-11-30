@@ -31,6 +31,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private var connections = Set<Int32>()
   private var clusterCapacityTimer: DispatchSourceTimer?
   private var clusterLinkTask: Task<Void, Never>?
+  let clusterControlLinks = DaemonClusterControlLinks()
   private let clusterCapacityQueue = DispatchQueue(label: "dev.hostwright.cluster.capacity")
   private let connectionGroup = DispatchGroup()
   private let acceptQueue = DispatchQueue(label: "dev.hostwright.control.accept")
@@ -156,7 +157,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       return resolution
     }
     let enrollmentAuthority = Self.configureClusterControl(
-      role: configuration.role, store: store, clusterKeychain: clusterKeychain, environment: &mutableCommandEnvironment
+      role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
+      environment: &mutableCommandEnvironment
     )
     let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
     let commandEnvironment = mutableCommandEnvironment
@@ -607,7 +609,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     lock.lock()
     self.listener = listener
     stopped = false
-    clusterLinkTask = DaemonClusterHeartbeats.start(store: store, control: enrollmentAuthority, worker: workerEnrollment)
+    clusterLinkTask = Self.clusterHeartbeats(
+      store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks, environment: commandEnvironment
+    )
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)
       let heartbeats = ClusterHeartbeatRepository(store: store)

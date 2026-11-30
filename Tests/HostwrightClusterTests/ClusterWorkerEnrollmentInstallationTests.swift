@@ -439,6 +439,139 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
     }
 
     @MainActor
+    func testRetainedHeartbeatDeliversExactRemovalWhileCapacityStreamIsBusy() async throws {
+        let fixture = try WorkerInstallationFixture.create()
+        defer { fixture.cleanup() }
+        let worker = fixture.worker()
+        let enrollment = try fixture.enroll(worker)
+        try worker.install(enrollment.receipt, for: enrollment.token, matching: enrollment.requests,
+                           authenticatedControl: enrollment.control, now: fixture.issuedAt)
+        let node = enrollment.token.invitation.workerNodeUUID
+        let roster = ClusterWorkerRemovalRepository(store: fixture.controlStore)
+        let authority = try XCTUnwrap(roster.controlAuthority())
+        let epoch = ClusterMembershipEpoch(UInt64(authority.membershipEpoch))
+        let membership = ClusterWorkerMembershipRepository(store: fixture.workerStore)
+        let credential = try membership.workerCredential()
+        let server = try worker.serverTransport(for: credential, now: fixture.issuedAt)
+        let (identity, trust) = try fixture.authority().controlTransportMaterial(for: authority)
+        let adapter = try ClusterNodeAgentTransportSecurityAdapter(
+            side: .client, clusterID: ClusterID(uuid: authority.clusterUUID), localNodeID: ClusterNodeID(uuid: authority.controlNodeUUID),
+            peerNodeID: ClusterNodeID(uuid: node), peerGeneration: ClusterCertificateGeneration(UInt64(authority.authorityGeneration)),
+            localIdentity: identity, trustBundle: trust, nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds()
+        )
+        let lifecycle = try ClusterCertificateLifecycle(
+            metadataDirectory: ClusterCertificateLifecycle.controlMetadataDirectory(for: fixture.controlStore.configuration),
+            keychain: fixture.controlKeychain
+        )
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: server)
+        defer { listener.cancel() }
+        async let accepting: ClusterQUICLink = withQUICTimeout(.seconds(5)) {
+            var links = listener.links.makeAsyncIterator()
+            guard let link = await links.next() else { throw ClusterQUICLinkError.closed }
+            return link
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: adapter)
+        defer { control.cancel() }
+        let link = try await accepting
+        guard case .client(let peer) = link.authenticatedPeer else { return XCTFail("Expected the enrolled control peer") }
+        let reset = ClusterWorkerReset(store: fixture.workerStore, keychain: fixture.workerKeychain)
+        let handler = ClusterWorkerRemovalHandler(reset: reset, runtime: noRuntime)
+        let (sampleStarted, started) = AsyncStream.makeStream(of: Void.self, bufferingPolicy: .bufferingNewest(1))
+        async let serving: Void = ClusterEnrolledHeartbeat.serve(
+            on: link, timeout: .seconds(5),
+            authorityForEpoch: { proposed in
+                XCTAssertEqual(proposed, epoch)
+                return try ClusterSessionAuthority(
+                    clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+                    membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
+                    credentialGenerationAuthorizer: lifecycle
+                )
+            },
+            sample: {
+                started.yield(())
+                try await Task.sleep(for: .seconds(20))
+                throw ClusterQUICLinkError.timedOut
+            },
+            removal: handler
+        )
+        let session = try await ClusterEnrolledHeartbeat.establishControl(
+            on: control, controlIdentity: adapter.localIdentity, membershipEpoch: epoch, timeout: .seconds(5)
+        )
+        defer { session.cancel() }
+        let intent = try roster.revokeWorker(node, authority: authority, operationUUID: UUID(), now: fixture.issuedAt)
+        let wrongEpoch = ClusterWorkerRemovalIntent(
+            id: intent.id, clusterUUID: intent.clusterUUID, controlNodeUUID: intent.controlNodeUUID, workerUUID: intent.workerUUID,
+            authorityGeneration: intent.authorityGeneration, authoritySHA256: intent.authoritySHA256,
+            previousEpoch: intent.previousEpoch - 1, revokedEpoch: intent.previousEpoch,
+            revokedAtMilliseconds: intent.revokedAtMilliseconds, activeLeaves: intent.activeLeaves, rotation: intent.rotation
+        )
+        do {
+            try await withQUICTimeout(.seconds(2)) {
+                let stream = try await session.openStream()
+                defer { stream.cancel() }
+                try await ClusterWorkerRemovalWire.deliver(wrongEpoch, on: stream)
+            }
+            XCTFail("Expected the worker to reject the wrong authenticated epoch")
+        } catch {
+            XCTAssertNotEqual(error as? ClusterQUICLinkError, .timedOut)
+        }
+        let state = ClusterWorkerResetRepository(store: fixture.workerStore)
+        XCTAssertNil(try state.status())
+
+        let capacity = Task { try await session.readCapacity(timeout: .seconds(10)) }
+        defer { capacity.cancel() }
+        try await withQUICTimeout(.seconds(2)) {
+            var starts = sampleStarted.makeAsyncIterator()
+            guard await starts.next() != nil else { throw ClusterQUICLinkError.closed }
+        }
+        var occupied: [ClusterQUICStream] = []
+        for _ in 0..<3 {
+            occupied.append(try await session.openStream())
+        }
+        defer { for stream in occupied { stream.cancel() } }
+        do {
+            _ = try await session.openStream()
+            XCTFail("The ordinary streams must occupy all four local slots")
+        } catch {
+            XCTAssertEqual(error as? ClusterQUICLinkError, .streamLimit)
+        }
+        let copy = session
+        session.fence()
+        do {
+            _ = try await copy.openStream()
+            XCTFail("A session copy must share the removal fence")
+        } catch {
+            XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+        for stream in occupied {
+            do {
+                try await stream.sendFrame(Data([2]), maximumPayloadBytes: 1)
+                XCTFail("Fencing must cancel already-open ordinary streams")
+            } catch {
+                XCTAssertEqual(error as? ClusterQUICLinkError, .closed)
+            }
+        }
+        try await copy.removeWorker(intent, timeout: .seconds(2))
+        try await serving
+        XCTAssertFalse(handler.isAcknowledging)
+        do {
+            _ = try await capacity.value
+            XCTFail("Removal must terminate the retained heartbeat")
+        } catch {
+            XCTAssertNotEqual(error as? ClusterQUICLinkError, .timedOut)
+        }
+        let staged = try XCTUnwrap(state.status())
+        XCTAssertEqual(staged.id, intent.id)
+        XCTAssertFalse(staged.completed)
+        XCTAssertThrowsError(try membership.workerCredential())
+        try await handler.resumePending()
+        try await handler.resumePending()
+        XCTAssertEqual(try state.status()?.id, intent.id)
+        XCTAssertEqual(try state.status()?.completed, true)
+        XCTAssertEqual(try fixture.workerStore.events.loadAll().filter { $0.type == "cluster.node.reset" }.count, 1)
+    }
+
+    @MainActor
     func testWorkerResetOfflineRefusesWrongConfirmationAndLeavesOneCompletionReceipt() async throws {
         let fixture = try WorkerInstallationFixture.create()
         defer { fixture.cleanup() }

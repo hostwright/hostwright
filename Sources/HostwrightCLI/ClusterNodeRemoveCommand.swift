@@ -18,7 +18,7 @@ public struct ClusterNodeRemoveOptions: Equatable, Sendable {
         let denied = HostwrightDiagnostic(
             code: .daemonDenied, message: "Worker revocation requires an authenticated, initialized control daemon."
         )
-        guard let repository = environment.clusterWorkerRemovals,
+        guard let repository = environment.clusterWorkerRemovals, let revoke = environment.revokeClusterWorker,
               let identity = environment.lifecycleOperationIdempotencyKeySHA256,
               identity.wholeMatch(of: /[a-f0-9]{64}/) != nil,
               let operation = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-worker-removal", identifier: identity)) else {
@@ -31,7 +31,9 @@ public struct ClusterNodeRemoveOptions: Equatable, Sendable {
             guard let node = try repository.workerUUID(nameOrUUID: identifier) else {
                 throw HostwrightDiagnostic(code: .daemonDenied, message: "The selected node is not an enrolled worker.")
             }
-            intent = try repository.revokeWorker(node, authority: authority, operationUUID: operation)
+            intent = try hostwrightWaitForAsync { try await revoke(node, authority, operation) }
+        } catch is CancellationError {
+            throw CancellationError()
         } catch let diagnostic as HostwrightDiagnostic {
             throw diagnostic
         } catch ClusterWorkerRemovalError.controlUnavailable, ClusterWorkerRemovalError.staleAuthority {

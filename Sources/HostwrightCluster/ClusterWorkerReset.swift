@@ -31,7 +31,8 @@ package struct ClusterWorkerReset: @unchecked Sendable {
     }
 
     package func stageRemoval(
-        _ intent: ClusterWorkerRemovalIntent, authenticatedControl: ClusterCertificatePeer, now: Date = Date()
+        _ intent: ClusterWorkerRemovalIntent, authenticatedControl: ClusterCertificatePeer, now: Date = Date(),
+        lockWaitMilliseconds: Int = 30_000
     ) throws -> ClusterWorkerResetRepository.Reset {
         try intent.validate()
         let timestamp = UInt64(try ClusterEnrollmentToken.milliseconds(now))
@@ -43,15 +44,17 @@ package struct ClusterWorkerReset: @unchecked Sendable {
            timestamp < authenticatedControl.notValidAfterMilliseconds else {
             throw ClusterWorkerResetError.removalAuthorityMismatch
         }
-        return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
-            try repository.stageRemoval(intent)
+        return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: lockWaitMilliseconds) {
+            try Task.checkCancellation()
+            return try repository.stageRemoval(intent)
         }
     }
 
     package func resumePending(runtime: @escaping RuntimeResolver) async throws -> ClusterWorkerResetRepository.Reset? {
-        try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
-            guard let reset = try repository.status(), !reset.completed else { return nil }
-            return try await execute(reset, runtime: runtime)
+        guard let pending = try repository.status(), !pending.completed else { return nil }
+        return try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            guard try repository.status() == pending else { return nil }
+            return try await execute(pending, runtime: runtime)
         }
     }
 

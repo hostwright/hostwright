@@ -104,7 +104,7 @@ package struct ClusterDependencyFactRepository: Sendable {
         }
         try store.withValidatedConnection { connection in
             try connection.transaction {
-                try scope.requireCurrent(on: connection)
+                try scope.assignment.requireCurrent(on: connection)
                 for fact in facts {
                     do { try receive(fact, receivedAt: receivedAt, on: connection) }
                     catch ClusterDependencyFactError.staleObservation { continue }
@@ -121,7 +121,7 @@ package struct ClusterDependencyFactRepository: Sendable {
         let operation = scope.assignment.clusterOperationUUID
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
-                try scope.requireCurrent(on: connection)
+                try scope.assignment.requireCurrent(on: connection)
                 guard let observation = try load(target: target, operation: operation, on: connection),
                       observation.receivedAt <= current,
                       observation.receivedAt >= current - Self.maximumReadyAgeMilliseconds,

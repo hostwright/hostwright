@@ -1,5 +1,4 @@
 import Foundation
-import HostwrightCore
 import HostwrightScheduler
 
 package struct ClusterDependencyFactScope: Sendable {
@@ -42,42 +41,6 @@ package struct ClusterDependencyFactScope: Sendable {
         self.targets = targets
     }
 
-    func requireCurrent(on connection: SQLiteConnection) throws {
-        let binding = assignment.binding
-        let row = try connection.query(
-            """
-            SELECT 1
-            FROM cluster_accepted_assignments AS accepted
-            JOIN cluster_assignment_recovery_inputs AS inputs USING (assignment_uuid)
-            JOIN cluster_membership AS membership
-                ON inputs.cluster_uuid = membership.cluster_uuid AND inputs.node_uuid = membership.node_uuid
-                AND inputs.control_node_uuid = membership.control_node_uuid AND inputs.authority_sha256 = membership.ca_certificate_sha256
-            WHERE membership.singleton = 1 AND inputs.accepted_release = ?
-                AND accepted.assignment_uuid = ? AND accepted.project_uuid = ? AND accepted.generation = ?
-                AND accepted.fencing_token = ? AND accepted.manifest_sha256 = ?
-                AND accepted.placement_map_sha256 = ? AND accepted.node_plan_sha256 = ?
-                AND inputs.node_uuid = ? AND inputs.control_node_uuid = ? AND inputs.cluster_operation_uuid = ?
-                AND inputs.canonical_manifest = ? AND inputs.placement_map_json = ?
-                AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
-                AND NOT EXISTS (
-                    SELECT 1 FROM cluster_accepted_assignments AS newer
-                    LEFT JOIN cluster_assignment_recovery_inputs AS newer_inputs USING (assignment_uuid)
-                    WHERE newer.project_uuid = accepted.project_uuid AND newer.generation > accepted.generation
-                        AND (newer_inputs.cluster_uuid IS NULL OR newer_inputs.cluster_uuid = membership.cluster_uuid)
-                )
-            """,
-            bindings: [
-                .text(HostwrightIdentity.version),
-                .text(binding.assignmentUUID.uuidString.lowercased()), .text(binding.projectUUID.uuidString.lowercased()),
-                .int64(binding.generation), .text(binding.fencingToken.uuidString.lowercased()),
-                .text(binding.manifestSHA256), .text(binding.placementMapSHA256), .text(binding.nodePlanSHA256),
-                .text(assignment.nodeUUID.uuidString.lowercased()), .text(assignment.controlNodeUUID.uuidString.lowercased()),
-                .text(assignment.clusterOperationUUID.uuidString.lowercased()),
-                .text(assignment.inputs.canonicalManifest), .text(assignment.inputs.canonicalPlacementMapJSON)
-            ]
-        )
-        guard row == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
-    }
 }
 
 private struct PlacementCoordinate: Hashable {
@@ -86,7 +49,7 @@ private struct PlacementCoordinate: Hashable {
     let placementID: String
 }
 
-private struct StoredPlacementMap: Decodable {
+struct StoredPlacementMap: Decodable {
     struct Replica: Decodable {
         let nodeUUID: UUID
         let epoch: Int64

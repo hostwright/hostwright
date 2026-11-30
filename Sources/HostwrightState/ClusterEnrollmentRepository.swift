@@ -220,6 +220,83 @@ package struct ClusterEnrollmentRepository: Sendable {
         }
     }
 
+    package func invitationsForDial(nowMilliseconds: Int64) throws -> [ClusterEnrollmentInvitation] {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            let authority = try activeAuthority(on: connection)
+            return try connection.query(
+                """
+                SELECT token.token_id, token.node_name, token.node_address, token.bound_node_uuid, token.issued_at_ms, token.expires_at_ms
+                FROM cluster_join_tokens AS token LEFT JOIN cluster_nodes AS node ON node.node_uuid = token.bound_node_uuid
+                LEFT JOIN cluster_enrollment_public_receipts AS receipt ON receipt.token_id = token.token_id
+                WHERE token.authority_sha256 = ? AND token.authority_generation = ? AND token.rejoin = 0
+                  AND token.issued_at_ms <= ? AND token.expires_at_ms > ?
+                  AND (
+                    (token.used_at_ms IS NULL AND NOT EXISTS (SELECT 1 FROM cluster_nodes WHERE lower(name) = token.node_name))
+                    OR (token.used_at_ms <= ? AND receipt.membership_epoch <= ? AND node.role = 'worker'
+                        AND node.revoked_at_ms IS NULL AND node.requires_reauthorization = 0
+                        AND node.certificate_generation = token.authority_generation AND node.leaf_expires_at_ms > ?)
+                  )
+                ORDER BY token.used_at_ms IS NOT NULL, token.expires_at_ms, token.token_id
+                LIMIT 128
+                """,
+                bindings: [
+                    .text(authority.fingerprint), .int64(authority.generation), .int64(nowMilliseconds),
+                    .int64(nowMilliseconds), .int64(nowMilliseconds), .int64(authority.membershipEpoch), .int64(nowMilliseconds)
+                ]
+            ).map { row in
+                guard let tokenID = row[0].flatMap(UUID.init(uuidString:)), let name = row[1], let address = row[2],
+                      let worker = row[3].flatMap(UUID.init(uuidString:)), let issued = row[4].flatMap(Int64.init),
+                      let expires = row[5].flatMap(Int64.init) else { throw ClusterEnrollmentStateError.invalidReservation }
+                return ClusterEnrollmentInvitation(
+                    tokenID: tokenID, clusterUUID: authority.cluster, controlNodeUUID: authority.node,
+                    workerNodeUUID: worker, nodeName: name, nodeAddress: address, authoritySHA256: authority.fingerprint,
+                    authorityGeneration: authority.generation, issuedAtMilliseconds: issued, expiresAtMilliseconds: expires
+                )
+            }
+        }
+    }
+
+    package func recoverPublicReceipt(
+        for invitation: ClusterEnrollmentInvitation, nowMilliseconds: Int64
+    ) throws -> (worker: SignedWorker, membershipEpoch: Int64) {
+        guard invitation.isCurrent(at: nowMilliseconds) else { throw ClusterEnrollmentStateError.unavailableInvitation }
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            let authority = try activeAuthority(on: connection)
+            guard invitation.clusterUUID == authority.cluster, invitation.controlNodeUUID == authority.node,
+                  invitation.authoritySHA256 == authority.fingerprint, invitation.authorityGeneration == authority.generation else {
+                throw ClusterEnrollmentStateError.unavailableInvitation
+            }
+            let row = try connection.query(
+                """
+                SELECT receipt.membership_epoch, receipt.authority_der_base64, receipt.server_der_base64, receipt.client_der_base64,
+                       node.server_certificate_sha256, node.client_certificate_sha256, node.leaf_expires_at_ms
+                FROM cluster_enrollment_public_receipts AS receipt JOIN cluster_join_tokens AS token USING (token_id)
+                JOIN cluster_nodes AS node ON node.node_uuid = token.bound_node_uuid
+                WHERE token.token_id = ? AND token.bound_node_uuid = ? AND token.node_name = ? AND token.node_address = ?
+                  AND token.authority_sha256 = ? AND token.authority_generation = ? AND token.rejoin = 0
+                  AND token.issued_at_ms = ? AND token.expires_at_ms = ? AND token.used_at_ms BETWEEN token.issued_at_ms AND ?
+                  AND node.role = 'worker' AND node.revoked_at_ms IS NULL AND node.requires_reauthorization = 0
+                  AND node.certificate_generation = token.authority_generation AND node.leaf_expires_at_ms > ?
+                """,
+                bindings: [
+                    .text(invitation.tokenID.uuidString.lowercased()), .text(invitation.workerNodeUUID.uuidString.lowercased()),
+                    .text(invitation.nodeName), .text(invitation.nodeAddress), .text(invitation.authoritySHA256),
+                    .int64(invitation.authorityGeneration), .int64(invitation.issuedAtMilliseconds), .int64(invitation.expiresAtMilliseconds),
+                    .int64(nowMilliseconds), .int64(nowMilliseconds)
+                ]
+            ).first
+            guard let row, let epoch = row[0].flatMap(Int64.init), epoch <= authority.membershipEpoch,
+                  let ca = row[1].flatMap({ Data(base64Encoded: $0) }),
+                  let server = row[2].flatMap({ Data(base64Encoded: $0) }),
+                  let client = row[3].flatMap({ Data(base64Encoded: $0) }),
+                  let expiry = row[6].flatMap(Int64.init),
+                  Self.digest(ca) == authority.fingerprint, Self.digest(server) == row[4], Self.digest(client) == row[5] else {
+                throw ClusterEnrollmentStateError.unavailableInvitation
+            }
+            return (try SignedWorker(authorityDER: ca, serverDER: server, clientDER: client, leafExpiresAtMilliseconds: expiry), epoch)
+        }
+    }
+
     package func pruneExpired(at nowMilliseconds: Int64, removeSecret: (_ tokenID: UUID) throws -> Void) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {

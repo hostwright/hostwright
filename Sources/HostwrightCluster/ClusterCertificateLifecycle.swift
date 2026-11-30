@@ -1018,6 +1018,26 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
         }
     }
 
+    func proveEnrollmentKeyOwnership(
+        for invitation: ClusterEnrollmentInvitation, message: Data
+    ) throws -> ClusterEnrollmentRecoveryProof {
+        try withUnlockedKeychain {
+            let clusterID = ClusterID(uuid: invitation.clusterUUID)
+            let nodeID = ClusterNodeID(uuid: invitation.workerNodeUUID)
+            let generation = try ClusterCertificateGeneration(UInt64(invitation.authorityGeneration))
+            let owner = invitation.tokenID.uuidString.lowercased()
+            func sign(_ role: ClusterCertificateRole) throws -> Data {
+                guard let key = try copyKeyIfPresent(
+                    clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: owner, role: .ownedWorkerLeaf(role)
+                ), let signature = SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, message as CFData, nil) else {
+                    throw ClusterEnrollmentError.invalidProof
+                }
+                return signature as Data
+            }
+            return try ClusterEnrollmentRecoveryProof(serverSignature: sign(.nodeAgentServer), clientSignature: sign(.nodeAgentClient))
+        }
+    }
+
     func installWorkerCertificates(
         _ certificates: ClusterWorkerEnrollmentCertificates, for token: ClusterEnrollmentToken
     ) throws -> (server: ClusterCertificateOwnedReferences, client: ClusterCertificateOwnedReferences) {

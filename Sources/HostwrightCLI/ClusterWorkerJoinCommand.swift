@@ -1,0 +1,74 @@
+import Foundation
+import HostwrightCore
+
+package struct ClusterWorkerJoinResult: Sendable {
+    package let clusterUUID: UUID
+    package let nodeUUID: UUID
+    package let nodeName: String
+    package let membershipEpoch: Int64
+
+    package init(clusterUUID: UUID, nodeUUID: UUID, nodeName: String, membershipEpoch: Int64) {
+        self.clusterUUID = clusterUUID
+        self.nodeUUID = nodeUUID
+        self.nodeName = nodeName
+        self.membershipEpoch = membershipEpoch
+    }
+}
+
+enum ClusterWorkerJoinCommand {
+    static func run(rejoin: Bool, output: CLIOutputFormat, environment: CLIEnvironment) throws -> CLIRunResult {
+        guard let join = environment.joinClusterWorker else {
+            throw HostwrightDiagnostic(
+                code: .daemonDenied,
+                message: "Run node join through the authenticated local API of a worker daemon with enrollment configured."
+            )
+        }
+        guard !rejoin else {
+            throw HostwrightDiagnostic(code: .daemonDenied, message: "Expired worker re-enrollment is unavailable.")
+        }
+        let membership: ClusterWorkerJoinResult
+        do {
+            membership = try hostwrightWaitForAsync {
+                var invitation = try environment.readSecretInput()
+                defer { invitation.resetBytes(in: invitation.startIndex..<invitation.endIndex) }
+                return try await join(invitation)
+            }
+        } catch is CancellationError {
+            throw HostwrightDiagnostic(code: .secretCancelled, message: "Worker enrollment was cancelled.")
+        } catch let diagnostic as HostwrightDiagnostic {
+            throw diagnostic
+        } catch {
+            throw HostwrightDiagnostic(
+                code: .daemonDenied,
+                message: "Worker enrollment failed. Retry node join with the same unexpired invitation."
+            )
+        }
+        let cluster = membership.clusterUUID.uuidString.lowercased()
+        let node = membership.nodeUUID.uuidString.lowercased()
+        if output == .json {
+            return CLIRunResult(standardOutput: CLIJSON.render([
+                "kind": "node.join",
+                "clusterUUID": cluster,
+                "nodeUUID": node,
+                "membershipEpoch": membership.membershipEpoch,
+                "rejoined": false,
+            ]))
+        }
+        return CLIRunResult(standardOutput: "Joined cluster \(cluster) as \(membership.nodeName) (\(node)).\n")
+    }
+}
+
+extension CLICommand {
+    static func nodeJoinCommand(arguments: [String]) throws -> CLICommand {
+        let rejoin = arguments.dropFirst(2).first == "--rejoin"
+        let offset = rejoin ? 3 : 2
+        switch Array(arguments.dropFirst(offset)) {
+        case []: return .nodeJoin(rejoin: rejoin, output: .text)
+        case ["--json"]: return .nodeJoin(rejoin: rejoin, output: .json)
+        case ["--output", "text"]: return .nodeJoin(rejoin: rejoin, output: .text)
+        case ["--output", "json"]: return .nodeJoin(rejoin: rejoin, output: .json)
+        default:
+            throw CLIUsageError("Use node join [--rejoin] [--output text|json] and enter the invitation through protected stdin.")
+        }
+    }
+}

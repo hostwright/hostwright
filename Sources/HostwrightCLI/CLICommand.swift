@@ -239,6 +239,7 @@ public enum CLICommand: Equatable, Sendable {
     case daemon(options: DaemonCLIOptions)
     case clusterInit(output: CLIOutputFormat)
     case nodeAdd(ClusterNodeAddOptions)
+    case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
@@ -329,6 +330,8 @@ public enum CLICommand: Equatable, Sendable {
                 throw CLIUsageError("cluster requires init.")
             }
             return try clusterInitCommand(arguments: arguments)
+        case "node" where arguments.dropFirst().first == "join":
+            return try nodeJoinCommand(arguments: arguments)
         case "node":
             return try nodeStatusCommand(arguments: arguments)
         case "daemon":

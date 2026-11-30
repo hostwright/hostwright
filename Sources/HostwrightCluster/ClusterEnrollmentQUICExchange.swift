@@ -104,6 +104,7 @@ package enum ClusterEnrollmentQUICExchange {
             throw ClusterEnrollmentWireError.wrongInvitation
         }
         let stream = try await link.acceptWorkerStream()
+        defer { stream.cancel() }
         let offer = try await Offer.receive(from: stream)
         try offer.requireInvitation(invitation)
         _ = try offer.requests.validatedPublicKeys(for: invitation)
@@ -152,6 +153,7 @@ package enum ClusterEnrollmentQUICExchange {
             throw ClusterEnrollmentWireError.wrongInvitation
         }
         let stream = try await link.openWorkerStream()
+        defer { stream.cancel() }
         try await Offer(invitation: invitation, requests: requests).send(to: stream)
         let challenge = try await Challenge.receive(from: stream)
         try challenge.requireInvitation(invitation)

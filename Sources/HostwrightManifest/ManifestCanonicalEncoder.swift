@@ -663,6 +663,9 @@ public enum ManifestCanonicalEncoder {
                 lines.append("      host: \(quote(relay.host))")
                 lines.append("      port: \(relay.port)")
             }
+            if let maximumConnections = tunnel.maximumConnections {
+                lines.append("    maximumConnections: \(maximumConnections)")
+            }
             if !tunnel.bonjourDiscovery {
                 lines.append("    bonjourDiscovery: false")
             }

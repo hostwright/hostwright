@@ -1362,6 +1362,14 @@ public enum ManifestValidator {
                     )
                 )
             }
+            if let limit = tunnel.maximumConnections,
+               tunnel.role == .localLoopback || !(1...HostwrightTunnelDeclaration.connectionLimit).contains(limit) {
+                issues.append(ManifestIssue(
+                    code: .manifestValidationFailed,
+                    message: "Tunnel '\(name)' maximumConnections must be 1 through \(HostwrightTunnelDeclaration.connectionLimit) on a listener or dialer.",
+                    path: "\(path).maximumConnections"
+                ))
+            }
             validateTunnelRole(tunnel, name: name, path: path, issues: &issues)
             for (index, endpoint) in tunnel.authenticatedEndpoints.enumerated() {
                 validateTunnelEndpoint(

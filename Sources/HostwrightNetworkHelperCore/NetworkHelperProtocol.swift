@@ -341,7 +341,8 @@ public struct NetworkHelperTunnelRequest:
                 forwardEndpoint: route.forwardEndpoint,
                 authenticatedEndpoints:
                     route.authenticatedEndpoints,
-                relayEndpoint: route.relayEndpoint
+                relayEndpoint: route.relayEndpoint,
+                maximumConnections: route.maximumConnections
               ),
               rebuilt == route else {
             throw NetworkHelperError.invalidTunnel
@@ -365,6 +366,9 @@ public struct NetworkHelperTunnelExecution:
     Equatable,
     Sendable
 {
+    public static let defaultMaximumConnections = HostwrightTunnelDeclaration.defaultMaximumConnections
+    public static let connectionLimit = HostwrightTunnelDeclaration.connectionLimit
+
     public let role: NetworkHelperTunnelRole
     public let wireRouteUUID: String
     public let wireGeneration: Int64
@@ -376,6 +380,11 @@ public struct NetworkHelperTunnelExecution:
     public let peerIdentityURI: String?
     public let serviceTarget: HostwrightTunnelEndpoint?
     public let localForwardEndpoint: HostwrightTunnelEndpoint?
+    public let maximumConnections: Int?
+
+    public var effectiveMaximumConnections: Int {
+        maximumConnections ?? Self.defaultMaximumConnections
+    }
 
     public init(
         role: NetworkHelperTunnelRole,
@@ -388,7 +397,8 @@ public struct NetworkHelperTunnelExecution:
         peerDNSName: String? = nil,
         peerIdentityURI: String? = nil,
         serviceTarget: HostwrightTunnelEndpoint? = nil,
-        localForwardEndpoint: HostwrightTunnelEndpoint? = nil
+        localForwardEndpoint: HostwrightTunnelEndpoint? = nil,
+        maximumConnections: Int? = nil
     ) {
         self.role = role
         self.wireRouteUUID = wireRouteUUID
@@ -401,6 +411,7 @@ public struct NetworkHelperTunnelExecution:
         self.peerIdentityURI = peerIdentityURI
         self.serviceTarget = serviceTarget
         self.localForwardEndpoint = localForwardEndpoint
+        self.maximumConnections = maximumConnections
     }
 
     func validated(
@@ -415,6 +426,7 @@ public struct NetworkHelperTunnelExecution:
                 && Self.isCanonicalUUID(wireRouteUUID)
                 && wireGeneration > 0
                 && Self.isCanonicalUUID(wireFencingToken)
+                && (1...Self.connectionLimit).contains(effectiveMaximumConnections)
         else {
             throw NetworkHelperError.invalidTunnel
         }
@@ -443,6 +455,7 @@ public struct NetworkHelperTunnelExecution:
             let expectedRole: HostwrightTunnelRole =
                 role == .listener ? .listener : .dialer
             guard route.role == expectedRole,
+                  route.maximumConnections == maximumConnections,
                   route.trust?.wireRouteUUID
                     == wireRouteUUID,
                   route.trust?.wireGeneration
@@ -557,6 +570,7 @@ public struct NetworkHelperTunnelResult:
     public let keyRotations: Int
     public let rejectedFrames: Int
     public let teardownCount: Int
+    public let maximumConnections: Int?
 
     init(
         intent: HostwrightTunnelSessionIntent,
@@ -578,6 +592,7 @@ public struct NetworkHelperTunnelResult:
         keyRotations = metrics?.keyRotations ?? 0
         rejectedFrames = metrics?.rejectedFrames ?? 0
         teardownCount = metrics?.teardownCount ?? 0
+        maximumConnections = Self.connectionLimit(for: intent.route)
     }
 
     init(
@@ -601,6 +616,12 @@ public struct NetworkHelperTunnelResult:
         keyRotations = 0
         rejectedFrames = 0
         teardownCount = 0
+        maximumConnections = Self.connectionLimit(for: route)
+    }
+
+    private static func connectionLimit(for route: HostwrightTunnelRoute) -> Int? {
+        guard route.role != .localLoopback else { return nil }
+        return route.maximumConnections ?? NetworkHelperTunnelExecution.defaultMaximumConnections
     }
 }
 

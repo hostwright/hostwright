@@ -425,7 +425,7 @@ private final class ManifestNodeDecoder {
                 allowed: [
                     "targetService", "targetPort", "peerUUID",
                     "role", "trust", "bindEndpoint", "authenticatedEndpoints",
-                    "relayEndpoint", "bonjourDiscovery"
+                    "relayEndpoint", "bonjourDiscovery", "maximumConnections"
                 ]
             )
             let targetService = try requiredString(
@@ -481,6 +481,9 @@ private final class ManifestNodeDecoder {
             let bonjourDiscovery = try values["bonjourDiscovery"].map {
                 try boolean($0, path: "\(declarationPath).bonjourDiscovery")
             } ?? true
+            let maximumConnections = try values["maximumConnections"].map {
+                try integer($0, path: "\(declarationPath).maximumConnections")
+            }
             result[name] = HostwrightTunnelDeclaration(
                 targetService: targetService,
                 targetPort: targetPort,
@@ -490,7 +493,8 @@ private final class ManifestNodeDecoder {
                 bindEndpoint: bindEndpoint,
                 authenticatedEndpoints: endpoints,
                 relayEndpoint: relayEndpoint,
-                bonjourDiscovery: bonjourDiscovery
+                bonjourDiscovery: bonjourDiscovery,
+                maximumConnections: maximumConnections
             )
         }
         return result

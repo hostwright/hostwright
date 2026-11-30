@@ -294,7 +294,7 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
         let servicePort = try availablePort()
         let remotePort = try availablePort()
         let localPort = try availablePort()
-        let service = try PlainEchoServer(port: servicePort)
+        let service = try ServerFirstEcho(port: servicePort)
         defer { service.stop() }
         try service.start()
 
@@ -337,7 +337,8 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
                 host: "127.0.0.1",
                 port: servicePort
             ),
-            authenticatedEndpoints: []
+            authenticatedEndpoints: [],
+            maximumConnections: 3
         )
         let dialerRouteUUID =
             "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
@@ -373,7 +374,8 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
                     host: "127.0.0.1",
                     port: remotePort
                 ),
-            ]
+            ],
+            maximumConnections: 2
         )
         let listenerExecution = NetworkHelperTunnelExecution(
             role: .listener,
@@ -390,7 +392,8 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
             serviceTarget: try HostwrightTunnelEndpoint(
                 host: "127.0.0.1",
                 port: servicePort
-            )
+            ),
+            maximumConnections: 3
         )
         let dialerExecution = NetworkHelperTunnelExecution(
             role: .dialer,
@@ -407,7 +410,8 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
             localForwardEndpoint: try HostwrightTunnelEndpoint(
                 host: "127.0.0.1",
                 port: localPort
-            )
+            ),
+            maximumConnections: 2
         )
         let listenerIdentity = NetworkHelperDNSIdentity(
             projectUUID: project,
@@ -477,22 +481,26 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
                 certificateCoordinator:
                     NetworkHelperCertificateCoordinator()
             )
-        XCTAssertTrue(try listenerManager.setup(
+        let listenerStatus = try listenerManager.setup(
             identity: listenerIdentity,
             request: NetworkHelperTunnelRequest(
                 route: listenerRoute,
                 timeoutMilliseconds: 8_000,
                 execution: listenerExecution
             )
-        ).live)
-        XCTAssertTrue(try dialerManager.setup(
+        )
+        XCTAssertTrue(listenerStatus.live)
+        XCTAssertEqual(listenerStatus.maximumConnections, 3)
+        let dialerStatus = try dialerManager.setup(
             identity: dialerIdentity,
             request: NetworkHelperTunnelRequest(
                 route: dialerRoute,
                 timeoutMilliseconds: 8_000,
                 execution: dialerExecution
             )
-        ).live)
+        )
+        XCTAssertTrue(dialerStatus.live)
+        XCTAssertEqual(dialerStatus.maximumConnections, 2)
 
         let local = NWConnection(
             host: "127.0.0.1",
@@ -509,18 +517,19 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
         XCTAssertTrue(clientConnection.start(
             timeoutMilliseconds: 5_000
         ))
-        let payload = Data("remote-service-proof".utf8)
-        XCTAssertTrue(clientConnection.send(
-            payload,
-            timeoutMilliseconds: 5_000
-        ))
-        XCTAssertEqual(
-            clientConnection.receive(
-                maximumLength: 64 * 1_024,
-                timeoutMilliseconds: 5_000
-            ),
-            payload
-        )
+        let greeting = Data("ready".utf8)
+        XCTAssertEqual(try read(greeting.count, from: clientConnection), greeting)
+        for marker in UInt8(1)...UInt8(3) {
+            let payload = Data(repeating: marker, count: 70_000)
+            XCTAssertTrue(clientConnection.send(payload, timeoutMilliseconds: 5_000))
+            XCTAssertEqual(try read(payload.count, from: clientConnection), payload)
+        }
+        XCTAssertTrue(clientConnection.finishSending(timeoutMilliseconds: 5_000))
+        let trailer = Data("done".utf8)
+        XCTAssertEqual(try read(trailer.count, from: clientConnection), trailer)
+        guard case .end = clientConnection.read(maximumLength: 1, timeoutMilliseconds: 5_000) else {
+            return XCTFail("The half-closed application socket must receive a clean EOF after the trailer.")
+        }
         let secondLocal = NWConnection(
             host: "127.0.0.1",
             port: NWEndpoint.Port(
@@ -536,6 +545,7 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
         XCTAssertTrue(secondClient.start(
             timeoutMilliseconds: 5_000
         ))
+        XCTAssertEqual(try read(greeting.count, from: secondClient), greeting)
         let secondPayload = Data(
             "remote-service-second-proof".utf8
         )
@@ -544,12 +554,26 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
             timeoutMilliseconds: 5_000
         ))
         XCTAssertEqual(
-            secondClient.receive(
-                maximumLength: 64 * 1_024,
-                timeoutMilliseconds: 5_000
-            ),
+            try read(secondPayload.count, from: secondClient),
             secondPayload
         )
+
+        // The listener still has capacity. The dialer must enforce its own cap.
+        func extraClient(label: String) -> NetworkHelperTLSConnection {
+            NetworkHelperTLSConnection(
+                connection: NWConnection(host: "127.0.0.1", port: NWEndpoint.Port(rawValue: UInt16(localPort))!, using: .tcp),
+                label: label
+            )
+        }
+        let thirdClient = extraClient(label: "service-tunnel-third-test-client")
+        defer { thirdClient.cancel() }
+        XCTAssertTrue(thirdClient.start(timeoutMilliseconds: 5_000))
+        XCTAssertEqual(try read(greeting.count, from: thirdClient), greeting)
+        let excessClient = extraClient(label: "service-tunnel-excess-test-client")
+        defer { excessClient.cancel() }
+        if excessClient.start(timeoutMilliseconds: 2_000) {
+            XCTAssertNil(excessClient.receive(maximumLength: 1, timeoutMilliseconds: 2_000))
+        }
 
         var stale = dialerExecution
         stale = NetworkHelperTunnelExecution(
@@ -566,7 +590,8 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
                 stale.peerCertificateSHA256,
             peerDNSName: stale.peerDNSName,
             localForwardEndpoint:
-                stale.localForwardEndpoint
+                stale.localForwardEndpoint,
+            maximumConnections: stale.maximumConnections
         )
         XCTAssertThrowsError(
             try dialerManager.setup(
@@ -713,7 +738,19 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
         return Int(UInt16(bigEndian: result.sin_port))
     }
 
-    private final class PlainEchoServer:
+    private func read(_ count: Int, from connection: NetworkHelperTLSConnection) throws -> Data {
+        var buffer = Data()
+        while buffer.count < count {
+            let next = try XCTUnwrap(connection.receive(
+                maximumLength: count - buffer.count, timeoutMilliseconds: 5_000
+            ))
+            guard !next.isEmpty else { throw HostwrightTunnelSocketError.connectionFailed }
+            buffer.append(next)
+        }
+        return buffer
+    }
+
+    private final class ServerFirstEcho:
         @unchecked Sendable
     {
         private let listener: NWListener
@@ -736,7 +773,13 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
                         qos: .userInitiated
                     )
                 )
-                Self.echo(connection)
+                connection.send(content: Data("ready".utf8), completion: .contentProcessed { error in
+                    guard error == nil else {
+                        connection.cancel()
+                        return
+                    }
+                    Self.echo(connection)
+                })
             }
         }
 
@@ -773,22 +816,35 @@ final class ServiceTunnelLifecycleManagerTests: XCTestCase {
         }
 
         private static func echo(_ connection: NWConnection) {
-            connection.receive(
-                minimumIncompleteLength: 1,
-                maximumLength: 64 * 1_024
-            ) { data, _, _, error in
-                guard error == nil, let data,
-                      !data.isEmpty else {
+            connection.receive(minimumIncompleteLength: 1, maximumLength: 64 * 1_024) {
+                data, _, complete, error in
+                guard error == nil else {
                     connection.cancel()
                     return
                 }
-                connection.send(
-                    content: data,
-                    completion: .contentProcessed { _ in
-                        connection.cancel()
-                    }
-                )
+                if let data, !data.isEmpty {
+                    connection.send(content: data, completion: .contentProcessed { error in
+                        guard error == nil else {
+                            connection.cancel()
+                            return
+                        }
+                        if complete { finish(connection) } else { echo(connection) }
+                    })
+                } else if complete {
+                    finish(connection)
+                } else {
+                    echo(connection)
+                }
             }
+        }
+
+        private static func finish(_ connection: NWConnection) {
+            connection.send(
+                content: Data("done".utf8),
+                contentContext: .finalMessage,
+                isComplete: true,
+                completion: .contentProcessed { _ in }
+            )
         }
     }
 

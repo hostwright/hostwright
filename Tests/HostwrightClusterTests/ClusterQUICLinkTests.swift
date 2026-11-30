@@ -6,6 +6,84 @@ import XCTest
 @testable import HostwrightCluster
 
 final class ClusterQUICLinkTests: XCTestCase {
+    func testFrameDecoderRequiresAnExactBoundedPayload() throws {
+        let valid = Data([0, 0, 0, 2, 5, 6])
+        XCTAssertEqual(try ClusterLinkFrame.decodeSingleFrame(valid, limit: 2), Data([5, 6]))
+        let malformed: [(Data, Int, ClusterLinkFrameError)] = [
+            (valid, 1, .invalidLength),
+            (valid + Data([0]), 2, .extraBytes),
+            (valid.dropLast(), 2, .truncated),
+            (Data([0, 0, 0, 0]), 2, .invalidLength),
+            (valid, 0, .invalidLimit)
+        ]
+        for (input, limit, error) in malformed {
+            XCTAssertThrowsError(try ClusterLinkFrame.decodeSingleFrame(input, limit: limit)) {
+                XCTAssertEqual($0 as? ClusterLinkFrameError, error)
+            }
+        }
+    }
+
+    func testMalformedFramesCloseOnlyTheirStream() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                try await withQUICTimeout(.seconds(5)) {
+                    let cases: [(Data, ClusterLinkFrameError)] = [
+                        (Data([0, 0]), .truncated),
+                        (Data([0, 0, 0, 3, 1, 2]), .truncated),
+                        (Data([0, 0, 0, 17]), .invalidLength)
+                    ]
+                    for (bytes, expected) in cases {
+                        let outgoing = try await control.openStream()
+                        let incoming = try await nextStream(on: worker)
+                        defer { outgoing.cancel(); incoming.cancel() }
+                        try await outgoing.send(bytes)
+                        try await outgoing.finishSending()
+                        do {
+                            _ = try await incoming.receiveFrame(maximumPayloadBytes: 16)
+                            XCTFail("Malformed frame was accepted")
+                        } catch let error as ClusterLinkFrameError {
+                            XCTAssertEqual(error, expected)
+                        }
+                    }
+                    let reverse = try await worker.openStream()
+                    let accepted = try await nextStream(on: control)
+                    defer { reverse.cancel(); accepted.cancel() }
+                    let payload = Data("link remains available".utf8)
+                    try await reverse.sendFrame(payload)
+                    let received = try await accepted.receiveFrame()
+                    XCTAssertEqual(received, payload)
+                }
+            }
+        }
+    }
+
+    func testFramedStreamExchangesChunkedPayloadsAndEndsCleanly() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                try await withQUICTimeout(.seconds(5)) {
+                    let initiator = try await control.openStream(priority: .bulk)
+                    let responder = try await nextStream(on: worker)
+                    defer { initiator.cancel(); responder.cancel() }
+                    let payload = Data(repeating: 0x5a, count: 5 * ClusterQUICStream.maximumChunkBytes + 1)
+                    let response = Data("chunked frame accepted".utf8)
+                    try await responder.sendFrame(response)
+                    let first = try await initiator.receiveFrame()
+                    XCTAssertEqual(first, response)
+                    async let sent: Void = initiator.sendFrame(payload, maximumPayloadBytes: payload.count, priority: .bulk)
+                    let received = try await responder.receiveFrame(maximumPayloadBytes: payload.count)
+                    XCTAssertEqual(received, payload)
+                    try await sent
+                    try await initiator.finishSending()
+                    let end = try await responder.receiveFrame()
+                    XCTAssertNil(end)
+                    try await responder.finishSending()
+                    let reverseEnd = try await initiator.receiveFrame()
+                    XCTAssertNil(reverseEnd)
+                }
+            }
+        }
+    }
+
     func testLoopbackMutualTLSAndBoundedStreamsInBothDirections() async throws {
         try await withCredentials { credentials in
             try await withLoopbackPeers(credentials) { control, worker in

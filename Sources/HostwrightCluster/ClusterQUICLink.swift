@@ -250,8 +250,28 @@ public actor ClusterQUICStream {
     /// One reader and one writer may operate concurrently. Each write is bounded.
     public func send(_ bytes: Data, priority: ClusterLinkStreamPriority = .control) async throws {
         guard (1...Self.maximumChunkBytes).contains(bytes.count) else { throw ClusterQUICLinkError.invalidChunkSize }
-        let context = NWConnection.ContentContext(identifier: "hostwright-cluster", priority: priority == .control ? 1 : 0)
-        try await send(bytes, context: context)
+        try await send(bytes, context: contentContext(priority: priority))
+    }
+
+    public func sendFrame(
+        _ payload: Data, maximumPayloadBytes: Int = ClusterQUICStream.maximumChunkBytes,
+        priority: ClusterLinkStreamPriority = .control
+    ) async throws {
+        let header = try ClusterLinkFrame.header(for: payload.count, limit: maximumPayloadBytes)
+        guard !sending else { throw ClusterQUICLinkError.streamBusy }
+        sending = true
+        defer { sending = false }
+        let context = contentContext(priority: priority)
+        do {
+            try await writeChunk(header, context: context)
+            for start in stride(from: payload.startIndex, to: payload.endIndex, by: Self.maximumChunkBytes) {
+                let end = min(start + Self.maximumChunkBytes, payload.endIndex)
+                try await writeChunk(payload[start..<end], context: context)
+            }
+        } catch {
+            cancel()
+            throw error
+        }
     }
 
     public func finishSending() async throws {
@@ -259,10 +279,18 @@ public actor ClusterQUICStream {
     }
 
     private func send(_ bytes: Data?, context: NWConnection.ContentContext) async throws {
-        guard !sendFinished, let connection = native.withLock({ $0?.connection }) else { throw ClusterQUICLinkError.closed }
         guard !sending else { throw ClusterQUICLinkError.streamBusy }
         sending = true
         defer { sending = false }
+        try await writeChunk(bytes, context: context)
+    }
+
+    private func contentContext(priority: ClusterLinkStreamPriority) -> NWConnection.ContentContext {
+        NWConnection.ContentContext(identifier: "hostwright-cluster", priority: priority == .control ? 1 : 0)
+    }
+
+    private func writeChunk(_ bytes: Data?, context: NWConnection.ContentContext) async throws {
+        guard !sendFinished, let connection = native.withLock({ $0?.connection }) else { throw ClusterQUICLinkError.closed }
         try await activity()
         try await withTaskCancellationHandler {
             try await pendingWrite.perform { complete in
@@ -284,6 +312,31 @@ public actor ClusterQUICStream {
         try await read(minimumBytes: minimumBytes, maximumBytes: maximumBytes, reportActivity: true)
     }
 
+    public func receiveFrame(maximumPayloadBytes: Int = ClusterQUICStream.maximumChunkBytes) async throws -> Data? {
+        try ClusterLinkFrame.validate(limit: maximumPayloadBytes)
+        guard !receiving else { throw ClusterQUICLinkError.streamBusy }
+        receiving = true
+        defer { receiving = false }
+        do {
+            let headerBytes = ClusterLinkFrame.headerBytes
+            guard let header = try await readChunk(minimumBytes: headerBytes, maximumBytes: headerBytes, reportActivity: true) else {
+                return nil
+            }
+            let length = try ClusterLinkFrame.payloadLength(header: header, limit: maximumPayloadBytes)
+            var payload = Data()
+            while payload.count < length {
+                let chunk = min(length - payload.count, Self.maximumChunkBytes)
+                guard let bytes = try await readChunk(minimumBytes: chunk, maximumBytes: chunk, reportActivity: true),
+                      bytes.count == chunk else { throw ClusterLinkFrameError.truncated }
+                payload.append(bytes)
+            }
+            return payload
+        } catch {
+            cancel()
+            throw error
+        }
+    }
+
     fileprivate func receiveOpenMarker() async throws -> ClusterLinkStreamPriority {
         guard let marker = try await read(minimumBytes: 1, maximumBytes: 1, reportActivity: false)?.first,
               let priority = ClusterLinkStreamPriority(rawValue: marker) else {
@@ -296,11 +349,15 @@ public actor ClusterQUICStream {
         guard (1...Self.maximumChunkBytes).contains(maximumBytes), (1...maximumBytes).contains(minimumBytes) else {
             throw ClusterQUICLinkError.invalidChunkSize
         }
-        if readFinished { return nil }
-        guard let connection = native.withLock({ $0?.connection }) else { throw ClusterQUICLinkError.closed }
         guard !receiving else { throw ClusterQUICLinkError.streamBusy }
         receiving = true
         defer { receiving = false }
+        return try await readChunk(minimumBytes: minimumBytes, maximumBytes: maximumBytes, reportActivity: reportActivity)
+    }
+
+    private func readChunk(minimumBytes: Int, maximumBytes: Int, reportActivity: Bool) async throws -> Data? {
+        if readFinished { return nil }
+        guard let connection = native.withLock({ $0?.connection }) else { throw ClusterQUICLinkError.closed }
         let (data, finished) = try await withTaskCancellationHandler {
             try await pendingRead.perform { result in
                 connection.receive(minimumIncompleteLength: minimumBytes, maximumLength: maximumBytes) { bytes, context, complete, error in

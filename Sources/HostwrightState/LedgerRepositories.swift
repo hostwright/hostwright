@@ -18,27 +18,7 @@ public struct EventLedger: Sendable {
                 try store.withValidatedConnection { connection in
                     try connection.transaction {
                         for event in redactedEvents {
-                            try connection.run(
-                                """
-                                INSERT INTO event_ledger (
-                                    id, timestamp, severity, type, source, project_id, service_name,
-                                    runtime_adapter, message, payload_json_redacted
-                                )
-                                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                                """,
-                                bindings: [
-                                    .text(event.id),
-                                    .text(event.timestamp),
-                                    .text(event.severity.rawValue),
-                                    .text(event.type),
-                                    .text(event.source),
-                                    optionalText(event.projectID),
-                                    optionalText(event.serviceName),
-                                    optionalText(event.runtimeAdapter),
-                                    .text(event.message),
-                                    .text(event.payloadJSONRedacted)
-                                ]
-                            )
+                            try Self.insert(event, on: connection)
                         }
                     }
                 }
@@ -52,6 +32,30 @@ public struct EventLedger: Sendable {
             HostwrightTraceContext.session?.linkEvent(event.id)
         }
         mirrorToOSLog(redactedEvents)
+    }
+
+    static func insert(_ redactedEvent: EventRecord, on connection: SQLiteConnection) throws {
+        try connection.run(
+            """
+            INSERT INTO event_ledger (
+                id, timestamp, severity, type, source, project_id, service_name,
+                runtime_adapter, message, payload_json_redacted
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            bindings: [
+                .text(redactedEvent.id),
+                .text(redactedEvent.timestamp),
+                .text(redactedEvent.severity.rawValue),
+                .text(redactedEvent.type),
+                .text(redactedEvent.source),
+                optionalText(redactedEvent.projectID),
+                optionalText(redactedEvent.serviceName),
+                optionalText(redactedEvent.runtimeAdapter),
+                .text(redactedEvent.message),
+                .text(redactedEvent.payloadJSONRedacted)
+            ]
+        )
     }
 
     private func mirrorToOSLog(_ events: [EventRecord]) {

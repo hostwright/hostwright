@@ -50,20 +50,33 @@ jobs:
           [[ "$VALIDATION_RUNTIME_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
           test "$GITHUB_REPOSITORY" = hostwright/hostwright
 
-      - name: Check out the exact reviewed commit
+      - name: Check out the protected dispatch revision
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Select the reviewed release revision
+        shell: bash
+        env:
+          REVIEWED_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hostwright/hostwright
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$REVIEWED_COMMIT" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          test "$(git cat-file -t "$REVIEWED_COMMIT")" = commit
+          git merge-base --is-ancestor "$REVIEWED_COMMIT" "$GITHUB_SHA"
+          git checkout --detach "$REVIEWED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
 
       - name: Require a preserved main ancestor and unused immutable tag
         shell: bash
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$VALIDATION_COMMIT"
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor "$VALIDATION_COMMIT" origin/main
           python3 scripts/release/staged-release.py version --version "$VALIDATION_VERSION"
           baseline_commit="$(git ls-remote origin 'refs/tags/v0.0.2-dev.11^{}' | awk '{ print $1 }')"
           [[ "$baseline_commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
@@ -98,12 +111,27 @@ jobs:
       RELEASE_GPG: ${{ vars.RELEASE_GPG }}
       RELEASE_GPG_SHA256: ${{ vars.RELEASE_GPG_SHA256 }}
     steps:
-      - name: Check out the exact commit
+      - name: Check out the protected dispatch revision
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
-          ref: ${{ inputs.commit }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Select the reviewed release revision
+        shell: bash
+        env:
+          REVIEWED_COMMIT: ${{ inputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = hostwright/hostwright
+          test "$GITHUB_REF" = refs/heads/main
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          [[ "$REVIEWED_COMMIT" =~ ^[a-f0-9]{40}$ ]] || exit 1
+          test "$(git cat-file -t "$REVIEWED_COMMIT")" = commit
+          git merge-base --is-ancestor "$REVIEWED_COMMIT" "$GITHUB_SHA"
+          git checkout --detach "$REVIEWED_COMMIT"
+          test "$(git rev-parse HEAD)" = "$REVIEWED_COMMIT"
 
       - name: Validate immutable release inputs and host trust
         shell: bash
@@ -120,8 +148,6 @@ jobs:
           test "$GITHUB_REPOSITORY" = hostwright/hostwright
           test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          git fetch --no-tags origin main
-          git merge-base --is-ancestor "$RELEASE_COMMIT" origin/main
           baseline_commit="$(git ls-remote origin 'refs/tags/v0.0.2-dev.11^{}' | awk '{ print $1 }')"
           [[ "$baseline_commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
           test "$baseline_commit" != "$RELEASE_COMMIT"

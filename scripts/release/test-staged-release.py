@@ -11,6 +11,7 @@ import pathlib
 import shutil
 import re
 import tempfile
+import textwrap
 import subprocess
 import sys
 import unittest
@@ -230,6 +231,55 @@ class NextReleaseLineFixtureTests(unittest.TestCase):
             self.assertTrue(self.dispatch_accepts(version), version)
         for version in ('0.0.3-rc.100', '0.0.3-dev.0', '00.0.3', '0.0.3+meta', '0.0.3-beta.1', ''):
             self.assertFalse(self.dispatch_accepts(version), version)
+
+    def test_release_checkout_only_switches_to_the_protected_dispatch_history(self):
+        workflow = (self.REPO / '.github/workflows/trusted-release.yml').read_text()
+        refs = re.findall(r'^          ref: (.+)$', workflow, re.M)
+        self.assertEqual(refs, ['${{ github.sha }}', '${{ github.sha }}'])
+        steps = re.findall(
+            r'^      - name: Select the reviewed release revision\n.*?^        run: \|\n((?:^          [^\n]*\n)+)',
+            workflow, re.M | re.S,
+        )
+        self.assertEqual(len(steps), 2)
+
+        source = self.root / 'checkout-test'
+        source.mkdir()
+        git_env = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
+
+        def git(*args):
+            return subprocess.check_output(
+                ['git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', *args],
+                cwd=source, env=git_env, stderr=subprocess.DEVNULL, text=True,
+            ).strip()
+
+        def commit(marker):
+            (source / 'release-source').write_text(marker)
+            git('add', 'release-source')
+            git('commit', '-m', marker)
+            return git('rev-parse', 'HEAD')
+
+        git('init', '-b', 'main')
+        reviewed = commit('reviewed ancestor')
+        anchor = commit('protected dispatch')
+        git('checkout', '--detach', reviewed)
+        unreviewed = commit('not in main')
+
+        for index, step in enumerate(steps):
+            for candidate, actual_head, expected in (
+                (reviewed, anchor, reviewed),
+                (anchor, anchor, anchor),
+                (unreviewed, anchor, None),
+                (reviewed, unreviewed, None),
+            ):
+                with self.subTest(step=index, candidate=candidate, actual_head=actual_head):
+                    git('checkout', '--detach', actual_head)
+                    run = subprocess.run(
+                        ['bash'], input=textwrap.dedent(step), cwd=source, capture_output=True, text=True,
+                        env={**git_env, 'GITHUB_REPOSITORY': 'hostwright/hostwright', 'GITHUB_REF': 'refs/heads/main',
+                             'GITHUB_SHA': anchor, 'REVIEWED_COMMIT': candidate},
+                    )
+                    self.assertEqual(run.returncode == 0, expected is not None, run.stderr)
+                    self.assertEqual(git('rev-parse', 'HEAD'), expected or actual_head)
 
     def test_current_roadmap_and_index_follow_the_stable_next_release(self):
         for relative in (

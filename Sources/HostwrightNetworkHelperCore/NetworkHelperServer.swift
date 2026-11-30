@@ -665,7 +665,7 @@ enum NetworkHelperConnectionHandler {
 
     static func readFrame(
         descriptor: Int32,
-        timeoutMilliseconds: Int64 = 5_000
+        timeoutMilliseconds: Int64 = 5_000, maximumFrameBytes: Int = NetworkHelperProtocolV1.maximumFrameBytes
     ) throws -> Data {
         let deadline = monotonicMilliseconds() + timeoutMilliseconds
         let header = try readExact(
@@ -677,9 +677,7 @@ enum NetworkHelperConnectionHandler {
             ($0 << 8) | UInt32($1)
         }
         guard payloadLength > 0,
-              payloadLength <= UInt32(
-                NetworkHelperProtocolV1.maximumFrameBytes
-              ) else {
+              Int(payloadLength) <= maximumFrameBytes else {
             throw NetworkHelperError.invalidFrame
         }
         return header + (try readExact(
@@ -701,7 +699,8 @@ enum NetworkHelperConnectionHandler {
             count: min(max(byteCount, 1), 64 * 1_024)
         )
         while result.count < byteCount {
-            guard monotonicMilliseconds() < deadlineMilliseconds else {
+            let remaining = deadlineMilliseconds - monotonicMilliseconds()
+            guard remaining > 0 else {
                 throw NetworkHelperError.ioFailure
             }
             var pollDescriptor = pollfd(
@@ -709,7 +708,7 @@ enum NetworkHelperConnectionHandler {
                 events: Int16(POLLIN),
                 revents: 0
             )
-            let ready = Darwin.poll(&pollDescriptor, 1, 100)
+            let ready = Darwin.poll(&pollDescriptor, 1, Int32(min(remaining, 100)))
             if ready < 0, errno == EINTR { continue }
             guard ready >= 0 else {
                 throw NetworkHelperError.ioFailure
@@ -729,7 +728,7 @@ enum NetworkHelperConnectionHandler {
         return result
     }
 
-    private static func writeAll(
+    static func writeAll(
         descriptor: Int32,
         data: Data,
         deadlineMilliseconds: Int64
@@ -737,7 +736,8 @@ enum NetworkHelperConnectionHandler {
         try data.withUnsafeBytes { bytes in
             var offset = 0
             while offset < bytes.count {
-                guard monotonicMilliseconds() < deadlineMilliseconds else {
+                let remaining = deadlineMilliseconds - monotonicMilliseconds()
+                guard remaining > 0 else {
                     throw NetworkHelperError.ioFailure
                 }
                 var pollDescriptor = pollfd(
@@ -745,7 +745,7 @@ enum NetworkHelperConnectionHandler {
                     events: Int16(POLLOUT),
                     revents: 0
                 )
-                let ready = Darwin.poll(&pollDescriptor, 1, 100)
+                let ready = Darwin.poll(&pollDescriptor, 1, Int32(min(remaining, 100)))
                 if ready < 0, errno == EINTR { continue }
                 guard ready >= 0 else {
                     throw NetworkHelperError.ioFailure
@@ -768,7 +768,7 @@ enum NetworkHelperConnectionHandler {
         }
     }
 
-    private static func monotonicMilliseconds() -> Int64 {
+    static func monotonicMilliseconds() -> Int64 {
         var time = timespec()
         clock_gettime(CLOCK_MONOTONIC, &time)
         return Int64(time.tv_sec) * 1_000

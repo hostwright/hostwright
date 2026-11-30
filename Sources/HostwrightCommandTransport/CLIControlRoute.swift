@@ -423,7 +423,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         case "--version": return "version"
         case "--help", "-h": return "help"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
-        case "node" where arguments.dropFirst().first == "add": return "node.add"
+        case "node" where arguments.count >= 2: return "node.\(arguments[1])"
         case "scheduler":
             guard arguments.count >= 2, !arguments[1].hasPrefix("-") else {
                 return first
@@ -481,7 +481,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch command {
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
-             .planStackUpdate, .validate, .plan, .status, .logs, .doctor:
+             .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
              .initManifest, .clusterInit, .nodeAdd:

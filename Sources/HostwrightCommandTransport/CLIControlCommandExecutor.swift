@@ -13,6 +13,7 @@ public struct CLIControlPreparedCommand: @unchecked Sendable {
 public enum CLIControlCommandExecutor {
     public static func requiresUnaryInput(_ command: CLICommand) -> Bool {
         switch command {
+        case .nodeJoin: true
         case .secret(let options):
             switch options.action {
             case .create, .update: true

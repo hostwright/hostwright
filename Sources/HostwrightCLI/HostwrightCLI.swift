@@ -435,6 +435,8 @@ public enum HostwrightCLI {
             return CLIRunResult(standardOutput: helpText)
         case .clusterInit(let output):
             return try ClusterInitCommand.run(output: output, environment: environment)
+        case .nodeJoin(let rejoin, let output):
+            return try ClusterWorkerJoinCommand.run(rejoin: rejoin, output: output, environment: environment)
         case .initManifest:
             return try initManifest(environment: environment)
         case .importStack(let path, let output, let teamProfilePath):
@@ -684,6 +686,7 @@ public enum HostwrightCLI {
       hostwright migrate preview <path> [--json|--output text|json]
       hostwright init
       hostwright cluster init [--json | --output text|json]
+      hostwright node join [--rejoin] [--json | --output text|json]
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
       hostwright plan-stack-update <current> <desired> [--output text|json]

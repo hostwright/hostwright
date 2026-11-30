@@ -423,6 +423,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         case "--version": return "version"
         case "--help", "-h": return "help"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
+        case "node" where arguments.dropFirst().first == "join": return "node.join"
         case "scheduler":
             guard arguments.count >= 2, !arguments[1].hasPrefix("-") else {
                 return first
@@ -446,6 +447,8 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch operation {
         case "extension":
             return value(1) ?? operation
+        case "node":
+            return normalizedOperation(arguments)
         case "registry":
             guard let first = value(1) else { return operation }
             if ["referrers", "trust", "sbom", "vulnerability", "provenance"].contains(first),
@@ -483,7 +486,7 @@ public struct CLIControlRoute: Equatable, Sendable {
              .planStackUpdate, .validate, .plan, .status, .logs, .doctor:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
-             .initManifest, .clusterInit:
+             .initManifest, .clusterInit, .nodeJoin:
             return true
         case .plugin(let options):
             switch options.action {

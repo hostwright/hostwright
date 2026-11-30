@@ -268,6 +268,7 @@ public enum CLICommand: Equatable, Sendable {
     case volume(options: StorageCLIOptions)
     case daemon(options: DaemonCLIOptions)
     case clusterInit(output: CLIOutputFormat)
+    case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
     case ownership(options: OwnershipCLIOptions)
@@ -355,6 +356,8 @@ public enum CLICommand: Equatable, Sendable {
                 throw CLIUsageError("cluster requires init.")
             }
             return try clusterInitCommand(arguments: arguments)
+        case "node" where arguments.dropFirst().first == "join":
+            return try nodeJoinCommand(arguments: arguments)
         case "daemon":
             return try daemonCommand(arguments: arguments)
         case "restart-budget":
@@ -2779,6 +2782,19 @@ public enum CLICommand: Equatable, Sendable {
             throw CLIUsageError("cluster init accepts only --json or --output text|json.")
         }
         return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
+    }
+
+    private static func nodeJoinCommand(arguments: [String]) throws -> CLICommand {
+        let rejoin = arguments.dropFirst(2).first == "--rejoin"
+        let offset = rejoin ? 3 : 2
+        switch Array(arguments.dropFirst(offset)) {
+        case []: return .nodeJoin(rejoin: rejoin, output: .text)
+        case ["--json"]: return .nodeJoin(rejoin: rejoin, output: .json)
+        case ["--output", "text"]: return .nodeJoin(rejoin: rejoin, output: .text)
+        case ["--output", "json"]: return .nodeJoin(rejoin: rejoin, output: .json)
+        default:
+            throw CLIUsageError("Use node join [--rejoin] [--output text|json] and enter the invitation through protected stdin.")
+        }
     }
 
     private static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {

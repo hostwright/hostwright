@@ -2211,7 +2211,7 @@ public struct StateIntegrityService: Sendable {
         "plugin_revocations",
         "plugin_quarantine",
         "plugin_rollback_state"
-    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.tables : [])
+    ] + ClusterStateSchema.tables + ClusterRecoveryMigrations.tables
 
     private static let requiredIndexes = [
         "desired_services_project_idx",
@@ -2365,7 +2365,7 @@ public struct StateIntegrityService: Sendable {
         "service_tunnel_active_peer_idx",
         "service_tunnel_operation_idx",
         "service_tunnel_recovery_idx"
-    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.indexes : [])
+    ] + ClusterStateSchema.indexes + ClusterRecoveryMigrations.indexes
 
     private static let requiredTriggers = [
         "rbac_builtin_role_update",

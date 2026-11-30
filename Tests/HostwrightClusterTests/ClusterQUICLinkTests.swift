@@ -249,6 +249,49 @@ final class ClusterQUICLinkTests: XCTestCase {
         }
     }
 
+    func testListenerShutdownDrainsRetainedGroupBeforeRebindingSamePort() async throws {
+        try await withCredentials { credentials in
+            let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: credentials.server)
+            defer { listener.cancel() }
+            async let accepting = withQUICTimeout(.seconds(5)) {
+                var links = listener.links.makeAsyncIterator()
+                let next = await links.next()
+                return try XCTUnwrap(next)
+            }
+            let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: credentials.client)
+            defer { control.cancel() }
+            let worker = try await accepting
+            let outgoing = try await control.openStream()
+            let incoming = try await withQUICTimeout(.seconds(5)) { try await nextStream(on: worker) }
+            defer { outgoing.cancel(); incoming.cancel() }
+
+            await listener.shutdown()
+            do {
+                _ = try await withQUICTimeout(.seconds(2)) { try await worker.openStream() }
+                XCTFail("The prior accepted group must close before the listener releases its port")
+            } catch ClusterQUICLinkError.closed {}
+
+            let policy = try ClusterNodeListenerPolicy(
+                interface: "lo0", address: "127.0.0.1", port: port, allowedPeerCIDRs: ["127.0.0.1/32"]
+            )
+            let replacement = try await ClusterQUICListener.listen(policy: policy, adapter: credentials.server)
+            defer { replacement.cancel() }
+            async let replacementAccepting = withQUICTimeout(.seconds(5)) {
+                var links = replacement.links.makeAsyncIterator()
+                let next = await links.next()
+                return try XCTUnwrap(next)
+            }
+            let secondControl = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: credentials.client)
+            defer { secondControl.cancel() }
+            let secondWorker = try await replacementAccepting
+            guard case .client(let peer) = secondWorker.authenticatedPeer else {
+                return XCTFail("The replacement listener must authenticate the control's expected TLS role")
+            }
+            XCTAssertEqual(peer.peer.certificateSHA256, credentials.client.localIdentity.certificateSHA256)
+            withExtendedLifetime(worker) {}
+        }
+    }
+
     func testWorkerCIDRPolicyRejectsLoopbackOutsideAllowlist() async throws {
         try await withCredentials { credentials in
             let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(

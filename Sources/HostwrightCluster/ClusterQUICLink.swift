@@ -104,7 +104,7 @@ public final class ClusterQUICListener: Sendable {
 
     public func cancel() { listener.cancel() }
 
-    package func shutdown() async { await listener.shutdown() }
+    package func shutdown() async { try? await listener.shutdown() }
 }
 
 /// A join-only link cannot be used as an enrolled node link.
@@ -190,7 +190,7 @@ final class ClusterEnrollmentQUICListener: Sendable {
         return ClusterEnrollmentQUICListener(listener: listener)
     }
 
-    func shutdown() async { await listener.shutdown() }
+    func shutdown() async throws { try await listener.shutdown() }
 }
 
 private final class QUICListener<Link: Sendable>: Sendable {
@@ -198,12 +198,17 @@ private final class QUICListener<Link: Sendable>: Sendable {
     private let listener: Mutex<NWListener?>
     private let admission: ClusterNodeListenerAdmission
     private let nativeClosure: QUICClosure
+    private let acceptedGroups: QUICAcceptedGroups
 
-    private init(listener: NWListener, admission: ClusterNodeListenerAdmission, links: AsyncStream<Link>, nativeClosure: QUICClosure) {
+    private init(
+        listener: NWListener, admission: ClusterNodeListenerAdmission, links: AsyncStream<Link>,
+        nativeClosure: QUICClosure, acceptedGroups: QUICAcceptedGroups
+    ) {
         self.listener = Mutex(listener)
         self.admission = admission
         self.links = links
         self.nativeClosure = nativeClosure
+        self.acceptedGroups = acceptedGroups
     }
 
     static func start<Peer: Sendable>(
@@ -226,11 +231,13 @@ private final class QUICListener<Link: Sendable>: Sendable {
         let listener = try NWListener(using: parameters)
         let admission = ClusterNodeListenerAdmission(policy: policy)
         let nativeClosure = QUICClosure()
+        let acceptedGroups = QUICAcceptedGroups(limit: policy.maximumConnections)
         let pending = QUICSlots(limit: policy.maximumPendingHandshakes)
         let (links, incoming) = AsyncStream.makeStream(
             of: Link.self, bufferingPolicy: .bufferingOldest(policy.maximumConnections)
         )
-        incoming.onTermination = { [weak listener] _ in
+        incoming.onTermination = { [weak listener, weak acceptedGroups] _ in
+            acceptedGroups?.cancel()
             nativeClosure.cancel { listener?.cancel() }
             Task { await admission.shutdown() }
         }
@@ -246,9 +253,16 @@ private final class QUICListener<Link: Sendable>: Sendable {
                     let connection = QUICGroup(
                         group: group, queue: queue, side: .server,
                         activity: { try await admission.recordActivity(id) },
-                        closed: { Task { await admission.closed(id) } }
+                        closed: { Task { await admission.closed(id) } },
+                        terminal: { [weak acceptedGroups] in acceptedGroups?.remove(id) }
                     )
-                    let peer = try await connection.start(tls: tls, timeout: policy.handshakeTimeout)
+                    let readiness: QUICReadiness
+                    do { readiness = try acceptedGroups.start(connection, id: id) }
+                    catch {
+                        await admission.closed(id)
+                        throw error
+                    }
+                    let peer = try await connection.authenticate(tls: tls, readiness: readiness, timeout: policy.handshakeTimeout)
                     try await admission.authenticated(id)
                     let link = makeLink(connection, peer)
                     if case .enqueued = incoming.yield(link) { return }
@@ -277,29 +291,80 @@ private final class QUICListener<Link: Sendable>: Sendable {
         do {
             try await ready.wait(timeout: policy.handshakeTimeout)
             guard let port = listener.port?.rawValue, port > 0 else { throw ClusterQUICLinkError.invalidEndpoint }
-            return (QUICListener(listener: listener, admission: admission, links: links, nativeClosure: nativeClosure), port)
+            return (
+                QUICListener(listener: listener, admission: admission, links: links,
+                             nativeClosure: nativeClosure, acceptedGroups: acceptedGroups),
+                port
+            )
         } catch {
+            acceptedGroups.cancel()
             nativeClosure.cancel { listener.cancel() }
             await admission.shutdown()
+            async let drained: Void? = try? acceptedGroups.drain()
             await nativeClosure.wait()
+            _ = await drained
             throw error
         }
     }
 
     func cancel() {
+        acceptedGroups.cancel()
         nativeClosure.cancel { listener.withLock { $0 }?.cancel() }
         let admission = self.admission
         Task { await admission.shutdown() }
     }
 
-    func shutdown() async {
+    func shutdown() async throws {
         cancel()
         await admission.shutdown()
-        await nativeClosure.wait()
-        listener.withLock { $0 = nil }
+        defer { listener.withLock { $0 = nil } }
+        async let drained: Void = acceptedGroups.drain()
+        try await nativeClosure.waitForTerminal()
+        try await drained
     }
 
     deinit { cancel() }
+}
+
+private final class QUICAcceptedGroups: Sendable {
+    private struct State {
+        var accepting = true
+        var groups: [UUID: QUICGroup] = [:]
+    }
+
+    private let limit: Int
+    private let state = Mutex(State())
+
+    init(limit: Int) { self.limit = limit }
+
+    func start(_ group: QUICGroup, id: UUID) throws -> QUICReadiness {
+        try state.withLock { state in
+            guard state.accepting else { throw ClusterQUICLinkError.closed }
+            guard state.groups.count < limit else { throw ClusterQUICLinkError.streamLimit }
+            state.groups[id] = group
+            return group.start()
+        }
+    }
+
+    func remove(_ id: UUID) {
+        _ = state.withLock { $0.groups.removeValue(forKey: id) }
+    }
+
+    func cancel() {
+        let groups = state.withLock { state in
+            state.accepting = false
+            return Array(state.groups.values)
+        }
+        for group in groups { group.cancel() }
+    }
+
+    func drain() async throws {
+        let groups = state.withLock { Array($0.groups.values) }
+        try await withThrowingTaskGroup(of: Void.self) { tasks in
+            for group in groups { tasks.addTask { try await group.waitForTerminal() } }
+            try await tasks.waitForAll()
+        }
+    }
 }
 
 public actor ClusterQUICStream {
@@ -512,25 +577,28 @@ private final class QUICGroup: Sendable {
     let streams: AsyncStream<ClusterQUICStream>
 
     private let incoming: AsyncStream<ClusterQUICStream>.Continuation
-    private let group: NWConnectionGroup
+    private let native: Mutex<NWConnectionGroup?>
     private let queue: DispatchQueue
     private let outbound = QUICSlots(limit: ClusterQUICLink.maximumStreamsPerPeer)
     private let nativeClosure = QUICClosure()
     private let activeStreams = QUICActiveStreams()
     private let activity: @Sendable () async throws -> Void
     private let closed: @Sendable () -> Void
+    private let terminal: @Sendable () -> Void
 
     init(
         group: NWConnectionGroup,
         queue: DispatchQueue,
         side: ClusterNodeAgentTransportSecuritySide,
         activity: @escaping @Sendable () async throws -> Void = {},
-        closed: @escaping @Sendable () -> Void = {}
+        closed: @escaping @Sendable () -> Void = {},
+        terminal: @escaping @Sendable () -> Void = {}
     ) {
-        self.group = group
+        self.native = Mutex(group)
         self.queue = queue
         self.activity = activity
         self.closed = closed
+        self.terminal = terminal
         let limit = ClusterQUICLink.maximumStreamsPerPeer
         let incomingStreamBits: UInt64 = side == .client ? 1 : 0
         let pending = QUICSlots(limit: ClusterQUICLink.maximumNativeStreamsPerPeer)
@@ -581,30 +649,42 @@ private final class QUICGroup: Sendable {
         }
     }
 
-    func start<Peer: Sendable>(tls: QUICTLSProfile<Peer>, timeout: Duration) async throws -> Peer {
+    func start() -> QUICReadiness {
         let ready = QUICReadiness()
-        group.stateUpdateHandler = { [incoming, closed, nativeClosure, activeStreams] state in
+        guard let group = native.withLock({ $0 }) else {
+            ready.fail(ClusterQUICLinkError.closed)
+            return ready
+        }
+        group.stateUpdateHandler = { [weak self, ready] state in
             switch state {
             case .ready: ready.succeed()
             case .failed(let error):
+                self?.finish()
                 ready.fail(error)
-                activeStreams.close()
-                incoming.finish()
-                closed()
-                nativeClosure.signal()
             case .cancelled:
+                self?.finish()
                 ready.fail(ClusterQUICLinkError.closed)
-                activeStreams.close()
-                incoming.finish()
-                closed()
-                nativeClosure.signal()
             default: break
             }
         }
         group.start(queue: queue)
+        return ready
+    }
+
+    private func finish() {
+        native.withLock { $0 = nil }
+        activeStreams.close()
+        incoming.finish()
+        closed()
+        nativeClosure.signal()
+        terminal()
+    }
+
+    func authenticate<Peer: Sendable>(tls: QUICTLSProfile<Peer>, readiness: QUICReadiness, timeout: Duration) async throws -> Peer {
         do {
-            try await ready.wait(timeout: timeout)
-            guard let metadata = group.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
+            try await readiness.wait(timeout: timeout)
+            guard let group = native.withLock({ $0 }),
+                  let metadata = group.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
                   let protocolName = metadata.negotiatedALPN, tls.applicationProtocol == protocolName,
                   metadata.remoteMaxStreamsUnidirectional == 0,
                   metadata.remoteMaxStreamsBidirectional > 0 else {
@@ -620,7 +700,7 @@ private final class QUICGroup: Sendable {
     }
 
     func openStream(priority: ClusterLinkStreamPriority) async throws -> ClusterQUICStream {
-        guard group.state == .ready else { throw ClusterQUICLinkError.closed }
+        guard let group = native.withLock({ $0 }), group.state == .ready else { throw ClusterQUICLinkError.closed }
         guard let slot = outbound.acquire(priority: priority) else { throw ClusterQUICLinkError.streamLimit }
         guard let connection = NWConnection(from: group) else {
             slot.release()
@@ -643,13 +723,15 @@ private final class QUICGroup: Sendable {
     func cancel() {
         nativeClosure.cancel {
             activeStreams.close()
-            group.cancel()
+            native.withLock { $0 }?.cancel()
             incoming.finish()
             closed()
         }
     }
 
     func waitForShutdown() async { await nativeClosure.wait() }
+
+    func waitForTerminal() async throws { try await nativeClosure.waitForTerminal() }
 
     private static func startStream(
         _ connection: NWConnection,
@@ -706,7 +788,8 @@ private func connectQUIC<Peer: Sendable>(
         using: try quicParameters(tls: tls, queue: queue, idleSeconds: 90)
     )
     let connection = QUICGroup(group: group, queue: queue, side: .client)
-    let peer = try await connection.start(tls: tls, timeout: handshakeTimeout)
+    let readiness = connection.start()
+    let peer = try await connection.authenticate(tls: tls, readiness: readiness, timeout: handshakeTimeout)
     return (connection, peer)
 }
 

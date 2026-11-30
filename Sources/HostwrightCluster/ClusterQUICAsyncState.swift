@@ -128,8 +128,10 @@ final class QUICClosure: Sendable {
         for waiter in waiters { waiter.resume() }
     }
 
-    func wait() async {
-        try? await withQUICTimeout(.seconds(2)) {
+    func wait() async { try? await waitForTerminal() }
+
+    func waitForTerminal(timeout: Duration = .seconds(2)) async throws {
+        try await withQUICTimeout(timeout) {
             let id = UUID()
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in

@@ -64,6 +64,9 @@ class RuntimePreparationTests(unittest.TestCase):
     def prepare(self, output=None):
         return P.prepare(self.native, self.loader, self.commit, 123, 2, output or self.output)
 
+    def committed_payload_files(self):
+        return P.Q.payload_file_records(self.manifest, self.payloads, self.manifest["loader"]["path"])
+
     def test_prepares_only_verified_closure_and_assembles_deterministically(self):
         self.write(self.native, "unreferenced.log", b"not source evidence")
         manifest = self.prepare()
@@ -79,7 +82,8 @@ class RuntimePreparationTests(unittest.TestCase):
         state = dict(head=self.commit, clean=True, gitStatusSHA256=P.V.digest(b""))
         first, second = self.root / "first.tar.gz", self.root / "second.tar.gz"
         for source, archive in ((self.output, first), (self.root / "second", second)):
-            P.A.assemble(source, archive, "0.0.2", state, P.V.canonical(self.receipt))
+            version = P.A.RELEASE_LINE.target().removeprefix("v")
+            P.A.assemble(source, archive, version, state, P.V.canonical(self.receipt))
         self.assertEqual(first.read_bytes(), second.read_bytes())
         with tarfile.open(first) as archive:
             self.assertIn("runtime-provenance/manifest.json", archive.getnames())
@@ -90,6 +94,7 @@ class RuntimePreparationTests(unittest.TestCase):
         outputs = {
             "runtime-license-inventory.json": P.V.canonical(dict(
                 self.runtime,
+                payloadFiles=self.committed_payload_files(),
                 retainedLoaderSourceRevision="1" * 40)),
             "THIRD_PARTY_NOTICES": b"qualified notices\n",
             "third-party-license-inventory.json": b"qualified dependency inventory\n",
@@ -97,13 +102,11 @@ class RuntimePreparationTests(unittest.TestCase):
             "ThirdPartyLicenses/runtime-build-recipes/kernel-actual-config-6.18.55-186": b"CONFIG_ARM64=y\n",
         }
 
+        for name, data in outputs.items():
+            self.write(source, name, data)
+
         def regenerate(_prepared, source_root):
             self.assertEqual(source_root.resolve(), source.resolve())
-            for name, data in outputs.items():
-                relative = "runtime-license-inventory.json" if name == "runtime-license-inventory.json" else name
-                path = source_root / relative
-                path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_bytes(data)
             return outputs, {}
 
         with mock.patch.object(P.Q, "regenerate", side_effect=regenerate):
@@ -129,6 +132,26 @@ class RuntimePreparationTests(unittest.TestCase):
                 P.prepare(self.native, self.loader, self.commit, 123, 2,
                           changed, source_root=source)
         self.assertFalse(changed.exists())
+
+    def test_committed_payload_binding_is_checked_before_source_composition(self):
+        source = self.root / "source"
+        committed = dict(self.runtime, payloadFiles=self.committed_payload_files())
+        committed["payloadFiles"][0]["sha256"] = "f" * 64
+        self.write(source, P.Q.RUNTIME_INVENTORY, P.V.canonical(committed))
+        with mock.patch.object(P, "merge") as merge, mock.patch.object(P.Q, "regenerate") as regenerate:
+            with self.assertRaisesRegex(ValueError, "differ from the committed qualified inventory"):
+                P.prepare(self.native, self.loader, self.commit, 123, 2, self.output, source_root=source)
+            merge.assert_not_called()
+            regenerate.assert_not_called()
+        self.assertFalse(self.output.exists())
+
+    def test_loader_payload_digest_must_match_its_fragment_before_source_composition(self):
+        self.write(self.loader, "capture-first/payload", b"wrong loader bytes")
+        with mock.patch.object(P, "merge") as merge:
+            with self.assertRaisesRegex(ValueError, "loader payload digest differs from the producer fragment"):
+                self.prepare()
+            merge.assert_not_called()
+        self.assertFalse(self.output.exists())
 
     def test_record_rebasing_preserves_source_and_installed_paths(self):
         source = dict(project="project", path="src/main.c", sha256="a" * 64)

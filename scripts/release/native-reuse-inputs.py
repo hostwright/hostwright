@@ -28,6 +28,14 @@ TEST_CONSUMERS = (
 )
 INPUT_COMPARATOR = 'scripts/release/native-reuse-inputs.py'
 BASELINE_COMPARATOR_SHA256 = '0fbb17ffdbc39f92b0215089512200390204d37b0fe697a07bd6f7111b7b179a'
+STREAMING_COMPARATOR_SHA256 = '31bec146e2187cb55572c8e671273ee5500bc596b4bd0c30217359c21d15a0bd'  # 43681736514
+HISTORICAL_COMPARATOR_SHA256 = (
+    STREAMING_COMPARATOR_SHA256,
+    'd260037080b9608f60b12292f3b5d70c7e6dbe4f400f88e91fce8220dae31b8b',  # 44159654916
+)
+PREPARATION_TEST = 'scripts/release/test-prepare-runtime-provenance.py'
+BASELINE_PREPARATION_TEST_SHA256 = '5032e53f2de85e37c231a1f155cb60bfde3920ce8cd111c857737ae0342c446e'
+PREFLIGHT_PREPARATION_TEST_SHA256 = 'ed9fc2f06150d9858815a7576ef00d75813b986d6e9a30c8a511a5bc0d2b604a'
 NATIVE_REUSE_VERIFIER = 'scripts/release/verify-native-reuse.py'
 BASELINE_REUSE_VERIFIER_SHA256 = '14aec8970f04e06e461e3519727ec35cdf07993eb2cab8fd5a500dfd8209317e'
 STAGE_VALIDATOR = 'scripts/release/validate-run.py'
@@ -52,6 +60,7 @@ HOOK = '''    if "nativeReuse" in manifest:
 '''
 NATIVE_CHECKPOINT_JOB_SHA256 = 'b4fa6898cccb47be502aa59aff52da06059fe386cb67dc540b79a3ce3c0ac078'
 FINAL_COMPOSITION_JOB_SHA256 = '837a4074fd94c172a2b9e384ca65c7a8abcc59fc5edabc82490a4d752b29fce3'
+PREFLIGHT_COMPOSITION_JOB_SHA256 = '1ca6173507c3dde857a01a4c11b794074ec4517fd14bfc028517bb3f33eebbdf'
 EMPTY_NATIVE = " && inputs.native_checkpoint_run == '' && inputs.native_checkpoint_attempt == ''"
 OLD_MODE = "manifest['closureMode']=='new-source-build'"
 NEW_MODE = "manifest['closureMode']==('authenticated-native-reuse' if 'nativeReuse' in manifest else 'new-source-build')"
@@ -167,6 +176,7 @@ def compare_files(old, new):
     if STAGE_VALIDATOR_TEST in new:
         require(digest(new[STAGE_VALIDATOR_TEST]) == STAGE_VALIDATOR_TEST_SHA256,
                 'stage execution validator tests differ from the exact reviewed addition')
+    streaming_receipt = digest(new.get(INPUT_COMPARATOR, b'')) == STREAMING_COMPARATOR_SHA256
     changes = []
     for name,raw in sorted(old.items()):
         if name == WORKFLOW: continue
@@ -174,10 +184,19 @@ def compare_files(old, new):
         if name in (*CONSUMERS, *TEST_CONSUMERS):
             role = 'reviewed-workflow-routing-test' if name in TEST_CONSUMERS else 'reviewed-final-composition-consumer'
             changes.append(dict(path=name, role=role, before=digest(raw), after=digest(current)))
+        elif name == PREPARATION_TEST and current != raw:
+            require(digest(raw) == BASELINE_PREPARATION_TEST_SHA256 and
+                    digest(current) == PREFLIGHT_PREPARATION_TEST_SHA256,
+                    'runtime preparation tests differ from the exact reviewed transition')
+            changes.append(dict(path=name, role='reviewed-workflow-routing-test',
+                                before=digest(raw), after=digest(current)))
         elif name == STAGE_VALIDATOR:
             require(current == raw or (digest(raw) == BASELINE_STAGE_VALIDATOR_SHA256
                     and digest(current) == CURRENT_STAGE_VALIDATOR_SHA256),
                     'stage execution validator differs from the exact reviewed transition')
+            # The original streaming receipt recorded this byte-identical file as unchanged.
+            if streaming_receipt and current == raw:
+                continue
             changes.append(dict(path=name, role='exact-stage-execution-validator-transition',
                                 before=digest(raw), after=digest(current)))
         elif name == ASSEMBLER:
@@ -188,7 +207,10 @@ def compare_files(old, new):
                                 before=digest(raw), after=digest(current)))
         elif name in (INPUT_COMPARATOR, NATIVE_REUSE_VERIFIER):
             baseline = BASELINE_COMPARATOR_SHA256 if name == INPUT_COMPARATOR else BASELINE_REUSE_VERIFIER_SHA256
-            require(current == raw or (digest(raw) == baseline and current == (HERE/Path(name).name).read_bytes()),
+            historical = HISTORICAL_COMPARATOR_SHA256 if name == INPUT_COMPARATOR else ()
+            before, after = digest(raw), digest(current)
+            require(current == raw or (before == baseline and after in historical) or
+                    (before in (baseline, *historical) and current == (HERE/Path(name).name).read_bytes()),
                     'native input comparator differs from the reviewed baseline transition')
             changes.append(dict(path=name, role=('unchanged-input-boundary' if current == raw else
                                                 'reviewed-consumer-boundary-transition'),
@@ -214,7 +236,8 @@ def compare_files(old, new):
         if name not in ('source-built-swift-sdk','swift-sdk-evidence','runtime-build-ingredients','runtime-provenance'):
             require(new_jobs[name]==block,'unreviewed workflow job change: '+name)
     require(new_jobs['runtime-provenance']==old_jobs['runtime-provenance'] or
-            digest(new_jobs['runtime-provenance'].encode())==FINAL_COMPOSITION_JOB_SHA256,
+            digest(new_jobs['runtime-provenance'].encode()) in
+            (FINAL_COMPOSITION_JOB_SHA256, PREFLIGHT_COMPOSITION_JOB_SHA256),
             'final native composition job differs from reviewed recipe')
     for name in ('source-built-swift-sdk','swift-sdk-evidence','runtime-build-ingredients'):
         require(name in old_jobs and name in new_jobs, 'original native/SDK workflow job missing')
@@ -236,7 +259,8 @@ def compare_files(old, new):
         return dict(sha256=digest(json.dumps(hashes,sort_keys=True,separators=(',',':')).encode()),files=hashes)
     old_recipe,new_recipe=recipe(old),recipe(new)
     require(old_recipe == new_recipe, 'original SDK compilation recipe changed')
-    return dict(unchanged={name:digest(raw) for name,raw in old.items() if name not in (*CONSUMERS,*TEST_CONSUMERS,INPUT_COMPARATOR,NATIVE_REUSE_VERIFIER,VERIFIER,ASSEMBLER,WORKFLOW,STAGE_VALIDATOR)},
+    reviewed_paths = {row['path'] for row in changes} | {WORKFLOW}
+    return dict(unchanged={name:digest(raw) for name,raw in old.items() if name not in reviewed_paths},
                 reviewedConsumerChanges=changes, workflow=dict(before=digest(old[WORKFLOW]),after=digest(new[WORKFLOW])),
                 sdkCompileInputs=new_recipe,
                 addedConsumers={name:digest(new[name]) for name in sorted(set(new)-set(old))})

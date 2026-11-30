@@ -914,8 +914,9 @@ jobs:
     if: ${{ always() && (needs.runtime-build-ingredients.result == 'success' || needs.native-checkpoint.result == 'success') && needs.guest-loader.result == 'success' && inputs.ingredients_only != true && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch' }}
     needs: [runtime-build-ingredients, native-checkpoint, guest-loader]
     runs-on: ubuntu-24.04-arm
-    # Full source closure, archive verification and final authentication run here.
-    timeout-minutes: 360
+    # Successful hosted assemblies took 148m32s–155m09s across a native rebuild
+    # and reuse runs 42857093890, 43681736514, 43958608807, 44023722790 and 44159654916.
+    timeout-minutes: 210
     permissions:
       contents: read
       id-token: write
@@ -926,6 +927,13 @@ jobs:
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+      - name: Check the exact checkout and committed runtime inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+          python3 scripts/release/validate-third-party-notices.py --root "$GITHUB_WORKSPACE" --require-qualified
       - name: Download the successful native producer fragment
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -966,8 +974,11 @@ jobs:
           mkdir -m 700 "$RUNNER_TEMP/runtime-loader-authenticated"
           tar --no-same-owner -xzf "$RUNNER_TEMP/runtime-loader/loader-build-inputs.tar.gz" \
             -C "$RUNNER_TEMP/runtime-loader-authenticated"
+          cmp "$RUNNER_TEMP/runtime-loader/hostwright-netfilter-first" \
+            "$RUNNER_TEMP/runtime-loader-authenticated/capture-first/payload"
       - name: Prepare and verify the combined runtime source closure
-        timeout-minutes: 150
+        # Observed maximum 100m45s for this split step.
+        timeout-minutes: 140
         shell: bash
         env:
           NATIVE_REUSE_ATTEMPT: ${{ needs.native-checkpoint.outputs.producer-attempt }}
@@ -988,7 +999,8 @@ jobs:
             --source-root "$GITHUB_WORKSPACE" "${reuse_args[@]}" \
             --output "$RUNNER_TEMP/runtime-prepared"
       - name: Assemble and verify the runtime source archive
-        timeout-minutes: 120
+        # Observed maximum 23m21s.
+        timeout-minutes: 40
         shell: bash
         run: |
           set -euo pipefail
@@ -1002,7 +1014,8 @@ jobs:
             --source-root "$GITHUB_WORKSPACE" \
             --kernel-signature-inputs "$RUNNER_TEMP/runtime-inputs/evidence/kernel-inputs"
       - name: Prepare exact runtime attestation subjects
-        timeout-minutes: 60
+        # Observed maximum 13m16s.
+        timeout-minutes: 25
         shell: bash
         run: |
           set -euo pipefail
@@ -1017,7 +1030,8 @@ jobs:
             ${{ runner.temp }}/runtime-attestation-subjects/runtime-provenance.json
             ${{ runner.temp }}/runtime-attestation-subjects/payloads/*
       - name: Authenticate the final bundle against this producer run
-        timeout-minutes: 120
+        # Observed maximum 14m15s.
+        timeout-minutes: 30
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}

@@ -8,8 +8,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 
-PROVIDER_ID = "hostwright-test-recording-v1"
-SYMBOL_MARKERS = ("HostwrightTestRecordingRuntime", "HostwrightTestRuntimeCommand")
+LITERAL_MARKERS = ("hostwright-test-recording-v1", "test-recording-runtime-ledger")
+SYMBOL_MARKERS = ("HostwrightTestRecordingRuntime", "HostwrightTestRuntimeCommand", "HostwrightTestRuntimeKeychain")
 MACH_O_MAGICS = {
     bytes.fromhex(magic) for magic in (
         "feedface", "cefaedfe", "feedfacf", "cffaedfe",
@@ -39,16 +39,14 @@ def scan(binary: Path) -> list[str]:
         marker for marker in SYMBOL_MARKERS
         if marker.encode("ascii") in symbols or marker.encode("ascii") in literals
     ]
-    if PROVIDER_ID.encode("ascii") in literals:
-        findings.append(PROVIDER_ID)
+    findings.extend(marker for marker in LITERAL_MARKERS if marker.encode("ascii") in literals)
     return findings
 
 
 def self_test() -> None:
-    fixtures = [
-        ("clean", "int main(void) { return 0; }", [], False),
-        ("provider-id", f'#include <stdio.h>\nint main(void) {{ return puts("{PROVIDER_ID}"); }}', [PROVIDER_ID], True),
-    ]
+    fixtures = [("clean", "int main(void) { return 0; }", [], False)]
+    for marker in LITERAL_MARKERS:
+        fixtures.append((marker, f'#include <stdio.h>\nint main(void) {{ return puts("{marker}"); }}', [marker], True))
     for marker in SYMBOL_MARKERS:
         fixtures.append((marker, f"int {marker}Probe(void) {{ return 0; }}\n"
                          f"int main(void) {{ return {marker}Probe(); }}", [marker], False))
@@ -67,7 +65,7 @@ def self_test() -> None:
             findings = scan(binary)
             if findings != expected:
                 raise ValueError(f"{name} fixture expected {expected}, found {findings}")
-    print("test-runtime artifact self-test passed: clean binary, provider ID, and type names in symbols and strings")
+    print("test-runtime artifact self-test passed for clean, stripped, and symbol-bearing fixtures")
 
 
 def main() -> int:

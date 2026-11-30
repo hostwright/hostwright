@@ -336,6 +336,20 @@ jobs:
           echo "archive_sbom=$release_dir/$(plutil -extract archiveSBOM.fileName raw "$release_dir/release-manifest.json")" >> "$GITHUB_OUTPUT"
           echo "package_sbom=$release_dir/$(plutil -extract packageSBOM.fileName raw "$release_dir/release-manifest.json")" >> "$GITHUB_OUTPUT"
 
+      - name: Exclude the recording runtime from the signed daemon
+        shell: bash
+        env:
+          RELEASE_ARCHIVE: ${{ steps.release.outputs.archive }}
+          RELEASE_DIR: ${{ steps.release.outputs.release_dir }}
+        run: |
+          set -euo pipefail
+          artifact_id="$(plutil -extract artifactID raw "$RELEASE_DIR/release-manifest.json")"
+          [[ "$artifact_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || exit 65
+          extraction="$(mktemp -d "$RUNNER_TEMP/hostwright-signed-daemon.XXXXXXXX")"
+          trap 'rm -f "$extraction/hostwrightd"; rmdir "$extraction"' EXIT
+          /usr/bin/tar -xOf "$RELEASE_ARCHIVE" "$artifact_id/bin/hostwrightd" > "$extraction/hostwrightd"
+          python3 scripts/check-test-runtime-artifact.py "$extraction/hostwrightd"
+
       - name: Stage independently verified source bytes and bind product source evidence
         shell: bash
         env:

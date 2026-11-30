@@ -1,0 +1,301 @@
+import Foundation
+import Network
+import Security
+import XCTest
+
+@testable import HostwrightCluster
+
+final class ClusterQUICLinkTests: XCTestCase {
+    func testLoopbackMutualTLSAndBoundedStreamsInBothDirections() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                guard case .server(let server) = control.authenticatedPeer,
+                      case .client(let client) = worker.authenticatedPeer else {
+                    return XCTFail("Both ends must expose the observed certificate roles")
+                }
+                XCTAssertEqual(server.identity, credentials.server.localIdentity.certificateIdentity)
+                XCTAssertEqual(server.certificateSHA256, credentials.server.localIdentity.certificateSHA256)
+                XCTAssertEqual(client.peer.identity, credentials.client.localIdentity.certificateIdentity)
+                XCTAssertEqual(client.peer.certificateSHA256, credentials.client.localIdentity.certificateSHA256)
+
+                for adapter in [credentials.client, credentials.server] {
+                    var key: SecKey?
+                    XCTAssertEqual(SecIdentityCopyPrivateKey(adapter.localIdentity.securityIdentity, &key), errSecSuccess)
+                    XCTAssertNil(SecKeyCopyExternalRepresentation(try XCTUnwrap(key), nil))
+                }
+                for (initiator, receiver) in [(control, worker), (worker, control)] {
+                    try await withQUICTimeout(.seconds(5)) {
+                        let outgoing = try await initiator.openStream()
+                        defer { outgoing.cancel() }
+                        do {
+                            try await outgoing.send(Data(count: ClusterQUICStream.maximumChunkBytes + 1))
+                            XCTFail("Oversized writes must be refused before reaching the peer")
+                        } catch ClusterQUICLinkError.invalidChunkSize {}
+                        let incoming = try await nextStream(on: receiver)
+                        defer { incoming.cancel() }
+                        try await echo(Data([1, 2, 3]), outgoing: outgoing, incoming: incoming)
+                    }
+                }
+            }
+        }
+    }
+
+    func testConcurrentBulkStreamsLeaveControlCapacityInBothDirections() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                for (initiator, receiver) in [(control, worker), (worker, control)] {
+                    try await withQUICTimeout(.seconds(5)) {
+                        var bulkStreams: [(ClusterQUICStream, ClusterQUICStream)] = []
+                        defer {
+                            for (outgoing, incoming) in bulkStreams {
+                                outgoing.cancel()
+                                incoming.cancel()
+                            }
+                        }
+                        for _ in 0..<3 {
+                            let outgoing = try await initiator.openStream(priority: .bulk)
+                            let incoming = try await nextStream(on: receiver)
+                            bulkStreams.append((outgoing, incoming))
+                        }
+                        do {
+                            let unexpected = try await initiator.openStream(priority: .bulk)
+                            unexpected.cancel()
+                            XCTFail("Bulk traffic consumed the reserved control stream")
+                        } catch ClusterQUICLinkError.streamLimit {}
+
+                        let request = try await initiator.openStream(priority: .control)
+                        let responder = try await nextStream(on: receiver)
+                        defer { request.cancel(); responder.cancel() }
+                        try await echo(Data("heartbeat".utf8), outgoing: request, incoming: responder)
+                        for (outgoing, incoming) in bulkStreams {
+                            try await outgoing.send(Data([0xB0]), priority: .bulk)
+                            let payload = try await incoming.receive(maximumBytes: 1)
+                            XCTAssertEqual(payload, Data([0xB0]))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    func testStreamCreditsReturnAfterGracefulClosureAndCancellationKeepsLinkOpen() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                try await withQUICTimeout(.seconds(5)) {
+                    let cancelled = try await control.openStream()
+                    let peer = try await nextStream(on: worker)
+                    try await cancelled.send(Data([1]))
+                    let received = try await peer.receive()
+                    XCTAssertEqual(received, Data([1]))
+                    try await peer.send(Data([2]))
+                    let acknowledgment = try await cancelled.receive()
+                    XCTAssertEqual(acknowledgment, Data([2]))
+
+                    cancelled.cancel()
+                    do {
+                        _ = try await peer.receive()
+                        XCTFail("The peer must observe cancellation")
+                    } catch let error as ClusterQUICLinkError {
+                        XCTAssertEqual(error, .closed)
+                    } catch is NWError {}
+                    peer.cancel()
+
+                    var finished: [(ClusterQUICStream, ClusterQUICStream)] = []
+                    for index in 0..<12 {
+                        let outgoing = try await control.openStream()
+                        let incoming = try await nextStream(on: worker)
+                        try await echo(Data([UInt8(index)]), outgoing: outgoing, incoming: incoming)
+                        finished.append((outgoing, incoming))
+                    }
+                    withExtendedLifetime(finished) {}
+
+                    let outgoing = try await control.openStream()
+                    let incoming = try await nextStream(on: worker)
+                    control.cancel()
+                    do {
+                        _ = try await outgoing.receive()
+                        XCTFail("The established stream must close with the connection")
+                    } catch ClusterQUICLinkError.closed {}
+                    incoming.cancel()
+                }
+            }
+        }
+    }
+
+    func testWorkerCIDRPolicyRejectsLoopbackOutsideAllowlist() async throws {
+        try await withCredentials { credentials in
+            let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(
+                adapter: credentials.server, allowedPeerCIDRs: ["192.0.2.1/32"]
+            )
+            defer { listener.cancel() }
+            try await assertWorkerRefuses(
+                listener: listener, port: port, client: credentials.client, requireDialFailure: true
+            )
+        }
+    }
+
+    func testWorkerDoesNotOfferLinkForUnexpectedAuthenticatedNode() async throws {
+        try await withCredentials { credentials in
+            let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(
+                adapter: credentials.serverExpectingDifferentNode
+            )
+            defer { listener.cancel() }
+            try await assertWorkerRefuses(
+                listener: listener, port: port, client: credentials.client, requireDialFailure: false
+            )
+        }
+    }
+
+    func testEndpointsRequireTheConfiguredTLSRole() async throws {
+        try await withCredentials { credentials in
+            do {
+                let link = try await ClusterQUICLink.connect(
+                    host: "127.0.0.1", port: 1, adapter: credentials.server
+                )
+                link.cancel()
+                XCTFail("The worker role must not dial as control")
+            } catch ClusterQUICLinkError.invalidRole {}
+            do {
+                let (listener, _) = try await ClusterQUICListener.listenLoopbackForTests(adapter: credentials.client)
+                listener.cancel()
+                XCTFail("The control role must not listen as a worker")
+            } catch ClusterQUICLinkError.invalidRole {}
+        }
+    }
+}
+
+private func nextStream(on link: ClusterQUICLink) async throws -> ClusterQUICStream {
+    var streams = link.inboundStreams.makeAsyncIterator()
+    let stream = await streams.next()
+    return try XCTUnwrap(stream)
+}
+
+private func echo(_ bytes: Data, outgoing: ClusterQUICStream, incoming: ClusterQUICStream) async throws {
+    try await outgoing.send(bytes)
+    try await outgoing.finishSending()
+    let request = try await incoming.receive(minimumBytes: bytes.count, maximumBytes: bytes.count)
+    let requestFIN = try await incoming.receive()
+    XCTAssertEqual(request, bytes)
+    XCTAssertNil(requestFIN)
+    try await incoming.send(try XCTUnwrap(request))
+    try await incoming.finishSending()
+    let reply = try await outgoing.receive(minimumBytes: bytes.count, maximumBytes: bytes.count)
+    let replyFIN = try await outgoing.receive()
+    XCTAssertEqual(reply, bytes)
+    XCTAssertNil(replyFIN)
+}
+
+private func assertWorkerRefuses(
+    listener: ClusterQUICListener, port: UInt16,
+    client: ClusterNodeAgentTransportSecurityAdapter, requireDialFailure: Bool
+) async throws {
+    async let workerOfferedLink: Bool = {
+        do {
+            return try await withQUICTimeout(.seconds(2)) {
+                var links = listener.links.makeAsyncIterator()
+                let link = await links.next()
+                link?.cancel()
+                return link != nil
+            }
+        } catch ClusterQUICLinkError.timedOut {
+            return false
+        }
+    }()
+
+    let dialed: ClusterQUICLink?
+    do {
+        dialed = try await ClusterQUICLink.connect(
+            host: "127.0.0.1", port: port, adapter: client, handshakeTimeout: .seconds(1)
+        )
+    } catch ClusterQUICLinkError.timedOut {
+        dialed = nil
+    } catch ClusterQUICLinkError.closed {
+        dialed = nil
+    } catch is NWError {
+        dialed = nil
+    }
+    defer { dialed?.cancel() }
+    let offered = try await workerOfferedLink
+    XCTAssertFalse(offered)
+    if requireDialFailure { XCTAssertNil(dialed) }
+}
+
+private func withLoopbackPeers(
+    _ credentials: Credentials,
+    _ operation: (ClusterQUICLink, ClusterQUICLink) async throws -> Void
+) async throws {
+    let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: credentials.server)
+    defer { listener.cancel() }
+    async let accepted = withQUICTimeout(.seconds(5)) {
+        var links = listener.links.makeAsyncIterator()
+        let accepted = await links.next()
+        return try XCTUnwrap(accepted)
+    }
+    let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: credentials.client)
+    defer { control.cancel() }
+    let worker = try await accepted
+    defer { worker.cancel() }
+    try await operation(control, worker)
+}
+
+private func withCredentials(_ operation: (Credentials) async throws -> Void) async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(
+        "hostwright-quic-link-\(UUID().uuidString)", isDirectory: true
+    )
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+    defer { try? FileManager.default.removeItem(at: folder) }
+
+    let password = Data(UUID().uuidString.utf8)
+    var created: SecKeychain?
+    let status = folder.appendingPathComponent("isolated.keychain-db").path.withCString { path in
+        password.withUnsafeBytes { bytes in
+            SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &created)
+        }
+    }
+    XCTAssertEqual(status, errSecSuccess)
+    let keychain = try XCTUnwrap(created)
+    defer { SecKeychainDelete(keychain) }
+    let unlock = password.withUnsafeBytes { bytes in
+        SecKeychainUnlock(keychain, UInt32(bytes.count), bytes.baseAddress, true)
+    }
+    XCTAssertEqual(unlock, errSecSuccess)
+    try await operation(Credentials(root: folder, keychain: keychain))
+}
+
+private struct Credentials {
+    let client: ClusterNodeAgentTransportSecurityAdapter
+    let server: ClusterNodeAgentTransportSecurityAdapter
+    let serverExpectingDifferentNode: ClusterNodeAgentTransportSecurityAdapter
+
+    init(root: URL, keychain: SecKeychain) throws {
+        let date = Date()
+        let now = UInt64(date.timeIntervalSince1970 * 1_000)
+        let clusterID = ClusterID(uuid: UUID())
+        let nodeID = ClusterNodeID(uuid: UUID())
+        let lifecycle = try ClusterCertificateLifecycle(
+            metadataDirectory: root.appendingPathComponent("metadata", isDirectory: true), keychain: keychain
+        )
+        let metadata = try lifecycle.bootstrap(
+            clusterID: clusterID, nodeID: nodeID, roles: [.nodeAgentClient, .nodeAgentServer],
+            authorityValidity: 86_400, leafValidity: 3_600, now: date
+        )
+        let clientIdentity = try lifecycle.identity(role: .nodeAgentClient, now: date)
+        let serverIdentity = try lifecycle.identity(role: .nodeAgentServer, now: date)
+        let bundle = try metadata.trustBundle()
+        client = try ClusterNodeAgentTransportSecurityAdapter(
+            side: .client, clusterID: clusterID, localNodeID: nodeID, peerNodeID: nodeID,
+            peerGeneration: metadata.currentGeneration, localIdentity: clientIdentity,
+            trustBundle: bundle, nowMilliseconds: now
+        )
+        server = try ClusterNodeAgentTransportSecurityAdapter(
+            side: .server, clusterID: clusterID, localNodeID: nodeID, peerNodeID: nodeID,
+            peerGeneration: metadata.currentGeneration, localIdentity: serverIdentity,
+            trustBundle: bundle, nowMilliseconds: now
+        )
+        serverExpectingDifferentNode = try ClusterNodeAgentTransportSecurityAdapter(
+            side: .server, clusterID: clusterID, localNodeID: nodeID, peerNodeID: ClusterNodeID(uuid: UUID()),
+            peerGeneration: metadata.currentGeneration, localIdentity: serverIdentity,
+            trustBundle: bundle, nowMilliseconds: now
+        )
+    }
+}

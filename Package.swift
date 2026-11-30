@@ -655,6 +655,7 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
+                "HostwrightNetworking",
                 .product(name: "X509", package: "swift-certificates")
             ],
             linkerSettings: [

@@ -16,13 +16,6 @@ public enum DaemonRole: String, Equatable, Sendable {
     case standalone, control
 }
 
-public enum DaemonWakeReason: String, Equatable, Sendable {
-    case scheduled
-    case configurationChanged
-    case systemWake
-    case shutdownRequested
-}
-
 public protocol DaemonControlServing: Sendable {
     func start() throws
     func stop()
@@ -170,11 +163,6 @@ public enum DaemonError: Error, Equatable, CustomStringConvertible, Sendable {
             return "Could not use daemon lock file \(path): \(message)"
         }
     }
-}
-
-public protocol DaemonClock: AnyObject {
-    func timestamp() -> String
-    func sleep(seconds: Int) async throws -> DaemonWakeReason
 }
 
 public protocol DaemonInstanceLock: AnyObject {
@@ -1744,46 +1732,6 @@ public struct DaemonLoopRunner {
     public static func deterministicJitter(iteration: Int, maximum: Int) -> Int {
         guard maximum > 0 else { return 0 }
         return Int(stableHash(String(iteration)).prefix(4), radix: 16).map { $0 % (maximum + 1) } ?? 0
-    }
-}
-
-public final class SystemDaemonClock: DaemonClock {
-    private let shutdownToken: DaemonShutdownToken
-    private let configurationMonitor: DaemonConfigurationChangeMonitor?
-    private let formatter = ISO8601DateFormatter()
-
-    public init(
-        shutdownToken: DaemonShutdownToken,
-        configurationMonitor: DaemonConfigurationChangeMonitor? = nil
-    ) {
-        self.shutdownToken = shutdownToken
-        self.configurationMonitor = configurationMonitor
-    }
-
-    public func timestamp() -> String {
-        formatter.string(from: Date())
-    }
-
-    public func sleep(seconds: Int) async throws -> DaemonWakeReason {
-        guard seconds > 0 else {
-            if configurationMonitor?.consumePendingChange() == true {
-                return .configurationChanged
-            }
-            return shutdownToken.isShutdownRequested ? .shutdownRequested : .scheduled
-        }
-
-        for _ in 0..<seconds {
-            for _ in 0..<10 {
-                if shutdownToken.isShutdownRequested {
-                    return .shutdownRequested
-                }
-                if configurationMonitor?.consumePendingChange() == true {
-                    return .configurationChanged
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        return shutdownToken.isShutdownRequested ? .shutdownRequested : .scheduled
     }
 }
 

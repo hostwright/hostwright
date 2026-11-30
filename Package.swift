@@ -348,6 +348,7 @@ let package = Package(
         .executableTarget(
             name: "HostwrightCriticalFuzzer",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlPlane",
                 "HostwrightImport",
                 "HostwrightManifest",
@@ -656,6 +657,7 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
+                "HostwrightNetworking",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")

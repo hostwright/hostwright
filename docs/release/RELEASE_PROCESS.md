@@ -7,8 +7,8 @@ The [issue manifest](../roadmap/v0.0.2/issues.json) records release dispositions
 ## Prepare and verify
 
 1. Preserve unique local work and use one clean reviewed source commit on main.
-2. Resolve demonstrated product defects with targeted regressions. Run the complete
-   existing suite once in trusted staging; reuse its output rather than rerun it.
+2. Resolve demonstrated product defects with targeted regressions. Run the trusted
+   staging regression and qualification gates described below.
 3. Build signed/notarized final-version archive/package artifacts through the
    reviewed workflow. Verify runtime provenance and corresponding source; reuse
    native ingredients only through authenticated supported checkpoints.
@@ -18,6 +18,28 @@ The [issue manifest](../roadmap/v0.0.2/issues.json) records release dispositions
    full sanitizer/fuzz campaign or agent-review receipt is required.
 5. Retain raw results, actual source/version/environment, exact inventory bindings
    and verified owned-resource cleanup. Failures and skipped work are not passes.
+
+### Trusted staging regression and qualification
+
+Trusted staging can reuse PR regression results from a successful protected
+`ci.yml` push to `main` on the exact reviewed source commit. The `test` job
+must succeed on the original attempt that completed the regression and retained
+its results. Staging checks its run ID, attempt, source SHA and artifact digest,
+then verifies the fast XCTest and Swift Testing results, the parallel XCTest
+results, and every passing durable-lifecycle sentinel named by `scripts/test.sh`.
+The receipt records expected opt-in XCTest skips separately from passing cases.
+
+Staging requires a completed passing regression step even when the
+`docs-qualification` or native-reuse run is green. When evidence is unavailable
+or invalid, staging runs `scripts/test.sh pr` once on the release source,
+including Docker proxy and integration checks. Historical source commits that
+predate the reuse verifier still run `scripts/test.sh full` once.
+
+For source with the verifier, staging runs `scripts/test.sh qualification all`,
+`scripts/test.sh qualification homebrew`, and `scripts/check-docs.sh` after the
+reused or local PR regressions. Staging retains the evidence with that stage
+run and attempt. This reuse affects source regression execution only. All five
+focused artifact acceptance groups still apply.
 
 The reviewed source revision declares the release line in
 `HostwrightIdentity.releaseTarget`. Trusted dispatch, runtime ingredients, and

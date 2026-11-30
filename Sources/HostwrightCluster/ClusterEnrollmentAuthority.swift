@@ -92,6 +92,12 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         )
     }
 
+    package func withdraw(_ invitation: ClusterEnrollmentInvitation) throws {
+        try repository.withdraw(invitation) {
+            try discardSecret(invitation.tokenID)
+        }
+    }
+
     public func pruneExpired() throws {
         try repository.pruneExpired(at: ClusterEnrollmentToken.milliseconds(clock()), removeSecret: discardSecret)
     }

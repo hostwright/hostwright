@@ -29,6 +29,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private var listener: ControlUnixSocketListener?
   private var stopped = false
   private var connections = Set<Int32>()
+  private var clusterCapacityTimer: DispatchSourceTimer?
+  private let clusterCapacityQueue = DispatchQueue(label: "dev.hostwright.cluster.capacity")
   private let connectionGroup = DispatchGroup()
   private let acceptQueue = DispatchQueue(label: "dev.hostwright.control.accept")
   private let acceptQueueKey = DispatchSpecificKey<Void>()
@@ -69,12 +71,28 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
 
   static func unaryInputEnvironment(
     for command: CLICommand, input: OwnedInputDescriptor?, deadline: ControlTransportDeadline,
-    environment: CLIEnvironment
+    environment: CLIEnvironment, peer: UnixPeerIdentity? = nil,
+    enrollmentAuthority: ClusterEnrollmentAuthority? = nil
   ) throws -> CLIEnvironment {
     guard CLIControlCommandExecutor.requiresUnaryInput(command) == (input != nil) else {
       throw HostwrightDiagnostic(code: .controlAPIInvalid, message: "The CLI command requires its exact protected input channel.")
     }
     guard let input else { return environment }
+    if case .nodeAdd = command {
+      guard let peer else { throw PersistentControlServerError.invalidRequest }
+      try input.bindConsumer("node.add")
+      var scoped = environment
+      if let enrollmentAuthority {
+        scoped.issueClusterInvitation = { name, address in
+          try DaemonClusterInvitationDelivery.deliver(
+            nodeName: name, address: address, authority: enrollmentAuthority, input: input, peer: peer, deadline: deadline
+          )
+        }
+      } else {
+        scoped.issueClusterInvitation = nil
+      }
+      return scoped
+    }
     let identity: String
     switch command {
     case .secret(let options):
@@ -191,12 +209,18 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       return resolution
     }
     mutableCommandEnvironment.initializeCluster = nil
+    mutableCommandEnvironment.issueClusterInvitation = nil
+    mutableCommandEnvironment.clusterNodeRoster = nil
+    let enrollmentAuthority: ClusterEnrollmentAuthority?
     if configuration.role == .control {
+      mutableCommandEnvironment.clusterNodeRoster = ClusterNodeRepository(store: store)
       let bootstrap: ClusterControlBootstrap
       if let clusterKeychain {
         bootstrap = ClusterControlBootstrap(store: store, keychain: clusterKeychain)
+        enrollmentAuthority = ClusterEnrollmentAuthority(store: store, keychain: clusterKeychain)
       } else {
         bootstrap = ClusterControlBootstrap(store: store)
+        enrollmentAuthority = ClusterEnrollmentAuthority(store: store)
       }
       mutableCommandEnvironment.initializeCluster = {
         do {
@@ -205,6 +229,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           throw HostwrightDiagnostic(code: .daemonUnavailable, message: error.description)
         }
       }
+    } else {
+      enrollmentAuthority = nil
     }
     let commandEnvironment = mutableCommandEnvironment
     let auditTrail = TamperEvidentAuditTrail(
@@ -556,7 +582,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         if let route = try CLIControlRoute.validate(request: request) {
           let command = try CLICommand.parse(arguments: route.arguments)
           peerEnvironment = try Self.unaryInputEnvironment(
-            for: command, input: input, deadline: deadline, environment: peerEnvironment
+            for: command, input: input, deadline: deadline, environment: peerEnvironment,
+            peer: peer.binding.peer, enrollmentAuthority: enrollmentAuthority
           )
         } else if input != nil {
           throw PersistentControlServerError.invalidRequest
@@ -670,6 +697,19 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     lock.lock()
     self.listener = listener
     stopped = false
+    if configuration.role == .control {
+      let sampler = ClusterControlCapacitySampler(store: store)
+      let heartbeats = ClusterHeartbeatRepository(store: store)
+      let policy = configuration.clusterHeartbeatPolicy
+      let timer = DispatchSource.makeTimerSource(queue: clusterCapacityQueue)
+      timer.schedule(deadline: .now(), repeating: .seconds(5), leeway: .milliseconds(250))
+      timer.setEventHandler {
+        try? sampler.sample()
+        try? heartbeats.refreshConditions(policy: policy)
+      }
+      clusterCapacityTimer = timer
+      timer.activate()
+    }
     lock.unlock()
     let connectionStateStoreConfiguration = configuration.stateStoreConfiguration
     acceptQueue.async { [weak self] in
@@ -910,7 +950,11 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     stopped = true
     let listener = self.listener
     self.listener = nil
+    let capacityTimer = clusterCapacityTimer
+    clusterCapacityTimer = nil
     lock.unlock()
+    capacityTimer?.cancel()
+    if capacityTimer != nil { clusterCapacityQueue.sync {} }
     listener?.closeAndRemoveOwnedSocket()
     if DispatchQueue.getSpecific(key: acceptQueueKey) == nil {
       acceptQueue.sync {}

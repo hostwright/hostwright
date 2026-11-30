@@ -150,6 +150,24 @@ final class ClusterEnrollmentAuthorityTests: XCTestCase {
         }
     }
 
+    func testWithdrawalDeletesOnlyTheUnusedInvitationAndItsKeychainItem() throws {
+        try withEnrollmentFixture { fixture in
+            let authority = fixture.authority()
+            let withdrawn = try authority.issue(nodeName: "worker-withdraw", address: "worker.local:8443")
+            let retained = try authority.issue(nodeName: "worker-retain", address: "worker.local:8443")
+            try authority.withdraw(withdrawn.invitation)
+            try authority.withdraw(withdrawn.invitation)
+            let secrets = MacOSKeychainSecretStore(keychain: fixture.controlKeychain)
+            XCTAssertThrowsError(try secrets.check(reference: fixture.reference(for: withdrawn)))
+            XCTAssertNoThrow(try secrets.check(reference: fixture.reference(for: retained)))
+            try fixture.store.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertEqual(try connection.query("SELECT node_name FROM cluster_join_tokens"), [["worker-retain"]])
+            }
+            let replacement = try authority.issue(nodeName: "worker-withdraw", address: "worker.local:8443")
+            XCTAssertNotEqual(replacement.invitation.tokenID, withdrawn.invitation.tokenID)
+        }
+    }
+
     func testEnrollmentThatReachesDeadlineBeforeCommitKeepsRosterAndEpochUnchanged() throws {
         try withEnrollmentFixture { fixture in
             let token = try fixture.authority().issue(nodeName: "worker-late-commit", address: "127.0.0.1:4443")

@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import HostwrightRuntime
+import HostwrightCore
 import Security
 import XCTest
 
@@ -339,7 +341,225 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         )
     }
 
+
+    @MainActor
+    func testWorkerResetStagesExactRemovalAndResumesAfterCredentialCleanup() async throws {
+        let fixture = try WorkerInstallationFixture.create()
+        defer { fixture.cleanup() }
+        let worker = fixture.worker()
+        let enrollment = try fixture.enroll(worker)
+        try worker.install(enrollment.receipt, for: enrollment.token, matching: enrollment.requests,
+                           authenticatedControl: enrollment.control, now: fixture.issuedAt)
+        try fixture.assertInstalled(enrollment, worker: worker)
+        let invitation = enrollment.token.invitation
+        let foreignCluster = UUID(), foreignOwner = UUID()
+        let keychain = ClusterCertificateKeychainStore(keychain: fixture.workerKeychain)
+        let generation = try ClusterCertificateGeneration(UInt64(invitation.authorityGeneration))
+        let node = ClusterNodeID(uuid: invitation.workerNodeUUID)
+        _ = try keychain.prepareWorkerCertificateRequests(
+            clusterID: ClusterID(uuid: foreignCluster), nodeID: node, generation: generation,
+            owner: foreignOwner, createIfMissing: true
+        )
+        try fixture.workerStore.withValidatedConnection { connection in
+            try connection.run("INSERT INTO cluster_worker_credential_owners VALUES (?, ?, ?, ?)", bindings: [
+                .text(foreignOwner.uuidString.lowercased()), .text(foreignCluster.uuidString.lowercased()),
+                .text(invitation.workerNodeUUID.uuidString.lowercased()), .int64(invitation.authorityGeneration)
+            ])
+        }
+
+        let control = ClusterWorkerRemovalRepository(store: fixture.controlStore)
+        let authority = try XCTUnwrap(control.controlAuthority())
+        let intent = try control.revokeWorker(
+            invitation.workerNodeUUID, authority: authority, operationUUID: UUID(), now: fixture.issuedAt
+        )
+        let reset = ClusterWorkerReset(store: fixture.workerStore, keychain: fixture.workerKeychain)
+        let workerPeer = try enrollment.token.pinnedVerifier(authorityDER: enrollment.receipt.certificates.authorityDER).verify(
+            peerCertificateDER: enrollment.receipt.certificates.nodeAgentClientDER,
+            expectedIdentity: enrollment.token.certificateIdentity(node: invitation.workerNodeUUID, role: .nodeAgentClient),
+            nowMilliseconds: UInt64(ClusterEnrollmentToken.milliseconds(fixture.issuedAt))
+        )
+        XCTAssertThrowsError(try reset.stageRemoval(intent, authenticatedControl: workerPeer, now: fixture.issuedAt)) {
+            XCTAssertEqual($0 as? ClusterWorkerResetError, .removalAuthorityMismatch)
+        }
+        let state = ClusterWorkerResetRepository(store: fixture.workerStore)
+        XCTAssertNil(try state.status())
+        let staged = try reset.stageRemoval(intent, authenticatedControl: enrollment.control, now: fixture.issuedAt)
+        XCTAssertEqual(staged.id, intent.id)
+        XCTAssertNotNil(staged.removalProofSHA256)
+        XCTAssertFalse(staged.completed)
+        XCTAssertThrowsError(try worker.activeIdentity(role: .nodeAgentClient, now: fixture.issuedAt))
+        XCTAssertThrowsError(try state.stageOffline(confirmation: staged.planSHA256)) {
+            XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
+        }
+        let altered = ClusterWorkerRemovalIntent(
+            id: intent.id, clusterUUID: intent.clusterUUID, controlNodeUUID: intent.controlNodeUUID, workerUUID: intent.workerUUID,
+            authorityGeneration: intent.authorityGeneration, authoritySHA256: intent.authoritySHA256,
+            previousEpoch: intent.previousEpoch, revokedEpoch: intent.revokedEpoch,
+            revokedAtMilliseconds: intent.revokedAtMilliseconds + 1, activeLeaves: intent.activeLeaves, rotation: intent.rotation
+        )
+        XCTAssertThrowsError(try reset.stageRemoval(altered, authenticatedControl: enrollment.control, now: fixture.issuedAt))
+
+        try fixture.workerStore.withValidatedConnection { connection in
+            try connection.run("""
+                CREATE TRIGGER test_reset_event_interrupted BEFORE INSERT ON event_ledger
+                WHEN NEW.type = 'cluster.node.reset' BEGIN SELECT RAISE(ABORT, 'worker reset interrupted'); END
+                """)
+        }
+        do {
+            _ = try await reset.resumePending(runtime: noRuntime)
+            XCTFail("Expected a durable completion interruption.")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("worker reset interrupted"), String(describing: error))
+        }
+        XCTAssertEqual(try state.status(), staged)
+        XCTAssertEqual(try state.pendingPlan(for: staged).membership.nodeUUID, invitation.workerNodeUUID)
+        XCTAssertTrue(try state.credentialOwners(for: staged).isEmpty)
+        XCTAssertThrowsError(try keychain.prepareWorkerCertificateRequests(for: enrollment.token, createIfMissing: false))
+        XCTAssertNoThrow(try keychain.prepareWorkerCertificateRequests(
+            clusterID: ClusterID(uuid: foreignCluster), nodeID: node, generation: generation,
+            owner: foreignOwner, createIfMissing: false
+        ))
+        try fixture.workerStore.withValidatedConnection { connection in
+            XCTAssertEqual(try connection.query("SELECT owner_uuid FROM cluster_worker_credential_owners"),
+                           [[foreignOwner.uuidString.lowercased()]])
+            try connection.run("DROP TRIGGER test_reset_event_interrupted")
+        }
+        let reopened = ClusterWorkerReset(
+            store: SQLiteStateStore(configuration: fixture.workerStore.configuration), keychain: fixture.workerKeychain
+        )
+        let resumed = try await reopened.resumePending(runtime: noRuntime)
+        let completed = try XCTUnwrap(resumed)
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.id, staged.id)
+        XCTAssertEqual(completed.removalProofSHA256, staged.removalProofSHA256)
+        XCTAssertThrowsError(try reopened.preview())
+        XCTAssertEqual(try reopened.stageRemoval(intent, authenticatedControl: enrollment.control, now: fixture.issuedAt), completed)
+        XCTAssertThrowsError(try reopened.stageRemoval(altered, authenticatedControl: enrollment.control, now: fixture.issuedAt))
+        XCTAssertEqual(try fixture.workerStore.events.loadAll().filter { $0.type == "cluster.node.reset" }.count, 1)
+    }
+
+    @MainActor
+    func testWorkerResetOfflineRefusesWrongConfirmationAndLeavesOneCompletionReceipt() async throws {
+        let fixture = try WorkerInstallationFixture.create()
+        defer { fixture.cleanup() }
+        let worker = fixture.worker()
+        let enrollment = try fixture.enroll(worker)
+        try worker.install(enrollment.receipt, for: enrollment.token, matching: enrollment.requests,
+                           authenticatedControl: enrollment.control, now: fixture.issuedAt)
+        let reset = ClusterWorkerReset(store: fixture.workerStore, keychain: fixture.workerKeychain)
+        let plan = try reset.preview()
+        let confirmation = try plan.sha256()
+        XCTAssertTrue(plan.targets.isEmpty)
+        do {
+            _ = try await reset.confirmOffline(planSHA256: String(repeating: "0", count: 64), runtime: noRuntime)
+            XCTFail("Expected local confirmation mismatch.")
+        } catch {
+            XCTAssertEqual(error as? ClusterWorkerResetError, .confirmationMismatch)
+        }
+        XCTAssertNil(try ClusterWorkerResetRepository(store: fixture.workerStore).status())
+        try fixture.assertInstalled(enrollment, worker: worker)
+
+        let completed = try await reset.confirmOffline(planSHA256: confirmation, runtime: noRuntime)
+        XCTAssertTrue(completed.completed)
+        XCTAssertNil(completed.removalProofSHA256)
+        let retry = try await reset.confirmOffline(planSHA256: confirmation, runtime: noRuntime)
+        XCTAssertEqual(retry, completed)
+        XCTAssertEqual(try fixture.workerStore.events.loadAll().filter { $0.type == "cluster.node.reset" }.count, 1)
+        XCTAssertNotNil(try ClusterWorkerRemovalRepository(store: fixture.controlStore).controlAuthority())
+    }
+
+    func testWorkerResetPlansOnlyExactDurablePlacementAndRefusesIncompleteInventory() throws {
+        try withWorkerInstallationFixture { fixture in
+            let worker = fixture.worker()
+            let enrollment = try fixture.enroll(worker)
+            try worker.install(enrollment.receipt, for: enrollment.token, matching: enrollment.requests,
+                               authenticatedControl: enrollment.control, now: fixture.issuedAt)
+            let invitation = enrollment.token.invitation
+            let project = UUID().uuidString.lowercased()
+            let node = invitation.workerNodeUUID.uuidString.lowercased()
+            let cluster = invitation.clusterUUID.uuidString.lowercased()
+            let control = invitation.controlNodeUUID.uuidString.lowercased()
+            let assignment = UUID().uuidString.lowercased()
+            let placedID = HostwrightResourceUUID.legacy(kind: "cluster-placement", identifier: "\(project):app:0:\(node):2")
+            let storedDigest = String(repeating: "a", count: 64)
+            let placement = """
+                {"projectUUID":"\(project)","replicas":[{"serviceName":"app","replicaIndex":0,"nodeUUID":"\(node)","epoch":2}]}
+                """
+            try fixture.workerStore.withValidatedConnection { connection in
+                try connection.run("""
+                    INSERT INTO projects (id, name, manifest_hash, created_at, updated_at)
+                    VALUES ('project-reset', 'reset', ?, '2026-08-02T00:00:00Z', '2026-08-02T00:00:00Z')
+                    """, bindings: [.text(storedDigest)])
+                try connection.run("""
+                    INSERT INTO cluster_accepted_assignments (
+                        assignment_uuid, project_uuid, cluster_uuid, generation, fencing_token,
+                        manifest_sha256, placement_map_sha256, node_plan_sha256
+                    ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+                    """, bindings: [
+                        .text(assignment), .text(project), .text(cluster), .text(UUID().uuidString.lowercased()),
+                        .text(storedDigest), .text(storedDigest), .text(storedDigest)
+                    ])
+                try connection.run("""
+                    INSERT INTO cluster_assignment_recovery_inputs (
+                        assignment_uuid, cluster_uuid, node_uuid, control_node_uuid, authority_sha256, accepted_release,
+                        cluster_operation_uuid, canonical_manifest, placement_map_json
+                    ) VALUES (?, ?, ?, ?, ?, '0.0.3-dev.1', ?, 'version: 3', ?)
+                    """, bindings: [
+                        .text(assignment), .text(cluster), .text(node), .text(control), .text(invitation.authoritySHA256),
+                        .text(UUID().uuidString.lowercased()), .text(placement)
+                    ])
+            }
+            let resource = UUID().uuidString.lowercased()
+            let fence = UUID().uuidString.lowercased()
+            let now = "2026-08-02T00:00:00Z"
+            for (id, service) in [("scoped", "app"), ("standalone", "other")] {
+                let identity = RuntimeServiceIdentity(projectName: "reset", serviceName: service)
+                try fixture.workerStore.ownership.upsert(OwnershipRecord(
+                    id: id, resourceIdentifier: identity.legacyManagedResourceIdentifier, resourceType: "container",
+                    projectID: "project-reset", serviceName: service, runtimeAdapter: RuntimeProviderID.appleContainerCLI.rawValue,
+                    createdAt: now, observedAt: now, cleanupEligible: true, metadataJSONRedacted: "{}",
+                    resourceUUID: id == "scoped" ? resource : UUID().uuidString.lowercased(),
+                    projectResourceUUID: project, fencingToken: fence
+                ))
+            }
+            try fixture.workerStore.withValidatedConnection { connection in
+                try connection.run("""
+                    UPDATE ownership_records SET node_uuid = ?, placement_id = ?, placement_epoch = 2 WHERE id = 'scoped'
+                    """, bindings: [.text(node), .text(placedID)])
+            }
+            let state = ClusterWorkerResetRepository(store: fixture.workerStore)
+            let plan = try state.preview()
+            XCTAssertEqual(plan.targets.map(\.ownership.resourceUUID), [resource])
+            let owned = try XCTUnwrap(plan.targets.first)
+            XCTAssertEqual(owned.ownership.fencingToken, fence)
+            XCTAssertEqual(owned.placementID, placedID)
+            let inventory = try RuntimeInventoryBuilder.build(
+                machine: RuntimeInventoryMachine(state: .running, operatingSystem: "macOS", architecture: "arm64",
+                                                 runtimeVersion: "fixture", services: []),
+                containers: [], images: [], networks: [], volumes: []
+            )
+            XCTAssertThrowsError(try ClusterWorkerReset.isRunning(owned, in: inventory)) {
+                XCTAssertEqual($0 as? ClusterWorkerResetError, .cleanupIncomplete)
+            }
+            try fixture.workerStore.withValidatedConnection { connection in
+                try connection.run("UPDATE ownership_records SET fencing_token = ? WHERE id = 'scoped'",
+                                   bindings: [.text(UUID().uuidString.lowercased())])
+            }
+            XCTAssertThrowsError(try state.stageOffline(confirmation: plan.sha256())) {
+                XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
+            }
+            XCTAssertNil(try state.status())
+            try fixture.workerStore.withValidatedConnection { connection in
+                try connection.run("UPDATE cluster_assignment_recovery_inputs SET placement_map_json = '{}'")
+            }
+            XCTAssertThrowsError(try state.preview()) {
+                XCTAssertEqual($0 as? ClusterWorkerResetError, .cleanupIncomplete)
+            }
+        }
+    }
 }
+
+private let noRuntime: ClusterWorkerReset.RuntimeResolver = { _ in throw ClusterWorkerResetError.cleanupIncomplete }
 
 private struct WorkerInstallationFixture {
     struct Enrollment {

@@ -660,6 +660,7 @@ let package = Package(
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
                 "HostwrightNetworking",
+                "HostwrightRuntime",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
@@ -1024,6 +1025,8 @@ let package = Package(
             name: "HostwrightClusterTests",
             dependencies: [
                 "HostwrightCluster",
+                "HostwrightCore",
+                "HostwrightRuntime",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")

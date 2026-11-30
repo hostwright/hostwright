@@ -1053,6 +1053,19 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
         }
     }
 
+    func removeWorkerCredentialPair(
+        clusterID: ClusterID, nodeID: ClusterNodeID, generation: ClusterCertificateGeneration, owner: UUID
+    ) throws {
+        try withUnlockedKeychain {
+            for role in [ClusterCertificateRole.nodeAgentClient, .nodeAgentServer] {
+                try cleanupPartialItem(
+                    clusterID: clusterID, nodeID: nodeID, generation: generation,
+                    ownershipID: owner.uuidString.lowercased(), role: .ownedWorkerLeaf(role)
+                )
+            }
+        }
+    }
+
     func signWorkerCertificates(
         nodeID: ClusterNodeID,
         keys: (server: Certificate.PublicKey, client: Certificate.PublicKey),

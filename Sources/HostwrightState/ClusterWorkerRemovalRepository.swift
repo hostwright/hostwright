@@ -50,7 +50,7 @@ package struct ClusterWorkerRemovalIntent: Codable, Equatable, Sendable {
             && (rotation == nil || (activeLeaves != nil && rotation?.leaves.isValid == true))
     }
 
-    fileprivate func validate() throws {
+    package func validate() throws {
         guard isValid else { throw ClusterWorkerRemovalError.invalidRecord }
     }
 }

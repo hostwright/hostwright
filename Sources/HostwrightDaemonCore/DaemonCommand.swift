@@ -31,6 +31,8 @@ public enum DaemonCommand: Equatable, Sendable {
         var maxBackoffSeconds = 300
         var maximumParallelism = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
         var maxIterations: Int?
+        var notReadyAfter: Int?
+        var unknownAfter: Int?
         var index = 0
 
         while index < arguments.count {
@@ -83,6 +85,14 @@ public enum DaemonCommand: Equatable, Sendable {
             case "--max-iterations":
                 maxIterations = try positiveInteger(after: argument, in: arguments, at: index)
                 index += 2
+            case "--node-not-ready-after":
+                guard notReadyAfter == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                notReadyAfter = try positiveInteger(after: argument, in: arguments, at: index)
+                index += 2
+            case "--node-unknown-after":
+                guard unknownAfter == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                unknownAfter = try positiveInteger(after: argument, in: arguments, at: index)
+                index += 2
             default:
                 throw DaemonError.invalidConfiguration("Unsupported argument '\(argument)'.")
             }
@@ -92,6 +102,19 @@ public enum DaemonCommand: Equatable, Sendable {
             throw DaemonError.invalidConfiguration(
                 "Select exactly one of --foreground or --service."
             )
+        }
+        let heartbeatPolicy: ClusterHeartbeatPolicy?
+        switch (notReadyAfter, unknownAfter) {
+        case (nil, nil):
+            heartbeatPolicy = nil
+        case let (notReady?, unknown?):
+            do {
+                heartbeatPolicy = try ClusterHeartbeatPolicy(notReadySeconds: notReady, unknownSeconds: unknown)
+            } catch {
+                throw DaemonError.invalidConfiguration("Node grace must satisfy 5 <= NotReady < Unknown <= 86400 seconds.")
+            }
+        default:
+            throw DaemonError.invalidConfiguration("Specify --node-not-ready-after and --node-unknown-after together.")
         }
 
         let resolution: HostwrightLocalPathResolution
@@ -120,7 +143,8 @@ public enum DaemonCommand: Equatable, Sendable {
             jitterSeconds: jitterSeconds,
             maxBackoffSeconds: maxBackoffSeconds,
             maximumParallelism: maximumParallelism,
-            maxIterations: maxIterations
+            maxIterations: maxIterations,
+            clusterHeartbeatPolicy: heartbeatPolicy
         )
         try configuration.validate()
         return .run(configuration)
@@ -217,6 +241,8 @@ public enum HostwrightDaemonMain {
     Options:
       --role <role>             standalone (default) or control.
       --interval <seconds>      Base reconciliation cadence. Default: 5.
+      --node-not-ready-after <seconds>  Control role only. Default: \(ClusterHeartbeatPolicy.standard.notReadyMilliseconds / 1_000).
+      --node-unknown-after <seconds>    Control role only. Default: \(ClusterHeartbeatPolicy.standard.unknownMilliseconds / 1_000). Supply both grace options together.
       --jitter <seconds>        Deterministic jitter cap. Default: 0.
       --max-backoff <seconds>   Maximum retry backoff. Default: 300.
       --parallelism <count>     Lifecycle DAG parallelism from 1 through 32. Default: min(4, CPUs).

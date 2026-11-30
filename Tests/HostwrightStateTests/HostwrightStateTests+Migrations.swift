@@ -47,6 +47,7 @@ extension HostwrightStateTests {
                 XCTAssertEqual(ownership.count, 1, name)
                 XCTAssertEqual(ownership.first?.id, duplicate ? "owner-canonical" : "owner-legacy", name)
                 XCTAssertEqual(ownership.first?.runtimeAdapter, "AppleContainerApplyAdapter", name)
+                XCTAssertNil(ownership.first?.clusterPlacement, name)
                 XCTAssertEqual(try store.schemaVersion(), MigrationRunner.latestSchemaVersion, name)
             }
         }

@@ -896,14 +896,14 @@ final class StorageLifecycleCoordinatorTests: XCTestCase {
         )
     }
 
-    private struct Fixture {
+    struct Fixture {
         let manifest: HostwrightManifest
         let preparation: LifecycleCommandPreparation
         let compiled: LifecycleCompiledCommand
         let sources: [String: String]
     }
 
-    private func fixture(
+    func fixture(
         capacity: String,
         command: LifecycleCommand,
         providerRoot: URL,
@@ -1021,7 +1021,7 @@ final class StorageLifecycleCoordinatorTests: XCTestCase {
         )
     }
 
-    private func testEnvironment(
+    func testEnvironment(
         provider: LocalStorageProvider,
         providerRoot: URL
     ) -> CLIEnvironment {
@@ -1053,7 +1053,7 @@ final class StorageLifecycleCoordinatorTests: XCTestCase {
         )
     }
 
-    private func temporaryRoot() throws -> URL {
+    func temporaryRoot() throws -> URL {
         let raw = FileManager.default.temporaryDirectory.path
         let canonical = raw.hasPrefix("/var/")
             ? "/private\(raw)"

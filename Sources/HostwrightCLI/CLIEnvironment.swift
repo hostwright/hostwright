@@ -20,6 +20,7 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var joinClusterWorker: (@Sendable (Data) async throws -> ClusterWorkerJoinResult)?
     package var clusterWorkerReset: ClusterWorkerReset?
     package var clusterNodeRoster: ClusterNodeRepository?
+    package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     public var interactiveOutputByteLimit: Int? = nil
     public var lifecycleScheduler: LifecycleSchedulerContext? = nil
     public var lifecycleOperationIdempotencyKeySHA256: String? = nil

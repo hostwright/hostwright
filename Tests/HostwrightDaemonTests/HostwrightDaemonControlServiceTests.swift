@@ -551,6 +551,144 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     throw POSIXError(.ETIMEDOUT)
   }
 
+  func testNodeRemoveAuthorizesExactWorkerAndReplaysDurableRevocation() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let initialized = try runClusterInitCLI(client: client, home: home, requestID: "remove-init")
+      XCTAssertEqual(initialized.exitCode, 0)
+      let control = try XCTUnwrap(try clusterJSON(initialized)["controlNodeUUID"] as? String)
+      let worker = UUID().uuidString.lowercased(), neighbor = UUID().uuidString.lowercased()
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let repository = ClusterWorkerRemovalRepository(store: store)
+      let authority = try XCTUnwrap(repository.controlAuthority())
+      let port = try reserveLoopbackEnrollmentPort().port
+      let stamp = try XCTUnwrap(ClusterNodeRepository.milliseconds(Date()))
+      try store.withValidatedConnection { connection in
+        try connection.transaction {
+          for (uuid, name) in [(worker, "revocation-target"), (neighbor, "revocation-neighbor")] {
+            try connection.run("""
+              INSERT INTO cluster_nodes (
+                node_uuid, name, role, address, condition, versions_json, certificate_generation,
+                last_heartbeat_at_ms, leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256
+              ) VALUES (?, ?, 'worker', ?, 'Ready', '{}', ?, ?, ?, ?, ?)
+              """, bindings: [
+                .text(uuid), .text(name), .text("127.0.0.1:\(port)"), .int64(authority.authorityGeneration),
+                .int64(stamp), .int64(stamp + 300_000),
+                .text(String(repeating: "a", count: 64)), .text(String(repeating: "b", count: 64))
+              ])
+          }
+        }
+      }
+
+      let target = ["node", "remove", "revocation-target", "--json"]
+      let route = try CLIControlRoute.classify(arguments: target).withWorkingDirectory(home.path)
+      XCTAssertEqual(route.operation, "node.remove")
+      XCTAssertEqual(route.transport, .persistentControlAPI)
+      XCTAssertEqual(route.execution, .unary)
+      XCTAssertTrue(route.mutating)
+      func request(_ roleRoute: CLIControlRoute, _ id: String, key: String? = nil,
+                   revision: ControlProtocolRevision = .current) -> ControlRequestEnvelope {
+        ControlRequestEnvelope(
+          protocolRevision: revision, requestID: id, operation: roleRoute.operation,
+          timeoutMilliseconds: ControlPlaneContract.maximumUnaryDeadlineMilliseconds,
+          idempotencyKey: key ?? id, body: roleRoute.requestBody()
+        )
+      }
+      let oldClient = try client.send(request(route, "remove-old", revision: .scheduler))
+      XCTAssertEqual(oldClient.reasonCode, .unsupportedProtocolRevision)
+      XCTAssertEqual(oldClient.error?.code, "clusterProtocolRevisionRequired")
+      let forged = route.withAuthorizationScope(CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: neighbor))
+      XCTAssertThrowsError(try client.send(request(forged, "remove-forged-scope"))) {
+        XCTAssertEqual($0 as? ControlTransportError, .peerClosed)
+      }
+
+      let subject = "daemon-control-test-owner", timestamp = "2026-08-02T00:00:00Z"
+      let workerScope = RBACScope(kind: .resource, identifier: worker)
+      let role = try store.rbac.createCustomRole(RBACRoleRecord(
+        roleID: "worker-removal-restriction", builtIn: false,
+        rules: [RBACRule(identifier: "deny-specific-worker", effect: .deny, resources: [.clusterNode], verbs: [.admin], scope: workerScope)],
+        createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ), actorSubjectID: subject, timestamp: timestamp)
+      let binding = try store.rbac.createBinding(RBACBindingRecord(
+        bindingID: "test-worker-removal-restriction", subjectID: subject, roleID: role.roleID,
+        scope: workerScope, createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ))
+      XCTAssertEqual(try client.send(request(route, "remove-denied")).reasonCode, .unauthorized)
+      XCTAssertEqual(try repository.controlAuthority(), authority)
+      XCTAssertNil(try repository.removal(for: XCTUnwrap(UUID(uuidString: worker))))
+      try store.rbac.deleteBinding(id: binding.bindingID, expectedGeneration: binding.generation)
+
+      for controlIdentifier in ["control", control] {
+        let refusal = try runClusterCLI(["node", "remove", controlIdentifier, "--json"], client: client, home: home,
+                                        requestID: "remove-control-\(controlIdentifier)")
+        XCTAssertNotEqual(refusal.exitCode, 0)
+        XCTAssertTrue((refusal.standardOutput + refusal.standardError).contains("not an enrolled worker"))
+      }
+      let first = try runClusterCLI(target, client: client, home: home, requestID: "remove-exact")
+      XCTAssertEqual(first.exitCode, 0, first.standardError)
+      let result = try clusterJSON(first)
+      XCTAssertEqual(result["kind"] as? String, "node.remove")
+      XCTAssertEqual(result["nodeUUID"] as? String, worker)
+      XCTAssertEqual(result["condition"] as? String, "Revoked")
+      XCTAssertEqual(result["membershipEpoch"] as? Int64, authority.membershipEpoch + 1)
+      let identity = try HostwrightDaemonControlService.lifecycleOperationIdentity(subjectID: subject, request: request(route, "remove-exact"))
+      let operation = HostwrightResourceUUID.legacy(kind: "cluster-worker-removal", identifier: identity)
+      XCTAssertEqual(result["clusterOperationUUID"] as? String, operation)
+
+      let replay = try runClusterCLI(target, client: client, home: home, requestID: "remove-exact")
+      XCTAssertEqual(replay.exitCode, 0, replay.standardError)
+      XCTAssertEqual(replay.standardOutput, first.standardOutput)
+      let retryByUUID = try runClusterCLI(["node", "remove", worker, "--json"], client: client, home: home, requestID: "remove-uuid-retry")
+      XCTAssertEqual(retryByUUID.exitCode, 0, retryByUUID.standardError)
+      XCTAssertEqual(retryByUUID.standardOutput, first.standardOutput)
+      let other = try CLIControlRoute.classify(arguments: ["node", "remove", neighbor, "--json"]).withWorkingDirectory(home.path)
+      XCTAssertEqual(try client.send(request(other, "remove-collision", key: "remove-exact")).reasonCode, .idempotencyConflict)
+
+      let workerUUID = try XCTUnwrap(UUID(uuidString: worker))
+      let intent = try XCTUnwrap(repository.removal(for: workerUUID))
+      XCTAssertEqual(intent.id.uuidString.lowercased(), operation)
+      XCTAssertEqual(intent.revokedEpoch, authority.membershipEpoch + 1)
+      XCTAssertEqual(try repository.controlAuthority()?.membershipEpoch, intent.revokedEpoch)
+      XCTAssertNil(try repository.removal(for: XCTUnwrap(UUID(uuidString: neighbor))))
+      let shown = try runClusterCLI(["node", "show", worker, "--json"], client: client, home: home, requestID: "remove-show")
+      let node = try XCTUnwrap(try clusterJSON(shown)["node"] as? [String: Any])
+      XCTAssertEqual(node["condition"] as? String, "Revoked")
+      XCTAssertEqual(node["cordoned"] as? Bool, true)
+      let events = try store.events.loadAll().filter { $0.type == "cluster.node.removed" }
+      XCTAssertEqual(events.count, 1)
+      let event = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(try XCTUnwrap(events.first).payloadJSONRedacted.utf8)) as? [String: String])
+      XCTAssertEqual(event["clusterOperationUUID"], operation)
+      XCTAssertEqual(event["nodeUUID"], worker)
+    }
+  }
+
+  func testNodeRemoveRefusesStandaloneAndWorkerDaemons() throws {
+    for role in [DaemonRole.standalone, .worker] {
+      try withPrivateHome { home in
+        let keychain = try makeClusterKeychain(in: home)
+        defer { SecKeychainDelete(keychain) }
+        let fixture = try makeService(home: home, role: role, clusterKeychain: keychain,
+                                      clusterListenerPolicy: role == .worker ? try reserveLoopbackEnrollmentPort() : nil)
+        try fixture.service.start()
+        defer { fixture.service.stop() }
+        let client = try clusterControlClient(socketPath: fixture.socketPath)
+        let result = try runClusterCLI(["node", "remove", UUID().uuidString.lowercased(), "--json"],
+                                       client: client, home: home, requestID: "remove-wrong-role")
+        XCTAssertNotEqual(result.exitCode, 0)
+        XCTAssertTrue((result.standardOutput + result.standardError).contains("authenticated, initialized control daemon"))
+        let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+        XCTAssertTrue(try store.withValidatedConnection(readOnly: true) { connection in
+          try connection.query("SELECT 1 FROM cluster_control_worker_removals").isEmpty
+        })
+      }
+    }
+  }
+
   func testClusterInitUsesTheAuthenticated23ControlRouteAndRequiresClusterAdmin() throws {
     try withPrivateHome { home in
       let keychain = try makeClusterKeychain(in: home)

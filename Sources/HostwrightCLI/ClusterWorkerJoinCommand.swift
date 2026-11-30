@@ -19,6 +19,7 @@ enum ClusterWorkerJoinCommand {
     static let nodeHelpText = """
       hostwright node add <name> --address <host:port>
       hostwright node join [--json | --output text|json]
+      hostwright node remove <name|uuid> [--json]
       hostwright node reset (--dry-run | --confirm-plan <sha256>) [--json]
       hostwright node list [--after <name>] [--json|--output text|json]
       hostwright node show <name|uuid> [--json|--output text|json]
@@ -71,6 +72,7 @@ extension CLICommand {
         switch arguments.dropFirst().first {
         case "add": return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
         case "join": return try nodeJoinCommand(arguments: arguments)
+        case "remove": return .nodeRemove(try ClusterNodeRemoveOptions.parse(arguments))
         case "reset": return .nodeReset(try ClusterWorkerResetOptions.parse(arguments))
         default: return try nodeStatusCommand(arguments: arguments)
         }

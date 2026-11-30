@@ -65,6 +65,14 @@ press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
 worker's node UUID, readiness, capacity, and pressure.
 
+## Revoke a worker
+
+On the control Mac, run `hostwright node remove build-worker --json` with the
+worker's exact roster name or UUID. The authenticated command requires
+administration permission for that worker. The result includes the worker UUID,
+the new membership epoch, and the revocation operation UUID. Run
+`hostwright node show build-worker --json` to read the recorded `Revoked` condition.
+
 ## Back up the control store
 
 With the daemon available, run:

@@ -676,9 +676,14 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     stopped = false
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)
+      let heartbeats = ClusterHeartbeatRepository(store: store)
+      let policy = configuration.clusterHeartbeatPolicy
       let timer = DispatchSource.makeTimerSource(queue: clusterCapacityQueue)
       timer.schedule(deadline: .now(), repeating: .seconds(5), leeway: .milliseconds(250))
-      timer.setEventHandler { try? sampler.sample() }
+      timer.setEventHandler {
+        try? sampler.sample()
+        try? heartbeats.refreshConditions(policy: policy)
+      }
       clusterCapacityTimer = timer
       timer.activate()
     }

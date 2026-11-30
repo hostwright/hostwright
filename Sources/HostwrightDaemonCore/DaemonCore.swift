@@ -40,6 +40,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
     public let maxBackoffSeconds: Int
     public let maximumParallelism: Int
     public let maxIterations: Int?
+    public let clusterHeartbeatPolicy: ClusterHeartbeatPolicy?
 
     public init(
         mode: DaemonMode = .foregroundDev,
@@ -51,7 +52,8 @@ public struct DaemonConfiguration: Equatable, Sendable {
         jitterSeconds: Int = 0,
         maxBackoffSeconds: Int = 300,
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
-        maxIterations: Int? = nil
+        maxIterations: Int? = nil,
+        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil
     ) {
         self.mode = mode
         self.role = role
@@ -63,6 +65,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maxBackoffSeconds = maxBackoffSeconds
         self.maximumParallelism = maximumParallelism
         self.maxIterations = maxIterations
+        self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
     }
 
     public init(
@@ -75,7 +78,8 @@ public struct DaemonConfiguration: Equatable, Sendable {
         jitterSeconds: Int = 0,
         maxBackoffSeconds: Int = 300,
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
-        maxIterations: Int? = nil
+        maxIterations: Int? = nil,
+        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil
     ) {
         self.mode = mode
         self.role = role
@@ -87,9 +91,13 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maxBackoffSeconds = maxBackoffSeconds
         self.maximumParallelism = maximumParallelism
         self.maxIterations = maxIterations
+        self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
     }
 
     public func validate() throws {
+        guard clusterHeartbeatPolicy == nil || role == .control else {
+            throw DaemonError.invalidConfiguration("Node heartbeat grace requires --role control.")
+        }
         guard (role == .control && configPath.isEmpty)
                 || !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DaemonError.invalidConfiguration("--config <path> is required.")

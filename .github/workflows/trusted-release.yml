@@ -136,14 +136,65 @@ jobs:
           security find-identity -v | grep -F "$RELEASE_INSTALLER_IDENTITY" >/dev/null
           xcrun notarytool history --keychain-profile "$RELEASE_NOTARY_PROFILE" --output-format json >/dev/null
 
-      - name: Run repository regression gate
+      - name: Select protected regression evidence for the exact release source
+        id: ci-regressions
         shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          env -u GH_TOKEN -u GITHUB_TOKEN scripts/test.sh full
-          test "$(env -u GH_TOKEN -u GITHUB_TOKEN swift run --jobs 1 hostwright --version)" = "$RELEASE_VERSION"
-          contract_dir="$(python3 scripts/release/release_line.py contracts-dir)"
+          evidence="$RUNNER_TEMP/trusted-regressions-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          if [[ -f scripts/reuse_ci_regressions.py ]]; then
+            python3 scripts/reuse_ci_regressions.py --commit "$RELEASE_COMMIT" --evidence-dir "$evidence"
+            mode="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["mode"])' "$evidence/regression-source.json")"
+          else
+            mkdir -m 700 "$evidence"
+            mode=historical-full
+            printf '{"mode":"historical-full","sourceCommit":"%s"}\n' "$RELEASE_COMMIT" > "$evidence/regression-source.json"
+          fi
+          printf 'mode=%s\nevidence=%s\n' "$mode" "$evidence" >> "$GITHUB_OUTPUT"
+
+      - name: Run uncovered repository regression and qualification gates
+        shell: bash
+        env:
+          REGRESSION_MODE: ${{ steps.ci-regressions.outputs.mode }}
+          REGRESSION_EVIDENCE: ${{ steps.ci-regressions.outputs.evidence }}
+        run: |
+          set -euo pipefail
+          unset GH_TOKEN GITHUB_TOKEN
+          export HOSTWRIGHT_TEST_RESULTS_DIR="$REGRESSION_EVIDENCE/local"
+          case "$REGRESSION_MODE" in
+            historical-full)
+              scripts/test.sh full 2>&1 | tee "$REGRESSION_EVIDENCE/full.log"
+              ;;
+            reuse|local-pr)
+              if [[ "$REGRESSION_MODE" == local-pr ]]; then
+                scripts/test.sh pr 2>&1 | tee "$REGRESSION_EVIDENCE/pr.log"
+              fi
+              scripts/test.sh qualification all 2>&1 | tee "$REGRESSION_EVIDENCE/qualification.log"
+              scripts/test.sh qualification homebrew 2>&1 | tee "$REGRESSION_EVIDENCE/homebrew.log"
+              scripts/check-docs.sh 2>&1 | tee "$REGRESSION_EVIDENCE/docs.log"
+              ;;
+            *) exit 65 ;;
+          esac
+          test "$(swift run --jobs 1 hostwright --version)" = "$RELEASE_VERSION"
+          if [[ -f scripts/release/release_line.py ]]; then
+            contract_dir="$(python3 scripts/release/release_line.py contracts-dir)"
+          else
+            contract_dir="contracts/v${RELEASE_VERSION%%-*}"
+          fi
           test "$(plutil -extract productVersion raw "$contract_dir/versions.json")" = "$RELEASE_VERSION"
+          test "$(git rev-parse HEAD)" = "$RELEASE_COMMIT"
+          test -z "$(git status --porcelain=v1 --untracked-files=all)"
+
+      - name: Retain source and qualification regression evidence
+        if: ${{ always() && steps.ci-regressions.outputs.evidence != '' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: trusted-regressions-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ steps.ci-regressions.outputs.evidence }}
+          if-no-files-found: error
+          retention-days: 90
 
       - name: Download runtime provenance from the exact authenticated producer run
         id: runtime-source

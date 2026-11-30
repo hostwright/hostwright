@@ -32,70 +32,7 @@ public struct ManifestRuntimeMappingResult: Equatable, Sendable {
 }
 
 public enum ManifestRuntimeMapper {
-    public static func map(
-        _ manifest: HostwrightManifest,
-        policy: PlanningPolicy = .default,
-        projectResourceUUID: String? = nil,
-        bindMountBaseDirectory: String? = nil,
-        unixSocketRootDirectory: String? = nil,
-        namedVolumeSources: [String: String] = [:],
-        schedulerAdmissionValidated: Bool = false
-    ) -> ManifestRuntimeMappingResult {
-        let projectName = manifest.project ?? ""
-        let resolvedProjectUUID = projectResourceUUID ??
-            HostwrightResourceUUID.legacy(
-                kind: "project",
-                identifier: "project-\(projectName)"
-            )
-        let resolvedSocketRoot = unixSocketRootDirectory ??
-            (try? HostwrightLocalPathResolver.resolve()
-                .layout.publishedSocketDirectory)
-        var issues: [PlanIssue] = []
-
-        let networks = manifest.networks
-            .sorted { $0.key < $1.key }
-            .compactMap { name, definition in
-                map(
-                    definition,
-                    name: name,
-                    projectResourceUUID: resolvedProjectUUID,
-                    issues: &issues
-                )
-            }
-        let services = manifest.services
-            .sorted { $0.name < $1.name }
-            .flatMap { service in
-                (0..<service.replicas).map { replicaIndex in
-                    map(
-                        service,
-                        replicaIndex: replicaIndex,
-                        projectName: projectName,
-                        projectResourceUUID: resolvedProjectUUID,
-                        networkDefinitions: manifest.networks,
-                        policy: policy,
-                        bindMountBaseDirectory: bindMountBaseDirectory,
-                        unixSocketRootDirectory: resolvedSocketRoot,
-                        namedVolumeSources: namedVolumeSources,
-                        schedulerAdmissionValidated: schedulerAdmissionValidated,
-                        issues: &issues
-                    )
-                }
-            }
-
-        return ManifestRuntimeMappingResult(
-            desiredState: DesiredRuntimeState(
-                projectName: projectName,
-                networks: networks,
-                services: services
-            ),
-            certificates: manifest.certificates,
-            ingress: manifest.ingress,
-            tunnelDeclarations: manifest.tunnels,
-            issues: issues
-        )
-    }
-
-    private static func map(
+    static func map(
         _ service: HostwrightService,
         replicaIndex: Int,
         projectName: String,
@@ -275,7 +212,7 @@ public enum ManifestRuntimeMapper {
         )
     }
 
-    private static func map(
+    static func map(
         _ definition: HostwrightNetworkDefinition,
         name: String,
         projectResourceUUID: String,

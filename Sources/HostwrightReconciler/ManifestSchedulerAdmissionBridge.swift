@@ -145,7 +145,8 @@ public enum ManifestSchedulerAdmissionBridge {
     public static func map(
         manifest: HostwrightManifest,
         subjectID: String,
-        profileResolution: WorkloadProfileResolution? = nil
+        profileResolution: WorkloadProfileResolution? = nil,
+        controlHostNodeID: UUID? = nil
     ) throws -> [ManifestSchedulerAdmission] {
         let manifestIssues = ManifestValidator.validate(manifest)
         guard manifestIssues.isEmpty else {
@@ -174,7 +175,8 @@ public enum ManifestSchedulerAdmissionBridge {
                         projectID: projectID,
                         subjectID: subjectID,
                         replicaIndex: replicaIndex,
-                        profileResolution: profileResolution
+                        profileResolution: profileResolution,
+                        controlHostNodeID: controlHostNodeID
                     )
                 }
             }
@@ -185,7 +187,8 @@ public enum ManifestSchedulerAdmissionBridge {
         projectID: String,
         subjectID: String,
         replicaIndex: Int,
-        profileResolution: WorkloadProfileResolution?
+        profileResolution: WorkloadProfileResolution?,
+        controlHostNodeID: UUID?
     ) throws -> ManifestSchedulerAdmission {
         let resourceMapping = try mapResources(service.resources)
         try validateProfile(
@@ -234,6 +237,7 @@ public enum ManifestSchedulerAdmissionBridge {
         }
 
         let requirements: WorkloadPlacementRequirements
+        let hostFeatures = controlHostNodeID == nil ? [] : service.clusterControlHostFeatures.map(\.rawValue)
         do {
             requirements = try WorkloadPlacementRequirements(
                 workloadID: workloadID,
@@ -243,6 +247,8 @@ public enum ManifestSchedulerAdmissionBridge {
                 ),
                 requiredArchitectures: [service.platform.architecture.rawValue],
                 requiredProvider: policy.provider,
+                requiredCapabilities: hostFeatures,
+                controlHostNodeID: hostFeatures.isEmpty ? nil : controlHostNodeID,
                 affinity: affinity,
                 tolerations: tolerations,
                 acceleratorRequirements: try mapAcceleratorRequirements(

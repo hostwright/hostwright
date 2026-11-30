@@ -658,6 +658,7 @@ public struct WorkloadPlacementRequirements:
     public let requiredRuntime: String?
     public let requiredProvider: String?
     public let requiredCapabilities: [String]
+    public let controlHostNodeID: UUID?
     public let affinity: NodeAffinity
     public let tolerations: [PlacementToleration]
     public let acceleratorRequirements: ResourceVector
@@ -669,6 +670,7 @@ public struct WorkloadPlacementRequirements:
         requiredRuntime: String? = nil,
         requiredProvider: String? = nil,
         requiredCapabilities: [String] = [],
+        controlHostNodeID: UUID? = nil,
         affinity: NodeAffinity = .none,
         tolerations: [PlacementToleration] = [],
         acceleratorRequirements: ResourceVector = .zero
@@ -691,6 +693,7 @@ public struct WorkloadPlacementRequirements:
             requiredCapabilities,
             field: "required-capabilities"
         )
+        self.controlHostNodeID = controlHostNodeID
         self.affinity = affinity
         self.tolerations = Array(Set(tolerations)).sorted {
             $0.orderingKey < $1.orderingKey
@@ -706,6 +709,7 @@ public struct WorkloadPlacementRequirements:
         requiredRuntime: String? = nil,
         requiredProvider: String? = nil,
         requiredCapabilities: [String] = [],
+        controlHostNodeID: UUID? = nil,
         affinity: NodeAffinity = .none,
         tolerations: [PlacementToleration] = [],
         acceleratorRequirements: ResourceVector = .zero
@@ -717,6 +721,7 @@ public struct WorkloadPlacementRequirements:
             requiredRuntime: requiredRuntime,
             requiredProvider: requiredProvider,
             requiredCapabilities: requiredCapabilities,
+            controlHostNodeID: controlHostNodeID,
             affinity: affinity,
             tolerations: tolerations,
             acceleratorRequirements: acceleratorRequirements
@@ -738,6 +743,7 @@ public struct WorkloadPlacementRequirements:
         case requiredRuntime
         case requiredProvider
         case requiredCapabilities
+        case controlHostNodeID
         case affinity
         case tolerations
         case acceleratorRequirements
@@ -748,22 +754,14 @@ public struct WorkloadPlacementRequirements:
         try self.init(
             workloadID: container.decode(UUID.self, forKey: .workloadID),
             resources: container.decode(WorkloadResourceSnapshot.self, forKey: .resources),
-            requiredArchitectures: container.decodeIfPresent(
-                [String].self,
-                forKey: .requiredArchitectures
-            ) ?? [],
-            requiredRuntime: container.decodeIfPresent(
-                String.self,
-                forKey: .requiredRuntime
-            ),
-            requiredProvider: container.decodeIfPresent(
-                String.self,
-                forKey: .requiredProvider
-            ),
+            requiredArchitectures: container.decodeIfPresent([String].self, forKey: .requiredArchitectures) ?? [],
+            requiredRuntime: container.decodeIfPresent(String.self, forKey: .requiredRuntime),
+            requiredProvider: container.decodeIfPresent(String.self, forKey: .requiredProvider),
             requiredCapabilities: container.decodeIfPresent(
                 [String].self,
                 forKey: .requiredCapabilities
             ) ?? [],
+            controlHostNodeID: container.decodeIfPresent(UUID.self, forKey: .controlHostNodeID),
             affinity: container.decodeIfPresent(NodeAffinity.self, forKey: .affinity)
                 ?? .none,
             tolerations: container.decodeIfPresent(
@@ -785,6 +783,7 @@ public struct WorkloadPlacementRequirements:
         try container.encodeIfPresent(requiredRuntime, forKey: .requiredRuntime)
         try container.encodeIfPresent(requiredProvider, forKey: .requiredProvider)
         try container.encode(requiredCapabilities, forKey: .requiredCapabilities)
+        try container.encodeIfPresent(controlHostNodeID, forKey: .controlHostNodeID)
         try container.encode(affinity, forKey: .affinity)
         try container.encode(tolerations, forKey: .tolerations)
         try container.encode(acceleratorRequirements, forKey: .acceleratorRequirements)

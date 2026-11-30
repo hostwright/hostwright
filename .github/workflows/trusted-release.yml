@@ -267,7 +267,7 @@ jobs:
         run: |
           set -euo pipefail
           artifact_id="$(plutil -extract artifactID raw "$RELEASE_DIR/release-manifest.json")"
-          [[ "$artifact_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]]
+          [[ "$artifact_id" =~ ^[a-zA-Z0-9][a-zA-Z0-9._+-]*$ ]] || exit 65
           extraction="$(mktemp -d "$RUNNER_TEMP/hostwright-signed-daemon.XXXXXXXX")"
           trap 'rm -f "$extraction/hostwrightd"; rmdir "$extraction"' EXIT
           /usr/bin/tar -xOf "$RELEASE_ARCHIVE" "$artifact_id/bin/hostwrightd" > "$extraction/hostwrightd"

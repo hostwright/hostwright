@@ -261,6 +261,13 @@ final class ClusterQUICLinkTests: XCTestCase {
             let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: credentials.client)
             defer { control.cancel() }
             let worker = try await accepting
+            let gracefulOutgoing = try await control.openStream()
+            let gracefulIncoming = try await withQUICTimeout(.seconds(5)) { try await nextStream(on: worker) }
+            try await withQUICTimeout(.seconds(5)) {
+                try await echo(Data([1]), outgoing: gracefulOutgoing, incoming: gracefulIncoming)
+                try await gracefulIncoming.shutdown()
+                try await gracefulOutgoing.shutdown()
+            }
             let outgoing = try await control.openStream()
             let incoming = try await withQUICTimeout(.seconds(5)) { try await nextStream(on: worker) }
             defer { outgoing.cancel(); incoming.cancel() }

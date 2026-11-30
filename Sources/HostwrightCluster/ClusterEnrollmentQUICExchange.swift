@@ -179,6 +179,7 @@ package enum ClusterEnrollmentQUICExchange {
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrollmentWireError.invalidMessage
         }
+        try await stream.shutdown()
         return receipt.value
     }
 

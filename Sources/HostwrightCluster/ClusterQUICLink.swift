@@ -343,6 +343,7 @@ public actor ClusterQUICStream {
     private let onRetire: @Sendable () -> Void
     private let pendingWrite = QUICPendingOperation<Void>()
     private let pendingRead = QUICPendingOperation<(Data?, Bool)>()
+    private let terminal = QUICClosure()
     private var sending = false
     private var receiving = false
     private var sendFinished = false
@@ -501,6 +502,16 @@ public actor ClusterQUICStream {
         onRetire()
         slot.release()
         peerCredit?.retire()
+    }
+
+    func shutdown() async throws {
+        cancel()
+        try await terminal.waitForTerminal()
+    }
+
+    fileprivate nonisolated func nativeDidTerminate() {
+        cancel()
+        terminal.signal()
     }
 
     public nonisolated func cancel() {
@@ -715,11 +726,11 @@ final class QUICGroup: Sendable {
                 ready?.succeed()
             case .failed(let error):
                 ready?.fail(error)
-                stream?.cancel()
+                stream?.nativeDidTerminate()
                 peerCredit?.retire()
             case .cancelled:
                 ready?.fail(ClusterQUICLinkError.closed)
-                stream?.cancel()
+                stream?.nativeDidTerminate()
                 peerCredit?.retire()
             default: break
             }

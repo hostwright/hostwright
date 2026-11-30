@@ -182,6 +182,203 @@ final class ClusterEnrollmentAuthorityTests: XCTestCase {
     }
 }
 
+final class ClusterControlCertificateRotationTests: XCTestCase {
+    func testPendingIssueAndPublicationRecoverWithExactKeysAndRosterPins() throws {
+        try withEnrollmentFixture { fixture in
+            let original = try enrollWorker(fixture)
+            let due = fixture.issuedAt.addingTimeInterval(6 * 24 * 60 * 60)
+            let timestamp = try ClusterEnrollmentToken.milliseconds(due)
+            let authority = ClusterControlCertificateRotation(store: fixture.store, keychain: fixture.controlKeychain)
+            let repository = ClusterCertificateRotationRepository(store: fixture.store)
+            let oldPeer = try verifyWorker(
+                original.receipt.certificates.nodeAgentServerDER, key: original.serverKey,
+                token: original.token, authorityDER: original.receipt.certificates.authorityDER, at: due
+            )
+            let worker = original.token.invitation.workerNodeUUID
+            let keys = try prepareRotationKeys(fixture, token: original.token)
+            let request = ClusterWorkerCertificateRotationRequest(rotationUUID: UUID(), requests: keys.requests)
+            let pending = try authority.issue(request, authenticatedWorker: oldPeer, now: due)
+            let reopened = ClusterControlCertificateRotation(
+                store: SQLiteStateStore(configuration: fixture.store.configuration), keychain: fixture.controlKeychain
+            )
+            XCTAssertEqual(try reopened.issue(request, authenticatedWorker: oldPeer, now: due), pending)
+            let conflict = ClusterWorkerCertificateRotationRequest(rotationUUID: request.rotationUUID, requests: original.requests)
+            XCTAssertThrowsError(try reopened.issue(conflict, authenticatedWorker: oldPeer, now: due)) {
+                XCTAssertEqual($0 as? ClusterCertificateRotationError, .conflictingRequest)
+            }
+
+            let staged = try repository.controlRotationCandidate(
+                nodeUUID: worker, rotationUUID: request.rotationUUID, nowMilliseconds: timestamp
+            )
+            XCTAssertFalse(staged.committed)
+            XCTAssertEqual(staged.expiresAtMilliseconds - timestamp, 7 * 24 * 60 * 60 * 1_000)
+            XCTAssertEqual(try repository.enrolledWorkerServer(nodeUUID: worker, nowMilliseconds: timestamp).fingerprint,
+                           oldPeer.certificateSHA256)
+            let nextPeer = try verifyWorker(
+                pending.nodeAgentServerDER, key: keys.serverKey,
+                token: original.token, authorityDER: pending.authorityDER, at: due
+            )
+            XCTAssertEqual(nextPeer.certificateSHA256, staged.serverSHA256)
+            XCTAssertNotEqual(nextPeer.certificateSHA256, oldPeer.certificateSHA256)
+            XCTAssertThrowsError(try reopened.authorizeProof(rotationUUID: request.rotationUUID, authenticatedWorker: oldPeer, now: due)) {
+                XCTAssertEqual($0 as? ClusterCertificateRotationError, .unavailable)
+            }
+            XCTAssertThrowsError(try reopened.publish(rotationUUID: UUID(), authenticatedWorker: nextPeer, now: due))
+            try reopened.authorizeProof(rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: due)
+
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("""
+                    CREATE TRIGGER abort_rotation_publication
+                    BEFORE UPDATE OF committed ON cluster_control_certificate_rotations
+                    BEGIN SELECT RAISE(ABORT, 'rotation publication interrupted'); END
+                    """)
+            }
+            XCTAssertThrowsError(try reopened.publish(
+                rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: due
+            )) {
+                XCTAssertTrue(String(describing: $0).contains("rotation publication interrupted"))
+            }
+            XCTAssertEqual(try repository.enrolledWorkerServer(nodeUUID: worker, nowMilliseconds: timestamp).fingerprint,
+                           oldPeer.certificateSHA256)
+            XCTAssertFalse(try repository.controlRotationCandidate(nodeUUID: worker, nowMilliseconds: timestamp).committed)
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("DROP TRIGGER abort_rotation_publication")
+            }
+
+            let recovered = ClusterControlCertificateRotation(store: fixture.store, keychain: fixture.controlKeychain)
+            try recovered.publish(rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: due)
+            try recovered.publish(rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: due)
+            XCTAssertTrue(try repository.controlRotationCandidate(nodeUUID: worker, nowMilliseconds: timestamp).committed)
+            XCTAssertEqual(try repository.enrolledWorkerServer(nodeUUID: worker, nowMilliseconds: timestamp).fingerprint,
+                           nextPeer.certificateSHA256)
+            XCTAssertThrowsError(try recovered.publish(rotationUUID: request.rotationUUID, authenticatedWorker: oldPeer, now: due))
+            try fixture.store.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertEqual(try connection.query("SELECT membership_epoch FROM cluster_identity"), [["2"]])
+                XCTAssertEqual(try connection.query("""
+                    SELECT server_certificate_sha256, client_certificate_sha256
+                    FROM cluster_nodes WHERE node_uuid = ?
+                    """, bindings: [.text(worker.uuidString.lowercased())]), [[
+                        nextPeer.certificateSHA256, ClusterEnrollmentToken.digest(pending.nodeAgentClientDER)
+                    ]])
+            }
+        }
+    }
+
+    func testRotationRefusesEarlyIssuanceAndRevocationFencesAStagedProof() throws {
+        try withEnrollmentFixture { fixture in
+            let original = try enrollWorker(fixture)
+            let keys = try prepareRotationKeys(fixture, token: original.token)
+            let request = ClusterWorkerCertificateRotationRequest(rotationUUID: UUID(), requests: keys.requests)
+            let authority = ClusterControlCertificateRotation(store: fixture.store, keychain: fixture.controlKeychain)
+            let oldPeer = try verifyWorker(
+                original.receipt.certificates.nodeAgentServerDER, key: original.serverKey,
+                token: original.token, authorityDER: original.receipt.certificates.authorityDER, at: fixture.issuedAt
+            )
+            XCTAssertThrowsError(try authority.issue(request, authenticatedWorker: oldPeer, now: fixture.issuedAt)) {
+                XCTAssertEqual($0 as? ClusterCertificateRotationError, .notDue)
+            }
+            let due = fixture.issuedAt.addingTimeInterval(6 * 24 * 60 * 60)
+            let staged = try authority.issue(request, authenticatedWorker: oldPeer, now: due)
+            let nextPeer = try verifyWorker(
+                staged.nodeAgentServerDER, key: keys.serverKey,
+                token: original.token, authorityDER: staged.authorityDER, at: due
+            )
+            let revokedAt = try ClusterEnrollmentToken.milliseconds(due)
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("""
+                    UPDATE cluster_nodes SET revoked_at_ms = ?
+                    WHERE node_uuid = ?
+                    """, bindings: [.int64(revokedAt), .text(original.token.invitation.workerNodeUUID.uuidString.lowercased())])
+            }
+            XCTAssertThrowsError(try authority.authorizeProof(
+                rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: due
+            )) { XCTAssertEqual($0 as? ClusterCertificateRotationError, .unavailable) }
+            XCTAssertThrowsError(try authority.publish(rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: due)) {
+                XCTAssertEqual($0 as? ClusterCertificateRotationError, .unavailable)
+            }
+            try fixture.store.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertEqual(try connection.query(
+                    "SELECT server_certificate_sha256 FROM cluster_nodes WHERE role = 'worker'"
+                ), [[oldPeer.certificateSHA256]])
+                XCTAssertEqual(try connection.query(
+                    "SELECT committed FROM cluster_control_certificate_rotations"
+                ), [["0"]])
+            }
+        }
+    }
+
+    private func enrollWorker(
+        _ fixture: EnrollmentFixture
+    ) throws -> (token: ClusterEnrollmentToken, requests: ClusterWorkerCertificateRequests,
+                 receipt: ClusterWorkerEnrollmentReceipt, serverKey: SecKey) {
+        let authority = fixture.authority()
+        let token = try authority.issue(nodeName: "worker-rotate", address: "worker.local:8443")
+        let requests = try fixture.workerRequests(for: token)
+        let challenge = try authority.makeChallenge()
+        let binding = try ClusterEnrollmentToken.newSecret()
+        let proof = try token.proof(
+            by: .worker, context: requests.proofContext(channelBinding: binding, challenge: challenge), now: fixture.issuedAt
+        )
+        let receipt = try authority.enrollWorkerWithReceipt(
+            tokenID: token.invitation.tokenID, proof: proof, requests: requests, channelBinding: binding, challenge: challenge
+        )
+        let lifecycle = try ClusterCertificateLifecycle(
+            metadataDirectory: fixture.root.appendingPathComponent("worker-keys"), keychain: fixture.workerKeychain
+        )
+        let handle = try lifecycle.identity(role: .nodeAgentServer, now: fixture.issuedAt)
+        var key: SecKey?
+        XCTAssertEqual(SecIdentityCopyPrivateKey(handle.identity, &key), errSecSuccess)
+        return (token, requests, receipt, try XCTUnwrap(key))
+    }
+
+    private func prepareRotationKeys(
+        _ fixture: EnrollmentFixture, token: ClusterEnrollmentToken
+    ) throws -> (requests: ClusterWorkerCertificateRequests, serverKey: SecKey) {
+        func request(_ role: ClusterCertificateRole) throws -> (Data, SecKey) {
+            let attributes: [CFString: Any] = [
+                kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom,
+                kSecAttrKeySizeInBits: 256,
+                kSecAttrIsSensitive: true,
+                kSecAttrIsExtractable: false,
+                kSecUseKeychain: fixture.workerKeychain,
+                kSecPrivateKeyAttrs: [
+                    kSecAttrIsPermanent: true,
+                    kSecAttrIsSensitive: true,
+                    kSecAttrIsExtractable: false,
+                    kSecAttrApplicationTag: Data(UUID().uuidString.utf8)
+                ]
+            ]
+            let key = try XCTUnwrap(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
+            XCTAssertNil(SecKeyCopyExternalRepresentation(key, nil))
+            let csr = try ClusterWorkerCertificateRequests.makeRequest(
+                privateKey: Certificate.PrivateKey(key),
+                clusterID: ClusterID(uuid: token.invitation.clusterUUID),
+                nodeID: ClusterNodeID(uuid: token.invitation.workerNodeUUID),
+                role: role
+            )
+            return (csr, key)
+        }
+        let (server, key) = try request(.nodeAgentServer)
+        let (client, _) = try request(.nodeAgentClient)
+        return (try ClusterWorkerCertificateRequests(nodeAgentServerDER: server, nodeAgentClientDER: client), key)
+    }
+
+    private func verifyWorker(
+        _ certificateDER: Data, key: SecKey, token: ClusterEnrollmentToken, authorityDER: Data, at date: Date
+    ) throws -> ClusterCertificatePeer {
+        let challenge = try ClusterEnrollmentToken.newSecret()
+        let signature = try XCTUnwrap(SecKeyCreateSignature(key, .ecdsaSignatureMessageX962SHA256, challenge as CFData, nil))
+        let certificate = try XCTUnwrap(SecCertificateCreateWithData(nil, certificateDER as CFData))
+        let publicKey = try XCTUnwrap(SecCertificateCopyKey(certificate))
+        XCTAssertTrue(SecKeyVerifySignature(publicKey, .ecdsaSignatureMessageX962SHA256, challenge as CFData, signature, nil))
+        return try token.pinnedVerifier(authorityDER: authorityDER).verify(
+            peerCertificateDER: certificateDER,
+            expectedIdentity: token.certificateIdentity(node: token.invitation.workerNodeUUID, role: .nodeAgentServer),
+            nowMilliseconds: UInt64(ClusterEnrollmentToken.milliseconds(date))
+        )
+    }
+}
+
 private struct EnrollmentFixture {
     let root: URL
     let store: SQLiteStateStore

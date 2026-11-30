@@ -2645,18 +2645,30 @@ public final class ClusterCertificateLifecycle:
         _ keys: (server: Certificate.PublicKey, client: Certificate.PublicKey),
         for invitation: ClusterEnrollmentInvitation, now: Date
     ) throws -> ClusterWorkerEnrollmentCertificates {
+        try signWorkerKeys(
+            keys, clusterUUID: invitation.clusterUUID, controlNodeUUID: invitation.controlNodeUUID,
+            workerNodeUUID: invitation.workerNodeUUID, authorityGeneration: invitation.authorityGeneration,
+            authoritySHA256: invitation.authoritySHA256, now: now
+        )
+    }
+
+    func signWorkerKeys(
+        _ keys: (server: Certificate.PublicKey, client: Certificate.PublicKey),
+        clusterUUID: UUID, controlNodeUUID: UUID, workerNodeUUID: UUID, authorityGeneration: Int64,
+        authoritySHA256: String, now: Date
+    ) throws -> ClusterWorkerEnrollmentCertificates {
         try files.withLock {
-            let cluster = ClusterID(uuid: invitation.clusterUUID)
-            let node = ClusterNodeID(uuid: invitation.controlNodeUUID)
+            let cluster = ClusterID(uuid: clusterUUID)
+            let node = ClusterNodeID(uuid: controlNodeUUID)
             try requireRecoveryIdentity(clusterID: cluster, nodeID: node)
-            guard let generation = UInt64(exactly: invitation.authorityGeneration),
+            guard let generation = UInt64(exactly: authorityGeneration),
                   let metadata = try recoverLocked(), metadata.currentGeneration.value == generation,
                   let active = metadata.generations.first(where: { $0.generation == metadata.currentGeneration }),
-                  active.authority.authority.certificateSHA256 == invitation.authoritySHA256 else {
+                  active.authority.authority.certificateSHA256 == authoritySHA256 else {
                 throw ClusterCertificateLifecycleError.tampered
             }
             return try keychain.signWorkerCertificates(
-                nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID), keys: keys, using: active, now: now
+                nodeID: ClusterNodeID(uuid: workerNodeUUID), keys: keys, using: active, now: now
             )
         }
     }

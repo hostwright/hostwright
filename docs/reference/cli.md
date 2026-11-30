@@ -80,6 +80,8 @@ hostwright import-stack <path> [--output text|json] [--team-profile <path>]
 hostwright validate [path] [--team-profile <path>]
 hostwright plan [path] [--output text|json] [--team-profile <path>]
 hostwright scheduler status|plan|simulate|explain|apply|release (--request <absolute-path> | --stdin) [--output text|json]
+hostwright node list [--after <name>] [--json | --output text|json]
+hostwright node show <name|uuid> [--json | --output text|json]
 hostwright status [path] [--state-db <path>] [--output text|json] [--runtime-provider auto|apple-cli|containerization]
 hostwright restart-budget status [--project <project-id>] [--state-db <path>] [--output text|json]
 hostwright restart-budget release --project <project-id> --service <name> --confirm-hold <sha256> [--state-db <path>] [--output text|json]
@@ -130,6 +132,14 @@ hostwright-dist uninstall --prefix <path> --data-policy preserve --output json
 hostwright-dist uninstall --prefix <path> --data-policy remove --confirmation <plan-token> --output json
 hostwright-dist help
 ```
+
+## Cluster node status
+
+Run these commands against the local control daemon with cluster-node read permission. Node lists are sorted by name. Pass the returned `nextName` to `node list --after` to see the next page.
+
+The control daemon measures CPU and memory available for scheduling and records host pressure. Reports become stale after 30 seconds. A roster entry without a report shows capacity as unavailable.
+
+The control roster shows `Ready` while a node observation is fresh, `NotReady` after 30 seconds, and `Unknown` after 120 seconds or when there is no valid observation. Set both `--node-not-ready-after` and `--node-unknown-after` on the control daemon to change the stored grace periods. Values satisfy `5 ≤ NotReady < Unknown ≤ 86400` seconds. The control daemon records changes in `hostwright events --type cluster.node.condition-changed`.
 
 ## Output Modes
 

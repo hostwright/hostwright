@@ -151,17 +151,42 @@ def prepare(native_root, loader_root, source_commit, run_id, attempt, output, so
 
     native = V.parse(fetch("native/native-provenance.json"))
     loader_fragment = V.parse(fetch("loader/loader-provenance.json"))
-    native_reuse = None
-    if native_reuse_root is not None:
-        reuse = load("native_reuse", "verify-native-reuse.py")
-        native_reuse = rebase(V.parse(fetch("reuse/native-reuse.json")), "reuse/")
-        retained_native = reuse.validate(native_reuse, fetch, source_commit)
-        V.require(retained_native == native, "native reuse proof does not bind this original fragment")
-    else:
-        V.require(native.get("sourceCommit") == source_commit, "runtime fragment source/status mismatch")
     V.require(native.get("status") == "prepared-not-release-qualified" and
               loader_fragment.get("status") == "prepared-not-release-qualified" and
               loader_fragment.get("sourceCommit") == source_commit, "runtime fragment source/status mismatch")
+    native_reuse = None
+    if native_reuse_root is not None:
+        native_reuse = rebase(V.parse(fetch("reuse/native-reuse.json")), "reuse/")
+        V.require(native_reuse.get("sourceCommit") == source_commit, "native reuse contract/source mismatch")
+        V.producer_binding(native_reuse["producer"], native.get("sourceCommit"))
+        retained_manifest = V.bound(native_reuse["subjects"]["nativeManifest"]["subject"], fetch)
+        V.require(V.parse(retained_manifest) == native, "native reuse proof does not bind this original fragment")
+    else:
+        V.require(native.get("sourceCommit") == source_commit, "runtime fragment source/status mismatch")
+
+    loader_path = V.path(loader_fragment["loader"]["path"])
+    payload_records = copy.deepcopy(native["payloads"])
+    payloads = {}
+    for record in payload_records:
+        V.require(record["path"] not in payloads, "duplicate native payload")
+        payloads[record["path"]] = V.bound(record, lambda name: fetch("native/" + name))
+    V.require(loader_path not in payloads, "native fragment contains the loader payload")
+    loader_data = fetch("loader/capture-first/payload")
+    loader_digest = V.digest(loader_data)
+    V.require(loader_digest == loader_fragment["loader"]["outputSHA256"],
+              "loader payload digest differs from the producer fragment")
+    payloads[loader_path] = loader_data
+    payload_records.append(dict(path=loader_path, sha256=loader_digest, sizeBytes=len(loader_data)))
+    if source_root is not None:
+        committed = Q.read_json(source_root, Q.RUNTIME_INVENTORY)
+        expected = Q.payload_file_records({"payloads": payload_records}, payloads, loader_path)
+        V.require(committed.get("payloadFiles") == expected,
+                  "runtime payloads differ from the committed qualified inventory")
+
+    if native_reuse is not None:
+        reuse = load("native_reuse", "verify-native-reuse.py")
+        retained_native = reuse.validate(native_reuse, fetch, source_commit)
+        V.require(retained_native == native, "native reuse proof does not bind this original fragment")
     projects = merge([*(rebase(item, "native/") for item in native["sourceProjects"]),
                       *(rebase(item, "loader/") for item in loader_fragment["sourceProjects"])],
                      ("identity",), fetch)
@@ -179,15 +204,6 @@ def prepare(native_root, loader_root, source_commit, run_id, attempt, output, so
                files=copy.deepcopy(native["oci"]["files"]))
 
     loader = rebase_loader(loader_fragment["loader"], fetch, generated)
-    payload_records = copy.deepcopy(native["payloads"])
-    payloads = {}
-    for record in payload_records:
-        V.require(record["path"] not in payloads, "duplicate native payload")
-        payloads[record["path"]] = V.bound(record, lambda name: fetch("native/" + name))
-    loader_data = fetch("loader/capture-first/payload")
-    V.require(loader["path"] not in payloads, "native fragment contains the loader payload")
-    payloads[V.path(loader["path"])] = loader_data
-    payload_records.append(dict(path=loader["path"], sha256=V.digest(loader_data), sizeBytes=len(loader_data)))
     mappings, inventory = licensing(projects, kernel, oci, loader)
     manifest = dict(kind=V.KIND, schemaVersion=1, closureMode="new-source-build", sourceCommit=source_commit,
                     producer=producer, runtimeInventorySHA256=V.digest(V.canonical(inventory)),

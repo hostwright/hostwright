@@ -205,12 +205,6 @@ public enum ManifestParser {
     }
 }
 
-struct ManifestMigrationParseResult {
-    let manifest: HostwrightManifest
-    let usedLegacyFlatResources: Bool
-    let legacyFlatResourcePaths: [String]
-}
-
 private struct NodeTraversal {
     private var count = 0
     let cancellationCheck: @Sendable () -> Bool

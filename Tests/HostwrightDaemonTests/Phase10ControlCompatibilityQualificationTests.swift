@@ -13,7 +13,7 @@ final class Phase10ControlCompatibilityQualificationTests: XCTestCase {
     private let expiry = "2026-08-05T12:04:00Z"
     private let projectUUID = "00000000-0000-0000-0000-0000000000a1"
 
-    func testRevisionWindowKeepsSchedulerCurrentAndAuthenticationFrozen() throws {
+    func testRevisionWindowKeepsSchedulerCompatibleAndAuthenticationFrozen() throws {
         XCTAssertTrue(
             ControlProtocolCompatibility.supportsRequestRevision(.previous)
         )
@@ -25,11 +25,11 @@ final class Phase10ControlCompatibilityQualificationTests: XCTestCase {
         )
         XCTAssertEqual(
             ControlProtocolCompatibility.requiredRevision(for: "scheduler.plan"),
-            .current
+            .scheduler
         )
         XCTAssertEqual(
             ControlProtocolCompatibility.requiredRevision(for: "scheduler.simulate"),
-            .current
+            .scheduler
         )
         XCTAssertTrue(
             ControlProtocolCompatibility.acceptsRequest(
@@ -58,11 +58,18 @@ final class Phase10ControlCompatibilityQualificationTests: XCTestCase {
         )
     }
 
-    func testEverySchedulerOperationRequiresCurrentRevision() throws {
+    func testEverySchedulerOperationRequiresSchedulerRevisionOrLater() throws {
         for operation in SchedulerControlOperation.allCases {
             XCTAssertEqual(
                 ControlProtocolCompatibility.requiredRevision(for: operation.rawValue),
-                .current,
+                .scheduler,
+                operation.rawValue
+            )
+            XCTAssertTrue(
+                ControlProtocolCompatibility.acceptsRequest(
+                    operation: operation.rawValue,
+                    revision: .scheduler
+                ),
                 operation.rawValue
             )
             XCTAssertTrue(

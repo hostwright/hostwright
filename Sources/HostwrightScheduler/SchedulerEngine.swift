@@ -2278,10 +2278,7 @@ private extension SchedulerEngine {
         try workload.capacityCharge(overcommitRatios: input.overcommitRatios)
     }
 
-    func chargedRequirements(
-        for workload: SchedulerWorkload,
-        charge: ResourceVector
-    ) throws -> WorkloadPlacementRequirements {
+    func chargedRequirements(for workload: SchedulerWorkload, charge: ResourceVector) throws -> WorkloadPlacementRequirements {
         try WorkloadPlacementRequirements(
             workloadID: workload.workloadID,
             resources: WorkloadResourceSnapshot(request: charge),
@@ -2289,6 +2286,7 @@ private extension SchedulerEngine {
             requiredRuntime: workload.requirements.requiredRuntime,
             requiredProvider: workload.requirements.requiredProvider,
             requiredCapabilities: workload.requirements.requiredCapabilities,
+            controlHostNodeID: workload.requirements.controlHostNodeID,
             affinity: workload.requirements.affinity,
             tolerations: workload.requirements.tolerations,
             acceleratorRequirements: workload.requirements.acceleratorRequirements

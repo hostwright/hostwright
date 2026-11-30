@@ -325,10 +325,14 @@ public enum CLICommand: Equatable, Sendable {
         case "node" where arguments.dropFirst().first == "add":
             return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
         case "cluster":
-            guard arguments.dropFirst().first == "init" else {
-                throw CLIUsageError("cluster requires init.")
+            switch arguments.dropFirst().first {
+            case "init":
+                return try clusterInitCommand(arguments: arguments)
+            case "events":
+                return try eventsCommand(arguments: Array(arguments.dropFirst()), clusterOnly: true)
+            default:
+                throw CLIUsageError("cluster requires the init or events subcommand.")
             }
-            return try clusterInitCommand(arguments: arguments)
         case "node":
             return try nodeStatusCommand(arguments: arguments)
         case "daemon":
@@ -2187,131 +2191,6 @@ public enum CLICommand: Equatable, Sendable {
         ))
     }
 
-    private static func eventsCommand(arguments: [String]) throws -> CLICommand {
-        var stateDatabasePath: String?
-        var projectName: String?
-        var eventType: String?
-        var serviceName: String?
-        var severity: StateEventSeverity?
-        var limit: Int?
-        var sort: EventSortOrder = .ascending
-        var cursor: String?
-        var watch = false
-        var timeoutSeconds = EventStreamCLIOptions.defaultTimeoutSeconds
-        var timeoutSelected = false
-        var output: CLIOutputFormat = .text
-        var index = 1
-
-        while index < arguments.count {
-            switch arguments[index] {
-            case "--state-db":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("events requires a value after --state-db.")
-                }
-                stateDatabasePath = arguments[index + 1]
-                index += 2
-            case "--project":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("events requires a value after --project.")
-                }
-                projectName = try eventFilterValue(arguments[index + 1], label: "project")
-                index += 2
-            case "--type":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("events requires a value after --type.")
-                }
-                eventType = try eventFilterValue(arguments[index + 1], label: "type")
-                index += 2
-            case "--service":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("events requires a value after --service.")
-                }
-                serviceName = try eventFilterValue(arguments[index + 1], label: "service")
-                index += 2
-            case "--severity":
-                guard index + 1 < arguments.count, let parsed = StateEventSeverity(rawValue: arguments[index + 1]) else {
-                    throw CLIUsageError("events --severity supports only 'info', 'warning', or 'error'.")
-                }
-                severity = parsed
-                index += 2
-            case "--limit":
-                guard index + 1 < arguments.count,
-                      let parsed = Int(arguments[index + 1]),
-                      (1...HostwrightEventStreamPage.maximumPageSize).contains(parsed) else {
-                    throw CLIUsageError(
-                        "events --limit must be between 1 and \(HostwrightEventStreamPage.maximumPageSize)."
-                    )
-                }
-                limit = parsed
-                index += 2
-            case "--sort":
-                guard index + 1 < arguments.count, let parsed = EventSortOrder(rawValue: arguments[index + 1]) else {
-                    throw CLIUsageError("events --sort supports only 'asc' or 'desc'.")
-                }
-                sort = parsed
-                index += 2
-            case "--cursor":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("events requires a value after --cursor.")
-                }
-                let value = arguments[index + 1]
-                guard !value.isEmpty,
-                      value.utf8.count <= HostwrightEventCursor.maximumTokenBytes else {
-                    throw CLIUsageError("events --cursor is empty or exceeds the cursor limit.")
-                }
-                cursor = value
-                index += 2
-            case "--watch":
-                watch = true
-                index += 1
-            case "--timeout":
-                guard index + 1 < arguments.count,
-                      let parsed = Int(arguments[index + 1]),
-                      (1...EventStreamCLIOptions.maximumTimeoutSeconds).contains(parsed) else {
-                    throw CLIUsageError(
-                        "events --timeout must be between 1 and \(EventStreamCLIOptions.maximumTimeoutSeconds) seconds."
-                    )
-                }
-                timeoutSeconds = parsed
-                timeoutSelected = true
-                index += 2
-            case "--output":
-                output = try parseOutputValue(arguments: arguments, index: index, commandName: "events")
-                index += 2
-            default:
-                throw CLIUsageError("events supports only --state-db, --project, --type, --service, --severity, --limit, --sort, --cursor, --watch, --timeout, and --output.")
-            }
-        }
-
-        guard !timeoutSelected || watch else {
-            throw CLIUsageError("events --timeout requires --watch.")
-        }
-        guard (cursor == nil && !watch) || sort == .ascending else {
-            throw CLIUsageError("events cursor and watch modes require --sort asc.")
-        }
-
-        return .events(
-            stateDatabasePath: stateDatabasePath,
-            projectName: projectName,
-            filters: EventFilters(type: eventType, serviceName: serviceName, severity: severity, limit: limit, sort: sort),
-            stream: EventStreamCLIOptions(
-                cursor: cursor,
-                watch: watch,
-                timeoutSeconds: timeoutSeconds
-            ),
-            output: output
-        )
-    }
-
-    private static func eventFilterValue(_ value: String, label: String) throws -> String {
-        guard !value.isEmpty,
-              value.utf8.count <= 255,
-              value.range(of: "^[ -~]+$", options: .regularExpression) != nil else {
-            throw CLIUsageError("events --\(label) must be printable text within 255 bytes.")
-        }
-        return value
-    }
-
     private static func recoveryCommand(arguments: [String]) throws -> CLICommand {
         var stateDatabasePath: String?
         var projectName: String?
@@ -2757,7 +2636,7 @@ public enum CLICommand: Equatable, Sendable {
         return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
     }
 
-    private static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {
+    static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {
         guard index + 1 < arguments.count else {
             throw CLIUsageError("\(commandName) requires a value after --output.")
         }
@@ -3038,15 +2917,18 @@ public struct EventStreamCLIOptions: Equatable, Sendable {
     public let cursor: String?
     public let watch: Bool
     public let timeoutSeconds: Int
+    public let clusterOnly: Bool
 
     public init(
         cursor: String? = nil,
         watch: Bool = false,
-        timeoutSeconds: Int = EventStreamCLIOptions.defaultTimeoutSeconds
+        timeoutSeconds: Int = EventStreamCLIOptions.defaultTimeoutSeconds,
+        clusterOnly: Bool = false
     ) {
         self.cursor = cursor
         self.watch = watch
         self.timeoutSeconds = timeoutSeconds
+        self.clusterOnly = clusterOnly
     }
 }
 

@@ -514,19 +514,10 @@ public enum HostwrightCLI {
                 environment: environment
             ).run()
         case .events(let stateDatabasePath, let projectName, let filters, let stream, let output):
-            return EventsCommandRunner(
-                stateStoreConfiguration: try hostwrightStateStoreConfiguration(
-                    explicitPath: stateDatabasePath,
-                    environment: environment
-                ),
-                projectName: projectName,
-                filters: filters,
-                stream: stream,
-                output: output,
-                monotonicNow: environment.eventWatchMonotonicNow,
-                sleep: environment.eventWatchSleep,
-                isCancelled: environment.eventWatchCancelled
-            ).run()
+            return try runEvents(
+                stateDatabasePath: stateDatabasePath, projectName: projectName, filters: filters,
+                stream: stream, output: output, environment: environment
+            )
         case .recovery(let action, let stateDatabasePath, let projectName, let output):
             return RecoveryCommandRunner(
                 stateStoreConfiguration: try hostwrightStateStoreConfiguration(
@@ -714,6 +705,7 @@ public enum HostwrightCLI {
       hostwright stats <service> [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--json|--output text|json]
       hostwright logs <service> [path] [--tail <n>] [--follow] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--state-db <path>] [--output <text|json>]
       hostwright events [--state-db <path>] [--project <name>] [--type <event>] [--service <name>] [--severity info|warning|error] [--limit <1...1000>] [--sort asc|desc] [--cursor beginning|<token>] [--watch] [--timeout <1...300>] [--output text|json]
+      hostwright cluster events [--state-db <path>] [--type <event>] [--limit <1...1000>] [--cursor beginning|<token>] [--output text|json]
       hostwright recovery [--state-db <path>] [--project <name>] [--output text|json]
       hostwright recovery resume --group <uuid> --confirm-plan <hash> [--timeout <seconds>] [--state-db <path>] [--project <name>] [--output text|json]
       hostwright recovery rollback --group <uuid> --confirm-plan <hash> [--timeout <seconds>] [--state-db <path>] [--project <name>] [--output text|json]

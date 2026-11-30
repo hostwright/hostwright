@@ -4,6 +4,46 @@ import XCTest
 @testable import HostwrightState
 
 final class StateMetricsTests: XCTestCase {
+    func testClusterMetricsAggregateRetainedSamplesAndClearDisconnectedStreams() throws {
+        try withStore { store in
+            let operation = ClusterOperationContext()
+            let firstNode = UUID()
+            let secondNode = UUID()
+            try store.events.appendClusterEvent(
+                .linkHeartbeat, operation: operation, nodeUUID: firstNode,
+                link: ClusterLinkMeasurement(
+                    roundTripMilliseconds: 20, bytesTransferred: 128, openStreams: 4,
+                    heartbeatAgeMilliseconds: 300
+                )
+            )
+            try store.events.appendClusterEvent(
+                .linkHeartbeat, operation: operation, nodeUUID: secondNode,
+                link: ClusterLinkMeasurement(roundTripMilliseconds: 40, bytesTransferred: 256, openStreams: 2)
+            )
+            try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: firstNode)
+            try store.events.appendClusterEvent(
+                .assignmentCompleted, operation: operation, nodeUUID: secondNode, assignmentLatencyMilliseconds: 700
+            )
+
+            let snapshot = try StateMetricsService(store: store).snapshot()
+            let series = Dictionary(uniqueKeysWithValues: snapshot.series
+                .filter { $0.name.hasPrefix("hostwright_cluster_") }
+                .map { ($0.name, $0) })
+            XCTAssertEqual(series.count, 5)
+            XCTAssertTrue(series.values.allSatisfy { $0.labels.isEmpty })
+            XCTAssertEqual(series[ClusterMetric.openStreams]?.value, 2)
+            XCTAssertEqual(series[ClusterMetric.transferredBytes]?.value, 384)
+            XCTAssertEqual(series[ClusterMetric.roundTrip]?.summary?.count, 2)
+            XCTAssertEqual(try XCTUnwrap(series[ClusterMetric.roundTrip]?.summary?.mean), 0.03, accuracy: 0.00001)
+            XCTAssertEqual(series[ClusterMetric.heartbeatAge]?.summary?.maximum, 0.3)
+            XCTAssertEqual(series[ClusterMetric.assignmentLatency]?.summary?.maximum, 0.7)
+
+            try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: secondNode)
+            let disconnected = try StateMetricsService(store: store).snapshot()
+            XCTAssertEqual(disconnected.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+        }
+    }
+
     func testProjectionIsFixedDeterministicAndCalculatesDeclaredSLOsAcrossTenThousandCycles() throws {
         try withStore { store in
             try insertReconciliationCycles(count: 10_000, store: store)

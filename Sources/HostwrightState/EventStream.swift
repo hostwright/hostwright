@@ -1,5 +1,6 @@
 import Crypto
 import Foundation
+import HostwrightObservability
 
 public enum HostwrightEventStreamError: Error, Equatable, CustomStringConvertible, Sendable {
     case invalidCursor
@@ -98,17 +99,20 @@ public struct HostwrightEventStreamFilter: Equatable, Sendable {
     public let type: String?
     public let serviceName: String?
     public let severity: StateEventSeverity?
+    public let clusterOnly: Bool
 
     public init(
         projectID: String? = nil,
         type: String? = nil,
         serviceName: String? = nil,
-        severity: StateEventSeverity? = nil
+        severity: StateEventSeverity? = nil,
+        clusterOnly: Bool = false
     ) {
         self.projectID = projectID
         self.type = type
         self.serviceName = serviceName
         self.severity = severity
+        self.clusterOnly = clusterOnly
     }
 
     fileprivate func validate() throws {
@@ -184,6 +188,7 @@ public struct HostwrightEventStreamRecord: Equatable, Sendable {
     public let eventReference: String
     public let operationReferences: [String]
     public let auditReference: String?
+    public let clusterOperationUUID: UUID?
 
     public init(position: UInt64, event: EventRecord) throws {
         let digest = try EventStreamDigest.sha256(event)
@@ -197,6 +202,7 @@ public struct HostwrightEventStreamRecord: Equatable, Sendable {
         ).token
         eventReference = "sha256:\(digest)"
         operationReferences = EventStreamDigest.operationReferences(redacted)
+        clusterOperationUUID = ClusterEventPayload.decode(redacted)?.clusterOperationUUID
         auditReference = EventAuditClassifier.isAudit(
             type: redacted.type,
             source: redacted.source
@@ -394,6 +400,12 @@ extension EventLedger {
                 )
                 bindings.append(.text(projectID))
                 bindings.append(.text(projectID))
+            }
+            if filter.clusterOnly {
+                let kinds = ClusterEventKind.allCases.map(\.rawValue)
+                let placeholders = kinds.map { _ in "?" }.joined(separator: ",")
+                clauses.append("source = ? AND type IN (\(placeholders))")
+                bindings += [.text(ClusterEventPayload.source)] + kinds.map(SQLiteValue.text)
             }
             if let type = filter.type {
                 clauses.append("type = ?")

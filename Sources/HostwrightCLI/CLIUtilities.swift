@@ -931,67 +931,6 @@ enum CLIJSON {
         ].compactNilValues())
     }
 
-    static func eventStream(
-        stateDatabasePath: String,
-        projectName: String?,
-        filters: EventFilters,
-        pageSize: Int,
-        watch: Bool,
-        timeoutSeconds: Int?,
-        page: HostwrightEventStreamPage
-    ) -> String {
-        render([
-            "kind": "events",
-            "schemaVersion": HostwrightEventStreamPage.schemaVersion,
-            "cursorSchemaVersion": HostwrightEventCursor.schemaVersion,
-            "mode": watch ? "watch" : "cursor-page",
-            "status": page.status.rawValue,
-            "stateDatabasePath": stateDatabasePath,
-            "project": projectName as Any,
-            "pageSize": pageSize,
-            "timeoutSeconds": timeoutSeconds as Any,
-            "moreAvailable": page.moreAvailable,
-            "nextCursor": page.nextCursor as Any,
-            "retentionGap": page.retentionGap.map { gap in
-                [
-                    "requestedCursor": gap.requestedCursor,
-                    "earliestAvailableCursor": gap.earliestAvailableCursor as Any,
-                    "latestAvailableCursor": gap.latestAvailableCursor as Any
-                ].compactNilValues()
-            } as Any,
-            "filters": [
-                "type": filters.type as Any,
-                "serviceName": filters.serviceName as Any,
-                "severity": filters.severity?.rawValue as Any,
-                "limit": filters.limit as Any,
-                "sort": filters.sort.rawValue
-            ].compactNilValues(),
-            "events": page.events.map { record in
-                let event = record.event
-                return [
-                    "position": record.position,
-                    "cursor": record.cursor,
-                    "eventReference": record.eventReference,
-                    "eventClass": record.eventClass.rawValue,
-                    "operationReferences": record.operationReferences,
-                    "auditReference": record.auditReference as Any,
-                    "id": event.id,
-                    "timestamp": event.timestamp,
-                    "severity": event.severity.rawValue,
-                    "type": event.type,
-                    "source": event.source,
-                    "projectID": event.projectID as Any,
-                    "serviceName": event.serviceName as Any,
-                    "runtimeAdapter": event.runtimeAdapter as Any,
-                    "message": RuntimeRedactionPolicy.default.redact(event.message),
-                    "payloadJSONRedacted": RuntimeRedactionPolicy.default.redact(
-                        event.payloadJSONRedacted
-                    )
-                ].compactNilValues()
-            }
-        ].compactNilValues())
-    }
-
     static func eventError(
         code: String,
         message: String,
@@ -1467,7 +1406,7 @@ private struct ComposeUpdatePlanEnvelope: Encodable {
     }
 }
 
-private extension Dictionary where Key == String, Value == Any {
+extension Dictionary where Key == String, Value == Any {
     func compactNilValues() -> [String: Any] {
         var compacted: [String: Any] = [:]
         for (key, value) in self {

@@ -365,6 +365,7 @@ public struct StateMetricsService: Sendable {
             type: .summary,
             summary: reconciliationDurations.summary
         ))
+        series += try clusterMetricSeries(connection, dropped: &dropped)
         appendCounter(
             "hostwright_metrics_dropped_samples_total",
             label: "reason",

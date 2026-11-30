@@ -3,11 +3,16 @@ import XCTest
 
 final class MetricsContractTests: XCTestCase {
     func testCatalogIsFixedBoundedAndFreeOfUserControlledLabels() {
-        XCTAssertEqual(HostwrightMetricCatalog.descriptors.count, 15)
+        XCTAssertEqual(HostwrightMetricCatalog.descriptors.count, 20)
         XCTAssertEqual(
             Set(HostwrightMetricCatalog.descriptors.map(\.name)),
             [
                 "hostwright_api_requests_total",
+                "hostwright_cluster_assignment_latency_seconds",
+                "hostwright_cluster_heartbeat_age_seconds",
+                "hostwright_cluster_link_open_streams",
+                "hostwright_cluster_link_round_trip_seconds",
+                "hostwright_cluster_link_transferred_bytes_total",
                 "hostwright_errors_total",
                 "hostwright_gc_decisions_total",
                 "hostwright_health_checks_total",

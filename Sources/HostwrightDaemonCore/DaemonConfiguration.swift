@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCluster
 import HostwrightCore
 import HostwrightState
 
@@ -19,6 +20,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
     public let maximumParallelism: Int
     public let maxIterations: Int?
     public let clusterHeartbeatPolicy: ClusterHeartbeatPolicy?
+    public let clusterListenerPolicy: ClusterNodeListenerPolicy?
 
     public init(
         mode: DaemonMode = .foregroundDev,
@@ -31,7 +33,8 @@ public struct DaemonConfiguration: Equatable, Sendable {
         maxBackoffSeconds: Int = 300,
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
         maxIterations: Int? = nil,
-        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil
+        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil,
+        clusterListenerPolicy: ClusterNodeListenerPolicy? = nil
     ) {
         self.mode = mode
         self.role = role
@@ -44,6 +47,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maximumParallelism = maximumParallelism
         self.maxIterations = maxIterations
         self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
+        self.clusterListenerPolicy = clusterListenerPolicy
     }
 
     public init(
@@ -57,7 +61,8 @@ public struct DaemonConfiguration: Equatable, Sendable {
         maxBackoffSeconds: Int = 300,
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
         maxIterations: Int? = nil,
-        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil
+        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil,
+        clusterListenerPolicy: ClusterNodeListenerPolicy? = nil
     ) {
         self.mode = mode
         self.role = role
@@ -70,11 +75,15 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maximumParallelism = maximumParallelism
         self.maxIterations = maxIterations
         self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
+        self.clusterListenerPolicy = clusterListenerPolicy
     }
 
     public func validate() throws {
         guard clusterHeartbeatPolicy == nil || role == .control else {
             throw DaemonError.invalidConfiguration("Node heartbeat grace requires --role control.")
+        }
+        guard clusterListenerPolicy == nil || role == .worker else {
+            throw DaemonError.invalidConfiguration("The cluster listener requires --role worker.")
         }
         guard (role != .standalone && configPath.isEmpty)
                 || !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

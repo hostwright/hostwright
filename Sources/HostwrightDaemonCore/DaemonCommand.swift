@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import HostwrightCluster
 import HostwrightCore
 import HostwrightRuntime
 import HostwrightState
@@ -33,6 +34,10 @@ public enum DaemonCommand: Equatable, Sendable {
         var maxIterations: Int?
         var notReadyAfter: Int?
         var unknownAfter: Int?
+        var clusterBindInterface: String?
+        var clusterBindAddress: String?
+        var clusterBindPort: UInt16?
+        var clusterAllowedPeers: [String] = []
         var index = 0
 
         while index < arguments.count {
@@ -93,6 +98,24 @@ public enum DaemonCommand: Equatable, Sendable {
                 guard unknownAfter == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
                 unknownAfter = try positiveInteger(after: argument, in: arguments, at: index)
                 index += 2
+            case "--cluster-bind-interface":
+                guard clusterBindInterface == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                clusterBindInterface = try value(after: argument, in: arguments, at: index)
+                index += 2
+            case "--cluster-bind-address":
+                guard clusterBindAddress == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                clusterBindAddress = try value(after: argument, in: arguments, at: index)
+                index += 2
+            case "--cluster-bind-port":
+                guard clusterBindPort == nil,
+                      let port = UInt16(exactly: try positiveInteger(after: argument, in: arguments, at: index)) else {
+                    throw DaemonError.invalidConfiguration("Specify one --cluster-bind-port from 1 through 65535.")
+                }
+                clusterBindPort = port
+                index += 2
+            case "--cluster-allow-peer":
+                clusterAllowedPeers.append(try value(after: argument, in: arguments, at: index))
+                index += 2
             default:
                 throw DaemonError.invalidConfiguration("Unsupported argument '\(argument)'.")
             }
@@ -117,6 +140,21 @@ public enum DaemonCommand: Equatable, Sendable {
             throw DaemonError.invalidConfiguration("Specify --node-not-ready-after and --node-unknown-after together.")
         }
 
+        let clusterListener: ClusterNodeListenerPolicy?
+        switch (clusterBindInterface, clusterBindAddress, clusterBindPort, clusterAllowedPeers.isEmpty) {
+        case (nil, nil, nil, true):
+            clusterListener = nil
+        case let (interface?, address?, port?, false):
+            do {
+                clusterListener = try ClusterNodeListenerPolicy(
+                    interface: interface, address: address, port: port, allowedPeerCIDRs: clusterAllowedPeers
+                )
+            } catch {
+                throw DaemonError.invalidConfiguration("Configure an exact worker interface, numeric address, port and peer CIDRs.")
+            }
+        default:
+            throw DaemonError.invalidConfiguration("Worker cluster binding requires interface, address, port and a peer CIDR.")
+        }
         let resolution: HostwrightLocalPathResolution
         do {
             resolution = try HostwrightLocalPathResolver.resolve(
@@ -144,7 +182,8 @@ public enum DaemonCommand: Equatable, Sendable {
             maxBackoffSeconds: maxBackoffSeconds,
             maximumParallelism: maximumParallelism,
             maxIterations: maxIterations,
-            clusterHeartbeatPolicy: heartbeatPolicy
+            clusterHeartbeatPolicy: heartbeatPolicy,
+            clusterListenerPolicy: clusterListener
         )
         try configuration.validate()
         return .run(configuration)
@@ -240,6 +279,10 @@ public enum HostwrightDaemonMain {
 
     Options:
       --role <role>             standalone (default), control, or worker.
+      --cluster-bind-interface <name>   Worker enrollment network interface.
+      --cluster-bind-address <address>  Exact numeric worker address.
+      --cluster-bind-port <port>        Worker enrollment UDP port.
+      --cluster-allow-peer <CIDR>       Control address range. Repeat to add ranges.
       --interval <seconds>      Base reconciliation cadence. Default: 5.
       --node-not-ready-after <seconds>  Control role only. Default: \(ClusterHeartbeatPolicy.standard.notReadyMilliseconds / 1_000).
       --node-unknown-after <seconds>    Control role only. Default: \(ClusterHeartbeatPolicy.standard.unknownMilliseconds / 1_000). Supply both grace options together.

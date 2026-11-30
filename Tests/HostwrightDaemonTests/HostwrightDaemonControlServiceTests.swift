@@ -957,6 +957,93 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     XCTAssertThrowsError(try CLIControlRoute.classify(arguments: ["cluster", "init", "--state-db", "/tmp/wrong.sqlite"]))
   }
 
+  func testWorkerEnrollmentRequiresExplicitListenerPolicy() throws {
+    let listener = [
+      "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
+      "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32",
+    ]
+    let worker = ["--foreground", "--role", "worker"]
+    guard case .run(let configuration) = try DaemonCommand.parse(arguments: worker + listener) else {
+      return XCTFail("Expected a worker configuration")
+    }
+    XCTAssertEqual(configuration.clusterListenerPolicy?.port, 8443)
+    XCTAssertEqual(configuration.clusterListenerPolicy?.address, "127.0.0.1")
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: worker + Array(listener.dropLast(2))))
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground", "--role", "control"] + listener))
+    var wildcard = listener
+    wildcard[3] = "0.0.0.0"
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: worker + wildcard))
+  }
+
+  func testProtectedNodeJoinThroughWorkerAndControlDaemons() throws {
+    try withPrivateHome { controlHome in
+      try withPrivateHome { workerHome in
+        let controlKeychain = try makeClusterKeychain(in: controlHome)
+        defer { SecKeychainDelete(controlKeychain) }
+        let workerKeychain = try makeClusterKeychain(in: workerHome)
+        defer { SecKeychainDelete(workerKeychain) }
+        let policy = try reserveLoopbackEnrollmentPort()
+        let initialControl = try makeService(home: controlHome, role: .control, clusterKeychain: controlKeychain)
+        let worker = try makeService(
+          home: workerHome, role: .worker, clusterKeychain: workerKeychain, clusterListenerPolicy: policy
+        )
+        try worker.service.start()
+        defer { worker.service.stop() }
+        let workerClient = try clusterControlClient(socketPath: worker.socketPath)
+        let controlStore = SQLiteStateStore(configuration: initialControl.stateConfiguration)
+        let workerStore = SQLiteStateStore(configuration: worker.stateConfiguration)
+        let authority = ClusterEnrollmentAuthority(store: controlStore, keychain: controlKeychain)
+        let token: ClusterEnrollmentToken
+        do {
+          try initialControl.service.start()
+          defer { initialControl.service.stop() }
+          let client = try clusterControlClient(socketPath: initialControl.socketPath)
+          XCTAssertEqual(try runClusterInitCLI(client: client, home: controlHome, requestID: "join-init").exitCode, 0)
+          token = try authority.issue(nodeName: "daemon-join-worker", address: "127.0.0.1:\(policy.port)")
+        }
+        let control = try makeService(
+          home: controlHome, role: .control, clusterKeychain: controlKeychain, bootstrapOwner: false
+        )
+        try control.service.start()
+        defer { control.service.stop() }
+        let controlClient = try clusterControlClient(socketPath: control.socketPath)
+        let exported = try token.exportForOperator()
+        let route = try CLIControlRoute.classify(arguments: ["node", "join", "--json"]).withWorkingDirectory(workerHome.path)
+        func join(requestID: String, timeoutMilliseconds: Int) throws -> CLIRunResult {
+          let input = Pipe()
+          try input.fileHandleForWriting.write(contentsOf: Data(exported.utf8))
+          try input.fileHandleForWriting.close()
+          let request = ControlRequestEnvelope(
+            protocolRevision: .current, requestID: requestID, operation: route.operation,
+            timeoutMilliseconds: timeoutMilliseconds, idempotencyKey: requestID, body: route.requestBody()
+          )
+          let response = try workerClient.send(request, inputDescriptor: input.fileHandleForReading.fileDescriptor)
+          return try CLIControlResultContract.result(from: response)
+        }
+        let result = try join(requestID: "join-worker-daemon", timeoutMilliseconds: 25_000)
+        XCTAssertFalse((result.standardOutput + result.standardError).contains(exported))
+        XCTAssertEqual(result.exitCode, 0)
+        let node = token.invitation.workerNodeUUID.uuidString.lowercased()
+        let output = try clusterJSON(result)
+        XCTAssertEqual(output["kind"] as? String, "node.join")
+        XCTAssertEqual(output["nodeUUID"] as? String, node)
+        let credential = try ClusterWorkerMembershipRepository(store: workerStore).workerCredential()
+        XCTAssertEqual(output["membershipEpoch"] as? Int64, credential.membershipEpoch)
+        let retry = try join(requestID: "join-worker-daemon-retry", timeoutMilliseconds: 2_000)
+        XCTAssertEqual(retry.exitCode, 0)
+        XCTAssertEqual((try clusterJSON(retry))["membershipEpoch"] as? Int64, credential.membershipEpoch)
+        let retained = try ClusterWorkerMembershipRepository(store: workerStore).workerCredential()
+        XCTAssertEqual(retained.serverSHA256, credential.serverSHA256)
+        let show = try runClusterCLI(
+          ["node", "show", node, "--json"], client: controlClient, home: controlHome, requestID: "join-show-worker"
+        )
+        XCTAssertEqual(show.exitCode, 0)
+        let rosterNode = (try clusterJSON(show)["node"] as? [String: Any])?["nodeUUID"] as? String
+        XCTAssertEqual(rosterNode?.lowercased(), node)
+      }
+    }
+  }
+
   func testWorkerAPIRejectsClusterOwnedMutationWithStableControlNodeError() throws {
     try withPrivateHome { home in
       let fixture = try makeService(home: home, role: .worker)
@@ -1258,7 +1345,9 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     runtimeAdapter: any RuntimeAdapter = DaemonControlTestRuntimeAdapter(),
     role: DaemonRole = .standalone,
     clusterKeychain: SecKeychain? = nil,
-    heartbeatPolicy: ClusterHeartbeatPolicy? = nil
+    heartbeatPolicy: ClusterHeartbeatPolicy? = nil,
+    clusterListenerPolicy: ClusterNodeListenerPolicy? = nil,
+    bootstrapOwner: Bool = true
   ) throws -> (
     service: any DaemonControlServing,
     socketPath: String,
@@ -1296,21 +1385,23 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     try stateConfiguration.prepareRuntimeSupport()
     let store = SQLiteStateStore(configuration: stateConfiguration)
     try store.migrate()
-    let identity = try DarwinCurrentControlCodeIdentity.inspect()
-    try store.controlIdentities.bootstrap(
-      ControlPeerIdentityRecord(
-        subjectID: "daemon-control-test-owner",
-        userID: UInt32(geteuid()),
-        codeIdentity: identity,
-        declaredBySubjectID: "daemon-control-test-owner",
-        declaredAt: "2026-08-02T00:00:00Z",
-        updatedAt: "2026-08-02T00:00:00Z"
+    if bootstrapOwner {
+      let identity = try DarwinCurrentControlCodeIdentity.inspect()
+      try store.controlIdentities.bootstrap(
+        ControlPeerIdentityRecord(
+          subjectID: "daemon-control-test-owner",
+          userID: UInt32(geteuid()),
+          codeIdentity: identity,
+          declaredBySubjectID: "daemon-control-test-owner",
+          declaredAt: "2026-08-02T00:00:00Z",
+          updatedAt: "2026-08-02T00:00:00Z"
+        )
       )
-    )
-    try store.rbac.bootstrapDefaultRolesAndOwner(
-      subjectID: "daemon-control-test-owner",
-      timestamp: "2026-08-02T00:00:00Z"
-    )
+      try store.rbac.bootstrapDefaultRolesAndOwner(
+        subjectID: "daemon-control-test-owner",
+        timestamp: "2026-08-02T00:00:00Z"
+      )
+    }
     let configPath = home.appendingPathComponent("hostwright.yaml")
     try Data("version: 3\nproject: daemon-control-tests\nservices: {}\n".utf8).write(to: configPath)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath.path)
@@ -1320,7 +1411,8 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       stateStoreConfiguration: stateConfiguration,
       lockFilePath: resolution.layout.daemonLock,
       maxIterations: 1,
-      clusterHeartbeatPolicy: heartbeatPolicy
+      clusterHeartbeatPolicy: heartbeatPolicy,
+      clusterListenerPolicy: clusterListenerPolicy
     )
     var commandEnvironment = CLIEnvironment.live
     commandEnvironment.runtimeAdapter = { runtimeAdapter }
@@ -1335,6 +1427,27 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       resolution.stateDatabasePath,
       try stateConfiguration.maintenancePaths().accessLockPath,
       stateConfiguration
+    )
+  }
+
+  private func reserveLoopbackEnrollmentPort() throws -> ClusterNodeListenerPolicy {
+    let socket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+    guard socket >= 0 else { throw POSIXError(.EIO) }
+    defer { close(socket) }
+    var address = sockaddr_in()
+    address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+    address.sin_family = sa_family_t(AF_INET)
+    address.sin_addr.s_addr = in_addr_t(INADDR_LOOPBACK).bigEndian
+    var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+    try withUnsafeMutablePointer(to: &address) { pointer in
+      try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { endpoint in
+        guard Darwin.bind(socket, endpoint, size) == 0,
+          Darwin.getsockname(socket, endpoint, &size) == 0 else { throw POSIXError(.EIO) }
+      }
+    }
+    return try ClusterNodeListenerPolicy(
+      interface: "lo0", address: "127.0.0.1", port: UInt16(bigEndian: address.sin_port),
+      allowedPeerCIDRs: ["127.0.0.1/32"]
     )
   }
 

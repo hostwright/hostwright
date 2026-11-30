@@ -53,11 +53,47 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
         }
     }
 
+    func installedReceipt(
+        for token: ClusterEnrollmentToken, now: Date = Date()
+    ) throws -> ClusterWorkerEnrollmentReceipt? {
+        try token.validateCurrent(at: now)
+        let credential: ClusterWorkerMembershipRepository.Credential
+        do {
+            credential = try repository.workerCredential()
+        } catch ClusterWorkerCredentialError.unavailable {
+            return nil
+        }
+        let invitation = token.invitation
+        guard credential.owner == invitation.tokenID,
+              credential.clusterUUID == invitation.clusterUUID, credential.nodeUUID == invitation.workerNodeUUID,
+              credential.controlNodeUUID == invitation.controlNodeUUID,
+              credential.authoritySHA256 == invitation.authoritySHA256,
+              credential.generation == invitation.authorityGeneration else {
+            throw ClusterWorkerCredentialError.invalidAuthority
+        }
+        let server = try activeIdentity(role: .nodeAgentServer, credential: credential, now: now)
+        let client = try activeIdentity(role: .nodeAgentClient, credential: credential, now: now)
+        guard try repository.workerCredential() == credential else { throw ClusterWorkerCredentialError.conflictingReplay }
+        return try ClusterWorkerEnrollmentReceipt(
+            certificates: ClusterWorkerEnrollmentCertificates(
+                authorityDER: credential.authorityDER,
+                nodeAgentServerDER: server.credential.certificateDER,
+                nodeAgentClientDER: client.credential.certificateDER
+            ),
+            membershipEpoch: credential.membershipEpoch
+        )
+    }
+
     package func activeIdentity(
         role: ClusterCertificateRole, now: Date = Date()
     ) throws -> ClusterCertificateIdentityHandle {
         guard role == .nodeAgentServer || role == .nodeAgentClient else { throw ClusterWorkerCredentialError.unavailable }
-        let credential = try repository.workerCredential()
+        return try activeIdentity(role: role, credential: repository.workerCredential(), now: now)
+    }
+
+    private func activeIdentity(
+        role: ClusterCertificateRole, credential: ClusterWorkerMembershipRepository.Credential, now: Date
+    ) throws -> ClusterCertificateIdentityHandle {
         let timestamp = try ClusterEnrollmentToken.milliseconds(now)
         guard credential.expiresAtMilliseconds > timestamp,
               let generationValue = UInt64(exactly: credential.generation) else {

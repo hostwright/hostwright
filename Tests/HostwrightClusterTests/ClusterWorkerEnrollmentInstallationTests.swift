@@ -93,8 +93,61 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
                 authenticatedControl: enrollment.control, now: fixture.issuedAt
             )) { XCTAssertEqual($0 as? ClusterWorkerCredentialError, .conflictingReplay) }
             try fixture.assertInstalled(enrollment, worker: worker)
+            XCTAssertEqual(try worker.installedReceipt(for: enrollment.token, now: fixture.issuedAt), enrollment.receipt)
+            let expiry = Date(timeIntervalSince1970: Double(enrollment.token.invitation.expiresAtMilliseconds) / 1_000)
+            XCTAssertThrowsError(try worker.installedReceipt(for: enrollment.token, now: expiry)) {
+                XCTAssertEqual($0 as? ClusterEnrollmentError, .expired)
+            }
+            let another = try fixture.authority().issue(nodeName: "different-worker", address: enrollment.token.invitation.nodeAddress)
+            XCTAssertThrowsError(try worker.installedReceipt(for: another)) {
+                XCTAssertEqual($0 as? ClusterWorkerCredentialError, .invalidAuthority)
+            }
+            let wrongKeychain = ClusterWorkerEnrollmentInstallation(store: fixture.workerStore, keychain: fixture.controlKeychain)
+            XCTAssertThrowsError(try wrongKeychain.installedReceipt(for: enrollment.token, now: fixture.issuedAt))
         }
     }
+
+    @MainActor
+    func testJoinPreflightRejectsExpiredDeadlineAndInvalidBindingBeforePreparingKeys() async throws {
+        let fixture = try WorkerInstallationFixture.create()
+        defer { fixture.cleanup() }
+        let policy = try Self.loopbackPolicy()
+        let token = try fixture.authority().issue(nodeName: "worker-preflight", address: "127.0.0.1:\(policy.port)")
+        let worker = fixture.worker()
+        do {
+            _ = try await ClusterEnrollmentQUICExchange.join(
+                using: token, policy: policy, installation: worker,
+                requestDeadline: ContinuousClock.now.advanced(by: .seconds(-1))
+            )
+            XCTFail("A past request deadline must refuse enrollment.")
+        } catch {
+            XCTAssertEqual(error as? ClusterQUICLinkError, .timedOut)
+        }
+        let mismatchedPort = try ClusterNodeListenerPolicy(
+            interface: policy.interface, address: policy.address, port: policy.port == 1 ? 2 : 1,
+            allowedPeerCIDRs: policy.allowedPeerCIDRs
+        )
+        do {
+            _ = try await ClusterEnrollmentQUICExchange.join(using: token, policy: mismatchedPort, installation: worker)
+            XCTFail("The invitation must match the configured listening port.")
+        } catch {
+            XCTAssertEqual(error as? ClusterQUICLinkError, .invalidEndpoint)
+        }
+        let unavailableInterface = try ClusterNodeListenerPolicy(
+            interface: "lo9999", address: policy.address, port: policy.port, allowedPeerCIDRs: policy.allowedPeerCIDRs
+        )
+        do {
+            _ = try await ClusterEnrollmentQUICExchange.join(using: token, policy: unavailableInterface, installation: worker)
+            XCTFail("The configured instance of the local address must be available.")
+        } catch {
+            XCTAssertEqual(error as? ClusterNodeListenerError, .interfaceUnavailable)
+        }
+        try fixture.workerStore.withValidatedConnection(readOnly: true) { connection in
+            XCTAssertEqual(try connection.query("SELECT COUNT(*) FROM cluster_worker_credential_owners"), [["0"]])
+            XCTAssertEqual(try connection.query("SELECT COUNT(*) FROM cluster_membership"), [["0"]])
+        }
+    }
+
     @MainActor
     func testNativeEnrollmentRecoversCommittedReceiptOnTheSamePortAfterRestart() async throws {
         let fixture = try WorkerInstallationFixture.create()
@@ -168,6 +221,11 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         dropped.cancel()
         try await ClusterEnrollmentQUICExchange.dial(invitation: invitation, authority: restartedControl)
         let receipt = try await joined.value
+        let replay = try await ClusterEnrollmentQUICExchange.join(
+            using: token, policy: policy, installation: restartedWorker,
+            requestDeadline: ContinuousClock.now.advanced(by: .seconds(2))
+        )
+        XCTAssertEqual(replay, receipt)
         XCTAssertEqual(receipt.membershipEpoch, originalReceipt.membershipEpoch)
         XCTAssertEqual(receipt.certificates.nodeAgentServerDER, originalReceipt.worker.serverDER)
         XCTAssertEqual(receipt.certificates.nodeAgentClientDER, originalReceipt.worker.clientDER)

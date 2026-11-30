@@ -512,6 +512,7 @@ let package = Package(
         .target(
             name: "HostwrightDaemonCore",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightCore",
                 "HostwrightManifest",
                 "HostwrightNetworkHelperCore",

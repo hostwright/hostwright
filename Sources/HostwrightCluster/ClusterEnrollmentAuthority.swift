@@ -98,8 +98,12 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         }
     }
 
-    package func invitationsForDial() throws -> [ClusterEnrollmentInvitation] {
-        try repository.invitationsForDial(nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock()))
+    package func invitationsForDial(
+        after cursor: UUID? = nil, excluding acknowledged: Set<UUID> = []
+    ) throws -> [ClusterEnrollmentInvitation] {
+        try repository.invitationsForDial(
+            nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock()), after: cursor, excluding: acknowledged
+        )
     }
 
     func requireDialInvitation(_ invitation: ClusterEnrollmentInvitation) throws {

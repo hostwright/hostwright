@@ -220,8 +220,11 @@ package struct ClusterEnrollmentRepository: Sendable {
         }
     }
 
-    package func invitationsForDial(nowMilliseconds: Int64) throws -> [ClusterEnrollmentInvitation] {
-        try store.withValidatedConnection(readOnly: true) { connection in
+    package func invitationsForDial(
+        nowMilliseconds: Int64, after cursor: UUID?, excluding acknowledged: Set<UUID>
+    ) throws -> [ClusterEnrollmentInvitation] {
+        let excluded = try JSONEncoder().encode(acknowledged.map { $0.uuidString.lowercased() }.sorted())
+        return try store.withValidatedConnection(readOnly: true) { connection in
             let authority = try activeAuthority(on: connection)
             return try connection.query(
                 """
@@ -230,18 +233,22 @@ package struct ClusterEnrollmentRepository: Sendable {
                 LEFT JOIN cluster_enrollment_public_receipts AS receipt ON receipt.token_id = token.token_id
                 WHERE token.authority_sha256 = ? AND token.authority_generation = ? AND token.rejoin = 0
                   AND token.issued_at_ms <= ? AND token.expires_at_ms > ?
+                  AND token.token_id > ?
+                  AND token.token_id NOT IN (SELECT value FROM json_each(?))
                   AND (
                     (token.used_at_ms IS NULL AND NOT EXISTS (SELECT 1 FROM cluster_nodes WHERE lower(name) = token.node_name))
                     OR (token.used_at_ms <= ? AND receipt.membership_epoch <= ? AND node.role = 'worker'
                         AND node.revoked_at_ms IS NULL AND node.requires_reauthorization = 0
                         AND node.certificate_generation = token.authority_generation AND node.leaf_expires_at_ms > ?)
                   )
-                ORDER BY token.used_at_ms IS NOT NULL, token.expires_at_ms, token.token_id
-                LIMIT 128
+                ORDER BY token.token_id
+                LIMIT 8
                 """,
                 bindings: [
                     .text(authority.fingerprint), .int64(authority.generation), .int64(nowMilliseconds),
-                    .int64(nowMilliseconds), .int64(nowMilliseconds), .int64(authority.membershipEpoch), .int64(nowMilliseconds)
+                    .int64(nowMilliseconds), .text(cursor?.uuidString.lowercased() ?? ""),
+                    .text(String(decoding: excluded, as: UTF8.self)),
+                    .int64(nowMilliseconds), .int64(authority.membershipEpoch), .int64(nowMilliseconds)
                 ]
             ).map { row in
                 guard let tokenID = row[0].flatMap(UUID.init(uuidString:)), let name = row[1], let address = row[2],

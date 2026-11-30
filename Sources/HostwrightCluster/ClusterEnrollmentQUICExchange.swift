@@ -25,16 +25,26 @@ package enum ClusterEnrollmentQUICExchange {
     }
 
     package static func join(
-        using token: ClusterEnrollmentToken, policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation
+        using token: ClusterEnrollmentToken, policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation,
+        requestDeadline: ContinuousClock.Instant? = nil
     ) async throws -> ClusterWorkerEnrollmentReceipt {
-        try token.validateCurrent(at: Date())
+        _ = try workerBudget(for: token, requestDeadline: requestDeadline)
+        if let receipt = try installation.installedReceipt(for: token) {
+            _ = try workerBudget(for: token, requestDeadline: requestDeadline)
+            return receipt
+        }
+        let endpoint = try ClusterEnrollmentAddress(token.invitation.nodeAddress)
+        guard endpoint.port == policy.port else { throw ClusterQUICLinkError.invalidEndpoint }
+        _ = try policy.resolvedBindInterface()
+        _ = try workerBudget(for: token, requestDeadline: requestDeadline)
         let requests = try installation.prepare(for: token)
-        let listener = try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: token.invitation)
+        let listenerBudget = try workerBudget(for: token, requestDeadline: requestDeadline)
+        let listener = try await withQUICTimeout(listenerBudget) {
+            try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: token.invitation)
+        }
         do {
-            let milliseconds = try ClusterEnrollmentToken.milliseconds(Date())
-            let remaining = token.invitation.expiresAtMilliseconds - milliseconds
-            guard remaining > 0 else { throw ClusterEnrollmentError.expired }
-            let receipt = try await withQUICTimeout(.milliseconds(remaining)) {
+            let budget = try workerBudget(for: token, requestDeadline: requestDeadline)
+            let receipt = try await withQUICTimeout(budget) {
                 var links = listener.links.makeAsyncIterator()
                 while let link = await links.next() {
                     defer { link.cancel() }
@@ -45,6 +55,11 @@ package enum ClusterEnrollmentQUICExchange {
                     } catch {
                         try Task.checkCancellation()
                         guard canRetryWorkerExchange(error) else { throw error }
+                        // A validated receipt is committed by control before it can be installed locally.
+                        if let receipt = try installation.installedReceipt(for: token) {
+                            _ = try workerBudget(for: token, requestDeadline: requestDeadline)
+                            return receipt
+                        }
                     }
                 }
                 throw ClusterQUICLinkError.closed
@@ -55,6 +70,18 @@ package enum ClusterEnrollmentQUICExchange {
             await listener.shutdown()
             throw error
         }
+    }
+
+    private static func workerBudget(
+        for token: ClusterEnrollmentToken, requestDeadline: ContinuousClock.Instant?
+    ) throws -> Duration {
+        try Task.checkCancellation()
+        let now = try ClusterEnrollmentToken.milliseconds(Date())
+        guard token.invitation.isCurrent(at: now) else { throw ClusterEnrollmentError.expired }
+        let tokenLifetime = Duration.milliseconds(token.invitation.expiresAtMilliseconds - now)
+        let budget = requestDeadline.map { min(tokenLifetime, ContinuousClock.now.duration(to: $0)) } ?? tokenLifetime
+        guard budget > .zero else { throw ClusterQUICLinkError.timedOut }
+        return budget
     }
 
     private static let exchangeTimeout: Duration = .seconds(8)

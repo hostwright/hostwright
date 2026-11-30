@@ -7,7 +7,7 @@ import XCTest
 import HostwrightState
 
 final class ClusterQUICLinkTests: XCTestCase {
-    func testEnrolledHeartbeatReturnsExactTLSWorkerCapacity() async throws {
+    func testEnrolledHeartbeatReusesTheAuthenticatedWorkerLink() async throws {
         try await withCredentials { credentials in
             try await withLoopbackPeers(credentials) { control, worker in
                 let epoch = ClusterMembershipEpoch(2)
@@ -36,13 +36,18 @@ final class ClusterQUICLinkTests: XCTestCase {
                         return try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle, membershipEpoch: proposed)
                     }, sample: { capacity }
                 )
-                let response = try await ClusterEnrolledHeartbeat.fetch(
+                let session = try await ClusterEnrolledHeartbeat.establishControl(
                     on: control, controlIdentity: credentials.client.localIdentity, membershipEpoch: epoch,
                     timeout: .seconds(5)
                 )
+                defer { session.cancel() }
+                let first = try await session.readCapacity(timeout: .seconds(5))
+                let second = try await session.readCapacity(timeout: .seconds(5))
+                session.cancel()
                 try await serving
-                XCTAssertEqual(response.worker.certificateSHA256, credentials.server.localIdentity.certificateSHA256)
-                XCTAssertEqual(response.capacity, capacity)
+                XCTAssertEqual(session.worker.certificateSHA256, credentials.server.localIdentity.certificateSHA256)
+                XCTAssertEqual(first, capacity)
+                XCTAssertEqual(second, capacity)
             }
         }
     }

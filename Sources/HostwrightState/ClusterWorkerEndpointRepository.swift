@@ -1,7 +1,7 @@
 import Foundation
 
 package struct ClusterWorkerEndpointRepository: Sendable {
-    package struct Endpoint: Sendable {
+    package struct Endpoint: Equatable, Sendable {
         package let nodeUUID: UUID
         package let address: String
         package let serverSHA256: String

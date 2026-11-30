@@ -59,12 +59,6 @@ public final class ClusterQUICLink: Sendable {
 
     package func waitForShutdown() async { await connection.waitForShutdown() }
 
-    package func waitForShutdown(timeout: Duration) async throws {
-        try await withQUICTimeout(timeout) {
-            await withTaskCancellationHandler { await self.waitForShutdown() } onCancel: { self.cancel() }
-        }
-    }
-
     deinit { connection.cancel() }
 }
 

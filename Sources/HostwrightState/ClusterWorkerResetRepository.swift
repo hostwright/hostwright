@@ -101,10 +101,13 @@ package struct ClusterWorkerResetRepository: Sendable {
                     guard removal.clusterUUID == member.clusterUUID, removal.controlNodeUUID == member.controlNodeUUID,
                           removal.workerUUID == member.nodeUUID, removal.authorityGeneration == member.generation,
                           removal.authoritySHA256 == member.authoritySHA256, removal.previousEpoch >= member.epoch,
-                          let leaves = removal.activeLeaves,
-                          leaves.serverSHA256 == member.serverSHA256, leaves.clientSHA256 == member.clientSHA256 else {
+                          let leaves = removal.activeLeaves else {
                         throw ClusterWorkerResetError.removalAuthorityMismatch
                     }
+                    let matchesActive = leaves.serverSHA256 == member.serverSHA256 && leaves.clientSHA256 == member.clientSHA256
+                    guard try matchesActive || ClusterWorkerCertificateRotationRepository.matchesPendingRemoval(
+                        removal, previousOwner: member.owner, on: connection
+                    ) else { throw ClusterWorkerResetError.removalAuthorityMismatch }
                 }
                 if let saved, !saved.completed {
                     guard saved.clusterUUID == member.clusterUUID, saved.nodeUUID == member.nodeUUID,
@@ -181,6 +184,11 @@ package struct ClusterWorkerResetRepository: Sendable {
                 guard try connection.query("""
                     SELECT 1 FROM cluster_worker_credential_owners WHERE cluster_uuid = ? AND node_uuid = ? LIMIT 1
                     """, bindings: scope).isEmpty else { throw ClusterWorkerResetError.cleanupIncomplete }
+                try connection.run("""
+                    DELETE FROM cluster_worker_certificate_rotation WHERE singleton = 1 AND EXISTS (
+                        SELECT 1 FROM cluster_membership WHERE singleton = 1 AND cluster_uuid = ? AND node_uuid = ?
+                    )
+                    """, bindings: scope)
                 try connection.run("DELETE FROM cluster_membership WHERE singleton = 1 AND cluster_uuid = ? AND node_uuid = ?", bindings: scope)
                 try connection.run("UPDATE cluster_worker_reset SET completed = 1 WHERE singleton = 1")
                 let eventType = "cluster.node.reset"

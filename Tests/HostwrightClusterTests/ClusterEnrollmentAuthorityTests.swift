@@ -396,6 +396,40 @@ final class ClusterControlCertificateRotationTests: XCTestCase {
         }
     }
 
+    func testAnIssuedReplacementCanRecoverAfterTheOldTransportLeafExpires() throws {
+        try withEnrollmentFixture { fixture in
+            let original = try enrollWorker(fixture)
+            let due = fixture.issuedAt.addingTimeInterval(6 * 24 * 60 * 60)
+            let worker = original.token.invitation.workerNodeUUID
+            let oldPeer = try verifyWorker(
+                original.receipt.certificates.nodeAgentServerDER, key: original.serverKey,
+                token: original.token, authorityDER: original.receipt.certificates.authorityDER, at: due
+            )
+            let rotation = ClusterControlCertificateRotation(store: fixture.store, keychain: fixture.controlKeychain)
+            let keys = try prepareRotationKeys(fixture, token: original.token)
+            let request = ClusterWorkerCertificateRotationRequest(rotationUUID: UUID(), requests: keys.requests)
+            let certificates = try rotation.issue(request, authenticatedWorker: oldPeer, now: due)
+
+            let resumed = Date(timeIntervalSince1970: Double(oldPeer.notValidAfterMilliseconds + 1_000) / 1_000)
+            let now = try ClusterEnrollmentToken.milliseconds(resumed)
+            let repository = ClusterCertificateRotationRepository(store: fixture.store)
+            XCTAssertThrowsError(try repository.enrolledWorkerServer(nodeUUID: worker, nowMilliseconds: now))
+            let staged = try repository.controlRotationCandidate(nodeUUID: worker, nowMilliseconds: now)
+            let targets = try ClusterWorkerEndpointRepository(store: fixture.store).activeEndpoints(
+                generation: staged.scope.generation, after: nil, limit: 8, now: resumed
+            )
+            XCTAssertEqual(targets.map(\.nodeUUID), [worker])
+
+            let nextPeer = try verifyWorker(
+                certificates.nodeAgentServerDER, key: keys.serverKey,
+                token: original.token, authorityDER: certificates.authorityDER, at: resumed
+            )
+            try rotation.publish(rotationUUID: request.rotationUUID, authenticatedWorker: nextPeer, now: resumed)
+            XCTAssertEqual(try repository.enrolledWorkerServer(nodeUUID: worker, nowMilliseconds: now).fingerprint,
+                           nextPeer.certificateSHA256)
+        }
+    }
+
     private func enrollWorker(
         _ fixture: EnrollmentFixture
     ) throws -> (token: ClusterEnrollmentToken, requests: ClusterWorkerCertificateRequests,

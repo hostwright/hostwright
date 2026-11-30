@@ -24,7 +24,7 @@ public struct RBACRepository: Sendable {
     try RBACStateValidation.identifier(subjectID, named: "bootstrap subject ID")
     _ = try RBACStateValidation.timestamp(timestamp, named: "bootstrap timestamp")
     try requireActiveSubject(subjectID, on: connection)
-    let defaults = try Self.defaultRoles(timestamp: timestamp, clusterEnabled: MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version)
+    let defaults = try Self.defaultRoles(timestamp: timestamp)
     for expected in defaults {
       if let stored = try loadRole(expected.roleID, on: connection) {
         guard Self.matchesFrozenDefault(stored, expected) else {
@@ -431,7 +431,11 @@ public struct RBACRepository: Sendable {
     }
   }
 
-  public static func defaultRoles(timestamp: String, clusterEnabled: Bool = false) throws -> [RBACRoleRecord] {
+  public static func defaultRoles(timestamp: String) throws -> [RBACRoleRecord] {
+    try defaultRoles(timestamp: timestamp, clusterEnabled: true)
+  }
+
+  public static func defaultRoles(timestamp: String, clusterEnabled: Bool) throws -> [RBACRoleRecord] {
     try DefaultRole.allCases.map { role in
       let roleID = role.rawValue
       return try RBACRoleRecord(

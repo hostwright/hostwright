@@ -8,7 +8,7 @@ enum ClusterStateSchema {
         let timestamp = "2001-01-01T00:00:00Z"
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let previous = try RBACRepository.defaultRoles(timestamp: timestamp)
+        let previous = try RBACRepository.defaultRoles(timestamp: timestamp, clusterEnabled: false)
         let replacement = try RBACRepository.defaultRoles(timestamp: timestamp, clusterEnabled: true)
         for role in previous {
             let expected = String(decoding: try encoder.encode(role.rules), as: UTF8.self)

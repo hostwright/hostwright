@@ -1,0 +1,94 @@
+import Foundation
+import HostwrightState
+@preconcurrency import Security
+
+package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
+    private let repository: ClusterWorkerMembershipRepository
+    private let isolatedKeychain: SecKeychain?
+
+    package init(store: SQLiteStateStore) {
+        repository = ClusterWorkerMembershipRepository(store: store)
+        isolatedKeychain = nil
+    }
+
+    package init(store: SQLiteStateStore, keychain: SecKeychain) {
+        repository = ClusterWorkerMembershipRepository(store: store)
+        isolatedKeychain = keychain
+    }
+
+    package func prepare(
+        for token: ClusterEnrollmentToken, now: Date = Date()
+    ) throws -> ClusterWorkerCertificateRequests {
+        try token.validateCurrent(at: now)
+        return try repository.prepare(token.invitation) { createIfMissing in
+            try keychain().prepareWorkerCertificateRequests(for: token, createIfMissing: createIfMissing)
+        }
+    }
+
+    /// Receipts must come from the verified control peer on the enrolled connection.
+    package func install(
+        _ receipt: ClusterWorkerEnrollmentReceipt, for token: ClusterEnrollmentToken,
+        matching requests: ClusterWorkerCertificateRequests, authenticatedControl: ClusterCertificatePeer,
+        now: Date = Date()
+    ) throws {
+        try token.validateCurrent(at: now)
+        let invitation = token.invitation
+        let observedAt = UInt64(try ClusterEnrollmentToken.milliseconds(now))
+        guard authenticatedControl.identity == (try token.certificateIdentity(
+            node: invitation.controlNodeUUID, role: .nodeAgentClient
+        )), authenticatedControl.authorityCertificateSHA256 == invitation.authoritySHA256,
+           authenticatedControl.notValidBeforeMilliseconds <= observedAt,
+           observedAt < authenticatedControl.notValidAfterMilliseconds else {
+            throw ClusterWorkerCredentialError.invalidAuthority
+        }
+        let certificates = receipt.certificates
+        try certificates.verify(for: token, matching: requests, now: now)
+        try repository.install(
+            invitation, membershipEpoch: receipt.membershipEpoch,
+            serverSHA256: ClusterEnrollmentToken.digest(certificates.nodeAgentServerDER),
+            clientSHA256: ClusterEnrollmentToken.digest(certificates.nodeAgentClientDER),
+            expiresAtMilliseconds: certificates.leafExpiresAtMilliseconds(), authorityDER: certificates.authorityDER
+        ) {
+            _ = try keychain().installWorkerCertificates(certificates, for: token)
+        }
+    }
+
+    package func activeIdentity(
+        role: ClusterCertificateRole, now: Date = Date()
+    ) throws -> ClusterCertificateIdentityHandle {
+        guard role == .nodeAgentServer || role == .nodeAgentClient else { throw ClusterWorkerCredentialError.unavailable }
+        let credential = try repository.workerCredential()
+        let timestamp = try ClusterEnrollmentToken.milliseconds(now)
+        guard credential.expiresAtMilliseconds > timestamp,
+              let generationValue = UInt64(exactly: credential.generation) else {
+            throw ClusterWorkerCredentialError.unavailable
+        }
+        let cluster = ClusterID(uuid: credential.clusterUUID)
+        let node = ClusterNodeID(uuid: credential.nodeUUID)
+        let generation = try ClusterCertificateGeneration(generationValue)
+        let fingerprint = role == .nodeAgentServer ? credential.serverSHA256 : credential.clientSHA256
+        let identity = try keychain().workerIdentity(
+            clusterID: cluster, nodeID: node, generation: generation,
+            owner: credential.owner, role: role, fingerprint: fingerprint, authorityDER: credential.authorityDER
+        )
+        let authority = try ClusterCertificateAuthority(
+            clusterID: cluster, generation: generation, certificateDER: credential.authorityDER
+        )
+        guard authority.certificateSHA256 == credential.authoritySHA256 else {
+            throw ClusterWorkerCredentialError.invalidAuthority
+        }
+        let verifier = try ClusterMutualTLSVerifier(trustBundle: ClusterCertificateTrustBundle(
+            clusterID: cluster, activeGeneration: generation, authorities: [authority]
+        ))
+        _ = try verifier.verify(
+            peerCertificateDER: identity.credential.certificateDER, expectedIdentity: identity.credential.identity,
+            nowMilliseconds: UInt64(timestamp)
+        )
+        return identity
+    }
+
+    private func keychain() throws -> ClusterCertificateKeychainStore {
+        if let isolatedKeychain { return ClusterCertificateKeychainStore(keychain: isolatedKeychain) }
+        return try ClusterCertificateKeychainStore.productionDefault()
+    }
+}

@@ -1065,12 +1065,13 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
     private enum ItemRole: Hashable {
         case authority
         case leaf(ClusterCertificateRole)
+        case ownedWorkerLeaf(ClusterCertificateRole)
 
         var value: String {
             switch self {
             case .authority:
                 "authority"
-            case .leaf(let role):
+            case .leaf(let role), .ownedWorkerLeaf(let role):
                 "leaf.\(role.rawValue)"
             }
         }
@@ -1302,6 +1303,124 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             }
             throw creationError
         }
+        }
+    }
+
+    func prepareWorkerCertificateRequests(
+        for token: ClusterEnrollmentToken, createIfMissing: Bool
+    ) throws -> ClusterWorkerCertificateRequests {
+        let invitation = token.invitation
+        return try prepareWorkerCertificateRequests(
+            clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID),
+            generation: ClusterCertificateGeneration(UInt64(invitation.authorityGeneration)),
+            owner: invitation.tokenID, createIfMissing: createIfMissing
+        )
+    }
+
+    func prepareWorkerCertificateRequests(
+        clusterID: ClusterID, nodeID: ClusterNodeID, generation: ClusterCertificateGeneration,
+        owner: UUID, createIfMissing: Bool
+    ) throws -> ClusterWorkerCertificateRequests {
+        try withUnlockedKeychain {
+            let ownershipID = owner.uuidString.lowercased()
+
+            func request(for role: ClusterCertificateRole) throws -> Data {
+                let itemRole = ItemRole.ownedWorkerLeaf(role)
+                let key: SecKey
+                if let existing = try copyKeyIfPresent(
+                    clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+                ) {
+                    key = existing
+                } else {
+                    guard createIfMissing else { throw ClusterCertificateLifecycleError.tampered }
+                    key = try generateKey(
+                        clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+                    )
+                }
+                return try ClusterWorkerCertificateRequests.makeRequest(
+                    privateKey: Certificate.PrivateKey(key), clusterID: clusterID, nodeID: nodeID, role: role
+                )
+            }
+
+            return try ClusterWorkerCertificateRequests(
+                nodeAgentServerDER: request(for: .nodeAgentServer), nodeAgentClientDER: request(for: .nodeAgentClient)
+            )
+        }
+    }
+
+    func installWorkerCertificates(
+        _ certificates: ClusterWorkerEnrollmentCertificates, for token: ClusterEnrollmentToken
+    ) throws -> (server: ClusterCertificateOwnedReferences, client: ClusterCertificateOwnedReferences) {
+        let invitation = token.invitation
+        return try installWorkerCertificates(
+            certificates, clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID),
+            generation: ClusterCertificateGeneration(UInt64(invitation.authorityGeneration)), owner: invitation.tokenID
+        )
+    }
+
+    func installWorkerCertificates(
+        _ certificates: ClusterWorkerEnrollmentCertificates, clusterID: ClusterID, nodeID: ClusterNodeID,
+        generation: ClusterCertificateGeneration, owner: UUID
+    ) throws -> (server: ClusterCertificateOwnedReferences, client: ClusterCertificateOwnedReferences) {
+        try withUnlockedKeychain {
+            let ownershipID = owner.uuidString.lowercased()
+
+            func install(_ der: Data, role: ClusterCertificateRole) throws -> ClusterCertificateOwnedReferences {
+                let identity = try ClusterCertificateIdentity(clusterID: clusterID, nodeID: nodeID, role: role, generation: generation)
+                let itemRole = ItemRole.ownedWorkerLeaf(role)
+                guard let key = try copyKeyIfPresent(
+                    clusterID: identity.clusterID, nodeID: identity.nodeID, generation: identity.generation,
+                    ownershipID: ownershipID, role: itemRole
+                ), let candidate = SecCertificateCreateWithData(nil, der as CFData) else {
+                    throw ClusterCertificateLifecycleError.tampered
+                }
+                try requirePair(certificate: candidate, key: key)
+                if let existing = try copyCertificateIfPresent(
+                    clusterID: identity.clusterID, nodeID: identity.nodeID, generation: identity.generation,
+                    ownershipID: ownershipID, role: itemRole
+                ) {
+                    guard SecCertificateCopyData(existing) as Data == der else { throw ClusterCertificateLifecycleError.collision }
+                    return try references(key: key, certificate: existing)
+                }
+                try addCertificate(candidate, clusterID: identity.clusterID, nodeID: identity.nodeID,
+                                   generation: identity.generation, ownershipID: ownershipID, role: itemRole)
+                return try references(key: key, certificate: candidate)
+            }
+
+            return try (install(certificates.nodeAgentServerDER, role: .nodeAgentServer),
+                        install(certificates.nodeAgentClientDER, role: .nodeAgentClient))
+        }
+    }
+
+    func workerIdentity(
+        clusterID: ClusterID, nodeID: ClusterNodeID, generation: ClusterCertificateGeneration, owner: UUID,
+        role: ClusterCertificateRole, fingerprint: String, authorityDER: Data
+    ) throws -> ClusterCertificateIdentityHandle {
+        try withUnlockedKeychain {
+            let ownershipID = owner.uuidString.lowercased()
+            let itemRole = ItemRole.ownedWorkerLeaf(role)
+            guard let certificate = try copyCertificateIfPresent(
+                clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+            ), let key = try copyKeyIfPresent(
+                clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+            ), let authority = SecCertificateCreateWithData(nil, authorityDER as CFData) else {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            try requirePair(certificate: certificate, key: key)
+            let credentials = try ClusterCertificateLeafCredential(
+                identity: ClusterCertificateIdentity(clusterID: clusterID, nodeID: nodeID, role: role, generation: generation),
+                certificateDER: SecCertificateCopyData(certificate) as Data, references: references(key: key, certificate: certificate)
+            )
+            guard credentials.certificateSHA256 == fingerprint else { throw ClusterCertificateLifecycleError.tampered }
+            var identity: SecIdentity?
+            let status = SecIdentityCreateWithCertificate(keychain, certificate, &identity)
+            guard status == errSecSuccess, let identity else { throw Self.mapStatus(status) }
+            var identityKey: SecKey?
+            guard SecIdentityCopyPrivateKey(identity, &identityKey) == errSecSuccess, let identityKey else {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            try requirePair(certificate: certificate, key: identityKey)
+            return ClusterCertificateIdentityHandle(identity: identity, certificateChain: [authority], credential: credentials)
         }
     }
 
@@ -1774,6 +1893,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             clusterID: clusterID,
             nodeID: nodeID,
             generation: generation,
+            ownershipID: ownershipID,
             role: role
         )
         let label = label(
@@ -2134,6 +2254,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             clusterID: clusterID,
             nodeID: nodeID,
             generation: generation,
+            ownershipID: ownershipID,
             role: role
         )
         let expectedLabel = label(
@@ -2396,6 +2517,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
                 clusterID: clusterID,
                 nodeID: nodeID,
                 generation: generation,
+                ownershipID: ownershipID,
                 role: role
             ),
             kSecAttrLabel: label(
@@ -2417,14 +2539,13 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
         clusterID: ClusterID,
         nodeID: ClusterNodeID,
         generation: ClusterCertificateGeneration,
+        ownershipID: String,
         role: ItemRole
     ) -> Data {
-        Data(
-            "\(ClusterCertificateLifecycleContract.keyApplicationTagPrefix)."
-                .appending(clusterID.rawValue)
-                .appending(".\(nodeID.rawValue).g\(generation.value).\(role.value)")
-                .utf8
-        )
+        let scope = "\(ClusterCertificateLifecycleContract.keyApplicationTagPrefix).\(clusterID.rawValue)."
+            + "\(nodeID.rawValue).g\(generation.value).\(role.value)"
+        if case .ownedWorkerLeaf = role { return Data((scope + "." + ownershipID).utf8) }
+        return Data(scope.utf8)
     }
 
     private func label(

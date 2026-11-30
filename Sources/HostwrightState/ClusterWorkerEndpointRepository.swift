@@ -13,16 +13,22 @@ package struct ClusterWorkerEndpointRepository: Sendable {
         self.store = store
     }
 
-    package func endpoint(for node: UUID) throws -> Endpoint? {
-        try store.withValidatedConnection(readOnly: true) { connection in
-            guard let row = try connection.query(
+    package func revokedEndpoint(for intent: ClusterWorkerRemovalIntent) throws -> Endpoint? {
+        guard let server = intent.activeLeaves?.serverSHA256,
+              let now = ClusterNodeRepository.milliseconds(Date()) else { return nil }
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            guard let address = try connection.query(
                 """
-                SELECT address, server_certificate_sha256 FROM cluster_nodes
-                WHERE role = 'worker' AND node_uuid = ? AND revoked_at_ms IS NULL
+                SELECT address FROM cluster_nodes
+                WHERE role = 'worker' AND node_uuid = ? AND revoked_at_ms = ?
+                  AND server_certificate_sha256 = ? AND leaf_expires_at_ms > ?
                 """,
-                bindings: [.text(node.uuidString.lowercased())]
-            ).first, let address = row[0], let digest = row[1] else { return nil }
-            return Endpoint(nodeUUID: node, address: address, serverSHA256: digest)
+                bindings: [
+                    .text(intent.workerUUID.uuidString.lowercased()), .int64(intent.revokedAtMilliseconds),
+                    .text(server), .int64(now)
+                ]
+            ).first?.first ?? nil else { return nil }
+            return Endpoint(nodeUUID: intent.workerUUID, address: address, serverSHA256: server)
         }
     }
 

@@ -22,7 +22,7 @@ package final class ClusterWorkerRemovalHandler: Sendable {
     ) async throws {
         acknowledgements.withLock { $0 += 1 }
         defer { acknowledgements.withLock { $0 -= 1 } }
-        let staged = try reset.stageRemoval(intent, authenticatedControl: control, lockWaitMilliseconds: 250)
+        let staged = try reset.stageRemoval(intent, authenticatedControl: control, lockWaitMilliseconds: 1_500)
         try await deliver(staged)
     }
 

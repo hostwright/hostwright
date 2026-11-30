@@ -35,18 +35,12 @@ extension HostwrightDaemonControlService {
       }
       enrollmentAuthority = enrollment
       environment.revokeClusterWorker = { node, authority, operation in
-        let probe: ClusterEnrolledHeartbeat.ControlSession?
-        if links.link(for: node) == nil, let target = try? endpoints.endpoint(for: node) {
-          probe = try? await DaemonClusterHeartbeats.connect(
-            target, authority: authority, enrollment: enrollment, authorityRepository: removals, probeTimeout: .seconds(2)
-          )
-        } else {
-          probe = nil
-        }
-        defer { probe?.cancel() }
         try Task.checkCancellation()
         let (intent, link) = try links.revoke(node, authority: authority, operation: operation, repository: removals)
-        try? await (link?.session ?? probe)?.removeWorker(intent, timeout: .seconds(4))
+        if let link, (try? await link.session.removeWorker(intent, timeout: .seconds(4))) != nil { return intent }
+        try? await DaemonClusterHeartbeats.deliverRevokedRemoval(
+          intent, enrollment: enrollment, repository: removals, endpoints: endpoints
+        )
         return intent
       }
       environment.initializeCluster = {

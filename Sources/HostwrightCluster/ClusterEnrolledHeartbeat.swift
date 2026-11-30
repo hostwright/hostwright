@@ -105,13 +105,32 @@ package enum ClusterEnrolledHeartbeat {
             guard case .server(let worker) = link.authenticatedPeer else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
-            try await ClusterEnrolledLinkHandshake.authenticateHeartbeat(
-                on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, timeout: timeout
+            try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+                on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, purpose: .heartbeat, timeout: timeout
             )
             return ControlSession(worker: worker, membershipEpoch: membershipEpoch, link: link)
         } catch {
             link.cancel()
             throw error
+        }
+    }
+
+    package static func deliverRevokedRemoval(
+        _ intent: ClusterWorkerRemovalIntent, on link: ClusterQUICLink,
+        controlIdentity: ClusterNodeAgentTransportIdentity, timeout: Duration
+    ) async throws {
+        defer { link.cancel() }
+        try intent.validate()
+        guard let epoch = UInt64(exactly: intent.previousEpoch), case .server(let worker) = link.authenticatedPeer else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        let membershipEpoch = ClusterMembershipEpoch(epoch)
+        try await withQUICTimeout(timeout) {
+            try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+                on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, purpose: .removal, timeout: timeout
+            )
+            let session = ControlSession(worker: worker, membershipEpoch: membershipEpoch, link: link)
+            try await session.removeWorker(intent, timeout: timeout)
         }
     }
 
@@ -122,7 +141,7 @@ package enum ClusterEnrolledHeartbeat {
         removal: ClusterWorkerRemovalHandler? = nil
     ) async throws {
         do {
-            let session = try await ClusterEnrolledLinkHandshake.acceptHeartbeat(
+            let (session, purpose) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
                 on: link, timeout: timeout, authorityForEpoch: authorityForEpoch
             )
             await withDiscardingTaskGroup { streams in
@@ -131,7 +150,9 @@ package enum ClusterEnrolledHeartbeat {
                         defer { stream.cancel() }
                         do {
                             try await withQUICTimeout(timeout) {
-                                try await serveRequest(on: stream, link: link, session: session, sample: sample, removal: removal)
+                                try await serveRequest(
+                                    on: stream, link: link, session: session, purpose: purpose, sample: sample, removal: removal
+                                )
                             }
                         } catch {}
                     }
@@ -147,10 +168,10 @@ package enum ClusterEnrolledHeartbeat {
 
     private static func serveRequest(
         on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
-        sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport, removal: ClusterWorkerRemovalHandler?
+        purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport, removal: ClusterWorkerRemovalHandler?
     ) async throws {
         switch try await stream.receiveFrame(maximumPayloadBytes: 1) {
-        case capacityRequest:
+        case capacityRequest where purpose == .heartbeat:
             try await serveReport(on: stream, session: session, sample: sample)
         case ClusterWorkerRemovalWire.request:
             guard let removal else { throw ClusterEnrolledLinkError.invalidHandshake }

@@ -118,15 +118,45 @@ enum DaemonClusterHeartbeats {
 
     static func connect(
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
-        enrollment: ClusterEnrollmentAuthority, authorityRepository: ClusterWorkerRemovalRepository,
-        probeTimeout: Duration? = nil
+        enrollment: ClusterEnrollmentAuthority, authorityRepository: ClusterWorkerRemovalRepository
     ) async throws -> ClusterEnrolledHeartbeat.ControlSession {
-        try authorityRepository.requireActiveWorker(
-            target.nodeUUID, authority: authority, presentedLeaf: .server(target.serverSHA256)
-        )
+        let presentedLeaf = ClusterWorkerRemovalRepository.PresentedLeaf.server(target.serverSHA256)
+        try authorityRepository.requireActiveWorker(target.nodeUUID, authority: authority, presentedLeaf: presentedLeaf)
+        guard let epoch = UInt64(exactly: authority.membershipEpoch) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let (link, identity) = try await connectPinned(target, authority: authority, enrollment: enrollment)
+        do {
+            try authorityRepository.requireActiveWorker(target.nodeUUID, authority: authority, presentedLeaf: presentedLeaf)
+            return try await ClusterEnrolledHeartbeat.establishControl(
+                on: link, controlIdentity: identity, membershipEpoch: ClusterMembershipEpoch(epoch), timeout: exchangeTimeout
+            )
+        } catch {
+            link.cancel()
+            throw error
+        }
+    }
+
+    static func deliverRevokedRemoval(
+        _ intent: ClusterWorkerRemovalIntent, enrollment: ClusterEnrollmentAuthority,
+        repository: ClusterWorkerRemovalRepository, endpoints: ClusterWorkerEndpointRepository
+    ) async throws {
+        guard try repository.removal(for: intent.workerUUID) == intent,
+              let authority = try repository.controlAuthority(), authority.clusterUUID == intent.clusterUUID,
+              authority.controlNodeUUID == intent.controlNodeUUID, authority.membershipEpoch >= intent.revokedEpoch,
+              authority.authorityGeneration == intent.authorityGeneration, authority.authoritySHA256 == intent.authoritySHA256,
+              let target = try endpoints.revokedEndpoint(for: intent) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let (link, identity) = try await connectPinned(target, authority: authority, enrollment: enrollment)
+        defer { link.cancel() }
+        guard try repository.controlAuthority() == authority,
+              try repository.removal(for: intent.workerUUID) == intent else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: link, controlIdentity: identity, timeout: .seconds(4))
+    }
+
+    private static func connectPinned(
+        _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
+        enrollment: ClusterEnrollmentAuthority
+    ) async throws -> (ClusterQUICLink, ClusterNodeAgentTransportIdentity) {
         let (identity, trust) = try enrollment.controlTransportMaterial(for: authority)
         guard let generation = UInt64(exactly: authority.authorityGeneration),
-              let epoch = UInt64(exactly: authority.membershipEpoch),
               trust.authorities.contains(where: { $0.generation.value == generation && $0.certificateSHA256 == authority.authoritySHA256 })
         else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         let address = try ClusterEnrollmentAddress(target.address)
@@ -137,24 +167,14 @@ enum DaemonClusterHeartbeats {
             nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds()
         )
         let link = try await ClusterQUICLink.connect(
-            host: NWEndpoint.Host(address.host), port: address.port, adapter: adapter, handshakeTimeout: probeTimeout ?? handshakeTimeout
+            host: NWEndpoint.Host(address.host), port: address.port, adapter: adapter, handshakeTimeout: handshakeTimeout
         )
-        do {
-            guard case .server(let peer) = link.authenticatedPeer, peer.certificateSHA256 == target.serverSHA256,
-                  peer.authorityCertificateSHA256 == authority.authoritySHA256 else {
-                throw ClusterEnrolledLinkError.unauthorizedPeer
-            }
-            try authorityRepository.requireActiveWorker(
-                target.nodeUUID, authority: authority, presentedLeaf: .server(peer.certificateSHA256)
-            )
-            return try await ClusterEnrolledHeartbeat.establishControl(
-                on: link, controlIdentity: adapter.localIdentity, membershipEpoch: ClusterMembershipEpoch(epoch),
-                timeout: probeTimeout ?? exchangeTimeout
-            )
-        } catch {
+        guard case .server(let peer) = link.authenticatedPeer, peer.certificateSHA256 == target.serverSHA256,
+              peer.authorityCertificateSHA256 == authority.authoritySHA256 else {
             link.cancel()
-            throw error
+            throw ClusterEnrolledLinkError.unauthorizedPeer
         }
+        return (link, adapter.localIdentity)
     }
 
     static func worker(

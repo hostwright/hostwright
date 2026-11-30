@@ -38,6 +38,7 @@ package struct ClusterWorkerMembershipRepository: Sendable {
         try store.withValidatedConnection { connection in
             let createIfMissing = try connection.transaction {
                 try requireWorkerStore(on: connection)
+                try requireUnrevokedEnrollment(invitation, on: connection)
                 if let existing = try credential(on: connection) {
                     guard existing.matches(invitation) else { throw ClusterWorkerCredentialError.invalidAuthority }
                     return false
@@ -73,6 +74,7 @@ package struct ClusterWorkerMembershipRepository: Sendable {
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 try requireWorkerStore(on: connection)
+                try requireUnrevokedEnrollment(invitation, on: connection)
                 try requirePreparedOwner(ownerScope(for: invitation), on: connection)
                 if let existing = try credential(on: connection) {
                     guard existing.matches(invitation) else { throw ClusterWorkerCredentialError.invalidAuthority }
@@ -121,6 +123,19 @@ package struct ClusterWorkerMembershipRepository: Sendable {
               try connection.query("SELECT 1 FROM cluster_worker_reset WHERE completed = 0").isEmpty else {
             throw ClusterWorkerCredentialError.invalidAuthority
         }
+    }
+
+    private func requireUnrevokedEnrollment(
+        _ invitation: ClusterEnrollmentInvitation, on connection: SQLiteConnection
+    ) throws {
+        guard try connection.query(
+            """
+            SELECT 1 FROM cluster_worker_reset WHERE singleton = 1 AND completed = 1
+                AND removal_proof_sha256 IS NOT NULL AND cluster_uuid = ? AND node_uuid = ?
+            """,
+            bindings: [.text(invitation.clusterUUID.uuidString.lowercased()),
+                       .text(invitation.workerNodeUUID.uuidString.lowercased())]
+        ).isEmpty else { throw ClusterWorkerCredentialError.invalidAuthority }
     }
 
     private func ownerScope(for invitation: ClusterEnrollmentInvitation) -> [SQLiteValue] {

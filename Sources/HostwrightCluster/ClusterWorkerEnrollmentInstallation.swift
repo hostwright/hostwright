@@ -53,7 +53,7 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
         }
     }
 
-    func installedReceipt(
+    package func installedReceipt(
         for token: ClusterEnrollmentToken, now: Date = Date()
     ) throws -> ClusterWorkerEnrollmentReceipt? {
         try token.validateCurrent(at: now)

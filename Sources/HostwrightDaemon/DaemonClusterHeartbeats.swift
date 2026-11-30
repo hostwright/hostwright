@@ -164,9 +164,11 @@ enum DaemonClusterHeartbeats {
         while !Task.isCancelled {
             do {
                 let credential = try membership.workerCredential()
-                let adapter = try enrollment.installation.serverTransport(for: credential, now: Date())
-                let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: adapter)
-                await supervise(listener, membership: membership, credential: credential, sampler: sampler)
+                _ = try await enrollment.withListenerPort {
+                    let adapter = try enrollment.installation.serverTransport(for: credential, now: Date())
+                    let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: adapter)
+                    await supervise(listener, membership: membership, credential: credential, sampler: sampler)
+                }
             } catch {}
             do { try await Task.sleep(for: interval) }
             catch { return }

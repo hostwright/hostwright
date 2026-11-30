@@ -2,25 +2,56 @@ import Foundation
 import HostwrightCLI
 import HostwrightCluster
 import HostwrightControlTransport
+import HostwrightCore
 import HostwrightDaemonCore
 import HostwrightState
 @preconcurrency import Security
 
 enum DaemonClusterEnrollment {
+    actor ListenerHandoff {
+        private var occupied = false
+
+        func withPort<Result: Sendable>(
+            _ operation: @Sendable () async throws -> Result
+        ) async rethrows -> Result? {
+            guard !occupied else { return nil }
+            occupied = true
+            defer { occupied = false }
+            return try await operation()
+        }
+    }
+
     struct Worker: Sendable {
         let policy: ClusterNodeListenerPolicy
         let installation: ClusterWorkerEnrollmentInstallation
+        private let handoff = ListenerHandoff()
+
+        init(policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation) {
+            self.policy = policy
+            self.installation = installation
+        }
 
         func join(invitation: Data, deadline: ControlTransportDeadline) async throws -> ClusterWorkerJoinResult {
             let requestDeadline = try ContinuousClock.now.advanced(by: .seconds(deadline.remainingTimeInterval()))
             let token = try ClusterEnrollmentToken(standardInput: invitation)
-            let receipt = try await ClusterEnrollmentQUICExchange.join(
-                using: token, policy: policy, installation: installation, requestDeadline: requestDeadline
-            )
+            let joined = try await withListenerPort {
+                try await ClusterEnrollmentQUICExchange.join(
+                    using: token, policy: policy, installation: installation, requestDeadline: requestDeadline
+                )
+            }
+            guard let receipt = try joined ?? installation.installedReceipt(for: token) else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "The worker enrollment listener is busy. Try again.")
+            }
             return ClusterWorkerJoinResult(
                 clusterUUID: token.invitation.clusterUUID, nodeUUID: token.invitation.workerNodeUUID,
                 nodeName: token.invitation.nodeName, membershipEpoch: receipt.membershipEpoch
             )
+        }
+
+        func withListenerPort<Result: Sendable>(
+            _ operation: @Sendable () async throws -> Result
+        ) async rethrows -> Result? {
+            try await handoff.withPort(operation)
         }
     }
 

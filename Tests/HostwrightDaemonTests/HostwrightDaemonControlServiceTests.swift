@@ -975,6 +975,28 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     XCTAssertThrowsError(try DaemonCommand.parse(arguments: worker + wildcard))
   }
 
+  func testWorkerListenerPortIsHeldUntilEnrollmentShutsDown() async {
+    let handoff = DaemonClusterEnrollment.ListenerHandoff()
+    let started = AsyncStream.makeStream(of: Void.self)
+    let shutdown = AsyncStream.makeStream(of: Void.self)
+    let enrollment = Task {
+      await handoff.withPort {
+        started.continuation.yield()
+        started.continuation.finish()
+        for await _ in shutdown.stream {}
+        return true
+      }
+    }
+    for await _ in started.stream {}
+    let beforeShutdown = await handoff.withPort { true }
+    XCTAssertNil(beforeShutdown)
+    shutdown.continuation.finish()
+    let didEnroll = await enrollment.value
+    XCTAssertEqual(didEnroll, true)
+    let afterShutdown = await handoff.withPort { true }
+    XCTAssertEqual(afterShutdown, true)
+  }
+
   func testProtectedNodeJoinThroughWorkerAndControlDaemons() throws {
     try withPrivateHome { controlHome in
       try withPrivateHome { workerHome in

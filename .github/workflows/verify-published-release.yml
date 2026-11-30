@@ -42,7 +42,7 @@ jobs:
           test "$GITHUB_REPOSITORY" = hostwright/hostwright
           test "$GITHUB_REF" = refs/heads/main
           [[ "$QUALIFICATION_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
-          python3 scripts/release/staged-release.py version --version "$RELEASE_VERSION"
+          python3 scripts/release/staged-release.py version --any-line --version "$RELEASE_VERSION"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$QUALIFICATION_RUN" > "$RUNNER_TEMP/acceptance.json"
           python3 scripts/release/validate-run.py "$RUNNER_TEMP/acceptance.json" release-qualification-acceptance.yml
       - name: Retrieve the accepted inventory

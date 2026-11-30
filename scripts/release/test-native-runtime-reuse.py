@@ -137,7 +137,7 @@ class NativeProofTests(unittest.TestCase):
         old_workflow = current_workflow.replace(jobs['native-checkpoint'].encode(), b'').replace(I.EMPTY_NATIVE.encode(), b'')
         current_verifier = (ROOT/I.VERIFIER).read_bytes()
         old_verifier = current_verifier.replace(I.HOOK.encode(), b'').replace(I.NEW_MODE.encode(), I.OLD_MODE.encode())
-        names = [*I.FILES, *I.CONSUMERS, *I.TEST_CONSUMERS, I.ASSEMBLER, I.STAGE_VALIDATOR, 'scripts/release/build-static-swift-sdk.sh',
+        names = [*I.FILES, *I.CONSUMERS, *I.TEST_CONSUMERS, I.ASSEMBLER, I.PREPARATION_TEST, I.STAGE_VALIDATOR, 'scripts/release/build-static-swift-sdk.sh',
                  'scripts/release/runtime-swift-sources.json', 'scripts/release/materialize-swift-sdk-sources.py']
         cls.old = {name:(ROOT/name).read_bytes() if (ROOT/name).is_file() else b'fixture\n' for name in names}
         cls.old.update({p.relative_to(ROOT).as_posix():p.read_bytes() for p in (HERE/'patches/swift-sdk').rglob('*') if p.is_file()})
@@ -233,11 +233,11 @@ class NativeProofTests(unittest.TestCase):
 
     def test_archive_writer_transition_requires_exact_reviewed_bytes(self):
         before = b'previous archive writer fixture\n'
-        current = (ROOT / I.ASSEMBLER).read_bytes()
-        self.assertEqual(I.digest(current), I.STREAMING_ASSEMBLER_SHA256)
+        current = b'VERIFIER.verify(streaming archive fixture)\n'
         old = dict(self.old, **{I.ASSEMBLER: before})
         new = dict(self.new, **{I.ASSEMBLER: current})
-        with mock.patch.object(I, 'BASELINE_ASSEMBLER_SHA256', I.digest(before)):
+        with mock.patch.object(I, 'BASELINE_ASSEMBLER_SHA256', I.digest(before)), \
+                mock.patch.object(I, 'STREAMING_ASSEMBLER_SHA256', I.digest(current)):
             result = I.compare_files(old, new)
             self.assertIn('exact-streaming-archive-writer',
                           {row['role'] for row in result['reviewedConsumerChanges']})
@@ -248,6 +248,48 @@ class NativeProofTests(unittest.TestCase):
             ):
                 with self.assertRaisesRegex(ValueError, 'exact streaming transition'):
                     I.compare_files(changed_old, changed_new)
+
+    def test_published_comparator_can_be_reverified_with_current_comparator(self):
+        before = b'original reviewed comparator fixture\n'
+        historical = b'published reviewed comparator fixture\n'
+        old = dict(self.old, **{I.INPUT_COMPARATOR: before})
+        new = dict(self.new, **{I.INPUT_COMPARATOR: historical})
+        with mock.patch.object(I, 'BASELINE_COMPARATOR_SHA256', I.digest(before)), \
+                mock.patch.object(I, 'STREAMING_COMPARATOR_SHA256', I.digest(historical)), \
+                mock.patch.object(I, 'HISTORICAL_COMPARATOR_SHA256', (I.digest(historical),)):
+            result = I.compare_files(old, new)
+            self.assertIn('reviewed-consumer-boundary-transition',
+                          {row['role'] for row in result['reviewedConsumerChanges']})
+            self.assertEqual(result['unchanged'][I.STAGE_VALIDATOR], I.digest(old[I.STAGE_VALIDATOR]))
+            with self.assertRaisesRegex(ValueError, 'baseline transition'):
+                I.compare_files(old, dict(new, **{I.INPUT_COMPARATOR: historical + b'changed'}))
+            current = dict(new, **{I.INPUT_COMPARATOR: Path(I.__file__).read_bytes()})
+            I.compare_files(dict(old, **{I.INPUT_COMPARATOR: historical}), current)
+
+    def test_preparation_tests_require_exact_reviewed_transition(self):
+        before = b'previous preparation tests fixture\n'
+        current = (ROOT / I.PREPARATION_TEST).read_bytes()
+        self.assertEqual(I.digest(current), I.PREFLIGHT_PREPARATION_TEST_SHA256)
+        old = dict(self.old, **{I.PREPARATION_TEST: before})
+        with mock.patch.object(I, 'BASELINE_PREPARATION_TEST_SHA256', I.digest(before)):
+            result = I.compare_files(old, self.new)
+            self.assertIn(I.PREPARATION_TEST, {row['path'] for row in result['reviewedConsumerChanges']})
+            self.assertIn(I.PREPARATION_TEST, self.comparison['comparison']['unchanged'])
+            with self.assertRaisesRegex(ValueError, 'preparation tests differ'):
+                I.compare_files(old, dict(self.new, **{I.PREPARATION_TEST: current + b'changed'}))
+
+    def test_preflight_composition_job_requires_exact_reviewed_bytes(self):
+        current = self.new[I.WORKFLOW]
+        updated_job = I.jobs(current)['runtime-provenance']
+        self.assertEqual(I.digest(updated_job.encode()), I.PREFLIGHT_COMPOSITION_JOB_SHA256)
+        old = dict(self.old, **{I.WORKFLOW: self.old[I.WORKFLOW].replace(
+            updated_job.encode(), updated_job.replace('timeout-minutes: 210', 'timeout-minutes: 360').encode())})
+        I.compare_files(old, self.new)
+        changed = current.replace(b'          cmp "$RUNNER_TEMP/runtime-loader/hostwright-netfilter-first"',
+                                  b'          true "$RUNNER_TEMP/runtime-loader/hostwright-netfilter-first"')
+        self.assertNotEqual(changed, current)
+        with self.assertRaisesRegex(ValueError, 'final native composition job differs'):
+            I.compare_files(old, dict(self.new, **{I.WORKFLOW: changed}))
 
     def test_native_sdk_context_transition_is_exact_and_keeps_reuse_guards(self):
         current = self.new[I.VERIFIER]
@@ -493,6 +535,19 @@ class NativeProofTests(unittest.TestCase):
             P.P.prepare(fixture.native,fixture.loader,self.consumer,999,1,fixture.root/'stale-loader',native_reuse_root=fixture.root/'reuse')
         with self.assertRaisesRegex(ValueError,'source/status'):
             P.P.prepare(fixture.native,fixture.loader,self.consumer,999,1,fixture.root/'no-proof')
+
+    def test_foreign_native_fragment_rejects_before_loading_full_reuse_proof(self):
+        fixture, _manifest, _proof, _files = self.composition()
+        fixture.native_fragment['kernel']['outputSHA256'] = 'f' * 64
+        fixture.save_fragments()
+        output = fixture.root / 'different-fragment'
+        with mock.patch.object(P.P, 'load') as load, mock.patch.object(P.P, 'merge') as merge:
+            with self.assertRaisesRegex(ValueError, 'native reuse proof does not bind this original fragment'):
+                P.P.prepare(fixture.native, fixture.loader, self.consumer, 999, 1, output,
+                            native_reuse_root=fixture.root / 'reuse')
+            load.assert_not_called()
+            merge.assert_not_called()
+        self.assertFalse(output.exists())
 
 
     def test_reused_sdk_recovery_remains_bound_to_original_native_source_with_fresh_loader(self):

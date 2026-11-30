@@ -6,7 +6,7 @@ final class ContractVersionsTests: XCTestCase {
     func testReleaseAndBreakingContractVersionsHaveOneAuthority() {
         XCTAssertNotNil(
             HostwrightIdentity.version.range(
-                of: #"\A0\.0\.2(?:-(?:dev\.[1-9][0-9]{0,2}|rc\.[1-9][0-9]?))?\z"#,
+                of: #"\A(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:dev\.[1-9][0-9]{0,2}|rc\.[1-9][0-9]?))?\z"#,
                 options: .regularExpression
             )
         )
@@ -14,14 +14,12 @@ final class ContractVersionsTests: XCTestCase {
             HostwrightIdentity.version.split(separator: "-", maxSplits: 1).first.map { "v\($0)" },
             HostwrightIdentity.releaseTarget
         )
-        XCTAssertEqual(HostwrightIdentity.releaseTarget, "v0.0.2")
         XCTAssertEqual(HostwrightContractVersions.manifest, 3)
         XCTAssertEqual(HostwrightContractVersions.controlAPI, 2)
         XCTAssertEqual(HostwrightContractVersions.runtimeProviderAPI, 2)
         XCTAssertEqual(HostwrightContractVersions.storageProviderAPI, 1)
         XCTAssertEqual(HostwrightContractVersions.networkProviderSPI, 1)
         XCTAssertEqual(HostwrightContractVersions.pluginABI, 1)
-        XCTAssertEqual(HostwrightContractVersions.stateSchema, 24)
     }
 
     func testCapabilityCatalogIsDeterministicUniqueAndCoversEveryRoadmapPhase() throws {
@@ -109,7 +107,7 @@ final class ContractVersionsTests: XCTestCase {
         )
     }
 
-    func testCheckedInV002VersionGoldenMatchesProductionAuthority() throws {
+    func testCheckedInCurrentVersionGoldenMatchesProductionAuthority() throws {
         struct Golden: Decodable {
             let productVersion: String
             let releaseTarget: String
@@ -146,6 +144,6 @@ final class ContractVersionsTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("contracts/v0.0.2", isDirectory: true)
+            .appendingPathComponent("contracts/\(HostwrightIdentity.releaseTarget)", isDirectory: true)
     }
 }

@@ -28,7 +28,7 @@ Image trust, SBOM, vulnerability, and provenance policies validate supplied evid
 
 ## State Truth
 
-SQLite schema v25 is the local authority. The default database lives under the current user's Application Support directory; `--state-db` and the documented foreground environment options can select another safe private path. Managed service mode ignores inherited path overrides.
+SQLite schema v28 is the local authority. The default database lives under the current user's Application Support directory; `--state-db` and the documented foreground environment options can select another safe private path. Managed service mode ignores inherited path overrides.
 
 State backups contain SQLite state, not workload files, volumes, Keychain items, or installed binaries. Follow [state recovery](local-recovery.md), [storage backup](storage.md), and [installed lifecycle](installed-lifecycle.md) for those separate recovery paths. Offline maintenance requires the daemon to be stopped. Changed state invalidates restore confirmation.
 

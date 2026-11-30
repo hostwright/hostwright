@@ -14,7 +14,7 @@ The published [`v0.0.2` release](https://github.com/hostwright/hostwright/releas
 | Manifest | Version 3; supported v1/v2 input has a migration preview. |
 | Control API | Authenticated persistent local API 2.2; the one-shot companion retains its documented request contract. |
 | Runtime Provider API | Version 2; one provider binding per project generation. |
-| State | SQLite schema v25, with supported forward migrations and guarded maintenance. |
+| State | SQLite schema v28, with supported forward migrations and guarded maintenance. |
 | Scheduling | Local CPU/memory admission, deterministic placement, and safe pressure deferral. |
 | Compose | Explicit import subset with diagnostics for unsupported fields, followed by normal Hostwright lifecycle commands. |
 | Desktop | Local manifest selection, status/logs/events, and confirmed up/down/restart. |

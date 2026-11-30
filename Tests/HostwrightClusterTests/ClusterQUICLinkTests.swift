@@ -6,6 +6,55 @@ import XCTest
 @testable import HostwrightCluster
 
 final class ClusterQUICLinkTests: XCTestCase {
+    func testEnrolledHandshakeRejectsWrongMembershipEpoch() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                let authority = try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle)
+                let workerTask = Task {
+                    try await ClusterEnrolledLinkHandshake.acceptWorker(on: worker, authority: authority, timeout: .seconds(2))
+                }
+                defer { workerTask.cancel() }
+                do {
+                    try await ClusterEnrolledLinkHandshake.authenticateControl(
+                        on: control, identity: credentials.client.localIdentity, membershipEpoch: ClusterMembershipEpoch(2),
+                        timeout: .seconds(2)
+                    )
+                    XCTFail("A control endpoint must verify its expected membership epoch")
+                } catch {
+                    XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+                }
+                do {
+                    _ = try await workerTask.value
+                    XCTFail("No session may be admitted without a matching proof and FIN")
+                } catch {}
+            }
+        }
+    }
+
+    func testEnrolledHandshakeAuthenticatesTheTLSKeyAndRevalidatesEpoch() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                let authority = try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle)
+                async let verification = ClusterEnrolledLinkHandshake.acceptWorker(on: worker, authority: authority, timeout: .seconds(5))
+                try await ClusterEnrolledLinkHandshake.authenticateControl(
+                    on: control, identity: credentials.client.localIdentity, membershipEpoch: .initial, timeout: .seconds(5)
+                )
+                let session = try await verification
+                let verified = try await session.verifiedControlPeerAndHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+                XCTAssertEqual(verified.peer.certificateSHA256, credentials.client.localIdentity.certificateSHA256)
+                XCTAssertEqual(verified.handoff.membershipEpoch, .initial)
+                try authority.advanceMembershipEpoch(to: ClusterMembershipEpoch(2))
+                do {
+                    _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+                    XCTFail("An earlier epoch must lose access to the live session")
+                } catch {
+                    XCTAssertEqual(error as? ClusterNodeAgentTransportSecurityError, .handoffAuthorizationFailed(.sessionFenced))
+                }
+                try await session.close()
+            }
+        }
+    }
+
     func testFrameDecoderRequiresAnExactBoundedPayload() throws {
         let valid = Data([0, 0, 0, 2, 5, 6])
         XCTAssertEqual(try ClusterLinkFrame.decodeSingleFrame(valid, limit: 2), Data([5, 6]))
@@ -242,6 +291,16 @@ final class ClusterQUICLinkTests: XCTestCase {
     }
 }
 
+private func workerSessionAuthority(
+    for link: ClusterQUICLink, lifecycle: ClusterCertificateLifecycle
+) throws -> ClusterSessionAuthority {
+    guard case .client(let peer) = link.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+    return try ClusterSessionAuthority(
+        clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+        credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]), credentialGenerationAuthorizer: lifecycle
+    )
+}
+
 private func nextStream(on link: ClusterQUICLink) async throws -> ClusterQUICStream {
     var streams = link.inboundStreams.makeAsyncIterator()
     let stream = await streams.next()
@@ -341,6 +400,7 @@ private func withCredentials(_ operation: (Credentials) async throws -> Void) as
 }
 
 private struct Credentials {
+    let lifecycle: ClusterCertificateLifecycle
     let client: ClusterNodeAgentTransportSecurityAdapter
     let server: ClusterNodeAgentTransportSecurityAdapter
     let serverExpectingDifferentNode: ClusterNodeAgentTransportSecurityAdapter
@@ -350,7 +410,7 @@ private struct Credentials {
         let now = UInt64(date.timeIntervalSince1970 * 1_000)
         let clusterID = ClusterID(uuid: UUID())
         let nodeID = ClusterNodeID(uuid: UUID())
-        let lifecycle = try ClusterCertificateLifecycle(
+        lifecycle = try ClusterCertificateLifecycle(
             metadataDirectory: root.appendingPathComponent("metadata", isDirectory: true), keychain: keychain
         )
         let metadata = try lifecycle.bootstrap(

@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import XCTest
@@ -94,6 +95,192 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
             try fixture.assertInstalled(enrollment, worker: worker)
         }
     }
+    @MainActor
+    func testNativeEnrollmentRecoversCommittedReceiptOnTheSamePortAfterRestart() async throws {
+        let fixture = try WorkerInstallationFixture.create()
+        defer { fixture.cleanup() }
+        let policy = try Self.loopbackPolicy()
+        let authority = fixture.authority()
+        let token = try authority.issue(nodeName: "node-native", address: "127.0.0.1:\(policy.port)")
+        let invitation = token.invitation
+        XCTAssertEqual(try authority.invitationsForDial(), [invitation])
+        let worker = fixture.worker()
+        let originalRequests = try worker.prepare(for: token)
+        try fixture.workerStore.withValidatedConnection { connection in
+            try connection.run("""
+                CREATE TRIGGER abort_native_worker_membership BEFORE INSERT ON cluster_membership
+                BEGIN SELECT RAISE(ABORT, 'worker membership interrupted over QUIC'); END
+                """)
+        }
+
+        let listener = try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: invitation)
+        let firstWorker = Task { try await Self.serveExistingListener(listener, token: token, requests: originalRequests, worker: worker) }
+        do {
+            try await ClusterEnrollmentQUICExchange.dial(invitation: invitation, authority: authority)
+            XCTFail("Control must not report completed delivery without worker membership.")
+        } catch {}
+        var firstWorkerFailure: Error?
+        do {
+            _ = try await firstWorker.value
+            XCTFail("The injected worker state write should fail.")
+        } catch {
+            firstWorkerFailure = error
+        }
+        await listener.shutdown()
+        XCTAssertTrue(String(describing: firstWorkerFailure).contains("worker membership interrupted over QUIC"))
+        XCTAssertThrowsError(try worker.activeIdentity(role: .nodeAgentServer))
+        try fixture.workerStore.withValidatedConnection { connection in
+            try connection.run("DROP TRIGGER abort_native_worker_membership")
+        }
+
+        let controlStore = SQLiteStateStore(configuration: fixture.controlStore.configuration)
+        let restartedControl = fixture.authority(store: controlStore)
+        let restartedWorker = ClusterWorkerEnrollmentInstallation(
+            store: SQLiteStateStore(configuration: fixture.workerStore.configuration), keychain: fixture.workerKeychain
+        )
+        let state = ClusterEnrollmentRepository(store: controlStore)
+        let now = try ClusterEnrollmentToken.milliseconds(Date())
+        XCTAssertThrowsError(try state.available(tokenID: invitation.tokenID, nowMilliseconds: now))
+        let originalReceipt = try state.recoverPublicReceipt(for: invitation, nowMilliseconds: now)
+        XCTAssertEqual(try restartedControl.invitationsForDial(), [invitation])
+        let resumedRequests = try restartedWorker.prepare(for: token)
+        let originalKeys = try originalRequests.validatedPublicKeys(for: invitation)
+        let resumedKeys = try resumedRequests.validatedPublicKeys(for: invitation)
+        XCTAssertEqual(originalKeys.server, resumedKeys.server)
+        XCTAssertEqual(originalKeys.client, resumedKeys.client)
+
+        let joined = Task {
+            try await ClusterEnrollmentQUICExchange.join(using: token, policy: policy, installation: restartedWorker)
+        }
+        defer { joined.cancel() }
+        // The worker keeps its listener open when control disconnects before finishing an exchange.
+        let dropped = try await Self.connectEventually(invitation: invitation, control: restartedControl)
+        do {
+            try await withQUICTimeout(.seconds(4)) {
+                let stream = try await dropped.acceptWorkerStream()
+                let offer = try await ClusterEnrollmentQUICExchange.Offer.receive(from: stream)
+                try offer.requireInvitation(invitation)
+            }
+        } catch {
+            dropped.cancel()
+            throw error
+        }
+        dropped.cancel()
+        try await ClusterEnrollmentQUICExchange.dial(invitation: invitation, authority: restartedControl)
+        let receipt = try await joined.value
+        XCTAssertEqual(receipt.membershipEpoch, originalReceipt.membershipEpoch)
+        XCTAssertEqual(receipt.certificates.nodeAgentServerDER, originalReceipt.worker.serverDER)
+        XCTAssertEqual(receipt.certificates.nodeAgentClientDER, originalReceipt.worker.clientDER)
+        XCTAssertThrowsError(try state.recoverPublicReceipt(
+            for: invitation, nowMilliseconds: invitation.expiresAtMilliseconds
+        )) { XCTAssertEqual($0 as? ClusterEnrollmentStateError, .unavailableInvitation) }
+        XCTAssertEqual(try restartedWorker.activeIdentity(role: .nodeAgentServer).credential.certificateDER, originalReceipt.worker.serverDER)
+        XCTAssertEqual(try restartedWorker.activeIdentity(role: .nodeAgentClient).credential.certificateDER, originalReceipt.worker.clientDER)
+        try controlStore.withValidatedConnection(readOnly: true) { connection in
+            XCTAssertEqual(try connection.query("SELECT COUNT(*) FROM cluster_enrollment_public_receipts"), [["1"]])
+            XCTAssertEqual(try connection.query("SELECT COUNT(*) FROM cluster_nodes WHERE role = 'worker'"), [["1"]])
+        }
+    }
+
+    @MainActor
+    func testNativeEnrollmentRejectsProofFromDifferentChannelBinding() async throws {
+        let fixture = try WorkerInstallationFixture.create()
+        defer { fixture.cleanup() }
+        let policy = try Self.loopbackPolicy()
+        let authority = fixture.authority()
+        let token = try authority.issue(nodeName: "bound", address: "127.0.0.1:\(policy.port)")
+        let requests = try fixture.worker().prepare(for: token)
+        let listener = try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: token.invitation)
+        let boundedWorker = Task {
+            try await withQUICTimeout(.seconds(5)) {
+                var links = listener.links.makeAsyncIterator()
+                guard let link = await links.next() else { throw ClusterQUICLinkError.closed }
+                defer { link.cancel() }
+                let stream = try await link.openWorkerStream()
+                let offer = ClusterEnrollmentQUICExchange.Offer(invitation: token.invitation, requests: requests)
+                try await offer.send(to: stream)
+                let challenge = try await ClusterEnrollmentQUICExchange.Challenge.receive(from: stream)
+                try challenge.requireInvitation(token.invitation)
+                guard let controlMAC = challenge.controlProof else { throw ClusterEnrollmentWireError.invalidMessage }
+                let actual = try requests.proofContext(channelBinding: link.channelBinding, challenge: challenge.nonce)
+                try token.verify(proof: controlMAC, by: .control, context: actual)
+                var differentBinding = link.channelBinding
+                differentBinding[0] ^= 1
+                let oldContext = try requests.proofContext(channelBinding: differentBinding, challenge: challenge.nonce)
+                let detached = try token.proof(by: .worker, context: oldContext)
+                try await ClusterEnrollmentQUICExchange.Proof(
+                    tokenID: token.invitation.tokenID, mode: .issue, tokenMAC: detached, keyProof: nil
+                ).send(to: stream)
+                _ = try? await ClusterEnrollmentQUICExchange.Receipt.receive(from: stream)
+            }
+        }
+        var denied: Error?
+        do {
+            try await ClusterEnrollmentQUICExchange.dial(invitation: token.invitation, authority: authority)
+            XCTFail("Proof must be rejected outside the authenticated TLS connection.")
+        } catch {
+            denied = error
+        }
+        let workerResult = await boundedWorker.result
+        await listener.shutdown()
+        try workerResult.get()
+        XCTAssertEqual(denied as? ClusterEnrollmentError, .invalidProof)
+        XCTAssertEqual(try authority.invitationsForDial(), [token.invitation])
+        XCTAssertThrowsError(try fixture.worker().activeIdentity(role: .nodeAgentServer))
+    }
+
+    private static func serveExistingListener(
+        _ listener: ClusterEnrollmentQUICListener, token: ClusterEnrollmentToken, requests: ClusterWorkerCertificateRequests,
+        worker: ClusterWorkerEnrollmentInstallation
+    ) async throws -> ClusterWorkerEnrollmentReceipt {
+        try await withQUICTimeout(.seconds(5)) {
+            var links = listener.links.makeAsyncIterator()
+            guard let link = await links.next() else { throw ClusterQUICLinkError.closed }
+            defer { link.cancel() }
+            return try await ClusterEnrollmentQUICExchange.exchangeAsWorker(
+                over: link, token: token, requests: requests, installation: worker
+            )
+        }
+    }
+
+    private static func connectEventually(
+        invitation: ClusterEnrollmentInvitation, control: ClusterEnrollmentAuthority
+    ) async throws -> ClusterEnrollmentQUICLink {
+        let identity = try control.controlClientIdentity()
+        return try await withQUICTimeout(.seconds(5)) {
+            while true {
+                do {
+                    return try await ClusterEnrollmentQUICLink.connect(
+                        invitation: invitation, controlIdentity: identity, handshakeTimeout: .milliseconds(400)
+                    )
+                } catch {
+                    try Task.checkCancellation()
+                    try await Task.sleep(for: .milliseconds(40))
+                }
+            }
+        }
+    }
+
+    private static func loopbackPolicy() throws -> ClusterNodeListenerPolicy {
+        let socket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+        guard socket >= 0 else { throw POSIXError(.EIO) }
+        defer { close(socket) }
+        var address = sockaddr_in()
+        address.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        address.sin_family = sa_family_t(AF_INET)
+        address.sin_addr.s_addr = in_addr_t(INADDR_LOOPBACK).bigEndian
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) { pointer in
+            try pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) { socketAddress in
+                guard Darwin.bind(socket, socketAddress, size) == 0,
+                      Darwin.getsockname(socket, socketAddress, &size) == 0 else { throw POSIXError(.EIO) }
+            }
+        }
+        return try ClusterNodeListenerPolicy(
+            interface: "lo0", address: "127.0.0.1", port: UInt16(bigEndian: address.sin_port), allowedPeerCIDRs: ["127.0.0.1/32"]
+        )
+    }
+
 }
 
 private struct WorkerInstallationFixture {
@@ -104,11 +291,52 @@ private struct WorkerInstallationFixture {
         let control: ClusterCertificatePeer
     }
 
+    let directory: URL
     let controlStore: SQLiteStateStore
     let workerStore: SQLiteStateStore
     let controlKeychain: SecKeychain
     let workerKeychain: SecKeychain
     let issuedAt: Date
+
+    func authority(store: SQLiteStateStore? = nil) -> ClusterEnrollmentAuthority {
+        ClusterEnrollmentAuthority(store: store ?? controlStore, keychain: controlKeychain)
+    }
+
+    static func create() throws -> Self {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "hostwright-worker-install-\(UUID().uuidString)", isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        var keychains: [SecKeychain] = []
+        do {
+            let control = try makeKeychain(root.appendingPathComponent("control.keychain-db"))
+            keychains.append(control)
+            let worker = try makeKeychain(root.appendingPathComponent("worker.keychain-db"))
+            keychains.append(worker)
+            let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+            let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+            try controlStore.migrate()
+            try workerStore.migrate()
+            _ = try ClusterControlBootstrap(store: controlStore, keychain: control).initialize()
+            let issuedAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
+            return Self(
+                directory: root, controlStore: controlStore, workerStore: workerStore,
+                controlKeychain: control, workerKeychain: worker, issuedAt: issuedAt
+            )
+        } catch {
+            for keychain in keychains { SecKeychainDelete(keychain) }
+            try? FileManager.default.removeItem(at: root)
+            throw error
+        }
+    }
+
+    func cleanup() {
+        SecKeychainDelete(workerKeychain)
+        SecKeychainDelete(controlKeychain)
+        try? FileManager.default.removeItem(at: directory)
+    }
 
     func worker() -> ClusterWorkerEnrollmentInstallation {
         ClusterWorkerEnrollmentInstallation(store: workerStore, keychain: workerKeychain)
@@ -167,26 +395,9 @@ private struct WorkerInstallationFixture {
 }
 
 private func withWorkerInstallationFixture(_ test: (WorkerInstallationFixture) throws -> Void) throws {
-    let root = FileManager.default.temporaryDirectory.appendingPathComponent(
-        "hostwright-worker-install-\(UUID().uuidString)", isDirectory: true
-    )
-    try FileManager.default.createDirectory(
-        at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
-    )
-    defer { try? FileManager.default.removeItem(at: root) }
-    let control = try makeKeychain(root.appendingPathComponent("control.keychain-db"))
-    defer { SecKeychainDelete(control) }
-    let worker = try makeKeychain(root.appendingPathComponent("worker.keychain-db"))
-    defer { SecKeychainDelete(worker) }
-    let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
-    let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
-    try controlStore.migrate()
-    try workerStore.migrate()
-    _ = try ClusterControlBootstrap(store: controlStore, keychain: control).initialize()
-    let issuedAt = Date(timeIntervalSince1970: Date().timeIntervalSince1970.rounded(.down))
-    try test(WorkerInstallationFixture(
-        controlStore: controlStore, workerStore: workerStore, controlKeychain: control, workerKeychain: worker, issuedAt: issuedAt
-    ))
+    let fixture = try WorkerInstallationFixture.create()
+    defer { fixture.cleanup() }
+    try test(fixture)
 }
 
 private func makeKeychain(_ url: URL) throws -> SecKeychain {

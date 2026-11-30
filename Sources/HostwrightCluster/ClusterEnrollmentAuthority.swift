@@ -92,6 +92,58 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         )
     }
 
+    package func invitationsForDial() throws -> [ClusterEnrollmentInvitation] {
+        try repository.invitationsForDial(nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock()))
+    }
+
+    func requireDialInvitation(_ invitation: ClusterEnrollmentInvitation) throws {
+        do {
+            let pending = try repository.available(
+                tokenID: invitation.tokenID, nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock())
+            )
+            guard pending.invitation == invitation else { throw ClusterEnrollmentStateError.unavailableInvitation }
+        } catch ClusterEnrollmentStateError.unavailableInvitation {
+            try requireRecoverableReceipt(for: invitation)
+        }
+    }
+
+    func pendingEnrollmentProof(
+        for invitation: ClusterEnrollmentInvitation, context: ClusterEnrollmentProofContext
+    ) throws -> Data {
+        let now = clock()
+        let (token, _) = try load(tokenID: invitation.tokenID, now: now)
+        guard token.invitation == invitation else { throw ClusterEnrollmentStateError.unavailableInvitation }
+        return try token.proof(by: .control, context: context, now: now)
+    }
+
+    func requireRecoverableReceipt(for invitation: ClusterEnrollmentInvitation) throws {
+        _ = try recoveredReceipt(for: invitation)
+    }
+
+    func recoverReceipt(
+        for invitation: ClusterEnrollmentInvitation, requests: ClusterWorkerCertificateRequests,
+        context: ClusterEnrollmentProofContext, proof: ClusterEnrollmentRecoveryProof
+    ) throws -> ClusterWorkerEnrollmentReceipt {
+        let receipt = try recoveredReceipt(for: invitation)
+        try proof.verify(for: invitation, requests: requests, certificates: receipt.certificates, context: context)
+        return receipt
+    }
+
+    func controlClientIdentity() throws -> ClusterCertificateIdentityHandle {
+        try controlLifecycle().identity(role: .nodeAgentClient, now: clock())
+    }
+
+    private func recoveredReceipt(for invitation: ClusterEnrollmentInvitation) throws -> ClusterWorkerEnrollmentReceipt {
+        let result = try repository.recoverPublicReceipt(for: invitation, nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock()))
+        return try ClusterWorkerEnrollmentReceipt(
+            certificates: ClusterWorkerEnrollmentCertificates(
+                authorityDER: result.worker.authorityDER, nodeAgentServerDER: result.worker.serverDER,
+                nodeAgentClientDER: result.worker.clientDER
+            ),
+            membershipEpoch: result.membershipEpoch
+        )
+    }
+
     public func pruneExpired() throws {
         try repository.pruneExpired(at: ClusterEnrollmentToken.milliseconds(clock()), removeSecret: discardSecret)
     }

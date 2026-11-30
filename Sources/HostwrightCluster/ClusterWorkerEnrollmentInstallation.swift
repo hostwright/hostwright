@@ -87,6 +87,16 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
         return identity
     }
 
+    func receiptRecoveryProof(
+        for token: ClusterEnrollmentToken, context: ClusterEnrollmentProofContext, now: Date = Date()
+    ) throws -> ClusterEnrollmentRecoveryProof {
+        try token.validateCurrent(at: now)
+        let invitation = token.invitation
+        return try keychain().proveEnrollmentKeyOwnership(
+            for: invitation, message: ClusterEnrollmentRecoveryProof.input(invitation: invitation, context: context)
+        )
+    }
+
     private func keychain() throws -> ClusterCertificateKeychainStore {
         if let isolatedKeychain { return ClusterCertificateKeychainStore(keychain: isolatedKeychain) }
         return try ClusterCertificateKeychainStore.productionDefault()

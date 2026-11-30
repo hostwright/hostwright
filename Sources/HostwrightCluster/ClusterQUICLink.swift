@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightState
 import Network
 import Synchronization
 
@@ -42,7 +43,7 @@ public final class ClusterQUICLink: Sendable {
     ) async throws -> ClusterQUICLink {
         guard adapter.side == .client else { throw ClusterQUICLinkError.invalidRole }
         let (connection, peer) = try await connectQUIC(
-            host: host, port: port, tls: ClusterLinkTLSConfiguration(adapter: adapter),
+            host: host, port: port, tls: enrolledTLS(adapter),
             handshakeTimeout: handshakeTimeout
         )
         return ClusterQUICLink(connection: connection, authenticatedPeer: peer)
@@ -64,9 +65,9 @@ public final class ClusterQUICLink: Sendable {
 public final class ClusterQUICListener: Sendable {
     public var links: AsyncStream<ClusterQUICLink> { listener.links }
 
-    private let listener: QUICListener
+    private let listener: QUICListener<ClusterQUICLink>
 
-    private init(listener: QUICListener) {
+    private init(listener: QUICListener<ClusterQUICLink>) {
         self.listener = listener
     }
 
@@ -94,8 +95,10 @@ public final class ClusterQUICListener: Sendable {
     ) async throws -> (listener: ClusterQUICListener, port: UInt16) {
         guard adapter.side == .server else { throw ClusterQUICLinkError.invalidRole }
         let (listener, port) = try await QUICListener.start(
-            policy: policy, bindPort: bindPort, tls: ClusterLinkTLSConfiguration(adapter: adapter)
-        )
+            policy: policy, bindPort: bindPort, tls: enrolledTLS(adapter)
+        ) { connection, peer in
+            ClusterQUICLink(connection: connection, authenticatedPeer: peer)
+        }
         return (ClusterQUICListener(listener: listener), port)
     }
 
@@ -104,24 +107,111 @@ public final class ClusterQUICListener: Sendable {
     package func shutdown() async { await listener.shutdown() }
 }
 
-private final class QUICListener: Sendable {
-    let links: AsyncStream<ClusterQUICLink>
+/// A join-only link cannot be used as an enrolled node link.
+final class ClusterEnrollmentQUICLink: Sendable {
+    enum Peer: Sendable {
+        case control(ClusterCertificatePeer)
+        case worker(ClusterEnrollmentTransientWorkerPeer)
+    }
+
+    let invitation: ClusterEnrollmentInvitation
+    let peer: Peer
+    let channelBinding: Data
+    private let connection: QUICGroup
+    private let exchangedStream = Mutex(false)
+
+    fileprivate init(connection: QUICGroup, invitation: ClusterEnrollmentInvitation, observation: EnrollmentTLSObservation) {
+        self.connection = connection
+        self.invitation = invitation
+        peer = observation.peer
+        channelBinding = observation.channelBinding
+    }
+
+    static func connect(
+        invitation: ClusterEnrollmentInvitation, controlIdentity: ClusterCertificateIdentityHandle,
+        handshakeTimeout: Duration
+    ) async throws -> ClusterEnrollmentQUICLink {
+        let endpoint = try ClusterEnrollmentAddress(invitation.nodeAddress)
+        let profile = try QUICEnrollmentTLS(invitation: invitation, identity: .control(controlIdentity)).profile()
+        let (connection, observation) = try await connectQUIC(
+            host: NWEndpoint.Host(endpoint.host), port: endpoint.port, tls: profile, handshakeTimeout: handshakeTimeout
+        )
+        return ClusterEnrollmentQUICLink(connection: connection, invitation: invitation, observation: observation)
+    }
+
+    func openWorkerStream() async throws -> ClusterQUICStream {
+        guard case .control = peer else { throw ClusterQUICLinkError.invalidRole }
+        try reserveExchange()
+        return try await connection.openStream(priority: .control)
+    }
+
+    func acceptWorkerStream() async throws -> ClusterQUICStream {
+        guard case .worker = peer else { throw ClusterQUICLinkError.invalidRole }
+        try reserveExchange()
+        var incoming = connection.streams.makeAsyncIterator()
+        guard let stream = await incoming.next() else { throw ClusterQUICLinkError.closed }
+        return stream
+    }
+
+    private func reserveExchange() throws {
+        try exchangedStream.withLock { exchanged in
+            guard !exchanged else { throw ClusterQUICLinkError.streamLimit }
+            exchanged = true
+        }
+    }
+
+    func cancel() { connection.cancel() }
+
+    func waitForShutdown() async { await connection.waitForShutdown() }
+
+    deinit { connection.cancel() }
+}
+
+final class ClusterEnrollmentQUICListener: Sendable {
+    var links: AsyncStream<ClusterEnrollmentQUICLink> { listener.links }
+    private let listener: QUICListener<ClusterEnrollmentQUICLink>
+
+    private init(listener: QUICListener<ClusterEnrollmentQUICLink>) {
+        self.listener = listener
+    }
+
+    static func listen(
+        policy: ClusterNodeListenerPolicy, invitation: ClusterEnrollmentInvitation
+    ) async throws -> ClusterEnrollmentQUICListener {
+        let endpoint = try ClusterEnrollmentAddress(invitation.nodeAddress)
+        guard endpoint.port == policy.port, let port = NWEndpoint.Port(rawValue: policy.port) else {
+            throw ClusterQUICLinkError.invalidEndpoint
+        }
+        let identity = try ClusterEnrollmentTLSIdentity.prepare(for: invitation)
+        let profile = try QUICEnrollmentTLS(invitation: invitation, identity: .worker(identity)).profile()
+        let (listener, _) = try await QUICListener.start(policy: policy, bindPort: port, tls: profile) { connection, observation in
+            ClusterEnrollmentQUICLink(connection: connection, invitation: invitation, observation: observation)
+        }
+        return ClusterEnrollmentQUICListener(listener: listener)
+    }
+
+    func shutdown() async { await listener.shutdown() }
+}
+
+private final class QUICListener<Link: Sendable>: Sendable {
+    let links: AsyncStream<Link>
     private let listener: Mutex<NWListener?>
     private let admission: ClusterNodeListenerAdmission
     private let nativeClosure: QUICClosure
 
-    private init(listener: NWListener, admission: ClusterNodeListenerAdmission, links: AsyncStream<ClusterQUICLink>, nativeClosure: QUICClosure) {
+    private init(listener: NWListener, admission: ClusterNodeListenerAdmission, links: AsyncStream<Link>, nativeClosure: QUICClosure) {
         self.listener = Mutex(listener)
         self.admission = admission
         self.links = links
         self.nativeClosure = nativeClosure
     }
 
-    static func start(
+    static func start<Peer: Sendable>(
         policy: ClusterNodeListenerPolicy,
         bindPort: NWEndpoint.Port,
-        tls: ClusterLinkTLSConfiguration
-    ) async throws -> (listener: QUICListener, port: UInt16) {
+        tls: QUICTLSProfile<Peer>,
+        makeLink: @escaping @Sendable (QUICGroup, Peer) -> Link
+    ) async throws -> (listener: QUICListener<Link>, port: UInt16) {
         let bind = try policy.resolvedBindInterface()
         let queue = DispatchQueue(label: "dev.hostwright.cluster.quic.worker")
         let parameters = try quicParameters(tls: tls, queue: queue, idleSeconds: Int(policy.idleTimeout.components.seconds))
@@ -138,7 +228,7 @@ private final class QUICListener: Sendable {
         let nativeClosure = QUICClosure()
         let pending = QUICSlots(limit: policy.maximumPendingHandshakes)
         let (links, incoming) = AsyncStream.makeStream(
-            of: ClusterQUICLink.self, bufferingPolicy: .bufferingOldest(policy.maximumConnections)
+            of: Link.self, bufferingPolicy: .bufferingOldest(policy.maximumConnections)
         )
         incoming.onTermination = { [weak listener] _ in
             nativeClosure.cancel { listener?.cancel() }
@@ -160,7 +250,7 @@ private final class QUICListener: Sendable {
                     )
                     let peer = try await connection.start(tls: tls, timeout: policy.handshakeTimeout)
                     try await admission.authenticated(id)
-                    let link = ClusterQUICLink(connection: connection, authenticatedPeer: peer)
+                    let link = makeLink(connection, peer)
                     if case .enqueued = incoming.yield(link) { return }
                     connection.cancel()
                 } catch {
@@ -491,7 +581,7 @@ private final class QUICGroup: Sendable {
         }
     }
 
-    func start(tls: ClusterLinkTLSConfiguration, timeout: Duration) async throws -> ClusterLinkTLSPeer {
+    func start<Peer: Sendable>(tls: QUICTLSProfile<Peer>, timeout: Duration) async throws -> Peer {
         let ready = QUICReadiness()
         group.stateUpdateHandler = { [incoming, closed, nativeClosure, activeStreams] state in
             switch state {
@@ -515,12 +605,12 @@ private final class QUICGroup: Sendable {
         do {
             try await ready.wait(timeout: timeout)
             guard let metadata = group.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
-                  let protocolName = metadata.negotiatedALPN, protocolName == ClusterLinkTLSConfiguration.applicationProtocol,
+                  let protocolName = metadata.negotiatedALPN, tls.applicationProtocol == protocolName,
                   metadata.remoteMaxStreamsUnidirectional == 0,
                   metadata.remoteMaxStreamsBidirectional > 0 else {
                 throw ClusterQUICLinkError.invalidNegotiation
             }
-            let peer = try tls.authenticatedPeer(from: metadata.securityProtocolMetadata)
+            let peer = try tls.authenticate(metadata.securityProtocolMetadata)
             metadata.keepAlive = .seconds(max(1, min(20, metadata.remoteIdleTimeout / 3_000)))
             return peer
         } catch {
@@ -603,9 +693,9 @@ private final class QUICGroup: Sendable {
     }
 }
 
-private func connectQUIC(
-    host: NWEndpoint.Host, port: UInt16, tls: ClusterLinkTLSConfiguration, handshakeTimeout: Duration
-) async throws -> (QUICGroup, ClusterLinkTLSPeer) {
+private func connectQUIC<Peer: Sendable>(
+    host: NWEndpoint.Host, port: UInt16, tls: QUICTLSProfile<Peer>, handshakeTimeout: Duration
+) async throws -> (QUICGroup, Peer) {
     guard port > 0, let port = NWEndpoint.Port(rawValue: port),
           handshakeTimeout > .zero, handshakeTimeout <= .seconds(60) else {
         throw ClusterQUICLinkError.invalidEndpoint
@@ -620,10 +710,10 @@ private func connectQUIC(
     return (connection, peer)
 }
 
-private func quicParameters(
-    tls: ClusterLinkTLSConfiguration, queue: DispatchQueue, idleSeconds: Int
+private func quicParameters<Peer: Sendable>(
+    tls: QUICTLSProfile<Peer>, queue: DispatchQueue, idleSeconds: Int
 ) throws -> NWParameters {
-    let options = NWProtocolQUIC.Options(alpn: [ClusterLinkTLSConfiguration.applicationProtocol])
+    let options = NWProtocolQUIC.Options(alpn: [tls.applicationProtocol])
     options.direction = .bidirectional
     options.idleTimeout = idleSeconds * 1_000
     options.initialMaxData = 1_048_576
@@ -632,7 +722,7 @@ private func quicParameters(
     // Network.framework can allocate an implicit stream alongside application streams.
     options.initialMaxStreamsBidirectional = ClusterQUICLink.maximumNativeStreamsPerPeer
     options.initialMaxStreamsUnidirectional = 0
-    try tls.configure(options.securityProtocolOptions, verificationQueue: queue)
+    try tls.configure(options.securityProtocolOptions, queue)
     return NWParameters(quic: options)
 }
 

@@ -1,6 +1,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import HostwrightCluster
 import HostwrightControlSecurity
 import HostwrightCore
 import HostwrightDaemonCore
@@ -17,6 +18,7 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var initializeCluster: (@Sendable () throws -> ClusterControlIdentity)?
     package var issueClusterInvitation: (@Sendable (String, String) throws -> Void)?
     package var joinClusterWorker: (@Sendable (Data) async throws -> ClusterWorkerJoinResult)?
+    package var clusterWorkerReset: ClusterWorkerReset?
     package var clusterNodeRoster: ClusterNodeRepository?
     public var interactiveOutputByteLimit: Int? = nil
     public var lifecycleScheduler: LifecycleSchedulerContext? = nil

@@ -12,6 +12,7 @@ extension HostwrightDaemonControlService {
     environment.initializeCluster = nil
     environment.issueClusterInvitation = nil
     environment.joinClusterWorker = nil
+    environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(store: store, keychain: clusterKeychain) : nil
     environment.clusterNodeRoster = nil
     let enrollmentAuthority: ClusterEnrollmentAuthority?
     if role == .control {

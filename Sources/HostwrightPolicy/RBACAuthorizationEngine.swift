@@ -251,6 +251,12 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.clusterNode, .admin)
+    case "node.reset", "node.reset.preview":
+      guard commandOperation == request.operation, subcommand == request.operation,
+        declaredMutation == (request.operation == "node.reset"), project == nil, resource == nil else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      (resourceKind, verb) = (.clusterNode, .admin)
     case "cluster.init":
       guard subcommand == "init", declaredMutation == true, project == nil, resource == nil else {
         throw RBACAuthorizationError.invalidTarget

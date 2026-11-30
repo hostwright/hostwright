@@ -240,6 +240,7 @@ public enum CLICommand: Equatable, Sendable {
     case clusterInit(output: CLIOutputFormat)
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
+    case nodeReset(ClusterWorkerResetOptions)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)

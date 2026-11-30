@@ -514,7 +514,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         return try StateUpgradeService(store: store).withBoundedStateAccessWait(
           lockWaitMilliseconds: lockWaitMilliseconds
         ) {
-          guard request.operation != "node.join",
+          guard request.operation != "node.join", request.operation != "node.reset",
             try DaemonControlOperationClassification.isMutation(request) else { return try operation() }
           return try StateUpgradeService(store: store).withSerializedLifecycleMutation(
             lockWaitMilliseconds: lockWaitMilliseconds,

@@ -424,6 +424,8 @@ public struct CLIControlRoute: Equatable, Sendable {
         case "--help", "-h": return "help"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
         case "cluster" where arguments.dropFirst().first == "events": return "events"
+        case "node" where Array(arguments.prefix(3)) == ["node", "reset", "--dry-run"]:
+            return "node.reset.preview"
         case "node" where arguments.count >= 2: return "node.\(arguments[1])"
         case "scheduler":
             guard arguments.count >= 2, !arguments[1].hasPrefix("-") else {
@@ -450,7 +452,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return normalizedOperation(arguments)
         case "extension":
             return value(1) ?? operation
-        case "node" where value(1) == "join":
+        case "node" where value(1) == "join" || value(1) == "reset":
             return normalizedOperation(arguments)
         case "registry":
             guard let first = value(1) else { return operation }
@@ -484,6 +486,8 @@ public struct CLIControlRoute: Equatable, Sendable {
         subcommand: String
     ) -> Bool {
         switch command {
+        case .nodeReset(let options):
+            return options.confirmation != nil
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
              .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus:

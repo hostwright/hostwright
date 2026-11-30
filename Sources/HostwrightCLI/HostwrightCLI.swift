@@ -438,6 +438,8 @@ public enum HostwrightCLI {
             return try ClusterInitCommand.run(output: output, environment: environment)
         case .nodeJoin(let rejoin, let output):
             return try ClusterWorkerJoinCommand.run(rejoin: rejoin, output: output, environment: environment)
+        case .nodeReset(let options):
+            return try options.run(environment: environment)
         case .nodeStatus(let action, let output):
             return try NodeStatusCommand.run(action, output: output, environment: environment)
         case .initManifest:

@@ -1092,6 +1092,30 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         let refreshed = try waitForHeartbeat(after: priorReceipt)
         XCTAssertGreaterThan(refreshed["lastHeartbeatAtMilliseconds"] as? Int64 ?? 0, priorReceipt)
         XCTAssertEqual(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential(), credential)
+
+        control.service.stop()
+        let preview = try runClusterCLI(
+          ["node", "reset", "--dry-run", "--json"], client: workerClient, home: workerHome,
+          requestID: "worker-offline-reset-preview"
+        )
+        XCTAssertEqual(preview.exitCode, 0)
+        let previewRecord = try clusterJSON(preview)
+        let plan = try XCTUnwrap(previewRecord["planSHA256"] as? String)
+        XCTAssertEqual(previewRecord["disposition"] as? String, "preview")
+        let wrong = try runClusterCLI(
+          ["node", "reset", "--confirm-plan", String(repeating: "0", count: 64), "--json"],
+          client: workerClient, home: workerHome, requestID: "worker-offline-reset-wrong-plan"
+        )
+        XCTAssertNotEqual(wrong.exitCode, 0)
+        XCTAssertEqual(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential(), credential)
+        let arguments = ["node", "reset", "--confirm-plan", plan, "--json"]
+        for requestID in ["worker-offline-reset", "worker-offline-reset-replay"] {
+          let result = try runClusterCLI(arguments, client: workerClient, home: workerHome, requestID: requestID)
+          XCTAssertEqual(result.exitCode, 0)
+          XCTAssertEqual(try clusterJSON(result)["disposition"] as? String, "completed")
+        }
+        XCTAssertThrowsError(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential())
+        XCTAssertEqual(try ClusterWorkerResetRepository(store: workerStore).status()?.completed, true)
       }
     }
   }

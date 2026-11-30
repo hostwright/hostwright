@@ -219,6 +219,7 @@ let package = Package(
         .target(
             name: "HostwrightCLI",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlSecurity",
                 "HostwrightCore",
                 "HostwrightDaemonCore",

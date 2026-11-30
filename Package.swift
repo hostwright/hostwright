@@ -513,6 +513,7 @@ let package = Package(
             dependencies: [
                 "HostwrightCore",
                 "HostwrightManifest",
+                "HostwrightNetworkHelperCore",
                 "HostwrightObservability",
                 "HostwrightPolicy",
                 "HostwrightReconciler",

@@ -57,7 +57,7 @@ public enum DaemonCommand: Equatable, Sendable {
             case "--role":
                 let rawRole = try value(after: argument, in: arguments, at: index)
                 guard role == nil, let parsedRole = DaemonRole(rawValue: rawRole) else {
-                    throw DaemonError.invalidConfiguration("--role accepts standalone or control once.")
+                    throw DaemonError.invalidConfiguration("--role accepts standalone, control, or worker once.")
                 }
                 role = parsedRole
                 index += 2
@@ -239,7 +239,7 @@ public enum HostwrightDaemonMain {
       --config <path>           Explicit manifest path for local reconciliation. Required for standalone.
 
     Options:
-      --role <role>             standalone (default) or control.
+      --role <role>             standalone (default), control, or worker.
       --interval <seconds>      Base reconciliation cadence. Default: 5.
       --node-not-ready-after <seconds>  Control role only. Default: \(ClusterHeartbeatPolicy.standard.notReadyMilliseconds / 1_000).
       --node-unknown-after <seconds>    Control role only. Default: \(ClusterHeartbeatPolicy.standard.unknownMilliseconds / 1_000). Supply both grace options together.

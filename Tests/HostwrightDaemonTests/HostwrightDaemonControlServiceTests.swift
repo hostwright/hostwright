@@ -945,9 +945,67 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     guard case .run(let configuration) = control else { return XCTFail("Expected a daemon configuration") }
     XCTAssertEqual(configuration.role, .control)
     XCTAssertEqual(configuration.configPath, "")
-    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground", "--role", "worker"]))
+    let worker = try DaemonCommand.parse(
+      arguments: ["--foreground", "--role", "worker"],
+      homeDirectory: "/private/tmp/hostwright-role-test", environment: [:]
+    )
+    guard case .run(let workerConfiguration) = worker else { return XCTFail("Expected a worker configuration") }
+    XCTAssertEqual(workerConfiguration.role, .worker)
+    XCTAssertEqual(workerConfiguration.configPath, "")
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground", "--role", "unknown"]))
     XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground"]))
     XCTAssertThrowsError(try CLIControlRoute.classify(arguments: ["cluster", "init", "--state-db", "/tmp/wrong.sqlite"]))
+  }
+
+  func testWorkerAPIRejectsClusterOwnedMutationWithStableControlNodeError() throws {
+    try withPrivateHome { home in
+      let fixture = try makeService(home: home, role: .worker)
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let control = UUID().uuidString.lowercased()
+      let project = HostwrightResourceUUID.legacy(kind: "project", identifier: "project-cluster-owned")
+      let digest = String(repeating: "a", count: 64)
+      try store.withValidatedConnection { connection in
+        try connection.transaction {
+          try connection.run("""
+            INSERT INTO cluster_membership (
+              singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+              certificate_generation, membership_epoch
+            ) VALUES (1, ?, ?, ?, ?, 1, 1)
+            """, bindings: [.text(UUID().uuidString.lowercased()), .text(UUID().uuidString.lowercased()),
+                            .text(control), .text(digest)])
+          try connection.run("""
+            INSERT INTO cluster_accepted_assignments (
+              assignment_uuid, project_uuid, generation, fencing_token, manifest_sha256, placement_map_sha256, node_plan_sha256
+            ) VALUES (?, ?, 1, ?, ?, ?, ?)
+            """, bindings: [.text(UUID().uuidString.lowercased()), .text(project), .text(UUID().uuidString.lowercased()),
+                            .text(digest), .text(digest), .text(digest)])
+        }
+      }
+      let manifest = home.appendingPathComponent("owned.yaml")
+      try Data("""
+        version: 3
+        project: cluster-owned
+        services:
+          api:
+            image: example.invalid/api:latest
+            resources:
+              requests: {cpus: 1, memory: 512MiB}
+              limits: {cpus: 1, memory: 512MiB}
+        """.utf8).write(to: manifest)
+      try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: manifest.path)
+      let route = try CLIControlRoute.classify(arguments: ["up", manifest.path, "--confirm-plan", digest])
+        .withAuthorizationScope(CLIControlAuthorizationScope(projectIdentifier: project, resourceIdentifier: nil))
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let response = try client.send(ControlRequestEnvelope(
+        requestID: "worker-owned-test", operation: route.operation,
+        timeoutMilliseconds: 30_000, idempotencyKey: "worker-owned-test", body: route.requestBody()
+      ))
+      XCTAssertEqual(response.error?.code, "workerClusterOwned")
+      XCTAssertTrue(response.error?.message.contains(control) == true)
+      XCTAssertNil(try ClusterWorkerMutationGuard(store: store).protection(projectUUID: UUID()))
+    }
   }
 
   private func clusterControlClient(socketPath: String) throws -> PersistentControlClient {

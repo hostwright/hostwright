@@ -208,30 +208,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       }
       return resolution
     }
-    mutableCommandEnvironment.initializeCluster = nil
-    mutableCommandEnvironment.issueClusterInvitation = nil
-    mutableCommandEnvironment.clusterNodeRoster = nil
-    let enrollmentAuthority: ClusterEnrollmentAuthority?
-    if configuration.role == .control {
-      mutableCommandEnvironment.clusterNodeRoster = ClusterNodeRepository(store: store)
-      let bootstrap: ClusterControlBootstrap
-      if let clusterKeychain {
-        bootstrap = ClusterControlBootstrap(store: store, keychain: clusterKeychain)
-        enrollmentAuthority = ClusterEnrollmentAuthority(store: store, keychain: clusterKeychain)
-      } else {
-        bootstrap = ClusterControlBootstrap(store: store)
-        enrollmentAuthority = ClusterEnrollmentAuthority(store: store)
-      }
-      mutableCommandEnvironment.initializeCluster = {
-        do {
-          return try bootstrap.initialize()
-        } catch let error as ClusterCertificateLifecycleError {
-          throw HostwrightDiagnostic(code: .daemonUnavailable, message: error.description)
-        }
-      }
-    } else {
-      enrollmentAuthority = nil
-    }
+    let enrollmentAuthority = Self.configureClusterControl(
+      role: configuration.role, store: store, clusterKeychain: clusterKeychain, environment: &mutableCommandEnvironment
+    )
     let commandEnvironment = mutableCommandEnvironment
     let auditTrail = TamperEvidentAuditTrail(
       store: store,
@@ -429,13 +408,17 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     let admissionEngine = AdmissionPolicyEngine(
       repository: store.admission,
       workloadProfileResolver: { try profileEngine.resolve(id: $0) })
+    let workerFence = configuration.role == .worker ? WorkerLocalControlFence(store: store) : nil
     let streamAuthorizationPipeline = DaemonControlStreamAuthorizationPipeline(
       store: store,
       rbacAuthorizer: rbacAuthorizer,
       admissionEngine: admissionEngine,
       requestRepository: requestRepository,
       auditRecorder: auditTrail,
-      validateStreamRequest: { try streamSources.validateRequest($0) }
+      validateStreamRequest: {
+        try streamSources.validateRequest($0)
+        try workerFence?.requireMutableTarget($0)
+      }
     )
     let admissionAdministration = AdmissionAdministrationService(
       repository: store.admission, authorizer: rbacAuthorizer)
@@ -516,37 +499,12 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       path: resolution.layout.controlSocket,
       recoverStaleSocket: true
     )
-    let mutatingOperations = Set([
-      "up", "down", "run", "start", "stop", "restart", "rm", "update",
-      "image", "registry", "volume",
-      "audit.export",
-      "rbac.role.create", "rbac.role.update", "rbac.role.delete",
-      "rbac.binding.create", "rbac.binding.delete",
-      "rbac.delegation.create", "rbac.delegation.revoke",
-      "admission.policy.create", "admission.policy.set-enabled",
-      "admission.policy.delete", "admission.exception.create",
-      "admission.exception.delete",
-    ]).union(WorkloadProfileControlOperations.mutatingOperations)
-      .union(PluginControlOperations.mutatingOperations)
-      .union(SchedulerControlOperations.mutatingOperations)
-    let mutationClassifier: PersistentControlConnectionServer.MutationClassifier = { request in
-      if SchedulerControlOperations.isReadOnly(operation: request.operation) {
-        return false
-      }
-      if try CLIControlRoute.validateStreamPreparation(request: request) != nil {
-        return false
-      }
-      if let route = try CLIControlRoute.validate(request: request) {
-        return route.mutating
-      }
-      return mutatingOperations.contains(request.operation)
-    }
     let server = try PersistentControlConnectionServer(
       authenticator: authenticator,
       requestRepository: requestRepository,
       daemonGeneration: UInt64.random(in: 1...UInt64(Int64.max)),
       socketIdentity: listener.identity,
-      mutatingOperations: mutatingOperations,
+      mutatingOperations: DaemonControlOperationClassification.mutatingOperations,
       requestInputPreparer: { peer, request, input, deadline in
         var peerEnvironment = commandEnvironment
         peerEnvironment.lifecycleOperationIdempotencyKeySHA256 = try Self.lifecycleOperationIdentity(
@@ -565,6 +523,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           return try PersistentControlPreparedRequest(
             request: prepared.request,
             execution: { _, _ in
+              if let refusal = try workerFence?.refusal(request: prepared.request, route: prepared.route) { return refusal }
               let preparation = try streamSources.prepare(
                 peer: peer,
                 route: prepared.route,
@@ -595,7 +554,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           return try PersistentControlPreparedRequest(
             request: prepared.request,
             execution: { _, _ in
-              try CLIControlCommandExecutor.execute(prepared: prepared)
+              if let refusal = try workerFence?.refusal(request: prepared.request, route: prepared.route) { return refusal }
+              return try CLIControlCommandExecutor.execute(prepared: prepared)
             }
           )
         }
@@ -606,14 +566,14 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         return try StateUpgradeService(store: store).withBoundedStateAccessWait(
           lockWaitMilliseconds: lockWaitMilliseconds
         ) {
-          guard try mutationClassifier(request) else { return try operation() }
+          guard try DaemonControlOperationClassification.isMutation(request) else { return try operation() }
           return try StateUpgradeService(store: store).withSerializedLifecycleMutation(
             lockWaitMilliseconds: lockWaitMilliseconds,
             operation
           )
         }
       },
-      mutationClassifier: mutationClassifier,
+      mutationClassifier: DaemonControlOperationClassification.isMutation,
       auditRecorder: auditTrail,
       authorizer: { peer, request, at in
         let scope = try CLIControlRoute.validateStreamPreparation(request: request)?
@@ -676,7 +636,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         )
       },
       handler: { peer, request, _ in
-        try Self.handle(
+        if let refusal = try workerFence?.refusal(request: request, route: nil) { return refusal }
+        return try Self.handle(
           peer: peer, request: request, localAPI: localAPI,
           commandEnvironment: commandEnvironment, streamSources: streamSources,
           auditTrail: auditTrail,

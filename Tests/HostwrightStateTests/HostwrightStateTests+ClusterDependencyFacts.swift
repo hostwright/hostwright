@@ -146,7 +146,7 @@ extension HostwrightStateTests {
     }
 }
 
-private struct DependencyFactsFixture {
+struct DependencyFactsFixture {
     let cluster = UUID()
     let worker = UUID()
     let control = UUID()
@@ -157,9 +157,9 @@ private struct DependencyFactsFixture {
     let target: ClusterDependencyTarget
     let secondTarget: ClusterDependencyTarget
 
-    init() throws {
+    init(manifest suppliedManifest: String? = nil) throws {
         let project = UUID()
-        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated(suppliedManifest ?? """
             version: 3
             project: example
             services:

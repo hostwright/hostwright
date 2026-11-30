@@ -66,6 +66,10 @@ final class SchedulerManifestPreferenceTests: XCTestCase {
             $0.hasPrefix("preferred-anti-affinity:") && $0.contains("not-equals")
         })
 
+        XCTAssertTrue(decision.explanation.detailKeys.contains("score:preferred-affinity:reward=2500"))
+        let alternative = try XCTUnwrap(decision.feasibleAlternatives.first { $0.nodeID == west.nodeID })
+        XCTAssertTrue(alternative.topologyDetails?.contains("score:preferred-anti-affinity:penalty=3500") == true)
+
         let encoded = try JSONEncoder().encode(topology)
         let decoded = try JSONDecoder().decode(
             SchedulerTopologyPreference.self,
@@ -74,6 +78,50 @@ final class SchedulerManifestPreferenceTests: XCTestCase {
         XCTAssertEqual(decoded, topology)
         XCTAssertEqual(decoded.preferredAffinity[0].selector, eastSelector)
         XCTAssertEqual(decoded.preferredAntiAffinity[0].selector, westSelector)
+    }
+
+    func testScheduleAnywayScoresProjectedSkewAndKeepsOverSkewNodesFeasible() throws {
+        let group = "demo/web"
+        let rule = try SchedulerHardTopologySpread(
+            topologyKey: "zone", maxSkew: 1, whenUnsatisfiable: .scheduleAnyway, groupID: group
+        )
+        let east = try node("00000000-0000-0000-0000-000000000011", allocation: 1, labels: ["zone": "east"])
+        let west = try node("00000000-0000-0000-0000-000000000012", labels: ["zone": "west"])
+        let existing = try SchedulerWorkload(
+            requirements: WorkloadPlacementRequirements(
+                workloadID: UUID(), request: ResourceVector(["cpu": 1]),
+                affinity: NodeAffinity(requiredLabels: ["zone": "east"])
+            ),
+            priority: 2, subjectID: "subject", projectID: "project",
+            topology: SchedulerTopologyPreference(groupID: group)
+        )
+        let placed = try SchedulerExistingPlacement(
+            workloadID: existing.workloadID, nodeID: east.nodeID,
+            allocation: ResourceVector(["cpu": 1]), topologyGroupID: group
+        )
+        let workload = try SchedulerWorkload(
+            requirements: WorkloadPlacementRequirements(
+                workloadID: UUID(), request: ResourceVector(["cpu": 1]),
+                affinity: NodeAffinity(topologySpreads: [rule])
+            ),
+            priority: 1, subjectID: "subject", projectID: "project"
+        )
+        let input = try SchedulerEngineInput(
+            pendingWorkloads: [workload, existing], nodes: [east, west], existingPlacements: [placed],
+            scoringWeights: SchedulerScoreWeights(
+                fragmentation: 0, fairness: 0, topology: 1, locality: 0, hostPressureEnergy: 0, disruption: 0
+            )
+        )
+
+        let decision = try XCTUnwrap(SchedulerEngine().plan(input).workloadDecisions.first { $0.workloadID == workload.workloadID })
+        XCTAssertEqual(decision.chosenNodeID, west.nodeID)
+        XCTAssertTrue(decision.explanation.detailKeys.contains {
+            $0.hasPrefix("score:schedule-anyway:zone:") && $0.contains("projected-skew=0")
+        })
+        let alternative = try XCTUnwrap(decision.feasibleAlternatives.first { $0.nodeID == east.nodeID })
+        XCTAssertTrue(alternative.topologyDetails?.contains {
+            $0.hasPrefix("score:schedule-anyway:zone:") && $0.contains("projected-skew=2")
+        } == true)
     }
 
     func testPreferredSelectorInputOrderAndDuplicateSelectorsAreDeterministic() throws {
@@ -159,7 +207,8 @@ final class SchedulerManifestPreferenceTests: XCTestCase {
                 runtime: "linux-vm",
                 provider: "provider",
                 labels: labels
-            )
+            ),
+            topologyDomains: labels
         )
     }
 }

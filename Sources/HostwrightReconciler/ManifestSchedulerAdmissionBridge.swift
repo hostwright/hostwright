@@ -367,15 +367,6 @@ public enum ManifestSchedulerAdmissionBridge {
         if let disruption = policy.disruption, !disruption.isEmpty {
             blockers.append(.disruptionUnsupported)
         }
-        if !policy.preferredAffinity.isEmpty {
-            blockers.append(.preferredAffinityUnsupported)
-        }
-        if !policy.preferredAntiAffinity.isEmpty {
-            blockers.append(.preferredAntiAffinityUnsupported)
-        }
-        if policy.topologySpread.contains(where: { $0.whenUnsatisfiable == .scheduleAnyway }) {
-            blockers.append(.topologyOptimizationUnsupported)
-        }
         return blockers
     }
 

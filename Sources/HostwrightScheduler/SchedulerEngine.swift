@@ -1632,7 +1632,7 @@ private struct SchedulerEngineCandidate {
     let postAllocation: ResourceVector
 }
 
-private struct SchedulerEngineObservation {
+struct SchedulerEngineObservation {
     let workloadID: UUID
     let nodeID: UUID
     let topologyGroupID: String?
@@ -1664,23 +1664,6 @@ private struct SchedulerEngineFairnessContext {
     let unusedGuaranteeByKey: [SchedulerEngineFairnessKey: Int64]
     let totalUnusedGuarantee: Int64
     let weightedShares: [SchedulerEngineFairnessKey: Int64]
-}
-
-private struct SchedulerEngineTopologySpreadKey: Hashable {
-    let spreadKey: String
-    let groupID: String?
-}
-
-private struct SchedulerEngineTopologyIndex {
-    static let empty = SchedulerEngineTopologyIndex(
-        observationsByNodeID: [:],
-        spreadCounts: [:],
-        availableDomainsBySpreadKey: [:]
-    )
-
-    let observationsByNodeID: [UUID: Set<UUID>]
-    let spreadCounts: [SchedulerEngineTopologySpreadKey: [String: Int64]]
-    let availableDomainsBySpreadKey: [String: Set<String>]
 }
 
 private struct SchedulerEngineFairnessMetrics {
@@ -1797,7 +1780,7 @@ private extension SchedulerEngine {
                 charge: order.charge
             )
             let hardTopologyContext: HardTopologySpreadContext?
-            if chargedRequirements.affinity.topologySpreads.isEmpty {
+            if !chargedRequirements.affinity.topologySpreads.contains(where: { $0.whenUnsatisfiable == .doNotSchedule }) {
                 hardTopologyContext = nil
             } else {
                 hardTopologyContext = try topologyContext(
@@ -1807,18 +1790,9 @@ private extension SchedulerEngine {
                     }
                 )
             }
-            let topologyIndex: SchedulerEngineTopologyIndex
-            if workload.topology.spreadKey != nil
-                || !workload.topology.affinityWorkloadIDs.isEmpty
-                || !workload.topology.antiAffinityWorkloadIDs.isEmpty {
-                topologyIndex = makeTopologyIndex(
-                    states: baselineStates,
-                    observations: observations,
-                    excluding: workload.workloadID
-                )
-            } else {
-                topologyIndex = .empty
-            }
+            let topologyScoring = SchedulerTopologyScoring(
+                workload: workload, nodeTopologyDomains: nodeTopologyDomains, observations: observations
+            )
 
             var failures: [SchedulerFilterFailure] = []
             var candidates: [SchedulerEngineCandidate] = []
@@ -1854,7 +1828,7 @@ private extension SchedulerEngine {
                     postAllocation: postAllocation,
                     maxima: maxima,
                     fairnessContext: baselineFairnessContext,
-                    topologyIndex: topologyIndex,
+                    topologyScoring: topologyScoring,
                     existingPlacement: existing,
                     weights: input.scoringWeights
                 )
@@ -1898,17 +1872,19 @@ private extension SchedulerEngine {
                 let outcome: SchedulerDecisionOutcome = retained
                     ? .retainedExistingPlacement
                     : .placed
-                let alternatives = alternatives(
+                let alternatives = try alternatives(
                     candidates: sortedCandidates,
                     selected: selected,
                     limits: input.limits,
                     maxCount: input.stabilityPolicy.maxReconsiderationCount
-                )
+                ) { candidate in
+                    try topologyScoring.explanation(on: nodeStates[candidate.nodeIndex].node)
+                }
                 let explanation = try placementExplanation(
                     outcome: outcome,
-                    workloadID: workload.workloadID,
-                    nodeID: nodeStates[selected.nodeIndex].nodeID,
                     topology: workload.topology,
+                    scoringDetails: topologyScoring.explanation(on: nodeStates[selected.nodeIndex].node)
+                        .filter { $0.utf8.count <= input.limits.maxStringBytes },
                     failures: failures,
                     alternatives: alternatives,
                     charge: order.charge,
@@ -2396,50 +2372,6 @@ private extension SchedulerEngine {
         )
     }
 
-    func makeTopologyIndex(
-        states: [SchedulerEngineNodeState],
-        observations: [SchedulerEngineObservation],
-        excluding workloadID: UUID
-    ) -> SchedulerEngineTopologyIndex {
-        let domainsByNodeID = Dictionary(
-            uniqueKeysWithValues: states.map { ($0.nodeID, $0.node.topologyDomains) }
-        )
-        var observationsByNodeID: [UUID: Set<UUID>] = [:]
-        var spreadCounts: [SchedulerEngineTopologySpreadKey: [String: Int64]] = [:]
-        var availableDomainsBySpreadKey: [String: Set<String>] = [:]
-
-        for domains in domainsByNodeID.values {
-            for (spreadKey, value) in domains {
-                availableDomainsBySpreadKey[spreadKey, default: []].insert(value)
-            }
-        }
-        for observation in observations where observation.workloadID != workloadID {
-            observationsByNodeID[observation.nodeID, default: []].insert(observation.workloadID)
-            guard let domains = domainsByNodeID[observation.nodeID] else {
-                continue
-            }
-            for (spreadKey, value) in domains {
-                let allGroupsKey = SchedulerEngineTopologySpreadKey(
-                    spreadKey: spreadKey,
-                    groupID: nil
-                )
-                spreadCounts[allGroupsKey, default: [:]][value, default: 0] += 1
-                if let groupID = observation.topologyGroupID {
-                    let groupKey = SchedulerEngineTopologySpreadKey(
-                        spreadKey: spreadKey,
-                        groupID: groupID
-                    )
-                    spreadCounts[groupKey, default: [:]][value, default: 0] += 1
-                }
-            }
-        }
-        return SchedulerEngineTopologyIndex(
-            observationsByNodeID: observationsByNodeID,
-            spreadCounts: spreadCounts,
-            availableDomainsBySpreadKey: availableDomainsBySpreadKey
-        )
-    }
-
     func removingExistingPlacement(
         _ placement: SchedulerExistingPlacement?,
         from states: [SchedulerEngineNodeState]
@@ -2743,7 +2675,7 @@ private extension SchedulerEngine {
         postAllocation: ResourceVector,
         maxima: [String: Int64],
         fairnessContext: SchedulerEngineFairnessContext,
-        topologyIndex: SchedulerEngineTopologyIndex,
+        topologyScoring: SchedulerTopologyScoring,
         existingPlacement: SchedulerExistingPlacement?,
         weights: SchedulerScoreWeights
     ) throws -> SchedulerScoreComponents {
@@ -2760,11 +2692,7 @@ private extension SchedulerEngine {
             postAllocation: postAllocation,
             fairnessContext: fairnessContext
         )
-        let topology = try topologyScore(
-            workload: workload,
-            node: node,
-            topologyIndex: topologyIndex
-        )
+        let topology = try topologyScoring.score(on: node)
         let locality = localityScore(workload: workload, node: node)
         let host = hostPressureEnergyScore(node.posture)
         let disruption = disruptionScore(
@@ -3031,98 +2959,6 @@ private extension SchedulerEngine {
         return dominant
     }
 
-    func topologyScore(
-        workload: SchedulerWorkload,
-        node: SchedulerNode,
-        topologyIndex: SchedulerEngineTopologyIndex
-    ) throws -> Int64 {
-        let preference = workload.topology
-        var score: Int64 = SchedulerEngineContractValidation.scale / 2
-        if let spreadKey = preference.spreadKey,
-           let domain = node.topologyDomains[spreadKey] {
-            let spreadKey = SchedulerEngineTopologySpreadKey(
-                spreadKey: spreadKey,
-                groupID: preference.groupID
-            )
-            var counts = topologyIndex.spreadCounts[spreadKey] ?? [:]
-            for value in topologyIndex.availableDomainsBySpreadKey[spreadKey.spreadKey] ?? [] {
-                counts[value, default: 0] = counts[value, default: 0]
-            }
-            let maximum = counts.values.max() ?? 0
-            if maximum == 0 {
-                score = SchedulerEngineContractValidation.scale
-            } else {
-                let candidateCount = (counts[domain] ?? 0) + 1
-                let denominator = maximum + 1
-                let numerator = max(0, denominator - min(candidateCount, denominator))
-                let scaled = try SchedulerCheckedMath.multiply(
-                    numerator,
-                    SchedulerEngineContractValidation.scale,
-                    field: "topology-spread"
-                )
-                score = scaled / denominator
-            }
-            if preference.preferredDomainValues.contains(domain) {
-                score = max(score, 8_500)
-            }
-        }
-
-        if !preference.affinityWorkloadIDs.isEmpty
-            || !preference.antiAffinityWorkloadIDs.isEmpty {
-            let observationsOnNode = topologyIndex.observationsByNodeID[node.nodeID] ?? []
-            if preference.affinityWorkloadIDs.contains(where: observationsOnNode.contains) {
-                score = min(SchedulerEngineContractValidation.scale, score + 2_500)
-            }
-            if preference.antiAffinityWorkloadIDs.contains(where: observationsOnNode.contains) {
-                score = max(0, score - 4_000)
-            }
-        }
-        let affinityReward = try weightedSelectorAdjustment(
-            preference.preferredAffinity,
-            labels: node.snapshot.labels,
-            maximumAdjustment: 2_500
-        )
-        let antiAffinityPenalty = try weightedSelectorAdjustment(
-            preference.preferredAntiAffinity,
-            labels: node.snapshot.labels,
-            maximumAdjustment: 3_500
-        )
-        score = try SchedulerCheckedMath.add(score, affinityReward, field: "preferred-affinity-score")
-        score = max(
-            0,
-            try SchedulerCheckedMath.subtract(
-                score,
-                antiAffinityPenalty,
-                field: "preferred-anti-affinity-score"
-            )
-        )
-        return SchedulerEngineCheckedScore.clamp(score)
-    }
-
-    func weightedSelectorAdjustment(
-        _ preferences: [SchedulerWeightedLabelSelectorPreference],
-        labels: [String: String],
-        maximumAdjustment: Int64
-    ) throws -> Int64 {
-        guard !preferences.isEmpty else {
-            return 0
-        }
-        let totalWeight = try SchedulerCheckedMath.sum(
-            preferences.map(\.weight),
-            field: "preferred-selector-total-weight"
-        )
-        let matchedWeight = try SchedulerCheckedMath.sum(
-            preferences.filter { $0.selector.matches(labels) }.map(\.weight),
-            field: "preferred-selector-matched-weight"
-        )
-        let numerator = try SchedulerCheckedMath.multiply(
-            matchedWeight,
-            maximumAdjustment,
-            field: "preferred-selector-score"
-        )
-        return numerator / totalWeight
-    }
-
     func localityScore(workload: SchedulerWorkload, node: SchedulerNode) -> Int64 {
         let preference = workload.locality
         if preference.preferredNodeIDs.contains(node.nodeID) {
@@ -3224,35 +3060,24 @@ private extension SchedulerEngine {
         candidates: [SchedulerEngineCandidate],
         selected: SchedulerEngineCandidate,
         limits: SchedulerEngineLimits,
-        maxCount: Int
-    ) -> [SchedulerNodeAlternative] {
+        maxCount: Int,
+        topologyDetails: (SchedulerEngineCandidate) throws -> [String]
+    ) throws -> [SchedulerNodeAlternative] {
         let count = min(limits.maxAlternativeCount, maxCount)
-        var values = candidates.prefix(count).map {
-            SchedulerNodeAlternative(nodeID: $0.nodeID, scoreComponents: $0.score)
+        var values = Array(candidates.prefix(count))
+        if count > 0, !values.contains(where: { $0.nodeID == selected.nodeID }) {
+            values = Array(values.prefix(count - 1))
+            values.append(selected)
         }
-        if !values.contains(where: { $0.nodeID == selected.nodeID }),
-           count > 0 {
-            if values.count == count {
-                values[values.count - 1] = SchedulerNodeAlternative(
-                    nodeID: selected.nodeID,
-                    scoreComponents: selected.score
-                )
-            } else {
-                values.append(
-                    SchedulerNodeAlternative(
-                        nodeID: selected.nodeID,
-                        scoreComponents: selected.score
-                    )
-                )
-            }
+        return try values.map { candidate in
+            let details = candidate.nodeID == selected.nodeID ? [] : try topologyDetails(candidate)
+            let bounded = Array(Set(details.filter { $0.utf8.count <= limits.maxStringBytes })
+                .sorted().prefix(SchedulerEngineLimits.absoluteMaxExplanationDetails))
+            return SchedulerNodeAlternative(
+                nodeID: candidate.nodeID, scoreComponents: candidate.score,
+                topologyDetails: bounded.isEmpty ? nil : bounded
+            )
         }
-        return values
-    }
-}
-
-private enum SchedulerEngineCheckedScore {
-    static func clamp(_ value: Int64) -> Int64 {
-        min(max(value, 0), SchedulerEngineContractValidation.scale)
     }
 }
 
@@ -3652,9 +3477,8 @@ private extension SchedulerEngine {
 
     func placementExplanation(
         outcome: SchedulerDecisionOutcome,
-        workloadID: UUID,
-        nodeID: UUID,
         topology: SchedulerTopologyPreference,
+        scoringDetails: [String],
         failures: [SchedulerFilterFailure],
         alternatives: [SchedulerNodeAlternative],
         charge: ResourceVector,
@@ -3676,7 +3500,8 @@ private extension SchedulerEngine {
                 charge: charge,
                 rawRequest: rawRequest,
                 declaredLimit: declaredLimit,
-                includeScore: true
+                includeScore: true,
+                additionalDetails: scoringDetails
             )
         )
     }
@@ -3690,7 +3515,21 @@ private extension SchedulerEngine {
         rawRequest: ResourceVector,
         declaredLimit: ResourceVector?
     ) throws -> SchedulerDecisionExplanation {
-        try SchedulerDecisionExplanation(
+        let details = [
+            "preemption-intent",
+            "requires-fence",
+            "intent-digest:\(proposal.intentDigest)",
+            "preemption-incoming-policy:\(proposal.policy.incomingNonPreempting)",
+            "preemption-authorized:\(proposal.policy.preemptionAuthorized)",
+            "preemption-minimum-priority-gap:\(proposal.policy.minimumPriorityGap)",
+            "preemption-starvation-safeguard:\(proposal.policy.protectedVictimStarvationAgeUnits)",
+            "preemption-grace-period:\(proposal.policy.gracePeriodUnits)",
+            "preemption-checkpoint-required:\(proposal.policy.checkpointRequired)",
+            "preemption-drain-required:\(proposal.policy.drainRequired)",
+            "preemption-authorization-reference:\(proposal.policy.authorizationReference ?? "none")",
+            "preemption-workload-eligibility:eligible"
+        ]
+        return try SchedulerDecisionExplanation(
             code: .preemptionProposed,
             summary: "No node fits without lower-priority work; a deterministic preemption intent was returned.",
             detailKeys: explanationDetails(
@@ -3700,21 +3539,9 @@ private extension SchedulerEngine {
                 charge: charge,
                 rawRequest: rawRequest,
                 declaredLimit: declaredLimit,
-                includeScore: false
-            ) + [
-                "preemption-intent",
-                "requires-fence",
-                "intent-digest:\(proposal.intentDigest)",
-                "preemption-incoming-policy:\(proposal.policy.incomingNonPreempting)",
-                "preemption-authorized:\(proposal.policy.preemptionAuthorized)",
-                "preemption-minimum-priority-gap:\(proposal.policy.minimumPriorityGap)",
-                "preemption-starvation-safeguard:\(proposal.policy.protectedVictimStarvationAgeUnits)",
-                "preemption-grace-period:\(proposal.policy.gracePeriodUnits)",
-                "preemption-checkpoint-required:\(proposal.policy.checkpointRequired)",
-                "preemption-drain-required:\(proposal.policy.drainRequired)",
-                "preemption-authorization-reference:\(proposal.policy.authorizationReference ?? "none")",
-                "preemption-workload-eligibility:eligible"
-            ]
+                includeScore: false,
+                additionalDetails: details
+            )
         )
     }
 
@@ -3748,7 +3575,8 @@ private extension SchedulerEngine {
         charge: ResourceVector,
         rawRequest: ResourceVector,
         declaredLimit: ResourceVector?,
-        includeScore: Bool
+        includeScore: Bool,
+        additionalDetails: [String] = []
     ) -> [String] {
         var details = Array(Set(failures.map { $0.code.rawValue })).sorted()
         if includeScore {
@@ -3761,12 +3589,6 @@ private extension SchedulerEngine {
                 "score:disruption"
             ])
         }
-        details.append(contentsOf: topology.preferredAffinity.map {
-            "preferred-affinity:\($0.orderingKey)"
-        })
-        details.append(contentsOf: topology.preferredAntiAffinity.map {
-            "preferred-anti-affinity:\($0.orderingKey)"
-        })
         details.append("alternatives:\(alternatives.count)")
         let chargedResources = Set(charge.resourceNames)
             .union(declaredLimit?.resourceNames ?? [])
@@ -3774,7 +3596,15 @@ private extension SchedulerEngine {
         for resource in chargedResources where declaredLimit != nil || charge[resource] != rawRequest[resource] {
             details.append("limit-charge:\(resource):\(charge[resource])")
         }
-        return Array(Set(details)).sorted()
+        let limit = SchedulerEngineLimits.absoluteMaxExplanationDetails
+        let extras = Set(additionalDetails.filter { $0.utf8.count <= SchedulerEngineLimits.absoluteMaxStringBytes })
+        let primary = Set(details).subtracting(extras).sorted()
+        var selected = Array((extras.sorted() + primary).prefix(limit))
+        let selectors = topology.preferredAffinity.map { "preferred-affinity:\($0.orderingKey)" }
+            + topology.preferredAntiAffinity.map { "preferred-anti-affinity:\($0.orderingKey)" }
+        selected += Set(selectors.filter { $0.utf8.count <= SchedulerEngineLimits.absoluteMaxStringBytes })
+            .subtracting(selected).sorted().prefix(limit - selected.count)
+        return selected.sorted()
     }
 
     func stableDecisionID(

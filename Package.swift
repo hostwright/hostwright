@@ -347,6 +347,7 @@ let package = Package(
         .executableTarget(
             name: "HostwrightCriticalFuzzer",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlPlane",
                 "HostwrightImport",
                 "HostwrightManifest",

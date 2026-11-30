@@ -84,6 +84,35 @@ and the source, artifact, and cleanup bindings. Promotion publishes the accepted
 signed bytes without rebuilding. Reuse results for unchanged inputs with their
 original bindings and a recorded comparison.
 
+## Cluster Proof Bundle
+
+Use the [cluster proof scenarios](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#proof-scenarios-v3-80)
+for operator-run checks. `python3 scripts/qualification/cluster-proof-evidence.py
+preflight --tier T3` lists the release and topology inputs and reports the
+conditions that block the rehearsal. The script accepts T2b and T3 rehearsals and
+T4 live evidence. Supply the exact signed artifact and digest, release directory,
+signing team, control node UUID, and one or two worker UUIDs. The verifier checks
+the artifact against `hostwright-dist verify-release`.
+
+Keep the captures in a private directory with one `S1` through `S15` subdirectory
+per applicable scenario. Each directory contains a `transcript.txt` and
+`scenario.json`. The receipt records an `outcome`, `durationMilliseconds`,
+`checks` mapping the required check names from preflight to attachment filenames,
+and `nodeEvidence` keyed by node UUID with `stateSHA256`, `auditHeadSHA256`, and
+`eventCursor`. A passing capture includes a reviewed `screen.mp4` or `screen.mov`.
+S1 also requires the `observe-s1` output saved as `S1/node-readiness.json` and linked
+from the readiness and version checks. S14 uses the direct and relayed measurement
+report as `S14/measurement.json`. With one worker, S15 is recorded as unproved.
+
+Use `rehearse --capture` to check partial captures, `seal --capture --bundle` to
+write the archive, and `verify --bundle --prompt-canary` to recheck it on the
+control Mac. Pass the same tier, release, and topology inputs to each command.
+Sealing prompts for the disposable S5 canary, hashes each member, and rejects
+known credential markers and the canary. Pause capture for token issuance and
+handoff, and review recordings for visible secrets before sealing. The script
+checks evidence files and records outcomes. Operators run the scenarios and
+review the observations.
+
 ## Evidence Storage
 
 Schemas, runners, and sanitized reviewed evidence may be committed. Machine-local paths, hostnames, account names, credentials, raw secrets, and unrelated resource identifiers must not be committed. CI or release artifacts retain full command logs after redaction; public docs summarize only evidence that passed for the exact reviewed commit.

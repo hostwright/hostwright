@@ -1565,6 +1565,7 @@ final class Phase07NetworkManifestTests: XCTestCase {
                 targetPort: 8080
                 peerUUID: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
                 role: listener
+                maximumConnections: 4
                 trust:
                   wireRouteUUID: dddddddd-dddd-4ddd-8ddd-dddddddddddd
                   wireGeneration: 1
@@ -1595,12 +1596,21 @@ final class Phase07NetworkManifestTests: XCTestCase {
 
         let tunnel = try XCTUnwrap(manifest.tunnels["peer-api"])
         XCTAssertEqual(tunnel.role, .listener)
+        XCTAssertEqual(tunnel.maximumConnections, 4)
         XCTAssertEqual(tunnel.bindEndpoint?.host, "10.0.0.8")
         XCTAssertNotNil(tunnel.trust?.peerIdentityURI)
         XCTAssertNil(tunnel.trust?.peerDNSName)
         let canonical = try ManifestCanonicalEncoder.encode(manifest)
         XCTAssertTrue(canonical.contains(#"role: "listener""#))
         XCTAssertTrue(canonical.contains("peerTrustAnchorSHA256:"))
+        XCTAssertTrue(canonical.contains("maximumConnections: 4"))
+        for limit in [0, 33] {
+            assertFailure(
+                canonical.replacingOccurrences(of: "maximumConnections: 4", with: "maximumConnections: \(limit)"),
+                contains: "maximumConnections must be 1 through 32",
+                path: "$.tunnels.peer-api.maximumConnections"
+            )
+        }
         XCTAssertEqual(try ManifestValidator.validated(canonical), manifest)
     }
 
@@ -1640,6 +1650,7 @@ final class Phase07NetworkManifestTests: XCTestCase {
 
         let tunnel = try XCTUnwrap(manifest.tunnels["peer-api"])
         XCTAssertEqual(tunnel.role, .dialer)
+        XCTAssertNil(tunnel.maximumConnections)
         XCTAssertEqual(tunnel.targetService, "remote-api")
         XCTAssertTrue(try XCTUnwrap(tunnel.bindEndpoint).isLoopback)
         XCTAssertEqual(tunnel.trust?.peerDNSName, "peer.example.test")

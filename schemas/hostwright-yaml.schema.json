@@ -409,6 +409,7 @@
           "items": { "$ref": "#/$defs/tunnelEndpoint" }
         },
         "relayEndpoint": { "$ref": "#/$defs/tunnelEndpoint" },
+        "maximumConnections": { "type": "integer", "minimum": 1, "maximum": 32 },
         "bonjourDiscovery": {
           "type": "boolean",
           "default": true
@@ -460,7 +461,8 @@
             "not": {
               "anyOf": [
                 { "required": ["trust"] },
-                { "required": ["bindEndpoint"] }
+                { "required": ["bindEndpoint"] },
+                { "required": ["maximumConnections"] }
               ]
             },
             "anyOf": [

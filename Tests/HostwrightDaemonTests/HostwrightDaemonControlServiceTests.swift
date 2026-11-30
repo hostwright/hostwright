@@ -240,10 +240,14 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
           close(descriptor)
           throw error
         }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-          let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-          close(descriptor)
-          throw error
+        let deadline = ContinuousClock.now + .seconds(2)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+          let failure = errno
+          guard (failure == EWOULDBLOCK || failure == EINTR), ContinuousClock.now < deadline else {
+            close(descriptor)
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+          }
+          Thread.sleep(forTimeInterval: 0.01)
         }
         let released = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {

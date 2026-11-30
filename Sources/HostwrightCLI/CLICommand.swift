@@ -268,6 +268,7 @@ public enum CLICommand: Equatable, Sendable {
     case volume(options: StorageCLIOptions)
     case daemon(options: DaemonCLIOptions)
     case clusterInit(output: CLIOutputFormat)
+    case nodeAdd(ClusterNodeAddOptions)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
     case ownership(options: OwnershipCLIOptions)
@@ -350,6 +351,8 @@ public enum CLICommand: Equatable, Sendable {
             return .image(options: try ImageCLIParser.parse(arguments: arguments))
         case "volume":
             return .volume(options: try StorageCLIParser.parse(arguments: arguments))
+        case "node" where arguments.dropFirst().first == "add":
+            return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
         case "cluster":
             guard arguments.dropFirst().first == "init" else {
                 throw CLIUsageError("cluster requires init.")

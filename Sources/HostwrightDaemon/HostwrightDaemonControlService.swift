@@ -69,12 +69,28 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
 
   static func unaryInputEnvironment(
     for command: CLICommand, input: OwnedInputDescriptor?, deadline: ControlTransportDeadline,
-    environment: CLIEnvironment
+    environment: CLIEnvironment, peer: UnixPeerIdentity? = nil,
+    enrollmentAuthority: ClusterEnrollmentAuthority? = nil
   ) throws -> CLIEnvironment {
     guard CLIControlCommandExecutor.requiresUnaryInput(command) == (input != nil) else {
       throw HostwrightDiagnostic(code: .controlAPIInvalid, message: "The CLI command requires its exact protected input channel.")
     }
     guard let input else { return environment }
+    if case .nodeAdd = command {
+      guard let peer else { throw PersistentControlServerError.invalidRequest }
+      try input.bindConsumer("node.add")
+      var scoped = environment
+      if let enrollmentAuthority {
+        scoped.issueClusterInvitation = { name, address in
+          try DaemonClusterInvitationDelivery.deliver(
+            nodeName: name, address: address, authority: enrollmentAuthority, input: input, peer: peer, deadline: deadline
+          )
+        }
+      } else {
+        scoped.issueClusterInvitation = nil
+      }
+      return scoped
+    }
     let identity: String
     switch command {
     case .secret(let options):
@@ -191,12 +207,16 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       return resolution
     }
     mutableCommandEnvironment.initializeCluster = nil
+    mutableCommandEnvironment.issueClusterInvitation = nil
+    let enrollmentAuthority: ClusterEnrollmentAuthority?
     if configuration.role == .control {
       let bootstrap: ClusterControlBootstrap
       if let clusterKeychain {
         bootstrap = ClusterControlBootstrap(store: store, keychain: clusterKeychain)
+        enrollmentAuthority = ClusterEnrollmentAuthority(store: store, keychain: clusterKeychain)
       } else {
         bootstrap = ClusterControlBootstrap(store: store)
+        enrollmentAuthority = ClusterEnrollmentAuthority(store: store)
       }
       mutableCommandEnvironment.initializeCluster = {
         do {
@@ -205,6 +225,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           throw HostwrightDiagnostic(code: .daemonUnavailable, message: error.description)
         }
       }
+    } else {
+      enrollmentAuthority = nil
     }
     let commandEnvironment = mutableCommandEnvironment
     let auditTrail = TamperEvidentAuditTrail(
@@ -556,7 +578,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         if let route = try CLIControlRoute.validate(request: request) {
           let command = try CLICommand.parse(arguments: route.arguments)
           peerEnvironment = try Self.unaryInputEnvironment(
-            for: command, input: input, deadline: deadline, environment: peerEnvironment
+            for: command, input: input, deadline: deadline, environment: peerEnvironment,
+            peer: peer.binding.peer, enrollmentAuthority: enrollmentAuthority
           )
         } else if input != nil {
           throw PersistentControlServerError.invalidRequest

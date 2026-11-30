@@ -195,6 +195,31 @@ package struct ClusterEnrollmentRepository: Sendable {
         }
     }
 
+    package func withdraw(_ invitation: ClusterEnrollmentInvitation, removeSecret: () throws -> Void) throws {
+        let key: [SQLiteValue] = [
+            .text(invitation.tokenID.uuidString.lowercased()),
+            .text(invitation.workerNodeUUID.uuidString.lowercased()),
+            .text(invitation.nodeName), .text(invitation.nodeAddress),
+            .text(invitation.authoritySHA256), .int64(invitation.authorityGeneration),
+            .int64(invitation.issuedAtMilliseconds), .int64(invitation.expiresAtMilliseconds),
+            .text(invitation.clusterUUID.uuidString.lowercased()),
+            .text(invitation.controlNodeUUID.uuidString.lowercased())
+        ]
+        let predicate = """
+            token_id = ? AND bound_node_uuid = ? AND node_name = ? AND node_address = ?
+            AND authority_sha256 = ? AND authority_generation = ? AND issued_at_ms = ?
+            AND expires_at_ms = ? AND used_at_ms IS NULL AND rejoin = 0
+            AND EXISTS (SELECT 1 FROM cluster_identity WHERE singleton = 1 AND cluster_uuid = ? AND control_node_uuid = ?)
+            """
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                guard try !connection.query("SELECT 1 FROM cluster_join_tokens WHERE \(predicate)", bindings: key).isEmpty else { return }
+                try removeSecret()
+                try connection.run("DELETE FROM cluster_join_tokens WHERE \(predicate)", bindings: key)
+            }
+        }
+    }
+
     package func pruneExpired(at nowMilliseconds: Int64, removeSecret: (_ tokenID: UUID) throws -> Void) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {

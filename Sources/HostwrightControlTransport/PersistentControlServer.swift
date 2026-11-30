@@ -545,7 +545,7 @@ public struct PersistentControlConnectionServer: Sendable {
       operation: originalRequest.operation,
       revision: requestRevision
     ) {
-      let isClusterBootstrap = originalRequest.operation == "cluster.init"
+      let isClusterOperation = ControlProtocolCompatibility.requiredRevision(for: originalRequest.operation) == .current
       return (
         ControlResponseEnvelope(
           protocolRevision: requestRevision,
@@ -553,9 +553,9 @@ public struct PersistentControlConnectionServer: Sendable {
           status: .rejected,
           reasonCode: .unsupportedProtocolRevision,
           error: SanitizedError(
-            code: isClusterBootstrap ? "clusterProtocolRevisionRequired" : "schedulerProtocolRevisionRequired",
-            message: isClusterBootstrap
-              ? "Cluster initialization requires control protocol revision 2.3."
+            code: isClusterOperation ? "clusterProtocolRevisionRequired" : "schedulerProtocolRevisionRequired",
+            message: isClusterOperation
+              ? "This cluster operation requires control protocol revision 2.3."
               : "This scheduler operation requires control protocol revision 2.2 or later."
           )
         ),

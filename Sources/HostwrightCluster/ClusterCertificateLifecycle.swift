@@ -2591,6 +2591,29 @@ public final class ClusterCertificateLifecycle:
         }
     }
 
+    func hasPersistedState() throws -> Bool {
+        try files.withLock {
+            if try files.loadMetadata() != nil { return true }
+            return try files.loadJournal() != nil
+        }
+    }
+
+    func recoverControlIdentity(
+        clusterID: ClusterID, nodeID: ClusterNodeID
+    ) throws -> ClusterCertificateLifecycleMetadata? {
+        try files.withLock {
+            if let metadata = try files.loadMetadata(),
+               metadata.clusterID != clusterID || metadata.nodeID != nodeID {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            if let journal = try files.loadJournal(),
+               journal.clusterID != clusterID || journal.nodeID != nodeID {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            return try recoverLocked()
+        }
+    }
+
     @discardableResult
     public func recover(now: Date = Date()) throws -> ClusterCertificateLifecycleMetadata? {
         _ = now

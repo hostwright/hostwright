@@ -442,7 +442,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       XCTAssertEqual(old.reasonCode, .unsupportedProtocolRevision)
       XCTAssertEqual(old.error?.code, "clusterProtocolRevisionRequired")
 
-      let empty = try runCurrentClusterCLI(list, client: client, home: home, requestID: "node-list-empty")
+      let empty = try runClusterCLI(list, client: client, home: home, requestID: "node-list-empty")
       XCTAssertEqual(empty.exitCode, 0, empty.standardError)
       XCTAssertEqual((try clusterJSON(empty)["nodes"] as? [[String: Any]])?.count, 0)
       let created = try runClusterInitCLI(client: client, home: home, requestID: "node-list-init")
@@ -465,7 +465,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       XCTAssertGreaterThan(report.capacity.capacity["memory"], 0)
       XCTAssertEqual(try roster.load(nameOrUUID: nodeID, now: Date().addingTimeInterval(31))?.capacityStatus, .stale)
 
-      let shown = try runCurrentClusterCLI(
+      let shown = try runClusterCLI(
         ["node", "show", nodeID, "--json"], client: client, home: home, requestID: "node-show-control"
       )
       XCTAssertEqual(shown.exitCode, 0, shown.standardError)
@@ -549,6 +549,163 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     }
   }
 
+  func testClusterNodeHealthMonitorPersistsGraceAndEventsThroughControlCLI() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let policy = try ClusterHeartbeatPolicy(notReadySeconds: 5, unknownSeconds: 45)
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain, heartbeatPolicy: policy)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let result = try runClusterInitCLI(client: client, home: home, requestID: "node-health-init")
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      let controlID = try XCTUnwrap(try clusterJSON(result)["controlNodeUUID"] as? String)
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let now = try XCTUnwrap(ClusterNodeRepository.milliseconds(Date()))
+      let worker = UUID()
+      try insertHealthWorker(worker, name: "aged-worker", receipt: now - 10_000, expiry: now + 300_000, into: store)
+
+      let deadline = ContinuousClock.now + .seconds(12)
+      var conditions = try healthEvents(store: store, nodeID: worker)
+      while conditions.isEmpty, ContinuousClock.now < deadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        conditions = try healthEvents(store: store, nodeID: worker)
+      }
+      XCTAssertEqual(conditions, ["NotReady"])
+      XCTAssertEqual(try healthEvents(store: store, nodeID: try XCTUnwrap(UUID(uuidString: controlID))), ["Ready"])
+      XCTAssertEqual(try store.withValidatedConnection(readOnly: true) { connection in
+        try connection.query("SELECT heartbeat_not_ready_ms, heartbeat_unknown_ms FROM cluster_identity")
+      }, [["5000", "45000"]])
+
+      let shown = try runClusterCLI(
+        ["node", "show", "aged-worker", "--json"], client: client, home: home, requestID: "node-health-show"
+      )
+      XCTAssertEqual(shown.exitCode, 0, shown.standardError)
+      let node = try XCTUnwrap(try clusterJSON(shown)["node"] as? [String: Any])
+      XCTAssertEqual(node["condition"] as? String, "NotReady")
+      XCTAssertEqual(node["capacityStatus"] as? String, "unavailable")
+      XCTAssertEqual(try healthEvents(store: store, nodeID: worker), ["NotReady"])
+
+      let events = try runClusterCLI(
+        ["events", "--type", "cluster.node.condition-changed", "--output", "json"],
+        client: client, home: home, requestID: "node-health-events", revision: .previous
+      )
+      XCTAssertEqual(events.exitCode, 0, events.standardError)
+      let returned = try XCTUnwrap(try clusterJSON(events)["events"] as? [[String: Any]])
+      XCTAssertEqual(returned.count, 2)
+      XCTAssertTrue(returned.contains { event in
+        guard let encoded = event["payloadJSONRedacted"] as? String,
+              let fields = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: String]
+        else { return false }
+        return fields["nodeUUID"] == worker.uuidString.lowercased() && fields["nodeCondition"] == "NotReady"
+      })
+    }
+  }
+
+  func testNodeHealthGraceBoundariesPreserveExactWorkerEventsAndSpecialStates() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let result = try runClusterInitCLI(client: client, home: home, requestID: "node-health-boundaries")
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      fixture.service.stop()
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let initial = Date(timeIntervalSince1970: 1_800_000_000)
+      let stamp = try XCTUnwrap(ClusterNodeRepository.milliseconds(initial))
+      let live = UUID(), missing = UUID(), future = UUID(), expired = UUID(), skewed = UUID(), revoked = UUID()
+      try insertHealthWorker(live, name: "live", receipt: stamp, expiry: stamp + 300_000, condition: "Unknown", into: store)
+      try insertHealthWorker(missing, name: "missing", receipt: nil, expiry: stamp + 300_000, into: store)
+      try insertHealthWorker(future, name: "future", receipt: stamp + 300_000, expiry: stamp + 400_000, into: store)
+      try insertHealthWorker(expired, name: "expired", receipt: stamp, expiry: stamp, into: store)
+      try insertHealthWorker(skewed, name: "skewed", receipt: stamp - 300_000, expiry: stamp + 300_000,
+                             condition: "VersionSkew", into: store)
+      try insertHealthWorker(revoked, name: "revoked", receipt: stamp, expiry: stamp + 300_000,
+                             revokedAt: stamp, into: store)
+      let roster = ClusterNodeRepository(store: store)
+      XCTAssertEqual(try roster.load(nameOrUUID: "live", now: initial)?.condition, "Ready")
+      XCTAssertEqual(try roster.load(nameOrUUID: "missing", now: initial)?.condition, "Unknown")
+      XCTAssertEqual(try roster.load(nameOrUUID: "future", now: initial)?.condition, "Unknown")
+      XCTAssertEqual(try roster.load(nameOrUUID: "expired", now: initial)?.condition, "Unknown")
+      XCTAssertEqual(try roster.load(nameOrUUID: "skewed", now: initial)?.condition, "VersionSkew")
+      XCTAssertEqual(try roster.load(nameOrUUID: "revoked", now: initial)?.condition, "Revoked")
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), [])
+
+      let health = ClusterHeartbeatRepository(store: store)
+      let policy = try ClusterHeartbeatPolicy(notReadySeconds: 5, unknownSeconds: 11)
+      try health.refreshConditions(policy: policy, now: initial)
+      try health.refreshConditions(now: initial.addingTimeInterval(4))
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), ["Ready"])
+      try health.refreshConditions(now: initial.addingTimeInterval(5))
+      try health.refreshConditions(now: initial.addingTimeInterval(10))
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), ["Ready", "NotReady"])
+      try health.refreshConditions(now: initial.addingTimeInterval(11))
+
+      try store.withValidatedConnection { connection in
+        try connection.run("UPDATE cluster_nodes SET last_heartbeat_at_ms = ? WHERE node_uuid = ?",
+                           bindings: [.int64(stamp + 12_000), .text(live.uuidString.lowercased())])
+      }
+      let after = initial.addingTimeInterval(12)
+      try ClusterHeartbeatRepository(store: SQLiteStateStore(configuration: fixture.stateConfiguration))
+        .refreshConditions(now: after)
+      XCTAssertEqual(try roster.load(nameOrUUID: "live", now: after)?.condition, "Ready")
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), ["Ready", "NotReady", "Unknown", "Ready"])
+      XCTAssertEqual(try healthEvents(store: store, nodeID: skewed), [])
+      XCTAssertEqual(try healthEvents(store: store, nodeID: revoked), [])
+    }
+  }
+
+  func testNodeHealthDaemonGraceArgumentsRequireAnExactOrderedControlPair() throws {
+    let base = ["--foreground", "--role", "control"]
+    let options = ["--node-not-ready-after", "10", "--node-unknown-after", "45"]
+    let home = "/private/tmp/hostwright-role-test"
+    guard case .run(let config) = try DaemonCommand.parse(arguments: base + options, homeDirectory: home, environment: [:])
+    else { return XCTFail("Expected daemon run configuration") }
+    XCTAssertEqual(config.clusterHeartbeatPolicy, try ClusterHeartbeatPolicy(notReadySeconds: 10, unknownSeconds: 45))
+    for arguments in [
+      base + ["--node-not-ready-after", "5"],
+      base + ["--node-not-ready-after", "4", "--node-unknown-after", "120"],
+      base + ["--node-not-ready-after", "30", "--node-unknown-after", "30"],
+      base + ["--node-not-ready-after", "30", "--node-unknown-after", "86401"],
+      base + options + ["--node-not-ready-after", "11"],
+      ["--foreground", "--role", "standalone", "--config", "/private/tmp/example.yml"] + options
+    ] {
+      XCTAssertThrowsError(try DaemonCommand.parse(arguments: arguments, homeDirectory: home, environment: [:]))
+    }
+  }
+
+  private func insertHealthWorker(
+    _ node: UUID, name: String, receipt: Int64?, expiry: Int64, condition: String = "Ready",
+    revokedAt: Int64? = nil, into store: SQLiteStateStore
+  ) throws {
+    try store.withValidatedConnection { connection in
+      let fingerprint = SQLiteValue.text(String(repeating: "a", count: 64))
+      try connection.run("""
+        INSERT INTO cluster_nodes (
+          node_uuid, name, role, address, condition, versions_json, certificate_generation,
+          last_heartbeat_at_ms, leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256, revoked_at_ms
+        ) VALUES (?, ?, 'worker', '192.0.2.10:4431', ?, '{}', 1, ?, ?, ?, ?, ?)
+        """, bindings: [
+          .text(node.uuidString.lowercased()), .text(name), .text(condition), receipt.map(SQLiteValue.int64) ?? .null,
+          .int64(expiry), fingerprint, fingerprint, revokedAt.map(SQLiteValue.int64) ?? .null
+        ])
+    }
+  }
+
+  private func healthEvents(store: SQLiteStateStore, nodeID: UUID) throws -> [String] {
+    try store.events.loadAll().compactMap { event in
+      guard event.type == "cluster.node.condition-changed", event.source == "cluster" else { return nil }
+      let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(event.payloadJSONRedacted.utf8)) as? [String: String])
+      guard payload["nodeUUID"] == nodeID.uuidString.lowercased() else { return nil }
+      XCTAssertNotNil(payload["clusterOperationUUID"].flatMap(UUID.init(uuidString:)))
+      return try XCTUnwrap(payload["nodeCondition"])
+    }
+  }
+
   func testDaemonRoleOptInAndExactClusterInitArguments() throws {
     let control = try DaemonCommand.parse(
       arguments: ["--foreground", "--role", "control"],
@@ -575,18 +732,19 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
   private func runClusterInitCLI(
     client: PersistentControlClient, home: URL, requestID: String
   ) throws -> CLIRunResult {
-    try runCurrentClusterCLI(["cluster", "init", "--json"], client: client, home: home, requestID: requestID)
+    try runClusterCLI(["cluster", "init", "--json"], client: client, home: home, requestID: requestID)
   }
 
-  private func runCurrentClusterCLI(
-    _ arguments: [String], client: PersistentControlClient, home: URL, requestID: String
+  private func runClusterCLI(
+    _ arguments: [String], client: PersistentControlClient, home: URL, requestID: String,
+    revision: ControlProtocolRevision = .current
   ) throws -> CLIRunResult {
     var transport = HostwrightCommandTransportEnvironment.live
     transport.socketPath = { client.socketPath }
     transport.workingDirectory = { home.path }
     transport.requestID = { requestID }
     transport.persistentSend = { _, request in
-      XCTAssertEqual(request.protocolRevision, .current)
+      XCTAssertEqual(request.protocolRevision, revision)
       return try client.send(request)
     }
     return HostwrightCommandRunner.run(arguments: arguments, environment: transport)
@@ -810,7 +968,8 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     explicitStateName: String? = nil,
     runtimeAdapter: any RuntimeAdapter = DaemonControlTestRuntimeAdapter(),
     role: DaemonRole = .standalone,
-    clusterKeychain: SecKeychain? = nil
+    clusterKeychain: SecKeychain? = nil,
+    heartbeatPolicy: ClusterHeartbeatPolicy? = nil
   ) throws -> (
     service: any DaemonControlServing,
     socketPath: String,
@@ -871,7 +1030,8 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       configPath: role == .control ? "" : configPath.path,
       stateStoreConfiguration: stateConfiguration,
       lockFilePath: resolution.layout.daemonLock,
-      maxIterations: 1
+      maxIterations: 1,
+      clusterHeartbeatPolicy: heartbeatPolicy
     )
     var commandEnvironment = CLIEnvironment.live
     commandEnvironment.runtimeAdapter = { runtimeAdapter }

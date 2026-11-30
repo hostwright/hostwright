@@ -139,6 +139,8 @@ Run these commands against the local control daemon with cluster-node read permi
 
 The control daemon measures CPU and memory available for scheduling and records host pressure. Reports become stale after 30 seconds. A roster entry without a report shows capacity as unavailable.
 
+The control roster shows `Ready` while a node observation is fresh, `NotReady` after 30 seconds, and `Unknown` after 120 seconds or when there is no valid observation. Set both `--node-not-ready-after` and `--node-unknown-after` on the control daemon to change the stored grace periods. Values satisfy `5 ≤ NotReady < Unknown ≤ 86400` seconds. The control daemon records changes in `hostwright events --type cluster.node.condition-changed`.
+
 ## Output Modes
 
 Text output is the default for `hostwright` commands. Installed-lifecycle `hostwright-dist` commands require `--output json`; release and developer-evidence commands retain their documented text/report output.

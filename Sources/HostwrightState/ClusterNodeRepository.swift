@@ -56,13 +56,11 @@ package struct ClusterNodeRepository: Sendable {
     private static let maximumReportBytes = 65_536
     private static let maximumAgeMilliseconds: Int64 = 30_000
     private let store: SQLiteStateStore
-    private static let roster = """
-        SELECT n.node_uuid, n.name, n.role, n.condition, n.cordoned, n.last_heartbeat_at_ms,
-               n.capacity_received_at_ms, n.capacity_sha256, n.capacity_report_json, c.recovery_hold,
-               n.revoked_at_ms, n.requires_reauthorization, n.leaf_expires_at_ms
-        FROM cluster_nodes n
-        JOIN cluster_identity c ON c.singleton = 1 AND c.certificate_generation IS NOT NULL
-        WHERE (n.role = 'worker' OR n.node_uuid = c.control_node_uuid)
+    private static let roster = ClusterHeartbeatRepository.conditionQuery + "\n" + """
+        SELECT node_uuid, name, role, current_condition, cordoned, last_heartbeat_at_ms,
+               capacity_received_at_ms, capacity_sha256, capacity_report_json, recovery_hold,
+               revoked_at_ms, requires_reauthorization, leaf_expires_at_ms
+        FROM roster
         """
 
     package init(store: SQLiteStateStore) {
@@ -70,23 +68,25 @@ package struct ClusterNodeRepository: Sendable {
     }
 
     package func list(after name: String?, now: Date = Date()) throws -> Page {
-        try store.withValidatedConnection(readOnly: true) { connection in
+        guard let current = Self.milliseconds(now) else { throw ClusterHeartbeatError.invalidClock }
+        return try store.withValidatedConnection(readOnly: true) { connection in
             let rows = try connection.query(
-                Self.roster + " AND (? IS NULL OR n.name > ?) ORDER BY n.name LIMIT ?",
-                bindings: [optionalText(name), optionalText(name), .int(Self.pageSize + 1)]
+                Self.roster + " WHERE (? IS NULL OR name > ?) ORDER BY name LIMIT ?",
+                bindings: [.int64(current), optionalText(name), optionalText(name), .int(Self.pageSize + 1)]
             )
-            let nodes = try rows.prefix(Self.pageSize).map { try Self.status($0, now: now) }
+            let nodes = try rows.prefix(Self.pageSize).map { try Self.status($0, now: current) }
             return Page(nodes: nodes, nextName: rows.count > Self.pageSize ? nodes.last?.name : nil)
         }
     }
 
     package func load(nameOrUUID identifier: String, now: Date = Date()) throws -> ClusterNodeStatusRecord? {
+        guard let current = Self.milliseconds(now) else { throw ClusterHeartbeatError.invalidClock }
         let id = UUID(uuidString: identifier)?.uuidString.lowercased()
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.query(
-                Self.roster + " AND (n.node_uuid = ? OR n.name = ?) ORDER BY n.node_uuid = ? DESC LIMIT 1",
-                bindings: [optionalText(id), .text(identifier), optionalText(id)]
-            ).first.map { try Self.status($0, now: now) }
+                Self.roster + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
+                bindings: [.int64(current), optionalText(id), .text(identifier), optionalText(id)]
+            ).first.map { try Self.status($0, now: current) }
         }
     }
 
@@ -94,7 +94,7 @@ package struct ClusterNodeRepository: Sendable {
         try store.withValidatedConnection(readOnly: true, Self.localControlIdentity)
     }
 
-    private static func localControlIdentity(_ connection: SQLiteConnection) throws -> ControlIdentity? {
+    static func localControlIdentity(_ connection: SQLiteConnection) throws -> ControlIdentity? {
         let row = try connection.query("""
             SELECT n.node_uuid, n.certificate_generation
             FROM cluster_identity c JOIN cluster_nodes n ON n.node_uuid = c.control_node_uuid
@@ -123,11 +123,13 @@ package struct ClusterNodeRepository: Sendable {
                     throw ClusterNodeReportError.unauthorizedNode
                 }
                 let nodeID = identity.nodeUUID.uuidString.lowercased()
-                let row = try connection.query("""
-                    SELECT capacity_sha256, capacity_report_json, capacity_received_at_ms
+                guard let row = try connection.query("""
+                    SELECT capacity_sha256, capacity_report_json, capacity_received_at_ms, condition
                     FROM cluster_nodes WHERE node_uuid = ?
-                    """, bindings: [.text(nodeID)]).first
-                if let row, let prior = try Self.report(for: identity.nodeUUID, digest: row[0], json: row[1]) {
+                    """, bindings: [.text(nodeID)]).first, let previousCondition = row[3] else {
+                    throw ClusterNodeReportError.invalidReport
+                }
+                if let prior = try Self.report(for: identity.nodeUUID, digest: row[0], json: row[1]) {
                     if prior == report { return }
                     guard let previousReceipt = row[2].flatMap(Int64.init), receivedAt >= previousReceipt,
                           report.pressure.generation > prior.pressure.generation,
@@ -137,20 +139,24 @@ package struct ClusterNodeRepository: Sendable {
                 }
                 try connection.run("""
                     UPDATE cluster_nodes
-                    SET capacity_sha256 = ?, capacity_report_json = ?, capacity_received_at_ms = ?, condition = 'Ready'
+                    SET capacity_sha256 = ?, capacity_report_json = ?, capacity_received_at_ms = ?
                     WHERE node_uuid = ?
                     """, bindings: [
                         .text(report.capacity.capacityDigest), .text(String(decoding: json, as: UTF8.self)),
                         .int64(receivedAt), .text(nodeID)
                     ])
+                try ClusterHeartbeatRepository.transition(
+                    nodeID: nodeID, from: previousCondition, to: .ready, now: now, on: connection
+                )
             }
         }
     }
 
-    private static func status(_ row: [String?], now: Date) throws -> ClusterNodeStatusRecord {
+    private static func status(_ row: [String?], now current: Int64) throws -> ClusterNodeStatusRecord {
         guard row.count == 13, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
-              let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3],
-              let current = milliseconds(now) else { throw ClusterNodeReportError.invalidReport }
+              let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3] else {
+            throw ClusterNodeReportError.invalidReport
+        }
         let capacity = try report(for: id, digest: row[7], json: row[8])
         let receivedAt = row[6].flatMap(Int64.init)
         let capacityStatus: ClusterNodeStatusRecord.CapacityStatus
@@ -189,7 +195,7 @@ package struct ClusterNodeRepository: Sendable {
             && observedAt <= now && now - observedAt < maximumAgeMilliseconds
     }
 
-    private static func milliseconds(_ date: Date) -> Int64? {
+    static func milliseconds(_ date: Date) -> Int64? {
         guard let value = Int64(exactly: (date.timeIntervalSince1970 * 1_000).rounded(.down)), value >= 0 else { return nil }
         return value
     }

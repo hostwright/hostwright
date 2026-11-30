@@ -4,8 +4,45 @@ import Security
 import XCTest
 
 @testable import HostwrightCluster
+import HostwrightState
 
 final class ClusterQUICLinkTests: XCTestCase {
+    func testEnrolledHeartbeatReturnsExactTLSWorkerCapacity() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                let authority = try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle)
+                let nodeID = try XCTUnwrap(UUID(uuidString: credentials.server.localIdentity.certificateIdentity.nodeID.rawValue))
+                let observedAt = ISO8601DateFormatter().string(from: Date())
+                let capacity = try ClusterNodeCapacityReport(
+                    capacity: SchedulerNodeCapacitySnapshot(
+                        nodeID: nodeID, capacity: .init(["cpu": 4, "memory": 4_000_000_000]),
+                        generation: 1, observedAt: observedAt
+                    ),
+                    pressure: SchedulerHostPressureRecord(
+                        nodeID: nodeID, posture: .init(), generation: 1, observedAt: observedAt,
+                        evidenceDigest: String(repeating: "a", count: 64),
+                        policyState: SchedulerHostPressurePolicyState(
+                            version: 1, reasonCodes: [.allowed],
+                            nextHysteresisState: SchedulerHostPressureHysteresisState(
+                                posture: .allowed, consecutiveClearObservations: 0, version: 1
+                            )
+                        )
+                    )
+                )
+                async let serving: Void = ClusterEnrolledHeartbeat.serve(
+                    on: worker, authority: authority, timeout: .seconds(5), sample: { capacity }
+                )
+                let response = try await ClusterEnrolledHeartbeat.fetch(
+                    on: control, controlIdentity: credentials.client.localIdentity, membershipEpoch: .initial,
+                    timeout: .seconds(5)
+                )
+                try await serving
+                XCTAssertEqual(response.worker.certificateSHA256, credentials.server.localIdentity.certificateSHA256)
+                XCTAssertEqual(response.capacity, capacity)
+            }
+        }
+    }
+
     func testEnrolledHandshakeRejectsWrongMembershipEpoch() async throws {
         try await withCredentials { credentials in
             try await withLoopbackPeers(credentials) { control, worker in

@@ -1,8 +1,53 @@
 import Foundation
+import HostwrightCore
 import XCTest
 @testable import HostwrightHealth
 
 final class DoctorSystemProbeTests: XCTestCase {
+    func testWorkerSleepChecksEveryPowerProfile() {
+        let onBattery = """
+        Battery Power:
+         displaysleep 10
+         sleep 1
+        AC Power:
+         disksleep 10
+         sleep 0
+        """
+        XCTAssertEqual(DoctorSystemProbe.sleepStatus(from: onBattery), .enabled)
+        XCTAssertEqual(DoctorSystemProbe.sleepStatus(from: onBattery.replacingOccurrences(of: " sleep 1", with: " sleep 0")), .disabled)
+        XCTAssertEqual(DoctorSystemProbe.sleepStatus(from: "AC Power:\n sleep 0\n"), .disabled)
+    }
+
+    func testWorkerSleepTreatsIncompleteOrAmbiguousProfilesAsUnavailable() {
+        for output in [
+            "", " sleep 0\n", "Battery Power:\n sleep 0\nAC Power:\n displaysleep 5\n",
+            "Battery Power:\n disksleep 10\nAC Power:\n sleep 0\n",
+            "AC Power:\n sleep 0\n sleep 1\n", "AC Power:\n sleep 0\nAC Power:\n sleep 0\n",
+            "AC Power:\n sleep -1\n", "AC Power:\n sleep unavailable\n",
+        ] {
+            XCTAssertEqual(DoctorSystemProbe.sleepStatus(from: output), .unavailable, output)
+        }
+    }
+
+    func testWorkerDoctorWarnsForEnabledOrUnavailableSleepPolicy() throws {
+        for status in [WorkerSleepStatus.enabled, .unavailable, .disabled] {
+            let report = HostwrightDoctor.report(inputs: DoctorInputs(
+                operatingSystemDescription: "macOS", platform: PlatformSnapshot(macOSMajorVersion: 26, architecture: "arm64"),
+                containerExecutablePath: nil, manifestExists: false, workerSleepStatus: status
+            ))
+            let check = try XCTUnwrap(report.checks.first { $0.identifier == .workerSystemSleep })
+            XCTAssertEqual(check.status, status == .disabled ? .ready : .degraded)
+            XCTAssertEqual(check.remediation == nil, status == .disabled)
+            XCTAssertFalse(report.checks.contains { $0.identifier == .manifestPresence })
+        }
+        let standalone = HostwrightDoctor.report(inputs: DoctorInputs(
+            operatingSystemDescription: "macOS", platform: PlatformSnapshot(macOSMajorVersion: 26, architecture: "arm64"),
+            containerExecutablePath: nil, manifestExists: false
+        ))
+        XCTAssertFalse(standalone.checks.contains { $0.identifier == .workerSystemSleep })
+        XCTAssertTrue(standalone.checks.contains { $0.identifier == .manifestPresence && $0.status == .degraded })
+    }
+
     func testLiveProbeUsesPublicReadOnlyHostBoundaries() throws {
         let executable = try XCTUnwrap(CommandLine.arguments.first)
 

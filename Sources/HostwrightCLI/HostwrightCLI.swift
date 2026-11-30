@@ -1151,7 +1151,7 @@ public enum HostwrightCLI {
             containerExecutablePath: containerExecutablePath,
             environment: environment
         )
-        let stateSnapshot = doctorStateSnapshot(
+        let state = doctorStateSnapshot(
             resolution: pathResolution,
             pathStatus: pathStatus
         )
@@ -1161,12 +1161,13 @@ public enum HostwrightCLI {
             containerExecutablePath: containerExecutablePath,
             manifestExists: environment.fileExists(HostwrightIdentity.manifestFileName),
             runtimeSnapshot: runtimeSnapshot,
-            stateSnapshot: stateSnapshot,
+            stateSnapshot: state.snapshot,
             systemSnapshot: environment.doctorSystemSnapshot(),
             resourceSnapshot: environment.resourceSnapshot(),
             localPathResolution: pathResolution,
             localPathReadiness: pathStatus?.readiness,
-            localPathPolicyError: pathStatus?.policyError ?? pathResolutionError
+            localPathPolicyError: pathStatus?.policyError ?? pathResolutionError,
+            workerSleepStatus: state.isWorker ? DoctorSystemProbe.workerSleepStatus() : nil
         )
         let report = HostwrightDoctor.report(inputs: inputs)
         let exitCode = doctorExitCode(report)
@@ -1254,37 +1255,38 @@ public enum HostwrightCLI {
             migrationJournalExists: Bool,
             policyError: String?
         )?
-    ) -> DoctorStateSnapshot {
+    ) -> (snapshot: DoctorStateSnapshot, isWorker: Bool) {
         guard let resolution, let pathStatus else {
-            return DoctorStateSnapshot(
+            return (DoctorStateSnapshot(
                 availability: .inspectionFailed,
                 diagnostic: "The state path could not be resolved for immutable inspection."
-            )
+            ), false)
         }
         guard pathStatus.targetExists else {
-            return DoctorStateSnapshot(availability: .absent)
+            return (DoctorStateSnapshot(availability: .absent), false)
         }
         guard pathStatus.readiness != .blockedConflict,
               pathStatus.readiness != .blockedPolicy else {
-            return DoctorStateSnapshot(
+            return (DoctorStateSnapshot(
                 availability: .inspectionFailed,
                 diagnostic: pathStatus.policyError
                     ?? "State integrity inspection was refused because path policy is blocked."
-            )
+            ), false)
         }
 
         let configuration = StateStoreConfiguration(localPathResolution: resolution)
         let report: StateIntegrityReport
+        let isWorker: Bool
         do {
-            report = try StateIntegrityService(
+            (report, isWorker) = try StateIntegrityService(
                 store: SQLiteStateStore(configuration: configuration)
-            ).inspectNonMutating()
+            ).inspectNonMutatingWithWorkerMembership()
         } catch {
-            return DoctorStateSnapshot(
+            return (DoctorStateSnapshot(
                 availability: .inspectionFailed,
                 diagnostic: doctorDiagnostic(error),
                 recommendedAction: doctorStateInspectionRemediation(error)
-            )
+            ), false)
         }
         let diagnostic = report.checks
             .filter { $0.status != .passed }
@@ -1300,13 +1302,13 @@ public enum HostwrightCLI {
         case .unrecoverable:
             availability = .unrecoverable
         }
-        return DoctorStateSnapshot(
+        return (DoctorStateSnapshot(
             availability: availability,
             stateSchemaVersion: report.stateSchemaVersion,
             databaseSHA256: report.databaseSHA256,
             diagnostic: diagnostic.isEmpty ? nil : doctorBounded(diagnostic),
             recommendedAction: doctorBounded(report.recommendedAction)
-        )
+        ), isWorker)
     }
 
     private static func doctorStateInspectionRemediation(_ error: Error) -> String {

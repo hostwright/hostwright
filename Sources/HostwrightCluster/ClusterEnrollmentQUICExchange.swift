@@ -42,9 +42,10 @@ package enum ClusterEnrollmentQUICExchange {
         let listener = try await withQUICTimeout(listenerBudget) {
             try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: token.invitation)
         }
+        let receipt: ClusterWorkerEnrollmentReceipt
         do {
             let budget = try workerBudget(for: token, requestDeadline: requestDeadline)
-            let receipt = try await withQUICTimeout(budget) {
+            receipt = try await withQUICTimeout(budget) {
                 var links = listener.links.makeAsyncIterator()
                 while let link = await links.next() {
                     defer { link.cancel() }
@@ -64,12 +65,12 @@ package enum ClusterEnrollmentQUICExchange {
                 }
                 throw ClusterQUICLinkError.closed
             }
-            try await listener.shutdown()
-            return receipt
         } catch {
             try? await listener.shutdown()
             throw error
         }
+        try await listener.shutdown()
+        return receipt
     }
 
     private static func workerBudget(

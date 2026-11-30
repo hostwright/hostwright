@@ -1034,12 +1034,42 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         XCTAssertEqual((try clusterJSON(retry))["membershipEpoch"] as? Int64, credential.membershipEpoch)
         let retained = try ClusterWorkerMembershipRepository(store: workerStore).workerCredential()
         XCTAssertEqual(retained.serverSHA256, credential.serverSHA256)
-        let show = try runClusterCLI(
-          ["node", "show", node, "--json"], client: controlClient, home: controlHome, requestID: "join-show-worker"
-        )
-        XCTAssertEqual(show.exitCode, 0)
-        let rosterNode = (try clusterJSON(show)["node"] as? [String: Any])?["nodeUUID"] as? String
-        XCTAssertEqual(rosterNode?.lowercased(), node)
+        func readRosterNode() throws -> [String: Any] {
+          let show = try runClusterCLI(
+            ["node", "show", node, "--json"], client: controlClient, home: controlHome,
+            requestID: "join-show-worker-\(UUID().uuidString)"
+          )
+          XCTAssertEqual(show.exitCode, 0)
+          return try XCTUnwrap(try clusterJSON(show)["node"] as? [String: Any])
+        }
+        func waitForHeartbeat(after receipt: Int64 = 0) throws -> [String: Any] {
+          let deadline = ContinuousClock.now + .seconds(14)
+          var record = try readRosterNode()
+          while (record["lastHeartbeatAtMilliseconds"] as? Int64 ?? 0) <= receipt,
+                ContinuousClock.now < deadline {
+            Thread.sleep(forTimeInterval: 0.25)
+            record = try readRosterNode()
+          }
+          return record
+        }
+        let rosterNode = try waitForHeartbeat()
+        XCTAssertEqual((rosterNode["nodeUUID"] as? String)?.lowercased(), node)
+        XCTAssertEqual(rosterNode["condition"] as? String, "Ready")
+        XCTAssertEqual(rosterNode["capacityStatus"] as? String, "current")
+        XCTAssertNotNil(rosterNode["lastHeartbeatAtMilliseconds"] as? Int64)
+
+        let priorReceipt = try controlStore.withValidatedConnection { connection in
+          try connection.transaction {
+            let observed = try connection.query(
+              "SELECT last_heartbeat_at_ms FROM cluster_nodes WHERE node_uuid = ?", bindings: [.text(node)]
+            )
+            try connection.run("UPDATE cluster_identity SET membership_epoch = membership_epoch + 1 WHERE singleton = 1")
+            return try XCTUnwrap((observed.first?.first ?? nil).flatMap(Int64.init))
+          }
+        }
+        let refreshed = try waitForHeartbeat(after: priorReceipt)
+        XCTAssertGreaterThan(refreshed["lastHeartbeatAtMilliseconds"] as? Int64 ?? 0, priorReceipt)
+        XCTAssertEqual(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential(), credential)
       }
     }
   }
@@ -1048,6 +1078,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     try withPrivateHome { home in
       let fixture = try makeService(home: home, role: .worker)
       let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let cluster = UUID().uuidString.lowercased()
       let control = UUID().uuidString.lowercased()
       let project = HostwrightResourceUUID.legacy(kind: "project", identifier: "project-cluster-owned")
       let digest = String(repeating: "a", count: 64)
@@ -1058,13 +1089,15 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
               singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
               certificate_generation, membership_epoch
             ) VALUES (1, ?, ?, ?, ?, 1, 1)
-            """, bindings: [.text(UUID().uuidString.lowercased()), .text(UUID().uuidString.lowercased()),
+            """, bindings: [.text(cluster), .text(UUID().uuidString.lowercased()),
                             .text(control), .text(digest)])
           try connection.run("""
             INSERT INTO cluster_accepted_assignments (
-              assignment_uuid, project_uuid, generation, fencing_token, manifest_sha256, placement_map_sha256, node_plan_sha256
-            ) VALUES (?, ?, 1, ?, ?, ?, ?)
-            """, bindings: [.text(UUID().uuidString.lowercased()), .text(project), .text(UUID().uuidString.lowercased()),
+              assignment_uuid, project_uuid, cluster_uuid, generation, fencing_token,
+              manifest_sha256, placement_map_sha256, node_plan_sha256
+            ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+            """, bindings: [.text(UUID().uuidString.lowercased()), .text(project), .text(cluster),
+                            .text(UUID().uuidString.lowercased()),
                             .text(digest), .text(digest), .text(digest)])
         }
       }

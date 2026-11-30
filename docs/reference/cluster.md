@@ -63,7 +63,7 @@ hostwright node add build-worker --address 192.0.2.20:8443
 On the worker, run `hostwright node join --json`, paste the invitation, and
 press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
-worker's node UUID.
+worker's node UUID, readiness, capacity, and pressure.
 
 ## Back up the control store
 

@@ -143,6 +143,16 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         try controlLifecycle().identity(role: .nodeAgentClient, now: clock())
     }
 
+    package func controlTransportMaterial(for authority: ClusterWorkerRemovalAuthority) throws -> (
+        identity: ClusterCertificateIdentityHandle, trust: ClusterCertificateTrustBundle
+    ) {
+        let lifecycle = try controlLifecycle()
+        guard let metadata = try lifecycle.recoverControlIdentity(
+            clusterID: ClusterID(uuid: authority.clusterUUID), nodeID: ClusterNodeID(uuid: authority.controlNodeUUID)
+        ) else { throw ClusterEnrollmentStateError.controlUnavailable }
+        return (try lifecycle.identity(role: .nodeAgentClient, now: clock()), try metadata.trustBundle())
+    }
+
     private func recoveredReceipt(for invitation: ClusterEnrollmentInvitation) throws -> ClusterWorkerEnrollmentReceipt {
         let result = try repository.recoverPublicReceipt(for: invitation, nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock()))
         return try ClusterWorkerEnrollmentReceipt(

@@ -9,7 +9,7 @@ package enum ClusterEnrolledHeartbeat {
     }
 
     private static let request = Data([2])
-    private static let maximumReportBytes = 65_536
+    private static let maximumReportBytes = ClusterNodeCapacityReport.maximumEncodedBytes
 
     package static func fetch(
         on link: ClusterQUICLink, controlIdentity: ClusterNodeAgentTransportIdentity,
@@ -17,7 +17,7 @@ package enum ClusterEnrolledHeartbeat {
     ) async throws -> Response {
         do {
             return try await withQUICTimeout(timeout) {
-                try await ClusterEnrolledLinkHandshake.authenticateControl(
+                try await ClusterEnrolledLinkHandshake.authenticateHeartbeat(
                     on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, timeout: timeout
                 )
                 guard case .server(let worker) = link.authenticatedPeer else {
@@ -45,13 +45,14 @@ package enum ClusterEnrolledHeartbeat {
     }
 
     package static func serve(
-        on link: ClusterQUICLink, authority: ClusterSessionAuthority, timeout: Duration,
+        on link: ClusterQUICLink, timeout: Duration,
+        authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport
     ) async throws {
         do {
             try await withQUICTimeout(timeout) {
-                let session = try await ClusterEnrolledLinkHandshake.acceptWorker(
-                    on: link, authority: authority, timeout: timeout
+                let session = try await ClusterEnrolledLinkHandshake.acceptHeartbeat(
+                    on: link, timeout: timeout, authorityForEpoch: authorityForEpoch
                 )
                 do {
                     try await serveReport(on: link, session: session, sample: sample)

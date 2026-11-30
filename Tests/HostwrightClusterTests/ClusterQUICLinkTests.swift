@@ -10,7 +10,7 @@ final class ClusterQUICLinkTests: XCTestCase {
     func testEnrolledHeartbeatReturnsExactTLSWorkerCapacity() async throws {
         try await withCredentials { credentials in
             try await withLoopbackPeers(credentials) { control, worker in
-                let authority = try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle)
+                let epoch = ClusterMembershipEpoch(2)
                 let nodeID = try XCTUnwrap(UUID(uuidString: credentials.server.localIdentity.certificateIdentity.nodeID.rawValue))
                 let observedAt = ISO8601DateFormatter().string(from: Date())
                 let capacity = try ClusterNodeCapacityReport(
@@ -30,10 +30,14 @@ final class ClusterQUICLinkTests: XCTestCase {
                     )
                 )
                 async let serving: Void = ClusterEnrolledHeartbeat.serve(
-                    on: worker, authority: authority, timeout: .seconds(5), sample: { capacity }
+                    on: worker, timeout: .seconds(5),
+                    authorityForEpoch: { proposed in
+                        XCTAssertEqual(proposed, epoch)
+                        return try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle, membershipEpoch: proposed)
+                    }, sample: { capacity }
                 )
                 let response = try await ClusterEnrolledHeartbeat.fetch(
-                    on: control, controlIdentity: credentials.client.localIdentity, membershipEpoch: .initial,
+                    on: control, controlIdentity: credentials.client.localIdentity, membershipEpoch: epoch,
                     timeout: .seconds(5)
                 )
                 try await serving
@@ -379,11 +383,12 @@ final class ClusterQUICLinkTests: XCTestCase {
 }
 
 private func workerSessionAuthority(
-    for link: ClusterQUICLink, lifecycle: ClusterCertificateLifecycle
+    for link: ClusterQUICLink, lifecycle: ClusterCertificateLifecycle, membershipEpoch: ClusterMembershipEpoch = .initial
 ) throws -> ClusterSessionAuthority {
     guard case .client(let peer) = link.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
     return try ClusterSessionAuthority(
         clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+        membershipEpoch: membershipEpoch,
         credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]), credentialGenerationAuthorizer: lifecycle
     )
 }

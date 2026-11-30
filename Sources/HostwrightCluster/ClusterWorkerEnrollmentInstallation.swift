@@ -91,6 +91,30 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
         return try activeIdentity(role: role, credential: repository.workerCredential(), now: now)
     }
 
+    package func serverTransport(
+        for credential: ClusterWorkerMembershipRepository.Credential, now: Date
+    ) throws -> ClusterNodeAgentTransportSecurityAdapter {
+        guard try repository.workerCredential() == credential,
+              let value = UInt64(exactly: credential.generation) else {
+            throw ClusterWorkerCredentialError.invalidAuthority
+        }
+        let cluster = ClusterID(uuid: credential.clusterUUID)
+        let generation = try ClusterCertificateGeneration(value)
+        let authority = try ClusterCertificateAuthority(
+            clusterID: cluster, generation: generation, certificateDER: credential.authorityDER
+        )
+        guard authority.certificateSHA256 == credential.authoritySHA256 else {
+            throw ClusterWorkerCredentialError.invalidAuthority
+        }
+        return try ClusterNodeAgentTransportSecurityAdapter(
+            side: .server, clusterID: cluster, localNodeID: ClusterNodeID(uuid: credential.nodeUUID),
+            peerNodeID: ClusterNodeID(uuid: credential.controlNodeUUID), peerGeneration: generation,
+            localIdentity: activeIdentity(role: .nodeAgentServer, credential: credential, now: now),
+            trustBundle: ClusterCertificateTrustBundle(clusterID: cluster, activeGeneration: generation, authorities: [authority]),
+            nowMilliseconds: UInt64(ClusterEnrollmentToken.milliseconds(now))
+        )
+    }
+
     private func activeIdentity(
         role: ClusterCertificateRole, credential: ClusterWorkerMembershipRepository.Credential, now: Date
     ) throws -> ClusterCertificateIdentityHandle {

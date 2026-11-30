@@ -14,7 +14,11 @@ struct ClusterControlCapacitySampler: Sendable {
 
     func sample(now: Date = Date()) throws {
         guard let identity = try roster.localControlIdentity() else { return }
-        let nodeID = identity.nodeUUID
+        let report = try measure(nodeID: identity.nodeUUID, now: now)
+        try roster.recordLocalControlReport(report, identity: identity, now: now)
+    }
+
+    func measure(nodeID: UUID, now: Date = Date()) throws -> ClusterNodeCapacityReport {
         let measured = try Self.hostCapacity()
         let prior = try admissions.nodeCapacity(nodeID: nodeID)
         let capacity: SchedulerNodeCapacitySnapshot
@@ -38,9 +42,7 @@ struct ClusterControlCapacitySampler: Sendable {
         guard let pressure = try admissions.hostPressure(nodeID: nodeID) else {
             throw SchedulerAdmissionError.staleInput(field: "local-pressure")
         }
-        try roster.recordLocalControlReport(
-            ClusterNodeCapacityReport(capacity: capacity, pressure: pressure), identity: identity, now: now
-        )
+        return try ClusterNodeCapacityReport(capacity: capacity, pressure: pressure)
     }
 
     private static func hostCapacity() throws -> ResourceVector {

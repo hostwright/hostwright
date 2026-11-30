@@ -31,6 +31,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private var connections = Set<Int32>()
   private var clusterCapacityTimer: DispatchSourceTimer?
   private var clusterEnrollmentTask: Task<Void, Never>?
+  private var clusterHeartbeatTask: Task<Void, Never>?
   private let clusterCapacityQueue = DispatchQueue(label: "dev.hostwright.cluster.capacity")
   private let connectionGroup = DispatchGroup()
   private let acceptQueue = DispatchQueue(label: "dev.hostwright.control.accept")
@@ -609,6 +610,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     stopped = false
     if let enrollmentAuthority {
       clusterEnrollmentTask = Task { await DaemonClusterEnrollment.poll(enrollmentAuthority) }
+      clusterHeartbeatTask = Task { await DaemonClusterHeartbeats.control(store: store, enrollment: enrollmentAuthority) }
+    } else if let workerEnrollment {
+      clusterHeartbeatTask = Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: workerEnrollment) }
     }
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)
@@ -867,9 +871,12 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     clusterCapacityTimer = nil
     let enrollmentTask = clusterEnrollmentTask
     clusterEnrollmentTask = nil
+    let heartbeatTask = clusterHeartbeatTask
+    clusterHeartbeatTask = nil
     lock.unlock()
     capacityTimer?.cancel()
     enrollmentTask?.cancel()
+    heartbeatTask?.cancel()
     if capacityTimer != nil { clusterCapacityQueue.sync {} }
     listener?.closeAndRemoveOwnedSocket()
     if DispatchQueue.getSpecific(key: acceptQueueKey) == nil {

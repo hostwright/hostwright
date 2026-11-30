@@ -49,6 +49,7 @@ public struct ClusterAcceptedAssignment: Equatable, Sendable {
                 ON inputs.cluster_uuid = membership.cluster_uuid AND inputs.node_uuid = membership.node_uuid
                 AND inputs.control_node_uuid = membership.control_node_uuid AND inputs.authority_sha256 = membership.ca_certificate_sha256
             WHERE membership.singleton = 1 AND inputs.accepted_release = ?
+                AND accepted.cluster_uuid = membership.cluster_uuid
                 AND accepted.assignment_uuid = ? AND accepted.project_uuid = ? AND accepted.generation = ?
                 AND accepted.fencing_token = ? AND accepted.manifest_sha256 = ?
                 AND accepted.placement_map_sha256 = ? AND accepted.node_plan_sha256 = ?
@@ -57,9 +58,8 @@ public struct ClusterAcceptedAssignment: Equatable, Sendable {
                 AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
                 AND NOT EXISTS (
                     SELECT 1 FROM cluster_accepted_assignments AS newer
-                    LEFT JOIN cluster_assignment_recovery_inputs AS newer_inputs USING (assignment_uuid)
-                    WHERE newer.project_uuid = accepted.project_uuid AND newer.generation > accepted.generation
-                        AND (newer_inputs.cluster_uuid IS NULL OR newer_inputs.cluster_uuid = membership.cluster_uuid)
+                    WHERE newer.cluster_uuid = accepted.cluster_uuid AND newer.project_uuid = accepted.project_uuid
+                        AND newer.generation > accepted.generation
                 )
             """,
             bindings: [

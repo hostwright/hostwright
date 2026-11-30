@@ -247,37 +247,15 @@ struct DependencyFactsFixture {
     }
 
     func persist(_ accepted: ClusterAcceptedAssignment, store: SQLiteStateStore) throws {
-        let binding = accepted.binding
-        try store.withValidatedConnection { connection in
-            try connection.transaction {
-                try connection.run(
-                    """
-                    INSERT INTO cluster_accepted_assignments (
-                        assignment_uuid, project_uuid, generation, fencing_token, manifest_sha256, placement_map_sha256, node_plan_sha256
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    bindings: [
-                        .text(binding.assignmentUUID.uuidString.lowercased()), .text(binding.projectUUID.uuidString.lowercased()),
-                        .int64(binding.generation), .text(binding.fencingToken.uuidString.lowercased()), .text(binding.manifestSHA256),
-                        .text(binding.placementMapSHA256), .text(binding.nodePlanSHA256)
-                    ]
-                )
-                try connection.run(
-                    """
-                    INSERT INTO cluster_assignment_recovery_inputs (
-                        assignment_uuid, cluster_uuid, node_uuid, control_node_uuid, authority_sha256, accepted_release,
-                        cluster_operation_uuid, canonical_manifest, placement_map_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    bindings: [
-                        .text(binding.assignmentUUID.uuidString.lowercased()), .text(cluster.uuidString.lowercased()),
-                        .text(worker.uuidString.lowercased()), .text(control.uuidString.lowercased()), .text(authority),
-                        .text(HostwrightIdentity.version), .text(accepted.clusterOperationUUID.uuidString.lowercased()),
-                        .text(accepted.inputs.canonicalManifest), .text(accepted.inputs.canonicalPlacementMapJSON)
-                    ]
-                )
-            }
-        }
+        let session = try ClusterWorkerAssignmentAuthority(
+            clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control, caSHA256: authority,
+            certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
+            expiresAt: Date().addingTimeInterval(120)
+        )
+        let admission = try ClusterWorkerAssignmentJournal(store: store).accept(
+            accepted.binding, inputs: accepted.inputs, operationUUID: accepted.clusterOperationUUID, authority: session
+        )
+        XCTAssertEqual(admission, .accepted)
     }
 
     func beginReset(_ store: SQLiteStateStore) throws {

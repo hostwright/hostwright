@@ -86,6 +86,50 @@ extension HostwrightStateTests {
         }
     }
 
+    func testWorkerAssignmentJournalCurrentReadFencesOnlyTheActiveCluster() throws {
+        try withTemporaryStore { store, _ in
+            let former = AssignmentMember()
+            let current = AssignmentMember()
+            let project = UUID()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+
+            func removeRecoveryInputs(for binding: ClusterAssignmentBinding) throws {
+                try store.withValidatedConnection { connection in
+                    try connection.run(
+                        "DELETE FROM cluster_assignment_recovery_inputs WHERE assignment_uuid = ?",
+                        bindings: [.text(binding.assignmentUUID.uuidString.lowercased())]
+                    )
+                }
+            }
+
+            try former.install(in: store)
+            let history = try former.assignment(project: project, generation: 41)
+            XCTAssertEqual(try journal.accept(
+                history.binding, inputs: history.inputs, operationUUID: UUID(), authority: former.authority()
+            ), .accepted)
+            try removeRecoveryInputs(for: history.binding)
+
+            try current.install(in: store)
+            let first = try current.assignment(project: project, generation: 1)
+            XCTAssertEqual(try journal.accept(
+                first.binding, inputs: first.inputs, operationUUID: UUID(), authority: current.authority()
+            ), .accepted)
+            let accepted = try XCTUnwrap(journal.current(project: project))
+            XCTAssertEqual(accepted.binding, first.binding)
+
+            let successor = try current.assignment(project: project, generation: 2)
+            XCTAssertEqual(try journal.accept(
+                successor.binding, inputs: successor.inputs, operationUUID: UUID(), authority: current.authority()
+            ), .accepted)
+            try removeRecoveryInputs(for: successor.binding)
+            try store.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertThrowsError(try accepted.requireCurrent(on: connection)) {
+                    XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+                }
+            }
+        }
+    }
+
     func testWorkerAssignmentJournalRefusesExpiredSkewedAndForeignCredentials() throws {
         try withTemporaryStore { store, _ in
             let scope = AssignmentMember()

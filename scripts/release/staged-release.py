@@ -8,6 +8,16 @@ import json
 import pathlib
 import re
 
+def shared_module(name, filename):
+    module = sys.modules.get(name)
+    if module is None:
+        spec = importlib.util.spec_from_file_location(name, pathlib.Path(__file__).with_name(filename))
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[name] = module
+        spec.loader.exec_module(module)
+    return module
+
+RELEASE_LINE = shared_module('hostwright_release_line', 'release_line.py')
 source_spec=importlib.util.spec_from_file_location('hostwright_source_stage',pathlib.Path(__file__).with_name('stage-corresponding-source.py'))
 source_stage=sys.modules.get('hostwright_source_stage')
 if source_stage is None:
@@ -59,12 +69,10 @@ def load(path, expected_sha256=None):
     return json.loads(data.decode('utf-8'), object_pairs_hook=pairs, parse_constant=invalid_constant)
 
 def version(value):
-    if value == '0.0.2':
-        return value
-    match = re.fullmatch(r'0\.0\.2-(dev|rc)\.([1-9][0-9]*)', value)
-    if not match or not (1 <= int(match[2]) <= (999 if match[1] == 'dev' else 99)):
-        raise ValueError('release version must be dev.1..999, rc.1..99, or stable 0.0.2')
-    return value
+    return RELEASE_LINE.require_current(value)
+
+def channel(value):
+    return 'stable' if RELEASE_LINE.is_stable(value) else 'prerelease'
 
 def inventory(root, commit, release_version, run, attempt):
     if not re.fullmatch('[a-f0-9]{40}', commit) or commit == '0' * 40:
@@ -102,7 +110,8 @@ def inventory(root, commit, release_version, run, attempt):
                 buildRunID=run, buildRunAttempt=attempt, files=files, correspondingSource=source)
 
 def verify_published(receipt, release, tag_ref, tag_object, commit, release_version, qualification_run):
-    tag = 'v' + version(release_version)
+    RELEASE_LINE.shape(release_version)
+    tag = 'v' + release_version
     if not re.fullmatch('[a-f0-9]{40}', commit) or commit == '0' * 40:
         raise ValueError('invalid source commit')
     if not re.fullmatch('[1-9][0-9]*', qualification_run):
@@ -120,7 +129,7 @@ def verify_published(receipt, release, tag_ref, tag_object, commit, release_vers
         raise ValueError('annotated version tag does not resolve to the accepted source')
     if (release['tag_name'] != tag or release['target_commitish'] != commit
             or release['draft'] is not False or not release['published_at']
-            or release['prerelease'] is not (release_version != '0.0.2')):
+            or release['prerelease'] is not (channel(release_version) == 'prerelease')):
         raise ValueError('public release identity or channel differs')
 
     expected = {}
@@ -141,7 +150,7 @@ def verify_published(receipt, release, tag_ref, tag_object, commit, release_vers
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('mode', choices=['version', 'stage', 'verify', 'receipt', 'published'])
+    parser.add_argument('mode', choices=['version', 'channel', 'stage', 'verify', 'receipt', 'published'])
     parser.add_argument('--root', type=pathlib.Path)
     parser.add_argument('--commit')
     parser.add_argument('--version', required=True)
@@ -152,8 +161,17 @@ def main():
     parser.add_argument('--release', type=pathlib.Path)
     parser.add_argument('--tag-ref', type=pathlib.Path)
     parser.add_argument('--tag-object', type=pathlib.Path)
+    parser.add_argument('--any-line', action='store_true', help='check only the version shape, for published history')
     args = parser.parse_args()
-    version(args.version)
+    if args.any_line and args.mode != "version":
+        parser.error("--any-line applies only to the version check")
+    if args.mode == 'channel':
+        print(channel(args.version))
+        return
+    if args.mode == 'published' or (args.mode == 'version' and args.any_line):
+        RELEASE_LINE.shape(args.version)
+    else:
+        version(args.version)
     if args.mode == 'version':
         return
     if args.mode == 'published':

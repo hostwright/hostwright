@@ -109,7 +109,7 @@ final class ContractVersionsTests: XCTestCase {
         )
     }
 
-    func testCheckedInV002VersionGoldenMatchesProductionAuthority() throws {
+    func testCheckedInCurrentVersionGoldenMatchesProductionAuthority() throws {
         struct Golden: Decodable {
             let productVersion: String
             let releaseTarget: String
@@ -146,6 +146,6 @@ final class ContractVersionsTests: XCTestCase {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-            .appendingPathComponent("contracts/v0.0.2", isDirectory: true)
+            .appendingPathComponent("contracts/\(HostwrightIdentity.releaseTarget)", isDirectory: true)
     }
 }

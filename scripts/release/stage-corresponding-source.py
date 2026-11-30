@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
 """Bind source bytes to staged products; qualification requires independent verification."""
-import argparse,hashlib,importlib.util,json,pathlib,re,shutil,stat,subprocess,zipfile
+import argparse,hashlib,importlib.util,json,pathlib,re,shutil,stat,subprocess,sys,zipfile
+RELEASE_LINE=sys.modules.get('hostwright_release_line')
+if RELEASE_LINE is None:
+ _line_spec=importlib.util.spec_from_file_location('hostwright_release_line',pathlib.Path(__file__).with_name('release_line.py'))
+ RELEASE_LINE=importlib.util.module_from_spec(_line_spec);sys.modules['hostwright_release_line']=RELEASE_LINE;_line_spec.loader.exec_module(RELEASE_LINE)
 EMPTY_STATUS_SHA256=hashlib.sha256(b'').hexdigest()
 KIND='hostwright.corresponding-source.v1'
 NEW_RUNTIME_KIND='hostwright.corresponding-source.new-runtime.v1'
@@ -23,7 +27,8 @@ def read(path):
  if path.stat().st_size>16*1024**2:raise ValueError('oversized source metadata')
  return path.read_bytes()
 def archive_name(commit,version):
- if not re.fullmatch('[a-f0-9]{40}',commit) or not re.fullmatch(r'0\.0\.2(?:-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?',version):raise ValueError('invalid source/version')
+ if not re.fullmatch('[a-f0-9]{40}',commit):raise ValueError('invalid source/version')
+ RELEASE_LINE.shape(version)
  return 'hostwright-'+version+'-'+commit[:12]+'-corresponding-source.tar.gz'
 def validate_manifest(manifest,commit,version):
  state=manifest.get('preparedSourceState',{})

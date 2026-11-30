@@ -8,6 +8,7 @@ import pathlib
 import shutil
 import subprocess
 import time
+from release_line import contracts_dir
 from swift_test_results import full_suite_results, verify_checkpoint_results
 
 
@@ -54,7 +55,7 @@ root.mkdir(parents=True, exist_ok=True)
 (root / 'logs').mkdir(exist_ok=True)
 (root / 'checkpoints').mkdir(exist_ok=True)
 swift = output(['swift', '--version'])
-version = json.loads((source / 'contracts/v0.0.2/versions.json').read_text())['productVersion']
+version = json.loads((contracts_dir(source) / 'versions.json').read_text())['productVersion']
 inputs = dict(sourceCommit=commit, sourceRoot=str(source), swiftVersion=swift, mode=a.mode, durationSeconds=a.duration if a.mode == 'fuzz' else None)
 if a.mode == 'fuzz':
     llvm = pathlib.Path(output(['brew', '--prefix', 'llvm']))

@@ -19,6 +19,13 @@ The [issue manifest](../roadmap/v0.0.2/issues.json) records release dispositions
 5. Retain raw results, actual source/version/environment, exact inventory bindings
    and verified owned-resource cleanup. Failures and skipped work are not passes.
 
+The reviewed source revision declares the release line in
+`HostwrightIdentity.releaseTarget`. Trusted dispatch, runtime ingredients, and
+staging use the matching directory under `contracts/`. Stable versions publish
+on the stable channel. Development and release-candidate versions publish as
+prereleases. Published artifacts keep their original verification inputs when
+the development line moves.
+
 ## Accept and publish
 
 Use [staged promotion](../reference/release-promotion.md) to retain the evidence,

@@ -10,12 +10,10 @@ on:
       version:
         description: Exact binary semantic version
         required: true
-        default: 0.0.2-rc.13
         type: string
       tag:
         description: Exact immutable release tag
         required: true
-        default: v0.0.2-rc.13
         type: string
       runtime_provenance_run:
         description: Successful authenticated runtime-ingredients run for this exact commit
@@ -47,7 +45,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$VALIDATION_COMMIT" =~ ^[a-f0-9]{40}$ ]] || exit 1
-          [[ "$VALIDATION_VERSION" =~ ^0\.0\.2(-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?$ ]] || exit 1
+          [[ "$VALIDATION_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?$ ]] || exit 1
           [[ "$VALIDATION_TAG" == "v$VALIDATION_VERSION" ]] || exit 1
           [[ "$VALIDATION_RUNTIME_RUN" =~ ^[1-9][0-9]*$ ]] || exit 1
           test "$GITHUB_REPOSITORY" = hostwright/hostwright
@@ -66,6 +64,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "$VALIDATION_COMMIT"
           git fetch --no-tags origin main
           git merge-base --is-ancestor "$VALIDATION_COMMIT" origin/main
+          python3 scripts/release/staged-release.py version --version "$VALIDATION_VERSION"
           baseline_commit="$(git ls-remote origin 'refs/tags/v0.0.2-dev.11^{}' | awk '{ print $1 }')"
           [[ "$baseline_commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
           test "$baseline_commit" != "$VALIDATION_COMMIT"
@@ -143,7 +142,8 @@ jobs:
           set -euo pipefail
           env -u GH_TOKEN -u GITHUB_TOKEN scripts/test.sh full
           test "$(env -u GH_TOKEN -u GITHUB_TOKEN swift run --jobs 1 hostwright --version)" = "$RELEASE_VERSION"
-          test "$(plutil -extract productVersion raw contracts/v0.0.2/versions.json)" = "$RELEASE_VERSION"
+          contract_dir="$(python3 scripts/release/release_line.py contracts-dir)"
+          test "$(plutil -extract productVersion raw "$contract_dir/versions.json")" = "$RELEASE_VERSION"
 
       - name: Download runtime provenance from the exact authenticated producer run
         id: runtime-source

@@ -42,7 +42,7 @@ class HomebrewCaskTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     cask.validate_manifest(fixture(version), COMMIT, version, TEAM)
                 cask.validate_manifest(fixture(version), COMMIT, version, TEAM, True)
-        for version in ('0.0.2-dev.12', '0.0.2-rc.0', '0.0.2-rc.100', '0.0.3', '#{system("id")}'):
+        for version in ('0.0.2-dev.12', '0.0.2-rc.0', '0.0.2-rc.100', '0.0.03', '#{system("id")}'):
             with self.subTest(version=version), self.assertRaises(ValueError):
                 cask.validate_manifest(fixture(version), COMMIT, version, TEAM, True)
 

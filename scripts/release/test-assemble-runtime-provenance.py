@@ -125,7 +125,7 @@ class RuntimeProvenanceAssemblerTests(unittest.TestCase):
         state = {"head": manifest["sourceCommit"], "clean": True,
                  "gitStatusSHA256": VERIFIER_TEST.v.digest(b"")}
         receipt = (source / "upstream/kernel-source-signature.json").read_bytes()
-        return ASSEMBLER.assemble(source, output, "0.0.2", state, receipt)
+        return ASSEMBLER.assemble(source, output, ASSEMBLER.RELEASE_LINE.target().removeprefix("v"), state, receipt)
 
     def test_compiler_input_sidecars_and_nested_records_survive_archive(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -201,7 +201,8 @@ class RuntimeProvenanceAssemblerTests(unittest.TestCase):
                 return subprocess.CompletedProcess(command, 0)
             with mock.patch("subprocess.run", side_effect=authenticated):
                 consumed = CORRESPONDING_SOURCE.verify(
-                    first, expected_source=manifest["sourceCommit"], expected_version="0.0.2"
+                    first, expected_source=manifest["sourceCommit"],
+                    expected_version=ASSEMBLER.RELEASE_LINE.target().removeprefix("v"),
                 )
             self.assertEqual(consumed["releaseSourceRevision"], manifest["sourceCommit"])
 

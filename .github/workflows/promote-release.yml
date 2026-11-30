@@ -167,6 +167,13 @@ jobs:
           [[ "$ownership_marker" =~ ^[A-F0-9-]{36}$ ]] || exit 1
           umask 077
           printf '%s\n' "$ownership_marker" > "$ownership_file"
+          channel_flags=()
+          channel="$(python3 scripts/release/staged-release.py channel --version "$RELEASE_VERSION")"
+          case "$channel" in
+            stable) ;;
+            prerelease) channel_flags+=(--prerelease) ;;
+            *) exit 1 ;;
+          esac
           tag_message="Hostwright $RELEASE_VERSION trusted qualified release
           hostwright-release-ownership:$ownership_marker"
           tag_object="$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/tags" \
@@ -178,8 +185,6 @@ jobs:
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
             -f ref="refs/tags/$RELEASE_TAG" \
             -f sha="$tag_object" >/dev/null
-          channel_flags=()
-          if [[ "$RELEASE_VERSION" != 0.0.2 ]]; then channel_flags+=(--prerelease); fi
           gh release create "$RELEASE_TAG" \
             "$RUNNER_TEMP/hostwright-publish-bundle/release"/* \
             "$RUNNER_TEMP/hostwright-publish-bundle/Formula/hostwright.rb" \

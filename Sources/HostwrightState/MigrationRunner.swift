@@ -4480,5 +4480,5 @@ public struct MigrationRunner: Sendable {
                     + "ON accelerator_state_current(type, project_id, record_id)"
             ]
         ),
-    ] + (latestSchemaVersion >= ClusterStateSchema.version ? [ClusterStateSchema.migration] : [])
+    ] + [ClusterStateSchema.migration] + ClusterRecoveryMigrations.migrations
 }

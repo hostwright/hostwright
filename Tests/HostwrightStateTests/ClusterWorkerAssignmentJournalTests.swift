@@ -1,0 +1,161 @@
+import Foundation
+import HostwrightCore
+@testable import HostwrightState
+import XCTest
+
+extension HostwrightStateTests {
+    func testWorkerExecuteFenceInvokesOnlyTheExactCurrentOperation() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-assignment-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
+        let member = AssignmentMember()
+        try member.install(in: store)
+        let authority = try member.authority()
+        let assignment = try member.assignment(project: UUID(), generation: 1)
+        let operation = UUID()
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        XCTAssertEqual(try journal.accept(
+            assignment.binding, inputs: assignment.inputs, operationUUID: operation, authority: authority
+        ), .accepted)
+        let returned = try await journal.withCurrent(assignment.binding, operationUUID: operation, authority: authority) {
+            $0.binding
+        }
+        XCTAssertEqual(returned, assignment.binding)
+        do {
+            try await journal.withCurrent(assignment.binding, operationUUID: UUID(), authority: authority) { _ in
+                XCTFail("An unconfirmed operation must never reach the executor")
+            }
+            XCTFail("A mismatched operation must fail")
+        } catch {
+            XCTAssertEqual(error as? ClusterAssignmentStateError, .staleAssignment)
+        }
+    }
+
+    func testWorkerAssignmentJournalFencesGenerationAndExactReplayAcrossReopen() throws {
+        try withTemporaryStore { store, database in
+            let scope = AssignmentMember()
+            try scope.install(in: store)
+            let authority = try scope.authority()
+            let project = UUID()
+            let first = try scope.assignment(project: project, generation: 1)
+            let operation = UUID()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            XCTAssertEqual(try journal.accept(first.binding, inputs: first.inputs, operationUUID: operation, authority: authority), .accepted)
+
+            let reopened = ClusterWorkerAssignmentJournal(store: SQLiteStateStore(path: database.path))
+            XCTAssertEqual(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: operation, authority: authority), .replayed)
+            XCTAssertThrowsError(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: UUID(), authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
+            let competing = try scope.assignment(project: project, generation: 1)
+            XCTAssertThrowsError(try reopened.accept(competing.binding, inputs: competing.inputs, operationUUID: operation, authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
+            let successor = try scope.assignment(project: project, generation: 2)
+            XCTAssertEqual(try reopened.accept(successor.binding, inputs: successor.inputs, operationUUID: UUID(), authority: authority), .accepted)
+            XCTAssertThrowsError(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: operation, authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertEqual(try reopened.current(project: project)?.binding, successor.binding)
+        }
+    }
+
+    func testWorkerAssignmentJournalStartsSameProjectAtNewAuthorityAndRefusesOldSession() throws {
+        try withTemporaryStore { store, _ in
+            let former = AssignmentMember()
+            let replacement = AssignmentMember()
+            let project = UUID()
+            try former.install(in: store)
+            let oldAuthority = try former.authority()
+            let high = try former.assignment(project: project, generation: 41)
+            let operation = UUID()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            XCTAssertEqual(try journal.accept(high.binding, inputs: high.inputs, operationUUID: operation, authority: oldAuthority), .accepted)
+
+            try replacement.install(in: store)
+            XCTAssertNil(try journal.current(project: project))
+            XCTAssertThrowsError(try journal.accept(high.binding, inputs: high.inputs, operationUUID: operation, authority: oldAuthority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+            }
+            let first = try replacement.assignment(project: project, generation: 1)
+            XCTAssertEqual(try journal.accept(
+                first.binding, inputs: first.inputs, operationUUID: UUID(), authority: replacement.authority()
+            ), .accepted)
+            XCTAssertEqual(try journal.current(project: project)?.binding, first.binding)
+        }
+    }
+
+    func testWorkerAssignmentJournalRefusesExpiredSkewedAndForeignCredentials() throws {
+        try withTemporaryStore { store, _ in
+            let scope = AssignmentMember()
+            try scope.install(in: store)
+            let project = UUID()
+            let candidate = try scope.assignment(project: project, generation: 1)
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            let foreign = try AssignmentMember().authority()
+            let staleEpoch = try scope.authority(epoch: 2)
+            let expired = try scope.authority(expiresAt: Date(timeIntervalSince1970: 0))
+            for authority in [foreign, staleEpoch, expired] {
+                XCTAssertThrowsError(try journal.accept(candidate.binding, inputs: candidate.inputs, operationUUID: UUID(), authority: authority)) {
+                    XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+                }
+            }
+            let versionSkew = try scope.authority(release: "0.0.4")
+            XCTAssertThrowsError(try journal.accept(candidate.binding, inputs: candidate.inputs, operationUUID: UUID(), authority: versionSkew)) {
+                XCTAssertEqual($0 as? ClusterNodeSessionError, .versionSkew)
+            }
+            XCTAssertNil(try journal.current(project: project))
+        }
+    }
+}
+
+private struct AssignmentMember {
+    let cluster = UUID()
+    let worker = UUID()
+    let control = UUID()
+    let ca = UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "") +
+        UUID().uuidString.lowercased().replacingOccurrences(of: "-", with: "")
+
+    func authority(
+        epoch: Int64 = 1, release: String = HostwrightIdentity.version, expiresAt: Date = Date().addingTimeInterval(120)
+    ) throws -> ClusterWorkerAssignmentAuthority {
+        try ClusterWorkerAssignmentAuthority(
+            clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control, caSHA256: ca,
+            certificateGeneration: 1, membershipEpoch: epoch, controlRelease: release, expiresAt: expiresAt
+        )
+    }
+
+    func install(in store: SQLiteStateStore) throws {
+        try store.migrate()
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try connection.run("DELETE FROM cluster_membership WHERE singleton = 1")
+                try connection.run(
+                    """
+                    INSERT INTO cluster_membership (
+                        singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256, certificate_generation, membership_epoch
+                    ) VALUES (1, ?, ?, ?, ?, 1, 1)
+                    """,
+                    bindings: [.text(cluster.uuidString.lowercased()), .text(worker.uuidString.lowercased()),
+                               .text(control.uuidString.lowercased()), .text(ca)]
+                )
+            }
+        }
+    }
+
+    func assignment(project: UUID, generation: Int64) throws -> (binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs) {
+        let inputs = try ClusterAssignmentRecoveryInputs(
+            canonicalManifest: "version: 3\nproject: demo\n",
+            canonicalPlacementMapJSON: """
+                {"projectUUID":"\(project.uuidString)","replicas":[{"epoch":1,"nodeUUID":"\(worker.uuidString)","replicaIndex":0,"serviceName":"api"}]}
+                """
+        )
+        let binding = try ClusterAssignmentBinding(
+            assignmentUUID: UUID(), projectUUID: project, generation: generation, fencingToken: UUID(),
+            manifestSHA256: inputs.manifestSHA256, placementMapSHA256: inputs.placementMapSHA256,
+            nodePlanSHA256: String(repeating: "a", count: 64)
+        )
+        return (binding, inputs)
+    }
+}

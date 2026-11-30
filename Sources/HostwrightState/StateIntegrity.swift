@@ -40,52 +40,6 @@ public struct StateIntegrityService: Sendable {
         }
     }
 
-    public func inspectNonMutating() throws -> StateIntegrityReport {
-        try store.configuration.validateExistingPath()
-        return try StateAccessCoordinator(configuration: store.configuration)
-            .withExistingSharedLockIfPresent {
-                let expectedIdentity = try store.configuration.validateSQLiteFileSet()
-                guard expectedIdentity != nil else {
-                    throw StateStoreError.openFailed(
-                        path: store.path,
-                        message: "the selected state database does not exist"
-                    )
-                }
-                let pathManager = SecureStatePathManager()
-                try pathManager.validateCheckpointedSQLiteFileSetForNonMutatingRead(store.path)
-                let connection = try SQLiteConnection(
-                    path: store.path,
-                    createIfNeeded: false,
-                    readOnly: true,
-                    profile: .nonMutatingInspection
-                )
-                defer { try? connection.close() }
-                let openedIdentity = try store.configuration.validateSQLiteFileSet()
-                guard expectedIdentity == openedIdentity else {
-                    throw StateStoreError.pathPolicyViolation(
-                        path: store.path,
-                        message: "the state database identity changed while doctor was opening it"
-                    )
-                }
-                let fingerprint = try StateMaintenanceFileSupport.fingerprint(connection.path)
-                let report = try inspect(
-                    connection: connection,
-                    fingerprint: fingerprint
-                )
-                try connection.close()
-                try pathManager.validateCheckpointedSQLiteFileSetForNonMutatingRead(store.path)
-                let finalIdentity = try store.configuration.validateSQLiteFileSet()
-                let finalFingerprint = try StateMaintenanceFileSupport.fingerprint(store.path)
-                guard expectedIdentity == finalIdentity, fingerprint == finalFingerprint else {
-                    throw StateStoreError.databaseLocked(
-                        path: store.path,
-                        message: "state changed during immutable doctor inspection; retry after active state operations finish"
-                    )
-                }
-                return report
-            }
-    }
-
     func inspect(
         connection: SQLiteConnection,
         fingerprint: StateFileFingerprint? = nil
@@ -2211,7 +2165,7 @@ public struct StateIntegrityService: Sendable {
         "plugin_revocations",
         "plugin_quarantine",
         "plugin_rollback_state"
-    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.tables : [])
+    ] + ClusterStateSchema.tables + ClusterRecoveryMigrations.tables
 
     private static let requiredIndexes = [
         "desired_services_project_idx",
@@ -2365,7 +2319,7 @@ public struct StateIntegrityService: Sendable {
         "service_tunnel_active_peer_idx",
         "service_tunnel_operation_idx",
         "service_tunnel_recovery_idx"
-    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.indexes : [])
+    ] + ClusterStateSchema.indexes + ClusterRecoveryMigrations.indexes
 
     private static let requiredTriggers = [
         "rbac_builtin_role_update",

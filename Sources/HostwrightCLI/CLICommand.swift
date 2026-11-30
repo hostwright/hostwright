@@ -224,36 +224,6 @@ public struct SupportBundleCLIOptions: Equatable, Sendable {
     }
 }
 
-public enum SchedulerCLIAction: String, CaseIterable, Equatable, Sendable {
-    case status
-    case plan
-    case simulate
-    case explain
-    case apply
-    case release
-}
-
-public enum SchedulerCLIRequestSource: Equatable, Sendable {
-    case file(path: String)
-    case standardInput
-}
-
-public struct SchedulerCLIOptions: Equatable, Sendable {
-    public let action: SchedulerCLIAction
-    public let requestSource: SchedulerCLIRequestSource
-    public let output: CLIOutputFormat
-
-    public init(
-        action: SchedulerCLIAction,
-        requestSource: SchedulerCLIRequestSource,
-        output: CLIOutputFormat
-    ) {
-        self.action = action
-        self.requestSource = requestSource
-        self.output = output
-    }
-}
-
 public enum CLICommand: Equatable, Sendable {
     case version
     case capabilities(output: CLIOutputFormat)
@@ -267,6 +237,9 @@ public enum CLICommand: Equatable, Sendable {
     case image(options: ImageCLIOptions)
     case volume(options: StorageCLIOptions)
     case daemon(options: DaemonCLIOptions)
+    case clusterInit(output: CLIOutputFormat)
+    case nodeAdd(ClusterNodeAddOptions)
+    case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
     case ownership(options: OwnershipCLIOptions)
@@ -349,6 +322,15 @@ public enum CLICommand: Equatable, Sendable {
             return .image(options: try ImageCLIParser.parse(arguments: arguments))
         case "volume":
             return .volume(options: try StorageCLIParser.parse(arguments: arguments))
+        case "node" where arguments.dropFirst().first == "add":
+            return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
+        case "cluster":
+            guard arguments.dropFirst().first == "init" else {
+                throw CLIUsageError("cluster requires init.")
+            }
+            return try clusterInitCommand(arguments: arguments)
+        case "node":
+            return try nodeStatusCommand(arguments: arguments)
         case "daemon":
             return try daemonCommand(arguments: arguments)
         case "restart-budget":
@@ -2764,6 +2746,15 @@ public enum CLICommand: Equatable, Sendable {
         if approvalRequired, approvalRecordPath == nil {
             throw CLIUsageError("\(commandName) requires --approval-record for a profile-aware confirmed mutation.")
         }
+    }
+
+    private static func clusterInitCommand(arguments: [String]) throws -> CLICommand {
+        if arguments.count == 2 { return .clusterInit(output: .text) }
+        if Array(arguments.dropFirst(2)) == ["--json"] { return .clusterInit(output: .json) }
+        guard arguments.count == 4, arguments[2] == "--output" else {
+            throw CLIUsageError("cluster init accepts only --json or --output text|json.")
+        }
+        return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
     }
 
     private static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {

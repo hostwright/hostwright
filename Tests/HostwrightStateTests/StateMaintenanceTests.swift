@@ -56,7 +56,9 @@ final class StateMaintenanceTests: XCTestCase {
             let operation = UUID().uuidString.lowercased()
             let project = UUID().uuidString.lowercased()
             try store.withValidatedConnection { connection in
-                XCTAssertEqual(try connection.query(migrationQuery), priorMigrations + [["25", "fnv1a64:5007cf962032f8d9"]])
+                let migrations = try connection.query(migrationQuery)
+                XCTAssertEqual(Array(migrations.prefix(priorMigrations.count)), priorMigrations)
+                XCTAssertEqual(migrations[priorMigrations.count], ["25", "fnv1a64:5007cf962032f8d9"])
                 try connection.run(
                     """
                     INSERT INTO cluster_identity (
@@ -105,6 +107,13 @@ final class StateMaintenanceTests: XCTestCase {
                     VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'pending')
                     """, bindings: [.text(UUID().uuidString.lowercased()), .text(operation), .text(project), .text(worker),
                                     .text(UUID().uuidString.lowercased()), .text(digest), .text(digest), .text(digest)])
+                try connection.run("""
+                    INSERT INTO cluster_superseded_stops (
+                        operation_uuid, source_node_uuid, project_uuid, assignment_uuid, generation,
+                        fencing_token, manifest_sha256, placement_map_sha256, reservation_json, state
+                    ) VALUES (?, ?, ?, ?, 2, ?, ?, ?, '{}', 'pending')
+                    """, bindings: [.text(operation), .text(worker), .text(project), .text(UUID().uuidString.lowercased()),
+                                    .text(UUID().uuidString.lowercased()), .text(digest), .text(digest)])
             }
 
             let maintenance = try StateMaintenanceService(store: store)
@@ -130,6 +139,7 @@ final class StateMaintenanceTests: XCTestCase {
                 XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_secret_policy").isEmpty)
                 XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_join_tokens").isEmpty)
                 XCTAssertEqual(try connection.query("SELECT state FROM cluster_assignments"), [["unreachable"]])
+                XCTAssertEqual(try connection.query("SELECT state FROM cluster_superseded_stops"), [["cancelled"]])
                 XCTAssertEqual(try connection.query("""
                     SELECT json_extract(value, '$.status') FROM cluster_operation_groups, json_each(node_outcomes_json)
                     """), [["unreachable"]])

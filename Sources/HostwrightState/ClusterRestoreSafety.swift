@@ -22,11 +22,15 @@ enum ClusterRestoreSafety {
         try connection.run("DELETE FROM cluster_received_project_status")
         try connection.run("DELETE FROM cluster_service_endpoints")
         try connection.run("DELETE FROM cluster_recovery_worker_receipts")
+        try connection.run("UPDATE cluster_superseded_stops SET state = 'cancelled' WHERE state = 'pending'")
         try fenceUncertainDispatches(on: connection)
     }
 
     static func isApplied(to connection: SQLiteConnection) throws -> Bool {
         guard enabled, try hasControlIdentity(on: connection) else { return true }
+        guard try connection.query("SELECT 1 FROM cluster_superseded_stops WHERE state = 'pending' LIMIT 1").isEmpty else {
+            return false
+        }
         let result = try connection.query(
             """
             SELECT recovery_hold = 1 AND recovery_uuid IS NOT NULL AND auto_replacement = 0

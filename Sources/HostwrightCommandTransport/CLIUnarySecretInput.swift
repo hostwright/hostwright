@@ -4,12 +4,24 @@ import Foundation
 import HostwrightCLI
 import HostwrightControlPlane
 import HostwrightControlTransport
+import HostwrightCore
 
 enum CLIUnarySecretInput {
     static func send(
         socketPath: String,
         request: ControlRequestEnvelope
     ) throws -> ControlResponseEnvelope {
+        if request.operation == "node.add" {
+            let output = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 3)
+            guard output >= 0 else { throw ControlTransportError.invalidDescriptor }
+            defer { _ = Darwin.close(output) }
+            guard isatty(output) == 1 else {
+                throw HostwrightDiagnostic(
+                    code: .daemonDenied, message: "Run node add with output connected directly to your terminal."
+                )
+            }
+            return try PersistentControlClient(socketPath: socketPath).send(request, inputDescriptor: output)
+        }
         let input = try HostwrightSecretInputDescriptor()
         let cancellation = PersistentControlRequestCancellation()
         let signals = UnaryInputSignals(cancellation: cancellation)

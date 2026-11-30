@@ -726,6 +726,81 @@ final class DistributionDurableLifecycleTests: XCTestCase {
         }
     }
 
+    func testStablePackageUpgradesToExactNextReleaseCandidate() throws {
+        try withTemporaryRoot { root in
+            let baseline = try makeVerifiedArtifact(root: root, name: "stable", version: "0.0.2", commit: baselineCommit)
+            let candidate = try makeVerifiedArtifact(root: root, name: "next-rc", version: "0.0.3-rc.1", commit: candidateCommit)
+            let prefix = root.appendingPathComponent("stable-upgrade-prefix", isDirectory: true)
+            let staging = root.appendingPathComponent("InstallerPayload", isDirectory: true)
+            try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: false)
+            let receipt = try makePackageReceiptFixture(root: root)
+            let lifecycle = DistributionInstalledLifecycle(packageReceiptController: receipt.controller)
+            let package = DistributionPackageLifecycle(
+                receiptController: receipt.controller, lifecycle: lifecycle,
+                expectedPrefix: prefix, expectedStagingRoot: staging,
+                expectedOwnerUID: geteuid(), effectiveUserID: 0, verifyExecutableSignatures: false
+            )
+            let identifier = DistributionLayout.packageIdentifier
+            let baselineReceipt = "0.0.2.2000"
+            let targetReceipt = "0.0.3.1001"
+            let unequalCandidateReceipt = "0.0.3.1"
+            try makePackageStaging(artifact: baseline, at: staging)
+            let installed = try package.apply(stagedRoot: staging, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: baselineReceipt, teamIdentifier: "TESTTEAM01")
+            XCTAssertEqual(installed.operation, .install)
+            XCTAssertEqual(installed.status.installedManifest.packageVersion, "0.0.2")
+            try Data(baselineReceipt.utf8).write(to: receipt.marker, options: .withoutOverwriting)
+            let unrelated = prefix.appendingPathComponent("unmanaged.txt")
+            let unrelatedBytes = Data("leave this file intact".utf8)
+            try unrelatedBytes.write(to: unrelated, options: .withoutOverwriting)
+
+            let exactCandidate = try writePackageCandidateManifest(candidate.manifest, name: "next-rc-candidate", root: root)
+            let unchanged = try regularFileTreeContents(in: prefix)
+            XCTAssertThrowsError(try package.preflight(candidateManifest: exactCandidate, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: unequalCandidateReceipt)) { error in
+                XCTAssertEqual(error as? DistributionError,
+                    .invalidArtifact("candidate manifest version does not match the requested package version"))
+            }
+            let preview = try package.preflight(candidateManifest: exactCandidate, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: targetReceipt)
+            XCTAssertEqual(preview.operation, .upgrade)
+            XCTAssertEqual(preview.receipt.version, targetReceipt)
+            XCTAssertEqual(preview.artifactID, candidate.manifest.artifactID)
+            XCTAssertEqual(preview.sourceCommit, candidateCommit)
+            XCTAssertEqual(try regularFileTreeContents(in: prefix), unchanged)
+
+            try FileManager.default.removeItem(at: staging)
+            try makePackageStaging(artifact: candidate, at: staging)
+            XCTAssertThrowsError(try package.apply(stagedRoot: staging, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: unequalCandidateReceipt, teamIdentifier: "TESTTEAM01")) { error in
+                XCTAssertEqual(error as? DistributionError,
+                    .invalidArtifact("package receipt version does not match the staged manifest"))
+            }
+            XCTAssertEqual(try regularFileTreeContents(in: prefix), unchanged)
+            try prepareFixtureState(lifecycle: lifecycle, prefix: prefix)
+            let upgraded = try package.apply(stagedRoot: staging, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: targetReceipt, teamIdentifier: "TESTTEAM01")
+            XCTAssertEqual(upgraded.operation, .upgrade)
+            XCTAssertEqual(upgraded.status.installationID, installed.status.installationID)
+            XCTAssertEqual(upgraded.status.generation, installed.status.generation + 1)
+            XCTAssertEqual(upgraded.status.installedManifest.packageVersion, "0.0.3-rc.1")
+            XCTAssertEqual(upgraded.status.installedManifest.sourceCommit, candidateCommit)
+            XCTAssertEqual(upgraded.status.packageVersion, targetReceipt)
+            XCTAssertNotNil(upgraded.status.rollbackOperationID)
+            XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+
+            try Data(targetReceipt.utf8).write(to: receipt.marker, options: .atomic)
+            let previousMask = umask(0o077)
+            defer { _ = umask(previousMask) }
+            let rolledBack = try lifecycle.rollback(prefix: prefix)
+            XCTAssertEqual(rolledBack.installedManifest.packageVersion, "0.0.2")
+            XCTAssertEqual(rolledBack.installedManifest.sourceCommit, baselineCommit)
+            XCTAssertEqual(rolledBack.packageVersion, baselineReceipt)
+            XCTAssertEqual(rolledBack.mostRecentPackageReceiptVersion, targetReceipt)
+            XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+        }
+    }
+
     func testPackageUninstallPersistsReceiptCleanupAndRecoverRetriesExactly() throws {
         try withTemporaryRoot { root in
             let baseline = try makeVerifiedArtifact(

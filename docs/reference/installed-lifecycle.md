@@ -84,6 +84,8 @@ Hostwright parses exact semantic versions before mutation. After taking the pref
 
 A lower candidate is refused as a downgrade. Reusing the installed version with a different source commit is also refused. `rollback` is not an arbitrary downgrade escape: its payload, manifest, state snapshot, source generation, and authorization record must all match the current installed generation.
 
+On the `0.0.x` release series starting with v0.0.2, the Apple Installer version appends the channel number to the product version core. A numbered development build uses `N`, a release candidate uses `1000 + N`, and a stable release uses `2000`. The desktop build version uses `Z.0.N`, `Z.1.N`, or `Z.2.0`, respectively. The v0.0.2 stable package retains receipt `0.0.2.2000`. Package preflight and apply verify the selected candidate’s exact numeric version against its manifest.
+
 ## Durable Flow
 
 An install, upgrade, repair, rollback, or uninstall takes the prefix lifecycle fence and records durable intent before publishing payload or changing bound state. The transition progresses through these checkpoints:

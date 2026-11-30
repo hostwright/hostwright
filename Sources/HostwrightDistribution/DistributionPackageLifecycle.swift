@@ -9,25 +9,30 @@ public enum DistributionPackageVersion {
             ?? semanticVersion
         let components = withoutBuild.split(separator: "-", maxSplits: 1).map(String.init)
         let core = components[0]
-        guard components.count == 2 else { return core == "0.0.2" ? core + ".2000" : core }
+        guard isValid(core) else {
+            throw DistributionError.invalidArguments("Installer package versions require ASCII decimal components.")
+        }
+        // dev.N < rc.N < stable within an ordered installer release line.
+        let channelOrdered = core.hasPrefix("0.0.") && compare(core, "0.0.2") != .orderedAscending
+        guard components.count == 2 else { return channelOrdered ? core + ".2000" : core }
         let prerelease = components[1]
         if prerelease == "dev" { return core + ".0" }
         let identifiers = prerelease.split(separator: ".", omittingEmptySubsequences: false)
         guard identifiers.count == 2,
               let qualification = identifiers.last,
               !qualification.isEmpty,
-              qualification.allSatisfy(\.isNumber),
+              qualification.utf8.allSatisfy({ (48...57).contains($0) }),
               qualification == "0" || !qualification.hasPrefix("0") else {
             throw DistributionError.invalidArguments(
-                "Installer package versions support stable semantic versions, dev.N, or v0.0.2 rc.1 through rc.99."
+                "Installer package versions support stable semantic versions, dev.N, or rc.1 through rc.99 on the 0.0.x series starting with v0.0.2."
             )
         }
-        if core == "0.0.2", identifiers[0] == "rc",
+        if channelOrdered, identifiers[0] == "rc",
            let number = Int(qualification), (1...99).contains(number) {
             return core + ".\(1000 + number)"
         }
         guard identifiers[0] == "dev",
-              core != "0.0.2" || (Int(qualification).map { (0..<1000).contains($0) } ?? false) else {
+              !channelOrdered || (Int(qualification).map { (0..<1000).contains($0) } ?? false) else {
             throw DistributionError.invalidArguments(
                 "The release channel or qualification number is outside the supported package version range."
             )
@@ -38,7 +43,7 @@ public enum DistributionPackageVersion {
     public static func isValid(_ value: String) -> Bool {
         let parts = value.split(separator: ".", omittingEmptySubsequences: false)
         return parts.count >= 3 && parts.allSatisfy { part in
-            !part.isEmpty && part.allSatisfy(\.isNumber)
+            !part.isEmpty && part.utf8.allSatisfy { (48...57).contains($0) }
                 && (part == "0" || !part.hasPrefix("0"))
         }
     }
@@ -60,16 +65,16 @@ public enum DistributionPackageVersion {
 public enum DistributionDesktopBundleVersion {
     public static func make(from semanticVersion: String) throws -> String {
         let packageVersion = try DistributionPackageVersion.make(from: semanticVersion)
-        let version = semanticVersion.split(separator: "+", maxSplits: 1)[0]
-        if version == "0.0.2" { return "2.2.0" }
-        if version == "0.0.2-dev" { return "2.0.0" }
-        if version.hasPrefix("0.0.2-rc.") {
-            return "2.1." + version.dropFirst("0.0.2-rc.".count)
+        let components = packageVersion.split(separator: ".")
+        // Keep the published three-component desktop ordering for the 0.0.Z release series.
+        guard components.count == 4, components[0] == "0", components[1] == "0",
+              components[2] != "0", components[2] != "1", let channelVersion = Int(components[3]) else {
+            return packageVersion
         }
-        if version.hasPrefix("0.0.2-dev.") {
-            return "2.0." + version.dropFirst("0.0.2-dev.".count)
-        }
-        return packageVersion
+        let line = components[2]
+        if channelVersion < 1000 { return "\(line).0.\(channelVersion)" }
+        if channelVersion < 2000 { return "\(line).1.\(channelVersion - 1000)" }
+        return "\(line).2.0"
     }
 }
 

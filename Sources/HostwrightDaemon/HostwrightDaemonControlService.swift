@@ -29,6 +29,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private var listener: ControlUnixSocketListener?
   private var stopped = false
   private var connections = Set<Int32>()
+  private var clusterCapacityTimer: DispatchSourceTimer?
+  private let clusterCapacityQueue = DispatchQueue(label: "dev.hostwright.cluster.capacity")
   private let connectionGroup = DispatchGroup()
   private let acceptQueue = DispatchQueue(label: "dev.hostwright.control.accept")
   private let acceptQueueKey = DispatchSpecificKey<Void>()
@@ -191,7 +193,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       return resolution
     }
     mutableCommandEnvironment.initializeCluster = nil
+    mutableCommandEnvironment.clusterNodeRoster = nil
     if configuration.role == .control {
+      mutableCommandEnvironment.clusterNodeRoster = ClusterNodeRepository(store: store)
       let bootstrap: ClusterControlBootstrap
       if let clusterKeychain {
         bootstrap = ClusterControlBootstrap(store: store, keychain: clusterKeychain)
@@ -670,6 +674,14 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     lock.lock()
     self.listener = listener
     stopped = false
+    if configuration.role == .control {
+      let sampler = ClusterControlCapacitySampler(store: store)
+      let timer = DispatchSource.makeTimerSource(queue: clusterCapacityQueue)
+      timer.schedule(deadline: .now(), repeating: .seconds(5), leeway: .milliseconds(250))
+      timer.setEventHandler { try? sampler.sample() }
+      clusterCapacityTimer = timer
+      timer.activate()
+    }
     lock.unlock()
     let connectionStateStoreConfiguration = configuration.stateStoreConfiguration
     acceptQueue.async { [weak self] in
@@ -910,7 +922,11 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     stopped = true
     let listener = self.listener
     self.listener = nil
+    let capacityTimer = clusterCapacityTimer
+    clusterCapacityTimer = nil
     lock.unlock()
+    capacityTimer?.cancel()
+    if capacityTimer != nil { clusterCapacityQueue.sync {} }
     listener?.closeAndRemoveOwnedSocket()
     if DispatchQueue.getSpecific(key: acceptQueueKey) == nil {
       acceptQueue.sync {}

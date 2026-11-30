@@ -422,6 +422,133 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     }
   }
 
+  func testClusterNodeStatusReportsMeasuredCapacityThroughAuthenticatedControlRoute() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let list = ["node", "list", "--json"]
+      let route = try CLIControlRoute.classify(arguments: list).withWorkingDirectory(home.path)
+      XCTAssertEqual(route.transport, .persistentControlAPI)
+      XCTAssertEqual(route.operation, "node.list")
+      XCTAssertFalse(route.mutating)
+      let old = try client.send(ControlRequestEnvelope(
+        protocolRevision: .scheduler, requestID: "node-list-old-client", operation: route.operation,
+        timeoutMilliseconds: 10_000, body: route.requestBody()
+      ))
+      XCTAssertEqual(old.reasonCode, .unsupportedProtocolRevision)
+      XCTAssertEqual(old.error?.code, "clusterProtocolRevisionRequired")
+
+      let empty = try runCurrentClusterCLI(list, client: client, home: home, requestID: "node-list-empty")
+      XCTAssertEqual(empty.exitCode, 0, empty.standardError)
+      XCTAssertEqual((try clusterJSON(empty)["nodes"] as? [[String: Any]])?.count, 0)
+      let created = try runClusterInitCLI(client: client, home: home, requestID: "node-list-init")
+      XCTAssertEqual(created.exitCode, 0, created.standardError)
+      let nodeID = try XCTUnwrap(try clusterJSON(created)["controlNodeUUID"] as? String)
+
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let roster = ClusterNodeRepository(store: store)
+      let deadline = ContinuousClock.now + .seconds(12)
+      var measured = try roster.load(nameOrUUID: nodeID)
+      while measured?.capacityStatus != .current, ContinuousClock.now < deadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        measured = try roster.load(nameOrUUID: nodeID)
+      }
+      let report = try XCTUnwrap(measured?.capacity)
+      XCTAssertEqual(measured?.condition, "Ready")
+      XCTAssertEqual(report.capacity.nodeID.uuidString.lowercased(), nodeID)
+      XCTAssertEqual(report.pressure.nodeID, report.capacity.nodeID)
+      XCTAssertGreaterThan(report.capacity.capacity["cpu"], 0)
+      XCTAssertGreaterThan(report.capacity.capacity["memory"], 0)
+      XCTAssertEqual(try roster.load(nameOrUUID: nodeID, now: Date().addingTimeInterval(31))?.capacityStatus, .stale)
+
+      let shown = try runCurrentClusterCLI(
+        ["node", "show", nodeID, "--json"], client: client, home: home, requestID: "node-show-control"
+      )
+      XCTAssertEqual(shown.exitCode, 0, shown.standardError)
+      let node = try XCTUnwrap(try clusterJSON(shown)["node"] as? [String: Any])
+      XCTAssertEqual(node["name"] as? String, "control")
+      XCTAssertEqual(node["capacityStatus"] as? String, "current")
+      XCTAssertNotNil(node["capacity"])
+      XCTAssertNil(node["ca_certificate_der_base64"])
+
+      let subject = "daemon-control-test-owner"
+      let timestamp = "2026-08-02T00:00:00Z"
+      let scope = RBACScope(kind: .global)
+      let restriction = try store.rbac.createCustomRole(RBACRoleRecord(
+        roleID: "node-status-restriction", builtIn: false,
+        rules: [RBACRule(identifier: "deny-node-read", effect: .deny,
+          resources: [.clusterNode], verbs: [.get, .list], scope: scope)],
+        createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ), actorSubjectID: subject, timestamp: timestamp)
+      _ = try store.rbac.createBinding(RBACBindingRecord(
+        bindingID: "deny-node-status", subjectID: subject, roleID: restriction.roleID, scope: scope,
+        createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ))
+      let denied = try client.send(ControlRequestEnvelope(
+        protocolRevision: .current, requestID: "node-status-no-permission", operation: route.operation,
+        timeoutMilliseconds: 10_000, body: route.requestBody()
+      ))
+      XCTAssertEqual(denied.reasonCode, .unauthorized)
+    }
+  }
+
+  func testNodeRosterPagesStoredWorkersWithoutInventingCapacity() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let result = try runClusterInitCLI(client: client, home: home, requestID: "node-roster-init")
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      fixture.service.stop()
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let workerIDs = try store.withValidatedConnection { connection in
+        try connection.transaction {
+          try (0..<ClusterNodeRepository.pageSize).map { index in
+            let node = UUID()
+            try connection.run("""
+              INSERT INTO cluster_nodes (
+                node_uuid, name, role, address, condition, versions_json, certificate_generation
+              ) VALUES (?, ?, 'worker', '192.0.2.10:4431', 'Unknown', '{}', 1)
+              """, bindings: [.text(node.uuidString.lowercased()), .text(String(format: "worker-%03d", index))])
+            return node
+          }
+        }
+      }
+      let roster = ClusterNodeRepository(store: store)
+      let page = try roster.list(after: nil)
+      XCTAssertEqual(page.nodes.count, ClusterNodeRepository.pageSize)
+      XCTAssertEqual(page.nodes.first?.name, "control")
+      let next = try XCTUnwrap(page.nextName)
+      let second = try roster.list(after: next)
+      XCTAssertEqual(second.nodes.map(\.nodeUUID), Array(workerIDs.suffix(1)))
+      XCTAssertNil(second.nextName)
+      let worker = try XCTUnwrap(roster.load(nameOrUUID: try XCTUnwrap(workerIDs.last).uuidString))
+      XCTAssertEqual(worker.role, .worker)
+      XCTAssertEqual(worker.capacityStatus, .unavailable)
+      XCTAssertNil(worker.capacity)
+      XCTAssertNil(try roster.load(nameOrUUID: "missing-node"))
+      XCTAssertThrowsError(try CLICommand.parse(arguments: ["node", "show", "--json"]))
+      XCTAssertThrowsError(try CLICommand.parse(arguments: ["node", "list", "--after", "bad/cursor"]))
+
+      try ClusterControlCapacitySampler(store: store).sample()
+      try store.withValidatedConnection { connection in
+        try connection.run("""
+          UPDATE cluster_nodes SET (capacity_sha256, capacity_report_json, capacity_received_at_ms) =
+            (SELECT capacity_sha256, capacity_report_json, capacity_received_at_ms FROM cluster_nodes WHERE role = 'control')
+          WHERE node_uuid = ?
+          """, bindings: [.text(worker.nodeUUID.uuidString.lowercased())])
+      }
+      XCTAssertThrowsError(try roster.load(nameOrUUID: worker.nodeUUID.uuidString))
+    }
+  }
+
   func testDaemonRoleOptInAndExactClusterInitArguments() throws {
     let control = try DaemonCommand.parse(
       arguments: ["--foreground", "--role", "control"],
@@ -448,6 +575,12 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
   private func runClusterInitCLI(
     client: PersistentControlClient, home: URL, requestID: String
   ) throws -> CLIRunResult {
+    try runCurrentClusterCLI(["cluster", "init", "--json"], client: client, home: home, requestID: requestID)
+  }
+
+  private func runCurrentClusterCLI(
+    _ arguments: [String], client: PersistentControlClient, home: URL, requestID: String
+  ) throws -> CLIRunResult {
     var transport = HostwrightCommandTransportEnvironment.live
     transport.socketPath = { client.socketPath }
     transport.workingDirectory = { home.path }
@@ -456,7 +589,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       XCTAssertEqual(request.protocolRevision, .current)
       return try client.send(request)
     }
-    return HostwrightCommandRunner.run(arguments: ["cluster", "init", "--json"], environment: transport)
+    return HostwrightCommandRunner.run(arguments: arguments, environment: transport)
   }
 
   private func clusterJSON(_ result: CLIRunResult) throws -> [String: Any] {

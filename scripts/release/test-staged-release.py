@@ -8,6 +8,7 @@ import importlib.util
 import json
 import os
 import pathlib
+import shutil
 import re
 import tempfile
 import subprocess
@@ -229,6 +230,38 @@ class NextReleaseLineFixtureTests(unittest.TestCase):
             self.assertTrue(self.dispatch_accepts(version), version)
         for version in ('0.0.3-rc.100', '0.0.3-dev.0', '00.0.3', '0.0.3+meta', '0.0.3-beta.1', ''):
             self.assertFalse(self.dispatch_accepts(version), version)
+
+    def test_current_roadmap_and_index_follow_the_stable_next_release(self):
+        for relative in (
+            "scripts/release/release_line.py",
+            "scripts/roadmap-governance.py",
+            "scripts/render-roadmap-index.py",
+            "docs/roadmap/v0.0.3/issues.json",
+            "docs/roadmap/v0.0.3/WORKSTREAM_INDEX.md",
+        ):
+            target = self.root / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(self.REPO / relative, target)
+
+        def run(script, action):
+            return subprocess.run(
+                [sys.executable, str(self.root / "scripts" / script), action],
+                cwd=self.root, capture_output=True, text=True,
+            )
+
+        governance = run("roadmap-governance.py", "validate")
+        self.assertEqual(governance.returncode, 0, governance.stderr)
+        self.assertIn("v0.0.3 issues", governance.stdout)
+        self.assertEqual(run("roadmap-governance.py", "self-test").returncode, 0)
+        self.assertEqual(run("render-roadmap-index.py", "check").returncode, 0)
+
+        ledger = self.root / "docs/roadmap/v0.0.3/issues.json"
+        work_plan = json.loads(ledger.read_text())
+        work_plan["issues"].append(work_plan["issues"][0])
+        ledger.write_text(json.dumps(work_plan))
+        rejected = run("roadmap-governance.py", "validate")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("positive and unique", rejected.stderr)
 
     def test_release_authority_paths_follow_the_identity(self):
         self.assertEqual(self.line.target(), 'v0.0.3')

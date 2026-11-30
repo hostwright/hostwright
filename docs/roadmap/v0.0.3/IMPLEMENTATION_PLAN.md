@@ -230,14 +230,7 @@ The control Mac decides *what* runs *where*. Each worker runs the existing v0.0.
   - cancellation;
   - keepalive;
   - a priority lane so heartbeats and control RPC are never starved by bulk data.
-- **Transport is chosen by a spike (V3-91) before V3-23.** Candidates:
-  1. **QUIC in Network.framework.** Either side opens streams natively. Unconfirmed: whether a Network.framework QUIC listener accepts client certificates. One Apple forum reply doubts QUIC server support, and no source found shows mutual TLS over QUIC working.
-  2. **gRPC or HTTP/2 over `swift-nio-transport-services`,** which uses Network.framework TLS. These packages are already resolved transitively through Apple's containerization package; using them directly adds direct dependencies and `third-party-license-inventory.json` entries. gRPC lets only the client start calls, so streams the worker opens still need an application-level multiplexer inside one long-lived bidirectional call.
-  3. **A small hand-written multiplexer over Network.framework TLS 1.3.** This is the known-working baseline: `ServiceTunnelTransport.swift` already runs TLS 1.3 with mutual authentication on Network.framework.
-- **Selection criteria:**
-  - (a) the stream requirements above;
-  - (b) mutual TLS with a non-exportable Keychain `SecIdentity`, which rules out plain `swift-nio-ssl` unless it signs through a custom key callback;
-  - (c) the least new code to review and fuzz.
+- **Transport**: [V3-91 selected Network.framework QUIC](../../design/adr-0018-multi-mac-cluster-mode.md#node-link-transport) for independent bidirectional streams and mutual TLS with non-exportable Keychain identities. Its loaded loopback sample had lower control latency than the TCP multiplexer. The HTTP/2 candidate lacked independent worker-initiated RPCs. Qualify control progress under constrained-link bulk load with V3-23 and V3-48.
 - **Rejected:**
   - Per-connection dialing in both directions, which fails behind NAT.
   - A relay server, which is a new hosted component.

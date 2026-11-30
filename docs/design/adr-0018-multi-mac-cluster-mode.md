@@ -30,6 +30,24 @@ runtime ownership and expose only authorized traffic and operations. Volumes
 stay on their owning node. Bind mounts, host access, and file-based secret
 references are pinned to the control Mac. Secret delivery is default-deny.
 
+### Node link transport
+
+Use Network.framework QUIC for the v0.0.3 development link. The spike verified
+independent streams initiated by either peer, TLS 1.3 mutual authentication
+with non-exportable Keychain identities, and a per-connection TLS exporter.
+Under four bulk streams, the release-build loopback comparison reported
+median p99 control RTT of 0.346 ms for QUIC and 4.066 ms for the TCP multiplexer.
+HTTP/2 lacked independent worker-initiated RPCs. On a constrained link,
+heartbeat and control progress under bulk load still require qualification.
+[V3-91 measurements](https://github.com/hostwright/hostwright/issues/473#issuecomment-7135198661)
+
+Signed TCP and QUIC probes on a bridged macOS 26.5 guest prompted for Local
+Network access on first use. The grants survived reboot and an in-place
+upgrade with the same Developer ID requirement. The first upgrade attempt
+briefly reported `localNetworkDenied`, then the probe reconnected without
+interaction. Keep retry bounded and surface sustained denial.
+[V3-14 signed VM result](https://github.com/hostwright/hostwright/issues/472#issuecomment-7285158080)
+
 ## Platform expansion gates
 
 | Required item | Decision or evidence |

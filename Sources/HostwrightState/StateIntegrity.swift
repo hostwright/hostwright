@@ -855,7 +855,7 @@ public struct StateIntegrityService: Sendable {
                         OR julianday(updated_at) < julianday(created_at))
                 """
             )
-            let invalidFrozenRBACDefaults = try frozenRBACDefaultProblems(connection)
+            let invalidFrozenRBACDefaults = try frozenRBACDefaultProblems(connection, clusterEnabled: (stateSchemaVersion ?? 0) >= ClusterStateSchema.version)
             let invalidAdmissionContent = try admissionContentProblems(connection)
             let invalidWorkloadProfileContent = try workloadProfileContentProblems(connection)
             let invalidPluginContent = try PluginLifecycleRepository(store: store)
@@ -1987,12 +1987,12 @@ public struct StateIntegrityService: Sendable {
         return fractional.date(from: value) ?? whole.date(from: value)
     }
 
-    private func frozenRBACDefaultProblems(_ connection: SQLiteConnection) throws -> Int {
+    private func frozenRBACDefaultProblems(_ connection: SQLiteConnection, clusterEnabled: Bool) throws -> Int {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let expected = try Dictionary(
             uniqueKeysWithValues: RBACRepository.defaultRoles(
-                timestamp: "2001-01-01T00:00:00Z"
+                timestamp: "2001-01-01T00:00:00Z", clusterEnabled: clusterEnabled
             ).map { role in
                 (role.roleID, String(decoding: try encoder.encode(role.rules), as: UTF8.self))
             }
@@ -2211,7 +2211,7 @@ public struct StateIntegrityService: Sendable {
         "plugin_revocations",
         "plugin_quarantine",
         "plugin_rollback_state"
-    ]
+    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.tables : [])
 
     private static let requiredIndexes = [
         "desired_services_project_idx",
@@ -2365,7 +2365,7 @@ public struct StateIntegrityService: Sendable {
         "service_tunnel_active_peer_idx",
         "service_tunnel_operation_idx",
         "service_tunnel_recovery_idx"
-    ]
+    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.indexes : [])
 
     private static let requiredTriggers = [
         "rbac_builtin_role_update",
@@ -2380,5 +2380,5 @@ public struct StateIntegrityService: Sendable {
         "plugin_grant_delete",
         "plugin_active_package_match_insert",
         "plugin_active_package_match_update"
-    ]
+    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.triggers : [])
 }

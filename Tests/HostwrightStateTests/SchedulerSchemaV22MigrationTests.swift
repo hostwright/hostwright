@@ -13,7 +13,7 @@ final class SchedulerSchemaV22MigrationTests: XCTestCase {
             try MigrationRunner().apply(to: store, throughVersion: 23)
 
             XCTAssertEqual(try store.schemaVersion(), 23)
-            XCTAssertEqual(MigrationRunner.latestSchemaVersion, 24)
+            XCTAssertGreaterThanOrEqual(MigrationRunner.latestSchemaVersion, 23)
             XCTAssertEqual(
                 try store.withConnection(createIfNeeded: false, readOnly: true) { connection in
                     try connection.query(
@@ -114,14 +114,14 @@ final class SchedulerSchemaV22MigrationTests: XCTestCase {
             XCTAssertEqual(remainingObjects, ["scheduler_decisions"])
 
             // Remove only the test-injected conflict. A retry must be able to
-            // complete the entire v22/v23 chain after the interrupted attempt.
+            // complete the migration from v21 to the current schema after the interrupted attempt.
             try store.withConnection { connection in
                 try connection.execute("DROP TABLE scheduler_decisions")
             }
             try store.migrate()
-            XCTAssertEqual(try store.schemaVersion(), 24)
+            XCTAssertEqual(try store.schemaVersion(), MigrationRunner.latestSchemaVersion)
             let reopened = SQLiteStateStore(path: store.path)
-            XCTAssertEqual(try reopened.schemaVersion(), 24)
+            XCTAssertEqual(try reopened.schemaVersion(), MigrationRunner.latestSchemaVersion)
             try reopened.validateSchema()
         }
     }
@@ -153,14 +153,16 @@ final class SchedulerSchemaV22MigrationTests: XCTestCase {
     }
 
     func testFutureSchemaVersionRefusalRemainsFailClosedAfterV22() throws {
-        try withTemporaryStateStore(prefix: "hostwright-scheduler-schema-v22", throughVersion: 23) { store, _ in
+        let latestVersion = MigrationRunner.latestSchemaVersion
+        let futureVersion = latestVersion + 1
+        try withTemporaryStateStore(prefix: "hostwright-scheduler-schema-v22", throughVersion: latestVersion) { store, _ in
             try store.withConnection { connection in
                 try connection.run(
                     """
                     INSERT INTO schema_migrations (version, description, checksum, applied_at)
                     VALUES (?, 'future scheduler schema', 'future-checksum', ?)
                     """,
-                    bindings: [.int(25), .text("2026-08-05T12:00:00Z")]
+                    bindings: [.int(futureVersion), .text("2026-08-05T12:00:00Z")]
                 )
             }
 
@@ -171,12 +173,13 @@ final class SchedulerSchemaV22MigrationTests: XCTestCase {
             ] as [() throws -> Void] {
                 XCTAssertThrowsError(try action()) { error in
                     guard case .incompatibleSchema(
-                        let foundVersion, let latestSupported, _
+                        let foundVersion, let latestSupported, let message
                     ) = error as? StateStoreError else {
                         return XCTFail("Expected future-schema refusal, got \(error)")
                     }
-                    XCTAssertEqual(foundVersion, 25)
-                    XCTAssertEqual(latestSupported, 24)
+                    XCTAssertEqual(foundVersion, futureVersion)
+                    XCTAssertEqual(latestSupported, latestVersion)
+                    XCTAssertTrue(message.contains("newer Hostwright release"))
                 }
             }
         }

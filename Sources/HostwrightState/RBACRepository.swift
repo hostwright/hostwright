@@ -24,7 +24,7 @@ public struct RBACRepository: Sendable {
     try RBACStateValidation.identifier(subjectID, named: "bootstrap subject ID")
     _ = try RBACStateValidation.timestamp(timestamp, named: "bootstrap timestamp")
     try requireActiveSubject(subjectID, on: connection)
-    let defaults = try Self.defaultRoles(timestamp: timestamp)
+    let defaults = try Self.defaultRoles(timestamp: timestamp, clusterEnabled: MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version)
     for expected in defaults {
       if let stored = try loadRole(expected.roleID, on: connection) {
         guard Self.matchesFrozenDefault(stored, expected) else {
@@ -431,12 +431,12 @@ public struct RBACRepository: Sendable {
     }
   }
 
-  public static func defaultRoles(timestamp: String) throws -> [RBACRoleRecord] {
+  public static func defaultRoles(timestamp: String, clusterEnabled: Bool = false) throws -> [RBACRoleRecord] {
     try DefaultRole.allCases.map { role in
       let roleID = role.rawValue
       return try RBACRoleRecord(
         roleID: roleID, builtIn: true,
-        rules: expandedDefaultRules(for: role), createdBySubjectID: nil,
+        rules: expandedDefaultRules(for: role, clusterEnabled: clusterEnabled), createdBySubjectID: nil,
         createdAt: timestamp, updatedAt: timestamp
       ).canonicalized()
     }.sorted { $0.roleID < $1.roleID }
@@ -447,7 +447,7 @@ public struct RBACRepository: Sendable {
       && stored.generation == 1 && stored.createdBySubjectID == nil
   }
 
-  private static func expandedDefaultRules(for role: DefaultRole) -> [RBACRule] {
+  private static func expandedDefaultRules(for role: DefaultRole, clusterEnabled: Bool) -> [RBACRule] {
     let roles: [DefaultRole]
     switch role {
     case .viewer: roles = [.viewer]
@@ -456,7 +456,7 @@ public struct RBACRepository: Sendable {
     case .securityAdmin: roles = [.securityAdmin]
     case .owner: roles = [.owner]
     }
-    return roles.compactMap { included in
+    let base = roles.compactMap { included -> RBACRule? in
       guard let permission = DefaultRolePolicy.matrix.first(where: { $0.role == included }) else {
         return nil
       }
@@ -465,6 +465,14 @@ public struct RBACRepository: Sendable {
         resources: permission.resources, verbs: permission.verbs, scope: RBACScope(kind: .global)
       )
     }
+    guard clusterEnabled else { return base }
+    let cluster = DefaultRolePolicy.clusterPermissions.filter { roles.contains($0.role) }.map { permission in
+      RBACRule(
+        identifier: "builtin.\(role.rawValue).cluster.\(permission.role.rawValue).allow", effect: .allow,
+        resources: permission.resources, verbs: permission.verbs, scope: RBACScope(kind: .global)
+      )
+    }
+    return base + cluster
   }
 
   private func requireActiveSubject(_ subjectID: String, on connection: SQLiteConnection) throws {

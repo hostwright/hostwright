@@ -74,22 +74,22 @@ def main() -> int:
     contracts = read("Sources/HostwrightCore/ContractVersions.swift")
     evidence_models = read("Sources/HostwrightCore/EvidenceModels.swift")
 
-    version_match = re.search(r'version = "(0\.0\.2(?:-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?)"', identity)
-    require(version_match is not None, "HostwrightIdentity version is not a supported v0.0.2 release channel", errors)
+    version_match = re.search(r'version = "(0\.0\.3(?:-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?)"', identity)
+    require(version_match is not None, "HostwrightIdentity version is not a supported v0.0.3 release channel", errors)
     if version_match is not None:
-        version_golden = json.loads(read("contracts/v0.0.2/versions.json"))
+        version_golden = json.loads(read("contracts/v0.0.3/versions.json"))
         require(
             version_golden.get("productVersion") == version_match.group(1),
             "HostwrightIdentity and the version golden disagree",
             errors,
         )
         require(
-            version_golden.get("stateSchema") == 24,
+            version_golden.get("stateSchema") == 25,
             "version golden stateSchema does not match the current schema authority",
             errors,
         )
-    require('releaseTarget = "v0.0.2"' in identity, "HostwrightIdentity release target is not v0.0.2", errors)
-    for fragment in ["manifest = 3", "controlAPI = 2", "runtimeProviderAPI = 2", "storageProviderAPI = 1", "pluginABI = 1", "stateSchema = 24"]:
+    require('releaseTarget = "v0.0.3"' in identity, "HostwrightIdentity release target is not v0.0.3", errors)
+    for fragment in ["manifest = 3", "controlAPI = 2", "runtimeProviderAPI = 2", "storageProviderAPI = 1", "pluginABI = 1", "stateSchema = 25"]:
         require(fragment in contracts, f"missing contract truth: {fragment}", errors)
 
     schema = json.loads(read("schemas/hostwright-yaml.schema.json"))
@@ -122,7 +122,7 @@ def main() -> int:
         for error in errors:
             print(f"current truth check failed: {error}", file=sys.stderr)
         return 1
-    print("current truth check: v0.0.2 contracts, examples, and immutable history agree")
+    print("current truth check: v0.0.3 development contracts, examples, and immutable v0.0.2 history agree")
     return 0
 
 

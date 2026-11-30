@@ -172,9 +172,8 @@ public struct MigrationRunner: Sendable {
                     try backfillV7IdentityAndFencing(on: connection)
                 }
 
-                if migration.version == 20 {
-                    try backfillV20RBACDefaults(on: connection)
-                }
+                if migration.version == 20 { try backfillV20RBACDefaults(on: connection) }
+                try ClusterStateSchema.backfillRoleDefaults(on: connection, migrationVersion: migration.version)
 
                 for statement in migration.finalizationStatements {
                     try connection.execute(statement)
@@ -4481,5 +4480,5 @@ public struct MigrationRunner: Sendable {
                     + "ON accelerator_state_current(type, project_id, record_id)"
             ]
         ),
-    ]
+    ] + (latestSchemaVersion >= ClusterStateSchema.version ? [ClusterStateSchema.migration] : [])
 }

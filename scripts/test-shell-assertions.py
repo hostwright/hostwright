@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 """Check that release assertions also fail on the system macOS Bash."""
-import json
 from pathlib import Path
 import re
 import subprocess
@@ -50,20 +49,25 @@ class ShellAssertionTests(unittest.TestCase):
         self.check_version("unexpected-version", 1, "")
 
     def test_integration_current_version_reaches_success(self):
-        version = json.loads((ROOT / "contracts/v0.0.2/versions.json").read_text())["productVersion"]
-        self.check_version(version, 0, "version accepted\n")
+        identity = (ROOT / "Sources/HostwrightCore/HostwrightIdentity.swift").read_text()
+        versions = re.findall(r'^ +public static let version = "([^"]+)"$', identity, re.M)
+        self.assertEqual(len(versions), 1)
+        self.check_version(versions[0], 0, "version accepted\n")
 
     def check_version(self, actual, expected_exit, expected_output):
-        version = json.loads((ROOT / "contracts/v0.0.2/versions.json").read_text())["productVersion"]
-        checks = [line for line in INTEGRATION.read_text().splitlines()
+        lines = INTEGRATION.read_text().splitlines()
+        start = next(index for index, line in enumerate(lines) if line.startswith("release_target="))
+        checks = [index for index, line in enumerate(lines)
                   if line.startswith('[[ "$version" == "$golden_version" ]]')]
         self.assertEqual(len(checks), 1, "Expected one canonical integration version assertion")
-        script = 'set -euo pipefail\nversion="$1"\ngolden_version="$2"\n' + checks[0]
+        self.assertLess(start, checks[0])
+        script = 'set -euo pipefail\nversion="$1"\n' + '\n'.join(lines[start:checks[0] + 1])
         script += '\nprintf "version accepted\\n"\n'
-        result = subprocess.run(["/bin/bash", "-c", script, "version-check", actual, version],
-                                capture_output=True, text=True, timeout=5)
+        result = subprocess.run(["/bin/bash", "-c", script, "version-check", actual],
+                                cwd=ROOT, capture_output=True, text=True, timeout=5)
         self.assertEqual(result.returncode, expected_exit, result.stderr)
-        self.assertEqual(result.stdout, expected_output)
+        self.assertTrue(result.stdout.startswith(f"Integration version: binary={actual} contract="))
+        self.assertEqual(result.stdout.partition("\n")[2], expected_output)
 
     def test_release_assertions_have_explicit_failure_handling(self):
         paths = [INTEGRATION, ROOT / "scripts/release/capture-static-swift-sdk-evidence.sh"]

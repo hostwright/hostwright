@@ -107,7 +107,7 @@ public struct StateMaintenanceService {
                     "Atomically replace the state database with backup \(backupID).",
                     "Clear runtime-observation and health projections because they must be re-observed.",
                     "Preserve an unreadable current database as a quarantine artifact; never synthesize authoritative state."
-                ]
+                ] + (ClusterRestoreSafety.enabled ? ["Place restored cluster control state on hold and invalidate worker authorizations, join tokens, and secret grants."] : [])
             )
         }
     }
@@ -2045,9 +2045,8 @@ private extension StateMaintenanceService {
         _ journal: StateMaintenanceJournal,
         connection: SQLiteConnection
     ) throws -> Bool {
-        guard try eventExists("state-restore-\(journal.operationID)", connection: connection) else {
-            return false
-        }
+        guard try eventExists("state-restore-\(journal.operationID)", connection: connection),
+              try ClusterRestoreSafety.isApplied(to: connection) else { return false }
         return try projectionCounts(Self.projectionDeleteOrder, connection: connection)
             .values
             .allSatisfy { $0 == 0 }
@@ -2115,6 +2114,7 @@ private extension StateMaintenanceService {
             for table in Self.projectionDeleteOrder {
                 try connection.execute("DELETE FROM \(table)")
             }
+            try ClusterRestoreSafety.apply(to: connection)
             try appendMaintenanceEvent(
                 connection: connection,
                 id: eventID,

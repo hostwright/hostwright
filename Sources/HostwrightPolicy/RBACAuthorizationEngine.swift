@@ -317,7 +317,7 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       case .get, .list, .watch, .plan:
         verb = .update
       case .create, .update, .delete, .start, .stop, .restart, .execute, .approve,
-           .delegate, .admin:
+           .delegate, .admin, .cordon:
         break
       }
     }

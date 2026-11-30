@@ -5,6 +5,8 @@ import HostwrightState
 
 public struct ClusterEnrollmentAuthority: @unchecked Sendable {
     private let repository: ClusterEnrollmentRepository
+    private let removalRepository: ClusterWorkerRemovalRepository
+    private let controlLeafRenewal: ClusterControlLeafRenewal
     private let configuration: StateStoreConfiguration
     private let keychain: MacOSKeychainSecretStore
     private let keychainService: String
@@ -21,6 +23,8 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
 
     private init(store: SQLiteStateStore, credentialKeychain: SecKeychain?, clock: @escaping @Sendable () -> Date) {
         repository = ClusterEnrollmentRepository(store: store)
+        removalRepository = ClusterWorkerRemovalRepository(store: store)
+        controlLeafRenewal = ClusterControlLeafRenewal(store: store, keychain: credentialKeychain)
         configuration = store.configuration
         self.credentialKeychain = credentialKeychain
         self.clock = clock
@@ -140,7 +144,8 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
     }
 
     func controlClientIdentity() throws -> ClusterCertificateIdentityHandle {
-        try controlLifecycle().identity(role: .nodeAgentClient, now: clock())
+        guard let authority = try removalRepository.controlAuthority() else { throw ClusterEnrollmentStateError.controlUnavailable }
+        return try controlTransportMaterial(for: authority).identity
     }
 
     package func controlTransportMaterial(for authority: ClusterWorkerRemovalAuthority) throws -> (
@@ -150,7 +155,8 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         guard let metadata = try lifecycle.recoverControlIdentity(
             clusterID: ClusterID(uuid: authority.clusterUUID), nodeID: ClusterNodeID(uuid: authority.controlNodeUUID)
         ) else { throw ClusterEnrollmentStateError.controlUnavailable }
-        return (try lifecycle.identity(role: .nodeAgentClient, now: clock()), try metadata.trustBundle())
+        return (try controlLeafRenewal.identity(authority: authority, lifecycle: lifecycle, metadata: metadata, now: clock()),
+                try metadata.trustBundle())
     }
 
     private func recoveredReceipt(for invitation: ClusterEnrollmentInvitation) throws -> ClusterWorkerEnrollmentReceipt {

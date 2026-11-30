@@ -10,9 +10,11 @@ import HostwrightObservability
 import HostwrightRegistry
 import HostwrightRuntime
 import HostwrightSecrets
+import HostwrightState
 import HostwrightStorage
 
 public struct CLIEnvironment: @unchecked Sendable {
+    package var initializeCluster: (@Sendable () throws -> ClusterControlIdentity)?
     public var interactiveOutputByteLimit: Int? = nil
     public var lifecycleScheduler: LifecycleSchedulerContext? = nil
     public var lifecycleOperationIdempotencyKeySHA256: String? = nil

@@ -62,7 +62,8 @@ public enum ContractValidationError: Error, Equatable, Sendable {
 public enum ControlProtocolRevision: String, Codable, CaseIterable, Sendable {
   case legacy = "2.0"
   case previous = "2.1"
-  case current = "2.2"
+  case scheduler = "2.2"
+  case current = "2.3"
 }
 
 public enum ControlResponseStatus: String, Codable, CaseIterable, Sendable {

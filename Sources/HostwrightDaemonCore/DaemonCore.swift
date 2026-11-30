@@ -12,6 +12,10 @@ public enum DaemonMode: String, Equatable, Sendable {
     case managedService = "managed-service"
 }
 
+public enum DaemonRole: String, Equatable, Sendable {
+    case standalone, control
+}
+
 public enum DaemonWakeReason: String, Equatable, Sendable {
     case scheduled
     case configurationChanged
@@ -26,6 +30,7 @@ public protocol DaemonControlServing: Sendable {
 
 public struct DaemonConfiguration: Equatable, Sendable {
     public let mode: DaemonMode
+    public let role: DaemonRole
     public let configPath: String
     public let stateStoreConfiguration: StateStoreConfiguration
     public var stateDatabasePath: String { stateStoreConfiguration.databasePath }
@@ -38,6 +43,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
 
     public init(
         mode: DaemonMode = .foregroundDev,
+        role: DaemonRole = .standalone,
         configPath: String,
         stateDatabasePath: String,
         lockFilePath: String? = nil,
@@ -48,6 +54,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
         maxIterations: Int? = nil
     ) {
         self.mode = mode
+        self.role = role
         self.configPath = configPath
         self.stateStoreConfiguration = StateStoreConfiguration(explicitDatabasePath: stateDatabasePath)
         self.lockFilePath = lockFilePath ?? "\(stateDatabasePath).hostwrightd.lock"
@@ -60,6 +67,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
 
     public init(
         mode: DaemonMode = .foregroundDev,
+        role: DaemonRole = .standalone,
         configPath: String,
         stateStoreConfiguration: StateStoreConfiguration,
         lockFilePath: String,
@@ -70,6 +78,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
         maxIterations: Int? = nil
     ) {
         self.mode = mode
+        self.role = role
         self.configPath = configPath
         self.stateStoreConfiguration = stateStoreConfiguration
         self.lockFilePath = lockFilePath
@@ -81,12 +90,13 @@ public struct DaemonConfiguration: Equatable, Sendable {
     }
 
     public func validate() throws {
-        guard !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard (role == .control && configPath.isEmpty)
+                || !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DaemonError.invalidConfiguration("--config <path> is required.")
         }
         if mode == .managedService {
             do {
-                guard try HostwrightLocalPathResolver.normalizedAbsolutePath(
+                guard try configPath.isEmpty || HostwrightLocalPathResolver.normalizedAbsolutePath(
                     configPath,
                     role: "managed daemon configuration"
                 ) == configPath else {
@@ -407,6 +417,7 @@ public struct DaemonLoopRunner {
     }
 
     private func runIteration(iteration: Int, store: SQLiteStateStore) async throws -> IterationResult {
+        if configuration.role == .control && configuration.configPath.isEmpty { return .success }
         let traceID = HostwrightResourceUUID.legacy(
             kind: "daemon-trace",
             identifier: idGenerator("trace-daemon-\(iteration)")

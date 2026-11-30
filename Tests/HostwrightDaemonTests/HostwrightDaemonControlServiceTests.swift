@@ -1,6 +1,7 @@
 import Darwin
 import CryptoKit
 import Foundation
+import Security
 import XCTest
 @testable import HostwrightCLI
 @testable import HostwrightControl
@@ -319,6 +320,166 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     }
   }
 
+  func testClusterInitUsesTheAuthenticated23ControlRouteAndRequiresClusterAdmin() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let subject = "daemon-control-test-owner"
+      let timestamp = "2026-08-02T00:00:00Z"
+      let scope = RBACScope(kind: .global)
+      let denyRole = try store.rbac.createCustomRole(RBACRoleRecord(
+        roleID: "cluster-admin-restriction", builtIn: false,
+        rules: [RBACRule(
+          identifier: "deny-cluster-admin", effect: .deny,
+          resources: [.cluster], verbs: [.admin], scope: scope
+        )], createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ), actorSubjectID: subject, timestamp: timestamp)
+      let binding = try store.rbac.createBinding(RBACBindingRecord(
+        bindingID: "test-cluster-admin-restriction", subjectID: subject,
+        roleID: denyRole.roleID, scope: scope, createdBySubjectID: subject,
+        createdAt: timestamp, updatedAt: timestamp
+      ))
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let route = try CLIControlRoute.classify(arguments: ["cluster", "init", "--json"])
+        .withWorkingDirectory(home.path)
+      XCTAssertEqual(route.transport, .persistentControlAPI)
+      XCTAssertEqual(route.operation, "cluster.init")
+      XCTAssertTrue(route.mutating)
+
+      func request(_ id: String, revision: ControlProtocolRevision) -> ControlRequestEnvelope {
+        ControlRequestEnvelope(
+          protocolRevision: revision, requestID: id, operation: route.operation,
+          timeoutMilliseconds: 10_000, idempotencyKey: id, body: route.requestBody()
+        )
+      }
+      let oldClient = try client.send(request("cluster-init-22", revision: .scheduler))
+      XCTAssertEqual(oldClient.protocolRevision, .scheduler)
+      XCTAssertEqual(oldClient.reasonCode, .unsupportedProtocolRevision)
+      XCTAssertEqual(oldClient.error?.code, "clusterProtocolRevisionRequired")
+      let denied = try client.send(request("cluster-init-admin-denied", revision: .current))
+      XCTAssertEqual(denied.reasonCode, .unauthorized)
+      try store.withValidatedConnection(readOnly: true) { connection in
+        XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_identity").isEmpty)
+      }
+      try store.rbac.deleteBinding(id: binding.bindingID, expectedGeneration: binding.generation)
+
+      let first = try runClusterInitCLI(client: client, home: home, requestID: "cluster-init-owner")
+      let second = try runClusterInitCLI(client: client, home: home, requestID: "cluster-init-repeat")
+      XCTAssertEqual(first.exitCode, 0, first.standardError)
+      XCTAssertEqual(second.exitCode, 0, second.standardError)
+      let created = try clusterJSON(first)
+      let repeated = try clusterJSON(second)
+      XCTAssertEqual(created["kind"] as? String, "cluster.init")
+      XCTAssertEqual(created["created"] as? Bool, true)
+      XCTAssertEqual(repeated["created"] as? Bool, false)
+      for key in ["clusterUUID", "controlNodeUUID", "authorityFingerprintSHA256"] {
+        XCTAssertNotNil(created[key] as? String)
+        XCTAssertEqual(created[key] as? String, repeated[key] as? String)
+      }
+      XCTAssertEqual(try store.withValidatedConnection(readOnly: true) { connection in
+        try connection.query("SELECT role FROM cluster_nodes")
+      }, [["control"]])
+    }
+  }
+
+  func testClusterInitRefusesStandaloneAndAnEnrolledStoreEvenWithControlRole() throws {
+    for role in [DaemonRole.standalone, .control] {
+      try withPrivateHome { home in
+        let keychain = try makeClusterKeychain(in: home)
+        defer { SecKeychainDelete(keychain) }
+        let fixture = try makeService(home: home, role: role, clusterKeychain: keychain)
+        let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+        if role == .control {
+          try store.withValidatedConnection { connection in
+            let identifiers = (0..<3).map { _ in SQLiteValue.text(UUID().uuidString.lowercased()) }
+            try connection.run("""
+              INSERT INTO cluster_membership (
+                singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                certificate_generation, membership_epoch
+              ) VALUES (1, ?, ?, ?, ?, 1, 1)
+              """, bindings: identifiers + [.text(String(repeating: "a", count: 64))])
+          }
+        }
+        try fixture.service.start()
+        defer { fixture.service.stop() }
+        let client = try clusterControlClient(socketPath: fixture.socketPath)
+        let result = try runClusterInitCLI(client: client, home: home, requestID: "cluster-init-refusal")
+        XCTAssertNotEqual(result.exitCode, 0)
+        let diagnostic = result.standardOutput + result.standardError
+        XCTAssertTrue(diagnostic.contains(HostwrightErrorCode.daemonDenied.rawValue), diagnostic)
+        let message = role == .standalone ? "--role control" : "A cluster worker cannot initialize a control identity."
+        XCTAssertTrue(diagnostic.contains(message), diagnostic)
+        XCTAssertEqual(try store.withValidatedConnection(readOnly: true) { connection in
+          try connection.query("SELECT 1 FROM cluster_identity")
+        }, [])
+        let path = try fixture.stateConfiguration.maintenancePaths().accessLockPath + ".cluster-identity"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+      }
+    }
+  }
+
+  func testDaemonRoleOptInAndExactClusterInitArguments() throws {
+    let control = try DaemonCommand.parse(
+      arguments: ["--foreground", "--role", "control"],
+      homeDirectory: "/private/tmp/hostwright-role-test", environment: [:]
+    )
+    guard case .run(let configuration) = control else { return XCTFail("Expected a daemon configuration") }
+    XCTAssertEqual(configuration.role, .control)
+    XCTAssertEqual(configuration.configPath, "")
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground", "--role", "worker"]))
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground"]))
+    XCTAssertThrowsError(try CLIControlRoute.classify(arguments: ["cluster", "init", "--state-db", "/tmp/wrong.sqlite"]))
+  }
+
+  private func clusterControlClient(socketPath: String) throws -> PersistentControlClient {
+    let identity = try DarwinCurrentControlCodeIdentity.inspect()
+    return PersistentControlClient(
+      socketPath: socketPath,
+      serverTrustPolicy: PersistentControlServerTrustPolicy(
+        pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash]
+      )
+    )
+  }
+
+  private func runClusterInitCLI(
+    client: PersistentControlClient, home: URL, requestID: String
+  ) throws -> CLIRunResult {
+    var transport = HostwrightCommandTransportEnvironment.live
+    transport.socketPath = { client.socketPath }
+    transport.workingDirectory = { home.path }
+    transport.requestID = { requestID }
+    transport.persistentSend = { _, request in
+      XCTAssertEqual(request.protocolRevision, .current)
+      return try client.send(request)
+    }
+    return HostwrightCommandRunner.run(arguments: ["cluster", "init", "--json"], environment: transport)
+  }
+
+  private func clusterJSON(_ result: CLIRunResult) throws -> [String: Any] {
+    try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+  }
+
+  private func makeClusterKeychain(in home: URL) throws -> SecKeychain {
+    let password = Data(UUID().uuidString.utf8)
+    var created: SecKeychain?
+    let status = home.appendingPathComponent("cluster.keychain-db").path.withCString { path in
+      password.withUnsafeBytes { bytes in
+        SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &created)
+      }
+    }
+    XCTAssertEqual(status, errSecSuccess)
+    let keychain = try XCTUnwrap(created)
+    let unlock = password.withUnsafeBytes { bytes in
+      SecKeychainUnlock(keychain, UInt32(bytes.count), bytes.baseAddress, true)
+    }
+    XCTAssertEqual(unlock, errSecSuccess)
+    return keychain
+  }
+
   func testPersistentPluginReadTraversesAuthenticationRBACAndAuditPipeline() throws {
     try withPrivateHome { home in
       let fixture = try makeService(home: home)
@@ -514,12 +675,15 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
   private func makeService(
     home: URL,
     explicitStateName: String? = nil,
-    runtimeAdapter: any RuntimeAdapter = DaemonControlTestRuntimeAdapter()
+    runtimeAdapter: any RuntimeAdapter = DaemonControlTestRuntimeAdapter(),
+    role: DaemonRole = .standalone,
+    clusterKeychain: SecKeychain? = nil
   ) throws -> (
     service: any DaemonControlServing,
     socketPath: String,
     statePath: String,
-    accessLockPath: String
+    accessLockPath: String,
+    stateConfiguration: StateStoreConfiguration
   ) {
     let defaultResolution = try HostwrightLocalPathResolver.resolve(
       homeDirectory: home.path,
@@ -570,7 +734,8 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     try Data("version: 3\nproject: daemon-control-tests\nservices: {}\n".utf8).write(to: configPath)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath.path)
     let configuration = DaemonConfiguration(
-      configPath: configPath.path,
+      role: role,
+      configPath: role == .control ? "" : configPath.path,
       stateStoreConfiguration: stateConfiguration,
       lockFilePath: resolution.layout.daemonLock,
       maxIterations: 1
@@ -581,11 +746,13 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     return (
       try HostwrightDaemonControlService.make(
         configuration: configuration,
-        commandEnvironment: commandEnvironment
+        commandEnvironment: commandEnvironment,
+        clusterKeychain: clusterKeychain
       ),
       resolution.layout.controlSocket,
       resolution.stateDatabasePath,
-      try stateConfiguration.maintenancePaths().accessLockPath
+      try stateConfiguration.maintenancePaths().accessLockPath,
+      stateConfiguration
     )
   }
 

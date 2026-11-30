@@ -267,6 +267,7 @@ let package = Package(
             name: "HostwrightDaemon",
             dependencies: [
                 "HostwrightCLI",
+                "HostwrightCluster",
                 "HostwrightCommandTransport",
                 "HostwrightControl",
                 "HostwrightControlPlane",

@@ -22,6 +22,7 @@ public enum DaemonCommand: Equatable, Sendable {
         }
 
         var mode: DaemonMode?
+        var role: DaemonRole?
         var configPath: String?
         var stateDatabasePath: String?
         var lockFilePath: String?
@@ -51,6 +52,13 @@ public enum DaemonCommand: Equatable, Sendable {
                 }
                 mode = .managedService
                 index += 1
+            case "--role":
+                let rawRole = try value(after: argument, in: arguments, at: index)
+                guard role == nil, let parsedRole = DaemonRole(rawValue: rawRole) else {
+                    throw DaemonError.invalidConfiguration("--role accepts standalone or control once.")
+                }
+                role = parsedRole
+                index += 2
             case "--config":
                 configPath = try value(after: argument, in: arguments, at: index)
                 index += 2
@@ -104,6 +112,7 @@ public enum DaemonCommand: Equatable, Sendable {
         }
         let configuration = DaemonConfiguration(
             mode: mode,
+            role: role ?? .standalone,
             configPath: configPath ?? "",
             stateStoreConfiguration: StateStoreConfiguration(localPathResolution: resolution),
             lockFilePath: resolvedLockPath,
@@ -197,14 +206,16 @@ public enum HostwrightDaemonMain {
 
     Usage:
       hostwrightd --foreground --config <hostwright.yaml> [--state-db <path>] [options]
+      hostwrightd --foreground --role control [--state-db <path>] [options]
       hostwrightd --service --config <absolute-hostwright.yaml> [--state-db <path>] [options]
 
     Required:
       --foreground              Run in foreground development mode.
       --service                 Run as the managed per-user LaunchAgent.
-      --config <path>           Explicit Hostwright manifest/config path.
+      --config <path>           Explicit manifest path for local reconciliation. Required for standalone.
 
     Options:
+      --role <role>             standalone (default) or control.
       --interval <seconds>      Base reconciliation cadence. Default: 5.
       --jitter <seconds>        Deterministic jitter cap. Default: 0.
       --max-backoff <seconds>   Maximum retry backoff. Default: 300.

@@ -3,6 +3,7 @@ import CryptoKit
 import Dispatch
 import Foundation
 import HostwrightCLI
+import HostwrightCluster
 import HostwrightControl
 import HostwrightCommandTransport
 import HostwrightControlPlane
@@ -17,11 +18,13 @@ import HostwrightRegistry
 import HostwrightRuntime
 import HostwrightScheduler
 import HostwrightState
+@preconcurrency import Security
 import Synchronization
 
 final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sendable {
   private let configuration: DaemonConfiguration
   private let commandEnvironment: CLIEnvironment
+  private let clusterKeychain: SecKeychain?
   private let lock = NSLock()
   private var listener: ControlUnixSocketListener?
   private var stopped = false
@@ -36,10 +39,12 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
 
   private init(
     configuration: DaemonConfiguration,
-    commandEnvironment: CLIEnvironment
+    commandEnvironment: CLIEnvironment,
+    clusterKeychain: SecKeychain? = nil
   ) {
     self.configuration = configuration
     self.commandEnvironment = commandEnvironment
+    self.clusterKeychain = clusterKeychain
     acceptQueue.setSpecific(key: acceptQueueKey, value: ())
   }
 
@@ -52,11 +57,13 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
 
   static func make(
     configuration: DaemonConfiguration,
-    commandEnvironment: CLIEnvironment
+    commandEnvironment: CLIEnvironment,
+    clusterKeychain: SecKeychain? = nil
   ) throws -> any DaemonControlServing {
     HostwrightDaemonControlService(
       configuration: configuration,
-      commandEnvironment: commandEnvironment
+      commandEnvironment: commandEnvironment,
+      clusterKeychain: clusterKeychain
     )
   }
 
@@ -182,6 +189,22 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         }
       }
       return resolution
+    }
+    mutableCommandEnvironment.initializeCluster = nil
+    if configuration.role == .control {
+      let bootstrap: ClusterControlBootstrap
+      if let clusterKeychain {
+        bootstrap = ClusterControlBootstrap(store: store, keychain: clusterKeychain)
+      } else {
+        bootstrap = ClusterControlBootstrap(store: store)
+      }
+      mutableCommandEnvironment.initializeCluster = {
+        do {
+          return try bootstrap.initialize()
+        } catch let error as ClusterCertificateLifecycleError {
+          throw HostwrightDiagnostic(code: .daemonUnavailable, message: error.description)
+        }
+      }
     }
     let commandEnvironment = mutableCommandEnvironment
     let auditTrail = TamperEvidentAuditTrail(

@@ -4,7 +4,7 @@ import HostwrightState
 @preconcurrency import Security
 
 /// Initializes the cluster authority in the daemon process that owns the control identity.
-package struct ClusterControlBootstrap {
+package struct ClusterControlBootstrap: @unchecked Sendable {
     private let store: SQLiteStateStore
     private let keychain: SecKeychain?
 
@@ -13,7 +13,7 @@ package struct ClusterControlBootstrap {
         keychain = nil
     }
 
-    init(store: SQLiteStateStore, keychain: SecKeychain) {
+    package init(store: SQLiteStateStore, keychain: SecKeychain) {
         self.store = store
         self.keychain = keychain
     }

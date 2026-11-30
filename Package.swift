@@ -656,6 +656,7 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
+                "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
             ],

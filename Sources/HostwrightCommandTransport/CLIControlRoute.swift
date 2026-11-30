@@ -484,7 +484,7 @@ public struct CLIControlRoute: Equatable, Sendable {
              .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
-             .initManifest, .clusterInit:
+             .initManifest, .clusterInit, .nodeAdd:
             return true
         case .plugin(let options):
             switch options.action {

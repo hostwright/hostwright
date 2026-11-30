@@ -224,36 +224,6 @@ public struct SupportBundleCLIOptions: Equatable, Sendable {
     }
 }
 
-public enum SchedulerCLIAction: String, CaseIterable, Equatable, Sendable {
-    case status
-    case plan
-    case simulate
-    case explain
-    case apply
-    case release
-}
-
-public enum SchedulerCLIRequestSource: Equatable, Sendable {
-    case file(path: String)
-    case standardInput
-}
-
-public struct SchedulerCLIOptions: Equatable, Sendable {
-    public let action: SchedulerCLIAction
-    public let requestSource: SchedulerCLIRequestSource
-    public let output: CLIOutputFormat
-
-    public init(
-        action: SchedulerCLIAction,
-        requestSource: SchedulerCLIRequestSource,
-        output: CLIOutputFormat
-    ) {
-        self.action = action
-        self.requestSource = requestSource
-        self.output = output
-    }
-}
-
 public enum CLICommand: Equatable, Sendable {
     case version
     case capabilities(output: CLIOutputFormat)
@@ -268,6 +238,7 @@ public enum CLICommand: Equatable, Sendable {
     case volume(options: StorageCLIOptions)
     case daemon(options: DaemonCLIOptions)
     case clusterInit(output: CLIOutputFormat)
+    case nodeAdd(ClusterNodeAddOptions)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
@@ -351,6 +322,8 @@ public enum CLICommand: Equatable, Sendable {
             return .image(options: try ImageCLIParser.parse(arguments: arguments))
         case "volume":
             return .volume(options: try StorageCLIParser.parse(arguments: arguments))
+        case "node" where arguments.dropFirst().first == "add":
+            return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
         case "cluster":
             guard arguments.dropFirst().first == "init" else {
                 throw CLIUsageError("cluster requires init.")

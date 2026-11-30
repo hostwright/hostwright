@@ -403,7 +403,7 @@ public struct MacOSKeychainSecretStore: SecretManager, @unchecked Sendable {
         self.additionalTrustedApplications = { [] }
     }
 
-    init(
+    package init(
         keychain: SecKeychain,
         additionalTrustedApplications:
             @escaping @Sendable () throws -> [SecTrustedApplication] = { [] }

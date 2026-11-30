@@ -1,7 +1,7 @@
 import CryptoKit
-import Darwin
 import Foundation
 import HostwrightKeychainSupport
+import HostwrightState
 import LocalAuthentication
 @preconcurrency import Security
 import X509
@@ -711,335 +711,6 @@ enum ClusterCertificateLifecycleStateMachine {
     }
 }
 
-final class ClusterCertificateLifecycleFileStore: @unchecked Sendable {
-    private struct Envelope: Codable, Equatable {
-        let format: String
-        let payload: Data
-        let payloadSHA256: String
-    }
-
-    private static let metadataName = "certificate-lifecycle.json"
-    private static let journalName = "certificate-lifecycle-journal.json"
-    private static let lockName = ".certificate-lifecycle.lock"
-    private let rootURL: URL
-    private let rootDevice: dev_t
-    private let rootInode: ino_t
-
-    init(rootURL: URL) throws {
-        guard rootURL.path.hasPrefix("/") else {
-            throw ClusterCertificateLifecycleError.invalidConfiguration(
-                "metadata root must be absolute"
-            )
-        }
-        let standardized = rootURL.standardizedFileURL
-        var metadata = stat()
-        if lstat(standardized.path, &metadata) != 0 {
-            guard errno == ENOENT else {
-                throw Self.persistence("metadata root could not be inspected")
-            }
-            do {
-                try FileManager.default.createDirectory(
-                    at: standardized,
-                    withIntermediateDirectories: true,
-                    attributes: [.posixPermissions: NSNumber(value: 0o700)]
-                )
-            } catch {
-                throw Self.persistence("metadata root could not be created")
-            }
-            guard chmod(standardized.path, 0o700) == 0,
-                  lstat(standardized.path, &metadata) == 0 else {
-                throw Self.persistence("metadata root permissions could not be set")
-            }
-        }
-        guard metadata.st_mode & S_IFMT == S_IFDIR,
-              metadata.st_uid == getuid(),
-              metadata.st_mode & 0o077 == 0 else {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-        self.rootURL = standardized
-        self.rootDevice = metadata.st_dev
-        self.rootInode = metadata.st_ino
-    }
-
-    func withLock<T>(_ body: () throws -> T) throws -> T {
-        let root = try openRoot()
-        defer { close(root) }
-        let lock = openat(
-            root,
-            Self.lockName,
-            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
-            mode_t(0o600)
-        )
-        guard lock >= 0 else {
-            throw Self.persistence("lifecycle lock could not be opened")
-        }
-        defer { close(lock) }
-        try validate(descriptor: lock, expectedMode: 0o600)
-        guard flock(lock, LOCK_EX) == 0 else {
-            throw Self.persistence("lifecycle lock could not be acquired")
-        }
-        defer { _ = flock(lock, LOCK_UN) }
-        var lockedMetadata = stat()
-        var namedMetadata = stat()
-        guard fstat(lock, &lockedMetadata) == 0,
-              fstatat(root, Self.lockName, &namedMetadata, AT_SYMLINK_NOFOLLOW) == 0,
-              lockedMetadata.st_dev == namedMetadata.st_dev,
-              lockedMetadata.st_ino == namedMetadata.st_ino else {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-        return try body()
-    }
-
-    func loadMetadata() throws -> ClusterCertificateLifecycleMetadata? {
-        try read(
-            name: Self.metadataName,
-            format: "hostwright-cluster-certificate-metadata-v1",
-            as: ClusterCertificateLifecycleMetadata.self
-        )
-    }
-
-    func loadJournal() throws -> ClusterCertificateLifecycleJournal? {
-        try read(
-            name: Self.journalName,
-            format: "hostwright-cluster-certificate-journal-v1",
-            as: ClusterCertificateLifecycleJournal.self
-        )
-    }
-
-    func saveMetadata(_ metadata: ClusterCertificateLifecycleMetadata) throws {
-        try write(
-            metadata,
-            name: Self.metadataName,
-            format: "hostwright-cluster-certificate-metadata-v1"
-        )
-    }
-
-    func saveJournal(_ journal: ClusterCertificateLifecycleJournal) throws {
-        try write(
-            journal,
-            name: Self.journalName,
-            format: "hostwright-cluster-certificate-journal-v1"
-        )
-    }
-
-    func removeJournal() throws {
-        try remove(name: Self.journalName)
-    }
-
-    private func read<Value: Codable>(
-        name: String,
-        format: String,
-        as _: Value.Type
-    ) throws -> Value? {
-        let root = try openRoot()
-        defer { close(root) }
-        let descriptor = openat(root, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
-        if descriptor < 0, errno == ENOENT {
-            return nil
-        }
-        guard descriptor >= 0 else {
-            throw Self.persistence("\(name) could not be opened")
-        }
-        let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
-        try validate(descriptor: descriptor, expectedMode: 0o600)
-        var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0,
-              metadata.st_size > 0,
-              metadata.st_size <= ClusterCertificateLifecycleContract.maximumStateBytes else {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-        let data: Data
-        do {
-            data = try handle.readToEnd() ?? Data()
-        } catch {
-            throw Self.persistence("\(name) could not be read")
-        }
-        let decoder = JSONDecoder()
-        let encoder = Self.encoder()
-        let envelope: Envelope
-        do {
-            envelope = try decoder.decode(Envelope.self, from: data)
-            guard envelope.format == format,
-                  envelope.payloadSHA256 == Self.sha256(envelope.payload),
-                  try encoder.encode(envelope) == data else {
-                throw ClusterCertificateLifecycleError.tampered
-            }
-            let value = try decoder.decode(Value.self, from: envelope.payload)
-            guard try encoder.encode(value) == envelope.payload else {
-                throw ClusterCertificateLifecycleError.tampered
-            }
-            return value
-        } catch let error as ClusterCertificateLifecycleError {
-            throw error
-        } catch {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-    }
-
-    private func write<Value: Codable>(
-        _ value: Value,
-        name: String,
-        format: String
-    ) throws {
-        let encoder = Self.encoder()
-        let payload: Data
-        let data: Data
-        do {
-            payload = try encoder.encode(value)
-            data = try encoder.encode(
-                Envelope(
-                    format: format,
-                    payload: payload,
-                    payloadSHA256: Self.sha256(payload)
-                )
-            )
-        } catch {
-            throw Self.persistence("\(name) could not be encoded")
-        }
-        guard data.count <= ClusterCertificateLifecycleContract.maximumStateBytes else {
-            throw Self.persistence("\(name) exceeds the size limit")
-        }
-        let root = try openRoot()
-        defer { close(root) }
-        try validateExisting(root: root, name: name)
-        let temporaryName = ".\(name).\(UUID().uuidString.lowercased()).tmp"
-        let descriptor = openat(
-            root,
-            temporaryName,
-            O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
-            mode_t(0o600)
-        )
-        guard descriptor >= 0 else {
-            throw Self.persistence("\(name) staging file could not be created")
-        }
-        var published = false
-        defer {
-            close(descriptor)
-            if !published {
-                _ = unlinkat(root, temporaryName, 0)
-            }
-        }
-        guard fchmod(descriptor, 0o600) == 0 else {
-            throw Self.persistence("\(name) staging permissions could not be set")
-        }
-        try validate(descriptor: descriptor, expectedMode: 0o600)
-        try data.withUnsafeBytes { rawBuffer in
-            var offset = 0
-            while offset < rawBuffer.count {
-                guard let baseAddress = rawBuffer.baseAddress else {
-                    throw Self.persistence("\(name) staging bytes are unavailable")
-                }
-                let count = Darwin.write(
-                    descriptor,
-                    baseAddress.advanced(by: offset),
-                    rawBuffer.count - offset
-                )
-                guard count > 0 else {
-                    throw Self.persistence("\(name) staging write failed")
-                }
-                offset += count
-            }
-        }
-        guard fsync(descriptor) == 0,
-              renameat(root, temporaryName, root, name) == 0,
-              fsync(root) == 0 else {
-            throw Self.persistence("\(name) could not be atomically published")
-        }
-        published = true
-    }
-
-    private func remove(name: String) throws {
-        let root = try openRoot()
-        defer { close(root) }
-        var metadata = stat()
-        if fstatat(root, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 {
-            guard errno == ENOENT else {
-                throw Self.persistence("\(name) could not be inspected")
-            }
-            return
-        }
-        guard metadata.st_mode & S_IFMT == S_IFREG,
-              metadata.st_uid == getuid(),
-              metadata.st_nlink == 1,
-              metadata.st_mode & 0o077 == 0 else {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-        guard unlinkat(root, name, 0) == 0, fsync(root) == 0 else {
-            throw Self.persistence("\(name) could not be removed")
-        }
-    }
-
-    private func openRoot() throws -> Int32 {
-        let descriptor = open(
-            rootURL.path,
-            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-        )
-        guard descriptor >= 0 else {
-            throw Self.persistence("metadata root could not be opened")
-        }
-        do {
-            try validate(descriptor: descriptor, expectedMode: 0o700, kind: S_IFDIR)
-            var metadata = stat()
-            guard fstat(descriptor, &metadata) == 0,
-                  metadata.st_dev == rootDevice,
-                  metadata.st_ino == rootInode else {
-                throw ClusterCertificateLifecycleError.tampered
-            }
-            return descriptor
-        } catch {
-            close(descriptor)
-            throw error
-        }
-    }
-
-    private func validateExisting(root: Int32, name: String) throws {
-        var metadata = stat()
-        if fstatat(root, name, &metadata, AT_SYMLINK_NOFOLLOW) != 0 {
-            guard errno == ENOENT else {
-                throw Self.persistence("\(name) could not be inspected")
-            }
-            return
-        }
-        guard metadata.st_mode & S_IFMT == S_IFREG,
-              metadata.st_uid == getuid(),
-              metadata.st_nlink == 1,
-              metadata.st_mode & 0o077 == 0 else {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-    }
-
-    private func validate(
-        descriptor: Int32,
-        expectedMode: mode_t,
-        kind: mode_t = S_IFREG
-    ) throws {
-        var metadata = stat()
-        guard fstat(descriptor, &metadata) == 0,
-              metadata.st_mode & S_IFMT == kind,
-              metadata.st_uid == getuid(),
-              (kind != S_IFREG || metadata.st_nlink == 1),
-              metadata.st_mode & 0o777 == expectedMode else {
-            throw ClusterCertificateLifecycleError.tampered
-        }
-    }
-
-    private static func encoder() -> JSONEncoder {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        return encoder
-    }
-
-    private static func sha256(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-    }
-
-    private static func persistence(
-        _ reason: String
-    ) -> ClusterCertificateLifecycleError {
-        .persistenceFailure(reason)
-    }
-}
-
 public struct ClusterCertificateIdentityHandle: @unchecked Sendable {
     public let identity: SecIdentity
     public let certificateChain: [SecCertificate]
@@ -1064,12 +735,13 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
     private enum ItemRole: Hashable {
         case authority
         case leaf(ClusterCertificateRole)
+        case ownedWorkerLeaf(ClusterCertificateRole)
 
         var value: String {
             switch self {
             case .authority:
                 "authority"
-            case .leaf(let role):
+            case .leaf(let role), .ownedWorkerLeaf(let role):
                 "leaf.\(role.rawValue)"
             }
         }
@@ -1220,9 +892,6 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
                 generation: generation,
                 certificateDER: SecCertificateCopyData(authoritySecCertificate) as Data
             )
-            let authorityKeyIdentifier = try authorityCertificate.extensions
-                .subjectKeyIdentifier!.keyIdentifier
-
             var leaves: [ClusterCertificateLeafCredential] = []
             for role in roles {
                 let identity = try ClusterCertificateIdentity(
@@ -1245,29 +914,13 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
                     now.addingTimeInterval(leafValidity),
                     authorityNotValidAfter
                 )
-                let leaf = try Certificate(
-                    version: .v3,
-                    serialNumber: try Self.secureSerialNumber(),
+                let leaf = try Self.signLeaf(
                     publicKey: leafPrivateKey.publicKey,
-                    notValidBefore: notValidBefore,
-                    notValidAfter: leafNotValidAfter,
+                    identity: identity,
                     issuer: authorityName,
-                    subject: try DistinguishedName {
-                        OrganizationName("Hostwright")
-                        CommonName("Hostwright Cluster \(role.rawValue)")
-                    },
-                    signatureAlgorithm: .ecdsaWithSHA256,
-                    extensions: Certificate.Extensions {
-                        Critical(BasicConstraints.notCertificateAuthority)
-                        Critical(KeyUsage(digitalSignature: true))
-                        try ExtendedKeyUsage(Self.extendedKeyUsages(for: role))
-                        SubjectAlternativeNames([
-                            .uniformResourceIdentifier(identity.uri)
-                        ])
-                        SubjectKeyIdentifier(hash: leafPrivateKey.publicKey)
-                        AuthorityKeyIdentifier(keyIdentifier: authorityKeyIdentifier)
-                    },
-                    issuerPrivateKey: authorityPrivateKey
+                    signingKey: authorityPrivateKey,
+                    notValidBefore: notValidBefore,
+                    notValidAfter: leafNotValidAfter
                 )
                 let leafSecCertificate = try SecCertificate.makeWithCertificate(leaf)
                 try addCertificate(
@@ -1320,6 +973,168 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             }
             throw creationError
         }
+        }
+    }
+
+    func prepareWorkerCertificateRequests(
+        for token: ClusterEnrollmentToken, createIfMissing: Bool
+    ) throws -> ClusterWorkerCertificateRequests {
+        let invitation = token.invitation
+        return try prepareWorkerCertificateRequests(
+            clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID),
+            generation: ClusterCertificateGeneration(UInt64(invitation.authorityGeneration)),
+            owner: invitation.tokenID, createIfMissing: createIfMissing
+        )
+    }
+
+    func prepareWorkerCertificateRequests(
+        clusterID: ClusterID, nodeID: ClusterNodeID, generation: ClusterCertificateGeneration,
+        owner: UUID, createIfMissing: Bool
+    ) throws -> ClusterWorkerCertificateRequests {
+        try withUnlockedKeychain {
+            let ownershipID = owner.uuidString.lowercased()
+
+            func request(for role: ClusterCertificateRole) throws -> Data {
+                let itemRole = ItemRole.ownedWorkerLeaf(role)
+                let key: SecKey
+                if let existing = try copyKeyIfPresent(
+                    clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+                ) {
+                    key = existing
+                } else {
+                    guard createIfMissing else { throw ClusterCertificateLifecycleError.tampered }
+                    key = try generateKey(
+                        clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+                    )
+                }
+                return try ClusterWorkerCertificateRequests.makeRequest(
+                    privateKey: Certificate.PrivateKey(key), clusterID: clusterID, nodeID: nodeID, role: role
+                )
+            }
+
+            return try ClusterWorkerCertificateRequests(
+                nodeAgentServerDER: request(for: .nodeAgentServer), nodeAgentClientDER: request(for: .nodeAgentClient)
+            )
+        }
+    }
+
+    func installWorkerCertificates(
+        _ certificates: ClusterWorkerEnrollmentCertificates, for token: ClusterEnrollmentToken
+    ) throws -> (server: ClusterCertificateOwnedReferences, client: ClusterCertificateOwnedReferences) {
+        let invitation = token.invitation
+        return try installWorkerCertificates(
+            certificates, clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID),
+            generation: ClusterCertificateGeneration(UInt64(invitation.authorityGeneration)), owner: invitation.tokenID
+        )
+    }
+
+    func installWorkerCertificates(
+        _ certificates: ClusterWorkerEnrollmentCertificates, clusterID: ClusterID, nodeID: ClusterNodeID,
+        generation: ClusterCertificateGeneration, owner: UUID
+    ) throws -> (server: ClusterCertificateOwnedReferences, client: ClusterCertificateOwnedReferences) {
+        try withUnlockedKeychain {
+            let ownershipID = owner.uuidString.lowercased()
+
+            func install(_ der: Data, role: ClusterCertificateRole) throws -> ClusterCertificateOwnedReferences {
+                let identity = try ClusterCertificateIdentity(clusterID: clusterID, nodeID: nodeID, role: role, generation: generation)
+                let itemRole = ItemRole.ownedWorkerLeaf(role)
+                guard let key = try copyKeyIfPresent(
+                    clusterID: identity.clusterID, nodeID: identity.nodeID, generation: identity.generation,
+                    ownershipID: ownershipID, role: itemRole
+                ), let candidate = SecCertificateCreateWithData(nil, der as CFData) else {
+                    throw ClusterCertificateLifecycleError.tampered
+                }
+                try requirePair(certificate: candidate, key: key)
+                if let existing = try copyCertificateIfPresent(
+                    clusterID: identity.clusterID, nodeID: identity.nodeID, generation: identity.generation,
+                    ownershipID: ownershipID, role: itemRole
+                ) {
+                    guard SecCertificateCopyData(existing) as Data == der else { throw ClusterCertificateLifecycleError.collision }
+                    return try references(key: key, certificate: existing)
+                }
+                try addCertificate(candidate, clusterID: identity.clusterID, nodeID: identity.nodeID,
+                                   generation: identity.generation, ownershipID: ownershipID, role: itemRole)
+                return try references(key: key, certificate: candidate)
+            }
+
+            return try (install(certificates.nodeAgentServerDER, role: .nodeAgentServer),
+                        install(certificates.nodeAgentClientDER, role: .nodeAgentClient))
+        }
+    }
+
+    func workerIdentity(
+        clusterID: ClusterID, nodeID: ClusterNodeID, generation: ClusterCertificateGeneration, owner: UUID,
+        role: ClusterCertificateRole, fingerprint: String, authorityDER: Data
+    ) throws -> ClusterCertificateIdentityHandle {
+        try withUnlockedKeychain {
+            let ownershipID = owner.uuidString.lowercased()
+            let itemRole = ItemRole.ownedWorkerLeaf(role)
+            guard let certificate = try copyCertificateIfPresent(
+                clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+            ), let key = try copyKeyIfPresent(
+                clusterID: clusterID, nodeID: nodeID, generation: generation, ownershipID: ownershipID, role: itemRole
+            ), let authority = SecCertificateCreateWithData(nil, authorityDER as CFData) else {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            try requirePair(certificate: certificate, key: key)
+            let credentials = try ClusterCertificateLeafCredential(
+                identity: ClusterCertificateIdentity(clusterID: clusterID, nodeID: nodeID, role: role, generation: generation),
+                certificateDER: SecCertificateCopyData(certificate) as Data, references: references(key: key, certificate: certificate)
+            )
+            guard credentials.certificateSHA256 == fingerprint else { throw ClusterCertificateLifecycleError.tampered }
+            var identity: SecIdentity?
+            let status = SecIdentityCreateWithCertificate(keychain, certificate, &identity)
+            guard status == errSecSuccess, let identity else { throw Self.mapStatus(status) }
+            var identityKey: SecKey?
+            guard SecIdentityCopyPrivateKey(identity, &identityKey) == errSecSuccess, let identityKey else {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            try requirePair(certificate: certificate, key: identityKey)
+            return ClusterCertificateIdentityHandle(identity: identity, certificateChain: [authority], credential: credentials)
+        }
+    }
+
+    func signWorkerCertificates(
+        nodeID: ClusterNodeID,
+        keys: (server: Certificate.PublicKey, client: Certificate.PublicKey),
+        using record: ClusterCertificateGenerationCredential, now: Date
+    ) throws -> ClusterWorkerEnrollmentCertificates {
+        try withUnlockedKeychain {
+            let authority = record.authority.authority
+            let authorityCertificate = try Certificate(derEncoded: Array(authority.certificateDER))
+            guard now >= authorityCertificate.notValidBefore else {
+                throw ClusterCertificateLifecycleError.credentialNotYetValid
+            }
+            let expires = min(now.addingTimeInterval(7 * 24 * 60 * 60), authorityCertificate.notValidAfter)
+            guard expires.timeIntervalSince(now) >= 1 else { throw ClusterCertificateLifecycleError.credentialExpired }
+            let authorityKey = try resolveKey(
+                reference: record.authority.references.keyPersistentReference,
+                clusterID: record.clusterID, nodeID: record.nodeID, generation: record.generation,
+                ownershipID: record.ownershipID, role: .authority
+            )
+            let signingKey = try Certificate.PrivateKey(authorityKey)
+            guard signingKey.publicKey == authorityCertificate.publicKey else {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+
+            func sign(_ key: Certificate.PublicKey, role: ClusterCertificateRole) throws -> Data {
+                let identity = try ClusterCertificateIdentity(
+                    clusterID: record.clusterID, nodeID: nodeID,
+                    role: role, generation: record.generation
+                )
+                let certificate = try Self.signLeaf(
+                    publicKey: key, identity: identity, issuer: authorityCertificate.subject, signingKey: signingKey,
+                    notValidBefore: max(now.addingTimeInterval(-60), authorityCertificate.notValidBefore),
+                    notValidAfter: expires
+                )
+                return SecCertificateCopyData(try SecCertificate.makeWithCertificate(certificate)) as Data
+            }
+
+            return try ClusterWorkerEnrollmentCertificates(
+                authorityDER: authority.certificateDER,
+                nodeAgentServerDER: sign(keys.server, role: .nodeAgentServer),
+                nodeAgentClientDER: sign(keys.client, role: .nodeAgentClient)
+            )
         }
     }
 
@@ -1748,6 +1563,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             clusterID: clusterID,
             nodeID: nodeID,
             generation: generation,
+            ownershipID: ownershipID,
             role: role
         )
         let label = label(
@@ -2108,6 +1924,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             clusterID: clusterID,
             nodeID: nodeID,
             generation: generation,
+            ownershipID: ownershipID,
             role: role
         )
         let expectedLabel = label(
@@ -2370,6 +2187,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
                 clusterID: clusterID,
                 nodeID: nodeID,
                 generation: generation,
+                ownershipID: ownershipID,
                 role: role
             ),
             kSecAttrLabel: label(
@@ -2391,14 +2209,13 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
         clusterID: ClusterID,
         nodeID: ClusterNodeID,
         generation: ClusterCertificateGeneration,
+        ownershipID: String,
         role: ItemRole
     ) -> Data {
-        Data(
-            "\(ClusterCertificateLifecycleContract.keyApplicationTagPrefix)."
-                .appending(clusterID.rawValue)
-                .appending(".\(nodeID.rawValue).g\(generation.value).\(role.value)")
-                .utf8
-        )
+        let scope = "\(ClusterCertificateLifecycleContract.keyApplicationTagPrefix).\(clusterID.rawValue)."
+            + "\(nodeID.rawValue).g\(generation.value).\(role.value)"
+        if case .ownedWorkerLeaf = role { return Data((scope + "." + ownershipID).utf8) }
+        return Data(scope.utf8)
     }
 
     private func label(
@@ -2414,6 +2231,30 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
 
     private func applySearch(to query: inout [CFString: Any]) {
         query[kSecMatchSearchList] = [keychain]
+    }
+
+    private static func signLeaf(
+        publicKey: Certificate.PublicKey, identity: ClusterCertificateIdentity, issuer: DistinguishedName,
+        signingKey: Certificate.PrivateKey, notValidBefore: Date, notValidAfter: Date
+    ) throws -> Certificate {
+        try Certificate(
+            version: .v3, serialNumber: secureSerialNumber(), publicKey: publicKey,
+            notValidBefore: notValidBefore, notValidAfter: notValidAfter, issuer: issuer,
+            subject: DistinguishedName {
+                OrganizationName("Hostwright")
+                CommonName("Hostwright Cluster \(identity.role.rawValue)")
+            },
+            signatureAlgorithm: .ecdsaWithSHA256,
+            extensions: Certificate.Extensions {
+                Critical(BasicConstraints.notCertificateAuthority)
+                Critical(KeyUsage(digitalSignature: true))
+                try ExtendedKeyUsage(extendedKeyUsages(for: identity.role))
+                SubjectAlternativeNames([.uniformResourceIdentifier(identity.uri)])
+                SubjectKeyIdentifier(hash: publicKey)
+                AuthorityKeyIdentifier(keyIdentifier: SubjectKeyIdentifier(hash: signingKey.publicKey).keyIdentifier)
+            },
+            issuerPrivateKey: signingKey
+        )
     }
 
     private static func extendedKeyUsages(
@@ -2591,6 +2432,38 @@ public final class ClusterCertificateLifecycle:
         }
     }
 
+    func signWorkerKeys(
+        _ keys: (server: Certificate.PublicKey, client: Certificate.PublicKey),
+        for invitation: ClusterEnrollmentInvitation, now: Date
+    ) throws -> ClusterWorkerEnrollmentCertificates {
+        try signWorkerKeys(
+            keys, clusterUUID: invitation.clusterUUID, controlNodeUUID: invitation.controlNodeUUID,
+            workerNodeUUID: invitation.workerNodeUUID, authorityGeneration: invitation.authorityGeneration,
+            authoritySHA256: invitation.authoritySHA256, now: now
+        )
+    }
+
+    func signWorkerKeys(
+        _ keys: (server: Certificate.PublicKey, client: Certificate.PublicKey),
+        clusterUUID: UUID, controlNodeUUID: UUID, workerNodeUUID: UUID, authorityGeneration: Int64,
+        authoritySHA256: String, now: Date
+    ) throws -> ClusterWorkerEnrollmentCertificates {
+        try files.withLock {
+            let cluster = ClusterID(uuid: clusterUUID)
+            let node = ClusterNodeID(uuid: controlNodeUUID)
+            try requireRecoveryIdentity(clusterID: cluster, nodeID: node)
+            guard let generation = UInt64(exactly: authorityGeneration),
+                  let metadata = try recoverLocked(), metadata.currentGeneration.value == generation,
+                  let active = metadata.generations.first(where: { $0.generation == metadata.currentGeneration }),
+                  active.authority.authority.certificateSHA256 == authoritySHA256 else {
+                throw ClusterCertificateLifecycleError.tampered
+            }
+            return try keychain.signWorkerCertificates(
+                nodeID: ClusterNodeID(uuid: workerNodeUUID), keys: keys, using: active, now: now
+            )
+        }
+    }
+
     func hasPersistedState() throws -> Bool {
         try files.withLock {
             if try files.loadMetadata() != nil { return true }
@@ -2602,15 +2475,19 @@ public final class ClusterCertificateLifecycle:
         clusterID: ClusterID, nodeID: ClusterNodeID
     ) throws -> ClusterCertificateLifecycleMetadata? {
         try files.withLock {
-            if let metadata = try files.loadMetadata(),
-               metadata.clusterID != clusterID || metadata.nodeID != nodeID {
-                throw ClusterCertificateLifecycleError.tampered
-            }
-            if let journal = try files.loadJournal(),
-               journal.clusterID != clusterID || journal.nodeID != nodeID {
-                throw ClusterCertificateLifecycleError.tampered
-            }
+            try requireRecoveryIdentity(clusterID: clusterID, nodeID: nodeID)
             return try recoverLocked()
+        }
+    }
+
+    private func requireRecoveryIdentity(clusterID: ClusterID, nodeID: ClusterNodeID) throws {
+        if let metadata = try files.loadMetadata(),
+           metadata.clusterID != clusterID || metadata.nodeID != nodeID {
+            throw ClusterCertificateLifecycleError.tampered
+        }
+        if let journal = try files.loadJournal(),
+           journal.clusterID != clusterID || journal.nodeID != nodeID {
+            throw ClusterCertificateLifecycleError.tampered
         }
     }
 

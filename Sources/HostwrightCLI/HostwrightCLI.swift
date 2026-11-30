@@ -2,7 +2,6 @@ import Dispatch
 import Foundation
 import HostwrightCore
 import HostwrightDaemonCore
-import HostwrightExtensions
 import HostwrightHealth
 import HostwrightImport
 import HostwrightManifest
@@ -433,6 +432,8 @@ public enum HostwrightCLI {
             )
         case .help:
             return CLIRunResult(standardOutput: helpText)
+        case .nodeAdd(let options):
+            return try options.run(environment: environment)
         case .clusterInit(let output):
             return try ClusterInitCommand.run(output: output, environment: environment)
         case .nodeStatus(let action, let output):
@@ -686,6 +687,7 @@ public enum HostwrightCLI {
       hostwright migrate preview <path> [--json|--output text|json]
       hostwright init
       hostwright cluster init [--json | --output text|json]
+      hostwright node add <name> --address <host:port>
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
       hostwright plan-stack-update <current> <desired> [--output text|json]
@@ -1367,33 +1369,6 @@ public enum HostwrightCLI {
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\r", with: " ")
         return String(normalized.prefix(512))
-    }
-
-    private static func checkExtension(
-        declarationPath: String,
-        executablePath: String,
-        output: CLIOutputFormat
-    ) throws -> CLIRunResult {
-        let result = try ReviewedLocalExtensionHost().check(
-            declarationURL: URL(fileURLWithPath: declarationPath),
-            executableURL: URL(fileURLWithPath: executablePath)
-        )
-        if output == .json {
-            return CLIRunResult(standardOutput: CLIJSON.extensionHandshake(result))
-        }
-        return CLIRunResult(
-            standardOutput: """
-            Reviewed-local extension handshake ready
-            Identifier: \(result.identifier)
-            Capability: \(result.capability.rawValue)
-            Protocol version: \(result.protocolVersion)
-            Declaration SHA-256: \(result.declarationSHA256)
-            Executable SHA-256: \(result.executableSHA256)
-            Duration: \(result.durationMilliseconds) ms
-            Staging cleanup: succeeded
-
-            """
-        )
     }
 
     private static func loadValidManifest(

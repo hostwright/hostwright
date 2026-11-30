@@ -30,6 +30,32 @@ The distribution, release-registry, and live-runtime shards remain available thr
 
 Distribution tests exercise actual debug Hostwright binaries, tar archives, checksums, subprocesses, permission failures, and temporary prefixes, but remain local-integration evidence because they use dirty prebuilt assembly and no signing/notarization credentials. `hostwright-dist build` is the separate clean release-build lane. `hostwright benchmark` similarly separates scripted contracts from hardware evidence.
 
+## Cluster Network Measurements
+
+Run the [network measurement harness](../../scripts/qualification/cluster-network-measurement.py)
+for the T2, T3, and T4 network sample. Use the same script revision on both
+hosts. Start the bounded TCP probe on a dedicated test endpoint. Route a
+separate Hostwright service address through the relay to that same probe.
+Measure both paths from the same client and retain the report with the
+qualification topology and the SHA-256 of the artifact under test.
+
+```bash
+python3 scripts/qualification/cluster-network-measurement.py serve --bind "$probe_endpoint"
+python3 scripts/qualification/cluster-network-measurement.py measure \
+  --direct "$direct_endpoint" --relayed "$relay_endpoint" \
+  --tier T3 --artifact-sha256 "$artifact_sha256" --output measurement.json
+```
+
+Set the probe connection limit to at least twice the client connection sample
+count plus six. The client `--duration` bounds both paths together. Each
+connection has its own `--timeout`, from dial through its final response.
+
+The JSON records round-trip latency, upload and download throughput,
+acknowledged short connections per second, and the change in median latency
+through the relay. Every connection must reach the same probe instance. The
+report omits endpoint addresses and credentials. Use `--tier loopback` for a
+disposable local smoke test. v0.0.3 records results without a pass threshold.
+
 ## Passing Rules
 
 A passing report must:

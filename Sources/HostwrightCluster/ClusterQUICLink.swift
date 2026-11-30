@@ -326,47 +326,6 @@ private final class QUICListener<Link: Sendable>: Sendable {
     deinit { cancel() }
 }
 
-private final class QUICAcceptedGroups: Sendable {
-    private struct State {
-        var accepting = true
-        var groups: [UUID: QUICGroup] = [:]
-    }
-
-    private let limit: Int
-    private let state = Mutex(State())
-
-    init(limit: Int) { self.limit = limit }
-
-    func start(_ group: QUICGroup, id: UUID) throws -> QUICReadiness {
-        try state.withLock { state in
-            guard state.accepting else { throw ClusterQUICLinkError.closed }
-            guard state.groups.count < limit else { throw ClusterQUICLinkError.streamLimit }
-            state.groups[id] = group
-            return group.start()
-        }
-    }
-
-    func remove(_ id: UUID) {
-        _ = state.withLock { $0.groups.removeValue(forKey: id) }
-    }
-
-    func cancel() {
-        let groups = state.withLock { state in
-            state.accepting = false
-            return Array(state.groups.values)
-        }
-        for group in groups { group.cancel() }
-    }
-
-    func drain() async throws {
-        let groups = state.withLock { Array($0.groups.values) }
-        try await withThrowingTaskGroup(of: Void.self) { tasks in
-            for group in groups { tasks.addTask { try await group.waitForTerminal() } }
-            try await tasks.waitForAll()
-        }
-    }
-}
-
 public actor ClusterQUICStream {
     public static let maximumChunkBytes = 16 * 1_024
 
@@ -573,7 +532,7 @@ public actor ClusterQUICStream {
     }
 }
 
-private final class QUICGroup: Sendable {
+final class QUICGroup: Sendable {
     let streams: AsyncStream<ClusterQUICStream>
 
     private let incoming: AsyncStream<ClusterQUICStream>.Continuation

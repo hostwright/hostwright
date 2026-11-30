@@ -28,6 +28,7 @@ package struct ClusterHeartbeatRepository: Sendable {
         case ready = "Ready"
         case notReady = "NotReady"
         case unknown = "Unknown"
+        case versionSkew = "VersionSkew"
     }
 
     static let conditionQuery = """

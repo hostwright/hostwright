@@ -17,6 +17,20 @@ final class CLIControlRouteTests: XCTestCase {
         XCTAssertFalse(route.mutating)
     }
 
+    func testClusterEventPagesUseTheExistingReadAuthorizationAndUnaryTransport() throws {
+        for cursor in [[], ["--cursor", "beginning"]] {
+            let arguments = ["cluster", "events", "--output", "json"] + cursor
+            let route = try CLIControlRoute.classify(arguments: arguments)
+            XCTAssertEqual(route.operation, "events")
+            XCTAssertEqual(route.subcommand, "events")
+            XCTAssertEqual(route.transport, .persistentControlAPI)
+            XCTAssertEqual(route.execution, .unary)
+            XCTAssertFalse(route.mutating)
+            XCTAssertEqual(try CLIControlRoute.validate(request: request(route: route)), route)
+        }
+        XCTAssertThrowsError(try CLIControlRoute.classify(arguments: ["cluster", "events", "--watch"]))
+    }
+
     func testIdentityBootstrapUsesOnlyTheLocalBootstrapTransport() throws {
         let route = try CLIControlRoute.classify(arguments: [
             "daemon", "bootstrap-identities", "--json",

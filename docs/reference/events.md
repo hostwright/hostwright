@@ -40,3 +40,17 @@ Project, event type, service, and severity filters apply inside the bounded data
 Event reads never create, migrate, compact, repair, or otherwise mutate the state database. A missing or older database still requires the explicit state migration workflow. Existing v16 events become schema-v1 stream records after the one approved v16→v17 migration without a Gate 12 table or v18 migration. SQLite failures and cursor-integrity failures preserve the original database and return exact local errors.
 
 For planned event retention and compaction, use `hostwright state retention` and confirmation-bound `hostwright state compact`. For operation checkpoint recovery, use `hostwright recovery`. OSLog remains a best-effort local mirror; it is not a replacement cursor or durable watch source. No network listener, persistent API, authentication, RBAC, remote watch, external export, or automatic upload is introduced.
+
+## Cluster events
+
+`hostwright cluster events --output json` reads cluster records from the
+selected local state database in durable append order. Use `--limit` and the
+returned `nextCursor` for subsequent pages. The JSON response uses
+`kind: cluster.events`. Each typed cluster record carries its
+`clusterOperationUUID` for correlation across records. Secret delivery and
+revocation events carry the secret name only.
+
+The local metrics snapshot projects link latency, bytes transferred, open
+streams, heartbeat age, and assignment latency from retained cluster records.
+The metrics omit node and operation labels. Cross-node fetching and production
+event producers belong to the daemon link and lifecycle changes.

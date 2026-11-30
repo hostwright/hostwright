@@ -240,7 +240,7 @@ public enum HostwrightMetricCatalog {
     public static let maximumLabelValueBytes = 64
     public static let histogramBoundaries = [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30]
 
-    public static let descriptors: [HostwrightMetricDescriptor] = [
+    public static let descriptors: [HostwrightMetricDescriptor] = ([
         descriptor("hostwright_api_requests_total", .counter, "outcome", outcomes),
         descriptor("hostwright_reconciliation_iterations_total", .counter, "outcome", ["failed", "succeeded"]),
         descriptor("hostwright_scheduling_decisions_total", .counter, "decision", schedulingDecisions),
@@ -256,7 +256,7 @@ public enum HostwrightMetricCatalog {
         HostwrightMetricDescriptor(name: "hostwright_state_database_bytes", type: .gauge),
         HostwrightMetricDescriptor(name: "hostwright_operation_duration_seconds", type: .histogram),
         HostwrightMetricDescriptor(name: "hostwright_reconciliation_duration_seconds", type: .summary)
-    ].sorted { $0.name < $1.name }
+    ] + ClusterMetric.descriptors).sorted { $0.name < $1.name }
 
     public static let outcomes = ["active", "failed", "interrupted", "succeeded"]
     public static let schedulingDecisions = [

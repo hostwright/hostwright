@@ -1,0 +1,156 @@
+import Foundation
+import HostwrightCore
+
+package struct ClusterWorkerAssignmentJournal: Sendable {
+    package enum Admission: Equatable, Sendable { case accepted, replayed }
+
+    private let store: SQLiteStateStore
+
+    package init(store: SQLiteStateStore) { self.store = store }
+
+    package func accept(
+        _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
+    ) throws -> Admission {
+        try inputs.requireMatching(binding)
+        return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            try store.withValidatedConnection { connection in
+                try connection.transaction {
+                    try authority.require(on: connection)
+                    let project = binding.projectUUID
+                    if let previous = try latestBinding(project: project, cluster: authority.clusterUUID, on: connection) {
+                        guard previous.generation <= binding.generation else { throw ClusterAssignmentStateError.staleAssignment }
+                        if previous.generation == binding.generation {
+                            guard previous == binding,
+                                  let retained = try load(previous, on: connection), retained.inputs == inputs,
+                                  retained.clusterOperationUUID == operationUUID else {
+                                throw ClusterAssignmentStateError.conflictingReplay
+                            }
+                            try retained.requireCurrent(on: connection)
+                            return .replayed
+                        }
+                    }
+                    let assignment = binding.assignmentUUID.uuidString.lowercased()
+                    guard try connection.query(
+                        """
+                        SELECT 1 FROM cluster_accepted_assignments
+                        WHERE assignment_uuid = ? OR (project_uuid = ? AND fencing_token = ?)
+                        """,
+                        bindings: [.text(assignment), .text(project.uuidString.lowercased()), .text(binding.fencingToken.uuidString.lowercased())]
+                    ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
+                    try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
+                    return .accepted
+                }
+            }
+        }
+    }
+
+    package func current(project: UUID) throws -> ClusterAcceptedAssignment? {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                guard let row = try connection.query(
+                    """
+                    SELECT cluster_uuid FROM cluster_membership WHERE singleton = 1
+                    AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
+                    """
+                ).first, let cluster = row[0].flatMap(UUID.init(uuidString:)),
+                let binding = try latestBinding(project: project, cluster: cluster, on: connection) else { return nil }
+                guard let assignment = try load(binding, on: connection) else { throw ClusterAssignmentStateError.invalidBinding }
+                try assignment.requireCurrent(on: connection)
+                return assignment
+            }
+        }
+    }
+
+    package func withCurrent<Result>(
+        _ expected: ClusterAssignmentBinding, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        _ execute: (ClusterAcceptedAssignment) async throws -> Result
+    ) async throws -> Result {
+        try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            let assignment = try store.withValidatedConnection(readOnly: true) { connection in
+                try connection.transaction {
+                    try authority.require(on: connection)
+                    guard let assignment = try load(expected, on: connection),
+                          assignment.clusterOperationUUID == operationUUID else {
+                        throw ClusterAssignmentStateError.staleAssignment
+                    }
+                    try assignment.requireCurrent(on: connection)
+                    return assignment
+                }
+            }
+            return try await execute(assignment)
+        }
+    }
+
+    private func insert(
+        _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID,
+        authority: ClusterWorkerAssignmentAuthority, on connection: SQLiteConnection
+    ) throws {
+        let assignment = binding.assignmentUUID.uuidString.lowercased()
+        let cluster = authority.clusterUUID.uuidString.lowercased()
+        try connection.run(
+            """
+            INSERT INTO cluster_accepted_assignments (
+                assignment_uuid, project_uuid, cluster_uuid, generation, fencing_token,
+                manifest_sha256, placement_map_sha256, node_plan_sha256
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            bindings: [
+                .text(assignment), .text(binding.projectUUID.uuidString.lowercased()), .text(cluster), .int64(binding.generation),
+                .text(binding.fencingToken.uuidString.lowercased()), .text(binding.manifestSHA256),
+                .text(binding.placementMapSHA256), .text(binding.nodePlanSHA256)
+            ]
+        )
+        try connection.run(
+            """
+            INSERT INTO cluster_assignment_recovery_inputs (
+                assignment_uuid, cluster_uuid, node_uuid, control_node_uuid, authority_sha256, accepted_release,
+                cluster_operation_uuid, canonical_manifest, placement_map_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            bindings: [
+                .text(assignment), .text(cluster), .text(authority.nodeUUID.uuidString.lowercased()),
+                .text(authority.controlNodeUUID.uuidString.lowercased()), .text(authority.caSHA256), .text(HostwrightIdentity.version),
+                .text(operationUUID.uuidString.lowercased()), .text(inputs.canonicalManifest), .text(inputs.canonicalPlacementMapJSON)
+            ]
+        )
+    }
+
+    private func latestBinding(project: UUID, cluster: UUID, on connection: SQLiteConnection) throws -> ClusterAssignmentBinding? {
+        guard let row = try connection.query(
+            """
+            SELECT assignment_uuid, generation, fencing_token, manifest_sha256, placement_map_sha256, node_plan_sha256
+            FROM cluster_accepted_assignments WHERE cluster_uuid = ? AND project_uuid = ?
+            ORDER BY generation DESC LIMIT 1
+            """,
+            bindings: [.text(cluster.uuidString.lowercased()), .text(project.uuidString.lowercased())]
+        ).first else { return nil }
+        guard let id = row[0].flatMap(UUID.init(uuidString:)), let generation = row[1].flatMap(Int64.init),
+              let token = row[2].flatMap(UUID.init(uuidString:)), let manifest = row[3], let map = row[4], let plan = row[5] else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        return try ClusterAssignmentBinding(
+            assignmentUUID: id, projectUUID: project, generation: generation, fencingToken: token,
+            manifestSHA256: manifest, placementMapSHA256: map, nodePlanSHA256: plan
+        )
+    }
+
+    private func load(_ binding: ClusterAssignmentBinding, on connection: SQLiteConnection) throws -> ClusterAcceptedAssignment? {
+        guard let row = try connection.query(
+            """
+            SELECT node_uuid, control_node_uuid, cluster_operation_uuid, canonical_manifest, placement_map_json
+            FROM cluster_assignment_recovery_inputs WHERE assignment_uuid = ?
+            """,
+            bindings: [.text(binding.assignmentUUID.uuidString.lowercased())]
+        ).first else { return nil }
+        guard let node = row[0].flatMap(UUID.init(uuidString:)), let control = row[1].flatMap(UUID.init(uuidString:)),
+              let operation = row[2].flatMap(UUID.init(uuidString:)), let manifest = row[3], let map = row[4] else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest, canonicalPlacementMapJSON: map)
+        try inputs.requireMatching(binding)
+        return ClusterAcceptedAssignment(
+            binding: binding, inputs: inputs, nodeUUID: node, controlNodeUUID: control, clusterOperationUUID: operation
+        )
+    }
+}

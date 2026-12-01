@@ -16,9 +16,10 @@ import sys
 import time
 
 
-GREETING = b"HWM3"
+GREETING = b"HWM4"
 PROBE_ID_BYTES = 16
 BLOCK = bytes(range(256)) * 128
+BLOCK_POSITION = struct.Struct("<I")
 MAX_TRANSFER = 64 * 1024 * 1024
 
 
@@ -85,14 +86,16 @@ def send(sock, data, deadline):
 
 
 def payload(sock, size, deadline, *, upload):
-    while size:
-        count = min(len(BLOCK), size)
+    block = memoryview(bytearray(BLOCK))
+    for position, offset in enumerate(range(0, size, len(block))):
+        # A relay that repeats or reorders whole blocks must fail the byte check.
+        BLOCK_POSITION.pack_into(block, 0, position)
+        chunk = block[:min(len(block), size - offset)]
         if upload:
-            send(sock, BLOCK[:count], deadline)
+            send(sock, chunk, deadline)
         else:
-            if receive(sock, count, deadline) != BLOCK[:count]:
+            if receive(sock, len(chunk), deadline) != chunk:
                 raise ConnectionError("measurement payload changed in transit")
-        size -= count
 
 
 def serve_connection(peer, deadline, probe_id):

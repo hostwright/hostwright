@@ -79,6 +79,22 @@ def options(direct, relayed, output):
 
 
 class NetworkMeasurementTests(unittest.TestCase):
+    def test_transfer_rejects_repeated_or_reordered_blocks(self):
+        size = 2 * len(MEASURE.BLOCK) + 3
+        chunks = []
+        with patch.object(MEASURE, "send", side_effect=lambda _, data, __: chunks.append(bytes(data))):
+            MEASURE.payload(None, size, 0, upload=True)
+        self.assertEqual([len(chunk) for chunk in chunks], [len(MEASURE.BLOCK), len(MEASURE.BLOCK), 3])
+        self.assertNotEqual(chunks[0], chunks[1])
+        with patch.object(MEASURE, "receive", side_effect=chunks) as received:
+            MEASURE.payload(None, size, 0, upload=False)
+        self.assertEqual([call.args[1] for call in received.call_args_list], [len(chunk) for chunk in chunks])
+
+        for bad_chunks in ([chunks[0], chunks[0], chunks[2]], [chunks[1], chunks[0], chunks[2]]):
+            with self.subTest(), patch.object(MEASURE, "receive", side_effect=bad_chunks):
+                with self.assertRaisesRegex(ConnectionError, "payload changed"):
+                    MEASURE.payload(None, size, 0, upload=False)
+
     def test_both_paths_measure_one_probe_without_recording_addresses(self):
         with tempfile.TemporaryDirectory() as directory, listening(Probe, probe_id=b"p" * 16) as direct:
             with listening(Relay, target=direct) as relay:

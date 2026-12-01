@@ -1150,8 +1150,17 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     try exerciseWorkerRemoval(.cleanupOnly)
   }
 
+  #if HOSTWRIGHT_TEST_RUNTIME
+  func testReachableRevokedWorkerAutomaticallyStopsOnlyItsOwnedWorkload() throws {
+    try exerciseWorkerRemoval(.loadedCleanupOnly)
+  }
+  #endif
+
   private enum WorkerRemovalScenario {
     case offline, liveStream, cleanupOnly
+    #if HOSTWRIGHT_TEST_RUNTIME
+    case loadedCleanupOnly
+    #endif
   }
 
   private func exerciseWorkerRemoval(_ scenario: WorkerRemovalScenario) throws {
@@ -1174,9 +1183,20 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         let initialControl = try makeService(
           home: controlHome, role: .control, clusterKeychain: controlKeychain, auditSigningKeyStore: controlAuditKeys
         )
+        var workerRuntime: any RuntimeAdapter = DaemonControlTestRuntimeAdapter()
+        var resetRuntimeMode = ClusterWorkerReset.RuntimeMode.production
+        #if HOSTWRIGHT_TEST_RUNTIME
+        let recordingRuntime = scenario == .loadedCleanupOnly
+          ? HostwrightTestRecordingRuntime(homeDirectory: workerHome, useLifecycleBinding: true) : nil
+        if let recordingRuntime {
+          workerRuntime = recordingRuntime
+          resetRuntimeMode = .isolatedRecording
+        }
+        #endif
         let worker = try makeService(
-          home: workerHome, role: .worker, clusterKeychain: workerKeychain, clusterListenerPolicy: policy,
-          auditSigningKeyStore: workerAuditKeys, runtimeProviderProbes: { [] }
+          home: workerHome, runtimeAdapter: workerRuntime, role: .worker, clusterKeychain: workerKeychain,
+          clusterListenerPolicy: policy, auditSigningKeyStore: workerAuditKeys, runtimeProviderProbes: { [] },
+          resetRuntimeMode: resetRuntimeMode
         )
         try worker.service.start()
         defer { stopClusterFixture(worker.service) }
@@ -1273,6 +1293,11 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         let refreshed = try waitForHeartbeat(after: priorReceipt)
         XCTAssertGreaterThan(refreshed["lastHeartbeatAtMilliseconds"] as? Int64 ?? 0, priorReceipt)
         XCTAssertEqual(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential(), credential)
+        #if HOSTWRIGHT_TEST_RUNTIME
+        let loaded = try recordingRuntime.map {
+          try LoadedRemovalWorkload(runtime: $0, store: workerStore, credential: credential, keychain: workerKeychain)
+        }
+        #endif
 
         if scenario != .offline {
           let service = try XCTUnwrap(control.service as? HostwrightDaemonControlService)
@@ -1329,7 +1354,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
           }) {
             XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied)
           }
-          if scenario == .cleanupOnly {
+          if scenario != .liveStream {
             let endpoints = ClusterWorkerEndpointRepository(store: controlStore)
             try hostwrightWaitForAsync {
               try await DaemonClusterHeartbeats.deliverRevokedRemoval(
@@ -1347,6 +1372,11 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
           XCTAssertTrue(reset.completed)
           XCTAssertThrowsError(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential())
           XCTAssertEqual(try readRosterNode()["condition"] as? String, "Revoked")
+          #if HOSTWRIGHT_TEST_RUNTIME
+          if scenario == .loadedCleanupOnly {
+            try XCTUnwrap(loaded).verifyCompletion(reset, removal: removal, store: workerStore, keychain: workerKeychain)
+          }
+          #endif
           return
         }
 
@@ -1701,7 +1731,8 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     clusterListenerPolicy: ClusterNodeListenerPolicy? = nil,
     bootstrapOwner: Bool = true,
     auditSigningKeyStore: (any AuditSigningKeyStoring)? = nil,
-    runtimeProviderProbes: (@Sendable () async -> [RuntimeProviderProbeResult])? = nil
+    runtimeProviderProbes: (@Sendable () async -> [RuntimeProviderProbeResult])? = nil,
+    resetRuntimeMode: ClusterWorkerReset.RuntimeMode = .production
   ) throws -> (
     service: any DaemonControlServing,
     socketPath: String,
@@ -1772,6 +1803,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     commandEnvironment.runtimeAdapter = { runtimeAdapter }
     commandEnvironment.runtimeAdapterForProvider = { _ in runtimeAdapter }
     if let runtimeProviderProbes { commandEnvironment.runtimeProviderProbes = runtimeProviderProbes }
+    commandEnvironment.clusterWorkerResetRuntimeMode = resetRuntimeMode
     return (
       try HostwrightDaemonControlService.make(
         configuration: configuration,

@@ -12,7 +12,7 @@ import HostwrightControlSecurity
 import HostwrightControlTransport
 @testable import HostwrightDaemon
 import HostwrightPolicy
-import HostwrightState
+@testable import HostwrightState
 
 final class DaemonClusterMeasuredRosterTests: XCTestCase {
     func testNativeWorkerMeasurementReachesAuthenticatedShowAndList() async throws {

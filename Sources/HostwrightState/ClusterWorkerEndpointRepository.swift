@@ -5,6 +5,11 @@ package struct ClusterWorkerEndpointRepository: Sendable {
         package let nodeUUID: UUID
         package let address: String
         package let serverSHA256: String
+        package init(nodeUUID: UUID, address: String, serverSHA256: String) {
+            self.nodeUUID = nodeUUID
+            self.address = address
+            self.serverSHA256 = serverSHA256
+        }
     }
 
     private let store: SQLiteStateStore
@@ -21,11 +26,11 @@ package struct ClusterWorkerEndpointRepository: Sendable {
                 """
                 SELECT address FROM cluster_nodes
                 WHERE role = 'worker' AND node_uuid = ? AND revoked_at_ms = ?
-                  AND server_certificate_sha256 = ? AND leaf_expires_at_ms > ?
+                  AND server_certificate_sha256 = ? AND (leaf_expires_at_ms > ? OR ? = 1)
                 """,
                 bindings: [
                     .text(intent.workerUUID.uuidString.lowercased()), .int64(intent.revokedAtMilliseconds),
-                    .text(server), .int64(now)
+                    .text(server), .int64(now), .int(intent.rotation == nil ? 0 : 1)
                 ]
             ).first?.first ?? nil else { return nil }
             return Endpoint(nodeUUID: intent.workerUUID, address: address, serverSHA256: server)
@@ -45,11 +50,18 @@ package struct ClusterWorkerEndpointRepository: Sendable {
                 FROM cluster_nodes
                 WHERE role = 'worker' AND certificate_generation = ?
                     AND revoked_at_ms IS NULL AND requires_reauthorization = 0
-                    AND leaf_expires_at_ms > ? AND node_uuid > ?
+                    AND (leaf_expires_at_ms > ? OR EXISTS (
+                        SELECT 1 FROM cluster_control_certificate_rotations AS rotation
+                        WHERE rotation.node_uuid = cluster_nodes.node_uuid
+                          AND rotation.authority_generation = cluster_nodes.certificate_generation
+                          AND rotation.committed = 0 AND rotation.expires_at_ms > ?
+                          AND rotation.previous_server_sha256 = cluster_nodes.server_certificate_sha256
+                          AND rotation.previous_client_sha256 = cluster_nodes.client_certificate_sha256
+                    )) AND node_uuid > ?
                 ORDER BY node_uuid LIMIT ?
                 """,
                 bindings: [
-                    .int64(generation), .int64(nowMilliseconds),
+                    .int64(generation), .int64(nowMilliseconds), .int64(nowMilliseconds),
                     .text(cursor?.uuidString.lowercased() ?? ""), .int64(Int64(limit)),
                 ]
             ).map { row in

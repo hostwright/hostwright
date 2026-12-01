@@ -234,7 +234,6 @@ private struct MeasuredRosterControlCLI: Sendable {
         )
         var transport = HostwrightCommandTransportEnvironment.live
         transport.socketPath = { client.socketPath }
-        transport.workingDirectory = { root.path }
         transport.persistentSend = { _, request in try client.send(request) }
         self.transport = transport
     }
@@ -248,8 +247,8 @@ private struct MeasuredRosterControlCLI: Sendable {
         let result = await Task.detached { [transport] in
             HostwrightCommandRunner.run(arguments: arguments, environment: transport)
         }.value
-        try await serving.value
         XCTAssertEqual(result.exitCode, 0, result.standardError)
+        try await serving.value
         return try JSONDecoder().decode(output, from: Data(result.standardOutput.utf8))
     }
 }

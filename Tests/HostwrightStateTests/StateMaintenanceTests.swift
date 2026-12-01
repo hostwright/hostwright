@@ -35,6 +35,118 @@ final class StateMaintenanceTests: XCTestCase {
         }
     }
 
+    func testClusterSchemaMigratesFromV24AndBacksUpAuthorityState() throws {
+        try withStore(initialSchemaVersion: 24) { store, _ in
+            XCTAssertEqual(try store.schemaVersion(), 24)
+            let migrationQuery = "SELECT version, checksum FROM schema_migrations ORDER BY version"
+            let priorMigrations = try store.withConnection(readOnly: true) { try $0.query(migrationQuery) }
+            try store.withConnection(createIfNeeded: false) { connection in
+                try connection.run("""
+                    INSERT INTO event_ledger (id, timestamp, severity, type, source, message, payload_json_redacted)
+                    VALUES ('before-cluster-migration', '2026-07-13T12:00:00Z', 'info', 'state.maintenance.test',
+                        'state-maintenance-tests', 'pre-migration history', '{}')
+                    """)
+            }
+            try store.migrate()
+            XCTAssertEqual(try store.schemaVersion(), MigrationRunner.latestSchemaVersion)
+            let digest = String(repeating: "a", count: 64)
+            let cluster = "11111111-1111-4111-8111-111111111111"
+            let control = "22222222-2222-4222-8222-222222222222"
+            let worker = "33333333-3333-4333-8333-333333333333"
+            let operation = UUID().uuidString.lowercased()
+            let project = UUID().uuidString.lowercased()
+            try store.withValidatedConnection { connection in
+                let migrations = try connection.query(migrationQuery)
+                XCTAssertEqual(Array(migrations.prefix(priorMigrations.count)), priorMigrations)
+                XCTAssertEqual(migrations[priorMigrations.count], ["25", "fnv1a64:5007cf962032f8d9"])
+                try connection.run(
+                    """
+                    INSERT INTO cluster_identity (
+                        singleton, cluster_uuid, control_node_uuid, membership_epoch,
+                        ca_certificate_der_base64, ca_certificate_sha256, certificate_generation
+                    ) VALUES (1, ?, ?, 1, 'Y2E=', ?, 1)
+                    """,
+                    bindings: [.text(cluster), .text(control), .text(digest)]
+                )
+                try connection.run(
+                    """
+                    INSERT INTO cluster_nodes (node_uuid, name, address, condition, versions_json, certificate_generation)
+                    VALUES (?, 'worker', 'worker.local:8443', 'Ready', '{}', 1)
+                    """,
+                    bindings: [.text(worker)]
+                )
+                try connection.run(
+                    "INSERT INTO cluster_secret_policy (node_uuid, authorized_epoch, allowed) VALUES (?, 1, 1)",
+                    bindings: [.text(worker)]
+                )
+                try connection.run(
+                    """
+                    INSERT INTO cluster_join_tokens (token_id, token_sha256, node_name, node_address, bound_node_uuid,
+                                                     authority_sha256, authority_generation, issued_at_ms, expires_at_ms)
+                    VALUES (?, ?, 'worker', 'worker.local:8443', ?, ?, 1, 0, 900000)
+                    """,
+                    bindings: [.text(UUID().uuidString.lowercased()), .text(digest), .text(worker), .text(digest)]
+                )
+                XCTAssertThrowsError(try connection.run(
+                    """
+                    INSERT INTO cluster_membership (
+                        singleton, cluster_uuid, node_uuid, control_node_uuid,
+                        ca_certificate_sha256, certificate_generation, membership_epoch
+                    ) VALUES (1, ?, ?, ?, ?, 1, 1)
+                    """,
+                    bindings: [.text(cluster), .text(worker), .text(control), .text(digest)]
+                ))
+                try connection.run("""
+                    INSERT INTO cluster_operation_groups (cluster_operation_uuid, project_uuid, cluster_plan_sha256, direction,
+                        canonical_manifest, placement_map_json, node_outcomes_json)
+                    VALUES (?, ?, ?, 'start', 'version: 3', '{}', json_object(?, json_object('status', 'pending')))
+                    """, bindings: [.text(operation), .text(project), .text(digest), .text(worker)])
+                try connection.run("""
+                    INSERT INTO cluster_assignments (assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation,
+                        fencing_token, slice_sha256, manifest_sha256, node_plan_sha256, state)
+                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'pending')
+                    """, bindings: [.text(UUID().uuidString.lowercased()), .text(operation), .text(project), .text(worker),
+                                    .text(UUID().uuidString.lowercased()), .text(digest), .text(digest), .text(digest)])
+                try connection.run("""
+                    INSERT INTO cluster_superseded_stops (
+                        operation_uuid, source_node_uuid, project_uuid, assignment_uuid, generation,
+                        fencing_token, manifest_sha256, placement_map_sha256, reservation_json, state
+                    ) VALUES (?, ?, ?, ?, 2, ?, ?, ?, '{}', 'pending')
+                    """, bindings: [.text(operation), .text(worker), .text(project), .text(UUID().uuidString.lowercased()),
+                                    .text(UUID().uuidString.lowercased()), .text(digest), .text(digest)])
+            }
+
+            let maintenance = try StateMaintenanceService(store: store)
+            XCTAssertEqual(maintenance.integrity().health, .healthy)
+            let backup = try maintenance.createBackup()
+            try store.withValidatedConnection { connection in
+                try connection.run("UPDATE cluster_identity SET membership_epoch = 2")
+                try connection.run("UPDATE cluster_nodes SET revoked_at_ms = 100")
+                try connection.run("DELETE FROM cluster_secret_policy")
+            }
+            let plan = try maintenance.restorePlan(backupID: backup.backupID)
+            _ = try maintenance.restore(backupID: backup.backupID, confirmationToken: plan.confirmationToken)
+            XCTAssertTrue(try store.events.loadAll().contains { $0.id == "before-cluster-migration" })
+            try store.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertEqual(
+                    try connection.query("SELECT cluster_uuid, membership_epoch, recovery_hold FROM cluster_identity"),
+                    [[cluster, "1", "1"]]
+                )
+                XCTAssertEqual(
+                    try connection.query("SELECT node_uuid, requires_reauthorization FROM cluster_nodes"),
+                    [[worker, "1"]]
+                )
+                XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_secret_policy").isEmpty)
+                XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_join_tokens").isEmpty)
+                XCTAssertEqual(try connection.query("SELECT state FROM cluster_assignments"), [["unreachable"]])
+                XCTAssertEqual(try connection.query("SELECT state FROM cluster_superseded_stops"), [["cancelled"]])
+                XCTAssertEqual(try connection.query("""
+                    SELECT json_extract(value, '$.status') FROM cluster_operation_groups, json_each(node_outcomes_json)
+                    """), [["unreachable"]])
+            }
+        }
+    }
+
     func testIntegrityAndVerifiedOnlineBackupRoundTrip() throws {
         try withStore { store, _ in
             try appendEvent("before-backup", to: store)
@@ -1018,13 +1130,19 @@ final class StateMaintenanceTests: XCTestCase {
         }
     }
 
-    private func withStore(_ body: (SQLiteStateStore, URL) throws -> Void) throws {
+    private func withStore(
+        initialSchemaVersion: Int? = nil, _ body: (SQLiteStateStore, URL) throws -> Void
+    ) throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("hostwright-state-maintenance-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: directory) }
         let store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
-        try store.migrate()
+        if let initialSchemaVersion {
+            try MigrationRunner().apply(to: store, throughVersion: initialSchemaVersion)
+        } else {
+            try store.migrate()
+        }
         try body(store, directory)
     }
 

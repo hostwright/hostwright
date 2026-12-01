@@ -657,7 +657,7 @@ Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a s
 | V3-71 | Desktop cluster view | V3-70 | Nodes, conditions, and placements; cordon and drain with confirmation; accessibility as in v0.0.2 |
 | V3-72 | Install and upgrade paths | V3-25 | `hostwright daemon install --role worker`; v0.0.2 standalone upgrades in place; `cluster init` adopts existing projects |
 | V3-73 | Version skew and upgrade | V3-22 | Observation-only session and `VersionSkew` condition per D16; re-placement ignores it; documented upgrade order, with the re-consent step if V3-14 requires it |
-| V3-74 | Documentation | V3-70 | Cluster guide, operations runbook, security guide, honest limitations from the section 1 matrix |
+| V3-74 | [Documentation](../../reference/cluster.md) | V3-70 | Cluster guide, operations runbook, security guide, honest limitations from the section 1 matrix |
 | V3-75 | Contract and capability bumps | V3-07 | Control API 2.3, cluster protocol v1, schema v25+, `multi-host.cluster`; tests and goldens |
 
 **Exit:** a clean install on T3 runs every proof scenario in rehearsal mode.

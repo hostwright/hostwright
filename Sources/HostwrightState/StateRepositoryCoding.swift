@@ -472,8 +472,15 @@ func restartRecoveryRecord(from row: [String?]) throws -> RestartRecoveryRecord 
     )
 }
 
+let ownershipRecordColumns = """
+    id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
+    created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
+    resource_uuid, resource_generation, project_resource_uuid, project_generation,
+    provider_generation, fencing_token
+    """ + (ClusterOwnershipPlacement.schemaAvailable ? ", node_uuid, placement_id, placement_epoch" : "")
+
 func ownershipRecord(from row: [String?]) throws -> OwnershipRecord {
-    guard row.count == 17,
+    guard row.count == 17 || row.count == 20,
           let id = row[0],
           let resourceIdentifier = row[1],
           let resourceType = row[2],
@@ -519,7 +526,8 @@ func ownershipRecord(from row: [String?]) throws -> OwnershipRecord {
         projectResourceUUID: row[13],
         projectGeneration: projectGeneration,
         providerGeneration: providerGeneration,
-        fencingToken: fencingToken
+        fencingToken: fencingToken,
+        clusterPlacement: try ClusterOwnershipPlacement.decode(row.dropFirst(17))
     )
 }
 

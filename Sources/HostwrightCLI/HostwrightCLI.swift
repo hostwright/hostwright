@@ -2,7 +2,6 @@ import Dispatch
 import Foundation
 import HostwrightCore
 import HostwrightDaemonCore
-import HostwrightExtensions
 import HostwrightHealth
 import HostwrightImport
 import HostwrightManifest
@@ -433,6 +432,12 @@ public enum HostwrightCLI {
             )
         case .help:
             return CLIRunResult(standardOutput: helpText)
+        case .nodeAdd(let options):
+            return try options.run(environment: environment)
+        case .clusterInit(let output):
+            return try ClusterInitCommand.run(output: output, environment: environment)
+        case .nodeStatus(let action, let output):
+            return try NodeStatusCommand.run(action, output: output, environment: environment)
         case .initManifest:
             return try initManifest(environment: environment)
         case .importStack(let path, let output, let teamProfilePath):
@@ -509,19 +514,10 @@ public enum HostwrightCLI {
                 environment: environment
             ).run()
         case .events(let stateDatabasePath, let projectName, let filters, let stream, let output):
-            return EventsCommandRunner(
-                stateStoreConfiguration: try hostwrightStateStoreConfiguration(
-                    explicitPath: stateDatabasePath,
-                    environment: environment
-                ),
-                projectName: projectName,
-                filters: filters,
-                stream: stream,
-                output: output,
-                monotonicNow: environment.eventWatchMonotonicNow,
-                sleep: environment.eventWatchSleep,
-                isCancelled: environment.eventWatchCancelled
-            ).run()
+            return try runEvents(
+                stateDatabasePath: stateDatabasePath, projectName: projectName, filters: filters,
+                stream: stream, output: output, environment: environment
+            )
         case .recovery(let action, let stateDatabasePath, let projectName, let output):
             return RecoveryCommandRunner(
                 stateStoreConfiguration: try hostwrightStateStoreConfiguration(
@@ -681,6 +677,8 @@ public enum HostwrightCLI {
       hostwright image cache pin|unpin <managed-reference> [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--json|--output text|json]
       hostwright migrate preview <path> [--json|--output text|json]
       hostwright init
+      hostwright cluster init [--json | --output text|json]
+      hostwright node add <name> --address <host:port>
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
       hostwright plan-stack-update <current> <desired> [--output text|json]
@@ -689,6 +687,8 @@ public enum HostwrightCLI {
       hostwright status [path] [--state-db <path>] [--output text|json] [--runtime-provider auto|apple-cli|containerization]
       hostwright apply [path] [--state-db <path>] --confirm-plan <hash> [--runtime-provider auto|apple-cli|containerization] [--team-profile <path> --approval-record <path>]
       hostwright scheduler status|plan|simulate|explain|apply|release (--request <path>|--stdin) [--json|--output text|json]
+      hostwright node list [--after <name>] [--json|--output text|json]
+      hostwright node show <name|uuid> [--json|--output text|json]
       hostwright up [path] [--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
       hostwright down [path] [--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
       hostwright run [path] --service <name> [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
@@ -705,6 +705,7 @@ public enum HostwrightCLI {
       hostwright stats <service> [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--json|--output text|json]
       hostwright logs <service> [path] [--tail <n>] [--follow] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--state-db <path>] [--output <text|json>]
       hostwright events [--state-db <path>] [--project <name>] [--type <event>] [--service <name>] [--severity info|warning|error] [--limit <1...1000>] [--sort asc|desc] [--cursor beginning|<token>] [--watch] [--timeout <1...300>] [--output text|json]
+      hostwright cluster events [--state-db <path>] [--type <event>] [--limit <1...1000>] [--cursor beginning|<token>] [--output text|json]
       hostwright recovery [--state-db <path>] [--project <name>] [--output text|json]
       hostwright recovery resume --group <uuid> --confirm-plan <hash> [--timeout <seconds>] [--state-db <path>] [--project <name>] [--output text|json]
       hostwright recovery rollback --group <uuid> --confirm-plan <hash> [--timeout <seconds>] [--state-db <path>] [--project <name>] [--output text|json]
@@ -1151,7 +1152,7 @@ public enum HostwrightCLI {
             containerExecutablePath: containerExecutablePath,
             environment: environment
         )
-        let stateSnapshot = doctorStateSnapshot(
+        let state = doctorStateSnapshot(
             resolution: pathResolution,
             pathStatus: pathStatus
         )
@@ -1161,12 +1162,13 @@ public enum HostwrightCLI {
             containerExecutablePath: containerExecutablePath,
             manifestExists: environment.fileExists(HostwrightIdentity.manifestFileName),
             runtimeSnapshot: runtimeSnapshot,
-            stateSnapshot: stateSnapshot,
+            stateSnapshot: state.snapshot,
             systemSnapshot: environment.doctorSystemSnapshot(),
             resourceSnapshot: environment.resourceSnapshot(),
             localPathResolution: pathResolution,
             localPathReadiness: pathStatus?.readiness,
-            localPathPolicyError: pathStatus?.policyError ?? pathResolutionError
+            localPathPolicyError: pathStatus?.policyError ?? pathResolutionError,
+            workerSleepStatus: state.isWorker ? DoctorSystemProbe.workerSleepStatus() : nil
         )
         let report = HostwrightDoctor.report(inputs: inputs)
         let exitCode = doctorExitCode(report)
@@ -1245,88 +1247,6 @@ public enum HostwrightCLI {
         }
     }
 
-    private static func doctorStateSnapshot(
-        resolution: HostwrightLocalPathResolution?,
-        pathStatus: (
-            readiness: HostwrightLocalPathReadiness,
-            targetExists: Bool,
-            legacyExists: Bool,
-            migrationJournalExists: Bool,
-            policyError: String?
-        )?
-    ) -> DoctorStateSnapshot {
-        guard let resolution, let pathStatus else {
-            return DoctorStateSnapshot(
-                availability: .inspectionFailed,
-                diagnostic: "The state path could not be resolved for immutable inspection."
-            )
-        }
-        guard pathStatus.targetExists else {
-            return DoctorStateSnapshot(availability: .absent)
-        }
-        guard pathStatus.readiness != .blockedConflict,
-              pathStatus.readiness != .blockedPolicy else {
-            return DoctorStateSnapshot(
-                availability: .inspectionFailed,
-                diagnostic: pathStatus.policyError
-                    ?? "State integrity inspection was refused because path policy is blocked."
-            )
-        }
-
-        let configuration = StateStoreConfiguration(localPathResolution: resolution)
-        let report: StateIntegrityReport
-        do {
-            report = try StateIntegrityService(
-                store: SQLiteStateStore(configuration: configuration)
-            ).inspectNonMutating()
-        } catch {
-            return DoctorStateSnapshot(
-                availability: .inspectionFailed,
-                diagnostic: doctorDiagnostic(error),
-                recommendedAction: doctorStateInspectionRemediation(error)
-            )
-        }
-        let diagnostic = report.checks
-            .filter { $0.status != .passed }
-            .prefix(3)
-            .map(\.message)
-            .joined(separator: "; ")
-        let availability: DoctorStateAvailability
-        switch report.health {
-        case .healthy:
-            availability = .healthy
-        case .degraded:
-            availability = .degraded
-        case .unrecoverable:
-            availability = .unrecoverable
-        }
-        return DoctorStateSnapshot(
-            availability: availability,
-            stateSchemaVersion: report.stateSchemaVersion,
-            databaseSHA256: report.databaseSHA256,
-            diagnostic: diagnostic.isEmpty ? nil : doctorBounded(diagnostic),
-            recommendedAction: doctorBounded(report.recommendedAction)
-        )
-    }
-
-    private static func doctorStateInspectionRemediation(_ error: Error) -> String {
-        guard let error = error as? StateStoreError else {
-            return "Run hostwright state integrity after the state file becomes stable; use explicit recovery only if that check proves damage."
-        }
-        switch error {
-        case .databaseLocked:
-            return "Wait for the active state operation to finish, then run hostwright doctor again."
-        case .maintenanceRecoveryRequired:
-            return "Run hostwright state recover, verify integrity, then run hostwright doctor again."
-        case .pathPolicyViolation, .invalidPath:
-            return "Correct state ownership, permissions, ACL, symlink, or file-identity policy before retrying doctor."
-        case .corruptDatabase, .incompatibleSchema:
-            return "Run hostwright state integrity and use a verified backup or explicit recovery only if the report confirms damage."
-        default:
-            return "Run hostwright state integrity after the state file becomes stable; use explicit recovery only if that check proves damage."
-        }
-    }
-
     private static func doctorExitCode(_ report: DoctorReport) -> CLIExitCode {
         if report.checks.contains(where: { $0.status == .unsupported }) {
             return .validation
@@ -1349,44 +1269,6 @@ public enum HostwrightCLI {
             return .runtimeUnavailable
         }
         return .success
-    }
-
-    private static func doctorDiagnostic(_ error: Error) -> String {
-        doctorBounded(String(describing: error))
-    }
-
-    private static func doctorBounded(_ value: String) -> String {
-        let normalized = RuntimeRedactionPolicy.default.redact(value)
-            .replacingOccurrences(of: "\n", with: " ")
-            .replacingOccurrences(of: "\r", with: " ")
-        return String(normalized.prefix(512))
-    }
-
-    private static func checkExtension(
-        declarationPath: String,
-        executablePath: String,
-        output: CLIOutputFormat
-    ) throws -> CLIRunResult {
-        let result = try ReviewedLocalExtensionHost().check(
-            declarationURL: URL(fileURLWithPath: declarationPath),
-            executableURL: URL(fileURLWithPath: executablePath)
-        )
-        if output == .json {
-            return CLIRunResult(standardOutput: CLIJSON.extensionHandshake(result))
-        }
-        return CLIRunResult(
-            standardOutput: """
-            Reviewed-local extension handshake ready
-            Identifier: \(result.identifier)
-            Capability: \(result.capability.rawValue)
-            Protocol version: \(result.protocolVersion)
-            Declaration SHA-256: \(result.declarationSHA256)
-            Executable SHA-256: \(result.executableSHA256)
-            Duration: \(result.durationMilliseconds) ms
-            Staging cleanup: succeeded
-
-            """
-        )
     }
 
     private static func loadValidManifest(

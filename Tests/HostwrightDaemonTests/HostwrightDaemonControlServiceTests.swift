@@ -1,8 +1,11 @@
 import Darwin
 import CryptoKit
 import Foundation
+import Security
 import XCTest
 @testable import HostwrightCLI
+import HostwrightCluster
+import HostwrightSecrets
 @testable import HostwrightControl
 @testable import HostwrightControlPlane
 @testable import HostwrightControlSecurity
@@ -237,10 +240,14 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
           close(descriptor)
           throw error
         }
-        guard flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
-          let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-          close(descriptor)
-          throw error
+        let deadline = ContinuousClock.now + .seconds(2)
+        while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
+          let failure = errno
+          guard (failure == EWOULDBLOCK || failure == EINTR), ContinuousClock.now < deadline else {
+            close(descriptor)
+            throw POSIXError(POSIXErrorCode(rawValue: failure) ?? .EIO)
+          }
+          Thread.sleep(forTimeInterval: 0.01)
         }
         let released = DispatchSemaphore(value: 0)
         DispatchQueue.global().async {
@@ -317,6 +324,685 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       XCTAssertEqual(response.reasonCode, .completed)
       XCTAssertNotNil(response.result)
     }
+  }
+
+  func testNodeAddDeliversOnePrivateInvitationThroughAnAuthenticatedTerminal() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let initialized = try runClusterInitCLI(client: client, home: home, requestID: "node-add-init")
+      XCTAssertEqual(initialized.exitCode, 0, initialized.standardError)
+      let controlUUID = try XCTUnwrap(try clusterJSON(initialized)["controlNodeUUID"] as? String)
+      let add = try CLIControlRoute.classify(arguments: [
+        "node", "add", "worker-tty", "--address", "worker.local:8443",
+      ]).withWorkingDirectory(home.path)
+      XCTAssertTrue(add.mutating)
+      let legacy = try client.send(ControlRequestEnvelope(
+        protocolRevision: .scheduler, requestID: "node-add-legacy", operation: add.operation,
+        timeoutMilliseconds: 10_000, idempotencyKey: "node-add-legacy", body: add.requestBody()
+      ))
+      XCTAssertEqual(legacy.reasonCode, .unsupportedProtocolRevision)
+      XCTAssertEqual(legacy.error?.code, "clusterProtocolRevisionRequired")
+
+      let transcript = try runNodeAddTerminalChild(socket: fixture.socketPath, home: home)
+      let lines = transcript.split(whereSeparator: \.isNewline)
+      let privateLines = lines.filter { $0.hasPrefix("hwjoin1.") }
+      XCTAssertEqual(privateLines.count, 1)
+      guard let tokenBytes = privateLines.first.map({ Data($0.utf8) }) else { return }
+      let token = try ClusterEnrollmentToken(standardInput: tokenBytes)
+      XCTAssertEqual(token.invitation.nodeName, "worker-tty")
+      XCTAssertEqual(token.invitation.nodeAddress, "worker.local:8443")
+      XCTAssertTrue(lines.contains("Invocation and replay succeeded"))
+
+      let list = try runClusterCLI(
+        ["node", "list", "--json"], client: client, home: home, requestID: "node-add-list"
+      )
+      XCTAssertEqual(list.exitCode, 0, list.standardError)
+      let nodes = try XCTUnwrap(try clusterJSON(list)["nodes"] as? [[String: Any]])
+      XCTAssertEqual(nodes.compactMap { ($0["nodeUUID"] as? String)?.lowercased() }, [controlUUID])
+      XCTAssertEqual(nodes.compactMap { $0["role"] as? String }, ["control"])
+
+      let show = try runClusterCLI(
+        ["node", "show", controlUUID, "--json"], client: client, home: home, requestID: "node-add-show"
+      )
+      XCTAssertEqual(show.exitCode, 0, show.standardError)
+      let control = try XCTUnwrap(try clusterJSON(show)["node"] as? [String: Any])
+      XCTAssertEqual((control["nodeUUID"] as? String)?.lowercased(), controlUUID)
+      XCTAssertEqual(control["role"] as? String, "control")
+      let invitedWorker = try runClusterCLI(
+        ["node", "show", "worker-tty", "--json"], client: client, home: home,
+        requestID: "node-add-unenrolled-show"
+      )
+      XCTAssertNotEqual(invitedWorker.exitCode, 0)
+      XCTAssertTrue(invitedWorker.standardError.contains("The selected cluster node was not found."))
+
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let tokenID = token.invitation.tokenID.uuidString.lowercased()
+      let keys = try MacOSKeychainSecretStore(keychain: keychain).listMetadata()
+      XCTAssertTrue(keys.contains { $0.itemID == token.invitation.tokenID })
+      try store.withValidatedConnection(readOnly: true) { connection in
+        XCTAssertEqual(try connection.query(
+          "SELECT token_id, node_name, used_at_ms FROM cluster_join_tokens"
+        ), [[tokenID, "worker-tty", nil]])
+        let records = try connection.query(
+          "SELECT response_json FROM control_requests WHERE request_id = 'node-add-protected-tty'"
+        )
+        XCTAssertEqual(records.count, 1)
+        let response = try XCTUnwrap(records.first?.first ?? nil)
+        XCTAssertTrue(response.contains("Invitation for worker-tty"))
+        XCTAssertFalse(response.contains("hwjoin1."))
+        let audit = try connection.query(
+          "SELECT * FROM audit_records WHERE request_id = 'node-add-protected-tty'"
+        )
+        XCTAssertFalse(audit.isEmpty)
+        XCTAssertFalse(audit.joined().compactMap { $0 }.contains { $0.contains("hwjoin1.") })
+      }
+    }
+  }
+
+  func testNodeAddRefusesStandaloneAndOutputRedirectedToAPipe() throws {
+    for role in [DaemonRole.standalone, .control] {
+      try withPrivateHome { home in
+        let keychain = try makeClusterKeychain(in: home)
+        defer { SecKeychainDelete(keychain) }
+        let fixture = try makeService(home: home, role: role, clusterKeychain: keychain)
+        try fixture.service.start()
+        defer { fixture.service.stop() }
+        let client = try clusterControlClient(socketPath: fixture.socketPath)
+        if role == .control {
+          XCTAssertEqual(try runClusterInitCLI(client: client, home: home, requestID: "pipe-test-init").exitCode, 0)
+        }
+        let route = try CLIControlRoute.classify(arguments: [
+          "node", "add", "worker-pipe", "--address", "worker.local:8443",
+        ]).withWorkingDirectory(home.path)
+        XCTAssertTrue(route.mutating)
+        let request = ControlRequestEnvelope(
+          protocolRevision: .current, requestID: "node-add-pipe", operation: route.operation,
+          timeoutMilliseconds: 10_000, idempotencyKey: "node-add-pipe", body: route.requestBody()
+        )
+        let output = Pipe()
+        let response = try client.send(request, inputDescriptor: output.fileHandleForWriting.fileDescriptor)
+        let result = try CLIControlResultContract.result(from: response)
+        XCTAssertNotEqual(result.exitCode, 0)
+        let reason = role == .control
+          ? "Private terminal delivery of the worker invitation failed."
+          : "an initialized control daemon"
+        XCTAssertTrue((result.standardError + result.standardOutput).contains(reason))
+        let reader = output.fileHandleForReading.fileDescriptor
+        let flags = fcntl(reader, F_GETFL)
+        XCTAssertGreaterThanOrEqual(flags, 0)
+        guard flags >= 0, fcntl(reader, F_SETFL, flags | O_NONBLOCK) == 0 else {
+          throw POSIXError(.EIO)
+        }
+        var byte: UInt8 = 0
+        let count = read(reader, &byte, 1)
+        XCTAssertTrue(count == 0 || (count < 0 && errno == EAGAIN))
+        let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+        XCTAssertTrue(try store.withValidatedConnection(readOnly: true) { connection in
+          try connection.query("SELECT 1 FROM cluster_join_tokens").isEmpty
+        })
+        XCTAssertTrue(try MacOSKeychainSecretStore(keychain: keychain).listMetadata().isEmpty)
+      }
+    }
+  }
+
+  func testProtectedNodeAddTerminalChild() throws {
+    let environment = ProcessInfo.processInfo.environment
+    guard let socket = environment["HOSTWRIGHT_NODE_ADD_TEST_SOCKET"],
+          let directory = environment["HOSTWRIGHT_NODE_ADD_TEST_DIRECTORY"] else {
+      throw XCTSkip("Launched by the native terminal delivery test.")
+    }
+    let client = try clusterControlClient(socketPath: socket)
+    var transport = HostwrightCommandTransportEnvironment.live
+    transport.socketPath = { socket }
+    transport.workingDirectory = { directory }
+    transport.requestID = { "node-add-protected-tty" }
+    transport.persistentInputSend = { _, request in
+      guard request.operation == "node.add", request.protocolRevision == .current else {
+        throw ControlTransportError.invalidDescriptor
+      }
+      return try client.send(request, inputDescriptor: STDOUT_FILENO)
+    }
+    let arguments = ["node", "add", "worker-tty", "--address", "worker.local:8443"]
+    for _ in 0..<2 {
+      let result = HostwrightCommandRunner.run(arguments: arguments, environment: transport)
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      XCTAssertFalse(result.standardOutput.contains("hwjoin1."))
+      XCTAssertTrue(result.standardOutput.contains("Invitation for worker-tty"))
+    }
+    print("Invocation and replay succeeded")
+  }
+
+  private func runNodeAddTerminalChild(socket: String, home: URL) throws -> String {
+    let executable = try XCTUnwrap(CommandLine.arguments.first)
+    let bundle = Bundle(for: HostwrightDaemonControlServiceTests.self).bundleURL.path
+    let selector = "HostwrightDaemonTests.HostwrightDaemonControlServiceTests/testProtectedNodeAddTerminalChild"
+    let environment = ProcessInfo.processInfo.environment.merging([
+      "HOSTWRIGHT_NODE_ADD_TEST_SOCKET": socket,
+      "HOSTWRIGHT_NODE_ADD_TEST_DIRECTORY": home.path,
+    ]) { _, value in value }
+    let path = executable.withCString { strdup($0) }
+    defer { free(path) }
+    let command = [executable, "-XCTest", selector, bundle]
+    var arguments = command.map { argument in argument.withCString { strdup($0) } }
+    arguments.append(nil)
+    defer { for argument in arguments { free(argument) } }
+    var variables = environment.map { entry in "\(entry.key)=\(entry.value)".withCString { strdup($0) } }
+    variables.append(nil)
+    defer { for variable in variables { free(variable) } }
+    guard let path, arguments.dropLast().allSatisfy({ $0 != nil }),
+          variables.dropLast().allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }
+
+    var terminal: Int32 = -1
+    let pid = arguments.withUnsafeMutableBufferPointer { argv in
+      variables.withUnsafeMutableBufferPointer { envp in
+        let child = forkpty(&terminal, nil, nil, nil)
+        if child == 0 {
+          _ = execve(path, argv.baseAddress!, envp.baseAddress!)
+          _exit(127)
+        }
+        return child
+      }
+    }
+    guard pid > 0 else { throw POSIXError(.EIO) }
+    defer { _ = close(terminal) }
+    var reaped = false
+    defer {
+      if !reaped {
+        _ = kill(pid, SIGKILL)
+        _ = waitpid(pid, nil, 0)
+      }
+    }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+    var bytes = Data()
+    var chunk = [UInt8](repeating: 0, count: 4_096)
+    var terminalClosed = false
+    while .now < deadline {
+      if !terminalClosed {
+        var descriptor = pollfd(fd: terminal, events: Int16(POLLIN), revents: 0)
+        let ready = poll(&descriptor, 1, 50)
+        if ready < 0 {
+          if errno == EINTR { continue }
+          throw POSIXError(.EIO)
+        }
+        if ready > 0 {
+          let count = chunk.withUnsafeMutableBytes { read(terminal, $0.baseAddress, $0.count) }
+          if count < 0, errno != EIO { throw POSIXError(.EIO) }
+          if count <= 0 { terminalClosed = true }
+          if count > 0 {
+            guard bytes.count + count <= 32_768 else { throw POSIXError(.EOVERFLOW) }
+            bytes.append(contentsOf: chunk.prefix(count))
+          }
+        }
+      }
+      if terminalClosed {
+        var status: Int32 = 0
+        let waited = waitpid(pid, &status, WNOHANG)
+        if waited == pid {
+          reaped = true
+          guard status == 0 else { throw POSIXError(.ECHILD) }
+          return String(decoding: bytes, as: UTF8.self)
+        }
+        if waited < 0, errno != EINTR { throw POSIXError(.ECHILD) }
+        Thread.sleep(forTimeInterval: 0.01)
+      }
+    }
+    throw POSIXError(.ETIMEDOUT)
+  }
+
+  func testClusterInitUsesTheAuthenticated23ControlRouteAndRequiresClusterAdmin() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let subject = "daemon-control-test-owner"
+      let timestamp = "2026-08-02T00:00:00Z"
+      let scope = RBACScope(kind: .global)
+      let denyRole = try store.rbac.createCustomRole(RBACRoleRecord(
+        roleID: "cluster-admin-restriction", builtIn: false,
+        rules: [RBACRule(
+          identifier: "deny-cluster-admin", effect: .deny,
+          resources: [.cluster], verbs: [.admin], scope: scope
+        )], createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ), actorSubjectID: subject, timestamp: timestamp)
+      let binding = try store.rbac.createBinding(RBACBindingRecord(
+        bindingID: "test-cluster-admin-restriction", subjectID: subject,
+        roleID: denyRole.roleID, scope: scope, createdBySubjectID: subject,
+        createdAt: timestamp, updatedAt: timestamp
+      ))
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let route = try CLIControlRoute.classify(arguments: ["cluster", "init", "--json"])
+        .withWorkingDirectory(home.path)
+      XCTAssertEqual(route.transport, .persistentControlAPI)
+      XCTAssertEqual(route.operation, "cluster.init")
+      XCTAssertTrue(route.mutating)
+
+      func request(_ id: String, revision: ControlProtocolRevision) -> ControlRequestEnvelope {
+        ControlRequestEnvelope(
+          protocolRevision: revision, requestID: id, operation: route.operation,
+          timeoutMilliseconds: 10_000, idempotencyKey: id, body: route.requestBody()
+        )
+      }
+      let oldClient = try client.send(request("cluster-init-22", revision: .scheduler))
+      XCTAssertEqual(oldClient.protocolRevision, .scheduler)
+      XCTAssertEqual(oldClient.reasonCode, .unsupportedProtocolRevision)
+      XCTAssertEqual(oldClient.error?.code, "clusterProtocolRevisionRequired")
+      let denied = try client.send(request("cluster-init-admin-denied", revision: .current))
+      XCTAssertEqual(denied.reasonCode, .unauthorized)
+      try store.withValidatedConnection(readOnly: true) { connection in
+        XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_identity").isEmpty)
+      }
+      try store.rbac.deleteBinding(id: binding.bindingID, expectedGeneration: binding.generation)
+
+      let first = try runClusterInitCLI(client: client, home: home, requestID: "cluster-init-owner")
+      let second = try runClusterInitCLI(client: client, home: home, requestID: "cluster-init-repeat")
+      XCTAssertEqual(first.exitCode, 0, first.standardError)
+      XCTAssertEqual(second.exitCode, 0, second.standardError)
+      let created = try clusterJSON(first)
+      let repeated = try clusterJSON(second)
+      XCTAssertEqual(created["kind"] as? String, "cluster.init")
+      XCTAssertEqual(created["created"] as? Bool, true)
+      XCTAssertEqual(repeated["created"] as? Bool, false)
+      for key in ["clusterUUID", "controlNodeUUID", "authorityFingerprintSHA256"] {
+        XCTAssertNotNil(created[key] as? String)
+        XCTAssertEqual(created[key] as? String, repeated[key] as? String)
+      }
+      XCTAssertEqual(try store.withValidatedConnection(readOnly: true) { connection in
+        try connection.query("SELECT role FROM cluster_nodes")
+      }, [["control"]])
+    }
+  }
+
+  func testClusterInitRefusesStandaloneAndAnEnrolledStoreEvenWithControlRole() throws {
+    for role in [DaemonRole.standalone, .control] {
+      try withPrivateHome { home in
+        let keychain = try makeClusterKeychain(in: home)
+        defer { SecKeychainDelete(keychain) }
+        let fixture = try makeService(home: home, role: role, clusterKeychain: keychain)
+        let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+        if role == .control {
+          try store.withValidatedConnection { connection in
+            let identifiers = (0..<3).map { _ in SQLiteValue.text(UUID().uuidString.lowercased()) }
+            try connection.run("""
+              INSERT INTO cluster_membership (
+                singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                certificate_generation, membership_epoch
+              ) VALUES (1, ?, ?, ?, ?, 1, 1)
+              """, bindings: identifiers + [.text(String(repeating: "a", count: 64))])
+          }
+        }
+        try fixture.service.start()
+        defer { fixture.service.stop() }
+        let client = try clusterControlClient(socketPath: fixture.socketPath)
+        let result = try runClusterInitCLI(client: client, home: home, requestID: "cluster-init-refusal")
+        XCTAssertNotEqual(result.exitCode, 0)
+        let diagnostic = result.standardOutput + result.standardError
+        XCTAssertTrue(diagnostic.contains(HostwrightErrorCode.daemonDenied.rawValue), diagnostic)
+        let message = role == .standalone ? "--role control" : "A cluster worker cannot initialize a control identity."
+        XCTAssertTrue(diagnostic.contains(message), diagnostic)
+        XCTAssertEqual(try store.withValidatedConnection(readOnly: true) { connection in
+          try connection.query("SELECT 1 FROM cluster_identity")
+        }, [])
+        let path = try fixture.stateConfiguration.maintenancePaths().accessLockPath + ".cluster-identity"
+        XCTAssertFalse(FileManager.default.fileExists(atPath: path))
+      }
+    }
+  }
+
+  func testClusterNodeStatusReportsMeasuredCapacityThroughAuthenticatedControlRoute() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let list = ["node", "list", "--json"]
+      let route = try CLIControlRoute.classify(arguments: list).withWorkingDirectory(home.path)
+      XCTAssertEqual(route.transport, .persistentControlAPI)
+      XCTAssertEqual(route.operation, "node.list")
+      XCTAssertFalse(route.mutating)
+      let old = try client.send(ControlRequestEnvelope(
+        protocolRevision: .scheduler, requestID: "node-list-old-client", operation: route.operation,
+        timeoutMilliseconds: 10_000, body: route.requestBody()
+      ))
+      XCTAssertEqual(old.reasonCode, .unsupportedProtocolRevision)
+      XCTAssertEqual(old.error?.code, "clusterProtocolRevisionRequired")
+
+      let empty = try runClusterCLI(list, client: client, home: home, requestID: "node-list-empty")
+      XCTAssertEqual(empty.exitCode, 0, empty.standardError)
+      XCTAssertEqual((try clusterJSON(empty)["nodes"] as? [[String: Any]])?.count, 0)
+      let created = try runClusterInitCLI(client: client, home: home, requestID: "node-list-init")
+      XCTAssertEqual(created.exitCode, 0, created.standardError)
+      let nodeID = try XCTUnwrap(try clusterJSON(created)["controlNodeUUID"] as? String)
+
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let roster = ClusterNodeRepository(store: store)
+      let deadline = ContinuousClock.now + .seconds(12)
+      var measured = try roster.load(nameOrUUID: nodeID)
+      while measured?.capacityStatus != .current, ContinuousClock.now < deadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        measured = try roster.load(nameOrUUID: nodeID)
+      }
+      let report = try XCTUnwrap(measured?.capacity)
+      XCTAssertEqual(measured?.condition, "Ready")
+      XCTAssertEqual(report.capacity.nodeID.uuidString.lowercased(), nodeID)
+      XCTAssertEqual(report.pressure.nodeID, report.capacity.nodeID)
+      XCTAssertGreaterThan(report.capacity.capacity["cpu"], 0)
+      XCTAssertGreaterThan(report.capacity.capacity["memory"], 0)
+      XCTAssertEqual(try roster.load(nameOrUUID: nodeID, now: Date().addingTimeInterval(31))?.capacityStatus, .stale)
+
+      let shown = try runClusterCLI(
+        ["node", "show", nodeID, "--json"], client: client, home: home, requestID: "node-show-control"
+      )
+      XCTAssertEqual(shown.exitCode, 0, shown.standardError)
+      let node = try XCTUnwrap(try clusterJSON(shown)["node"] as? [String: Any])
+      XCTAssertEqual(node["name"] as? String, "control")
+      XCTAssertEqual(node["capacityStatus"] as? String, "current")
+      XCTAssertNotNil(node["capacity"])
+      XCTAssertNil(node["ca_certificate_der_base64"])
+
+      let subject = "daemon-control-test-owner"
+      let timestamp = "2026-08-02T00:00:00Z"
+      let scope = RBACScope(kind: .global)
+      let restriction = try store.rbac.createCustomRole(RBACRoleRecord(
+        roleID: "node-status-restriction", builtIn: false,
+        rules: [RBACRule(identifier: "deny-node-read", effect: .deny,
+          resources: [.clusterNode], verbs: [.get, .list], scope: scope)],
+        createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ), actorSubjectID: subject, timestamp: timestamp)
+      _ = try store.rbac.createBinding(RBACBindingRecord(
+        bindingID: "deny-node-status", subjectID: subject, roleID: restriction.roleID, scope: scope,
+        createdBySubjectID: subject, createdAt: timestamp, updatedAt: timestamp
+      ))
+      let denied = try client.send(ControlRequestEnvelope(
+        protocolRevision: .current, requestID: "node-status-no-permission", operation: route.operation,
+        timeoutMilliseconds: 10_000, body: route.requestBody()
+      ))
+      XCTAssertEqual(denied.reasonCode, .unauthorized)
+    }
+  }
+
+  func testNodeRosterPagesStoredWorkersWithoutInventingCapacity() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let result = try runClusterInitCLI(client: client, home: home, requestID: "node-roster-init")
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      fixture.service.stop()
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let workerIDs = try store.withValidatedConnection { connection in
+        try connection.transaction {
+          try (0..<ClusterNodeRepository.pageSize).map { index in
+            let node = UUID()
+            try connection.run("""
+              INSERT INTO cluster_nodes (
+                node_uuid, name, role, address, condition, versions_json, certificate_generation
+              ) VALUES (?, ?, 'worker', '192.0.2.10:4431', 'Unknown', '{}', 1)
+              """, bindings: [.text(node.uuidString.lowercased()), .text(String(format: "worker-%03d", index))])
+            return node
+          }
+        }
+      }
+      let roster = ClusterNodeRepository(store: store)
+      let page = try roster.list(after: nil)
+      XCTAssertEqual(page.nodes.count, ClusterNodeRepository.pageSize)
+      XCTAssertEqual(page.nodes.first?.name, "control")
+      let next = try XCTUnwrap(page.nextName)
+      let second = try roster.list(after: next)
+      XCTAssertEqual(second.nodes.map(\.nodeUUID), Array(workerIDs.suffix(1)))
+      XCTAssertNil(second.nextName)
+      let worker = try XCTUnwrap(roster.load(nameOrUUID: try XCTUnwrap(workerIDs.last).uuidString))
+      XCTAssertEqual(worker.role, .worker)
+      XCTAssertEqual(worker.capacityStatus, .unavailable)
+      XCTAssertNil(worker.capacity)
+      XCTAssertNil(try roster.load(nameOrUUID: "missing-node"))
+      XCTAssertThrowsError(try CLICommand.parse(arguments: ["node", "show", "--json"]))
+      XCTAssertThrowsError(try CLICommand.parse(arguments: ["node", "list", "--after", "bad/cursor"]))
+
+      try ClusterControlCapacitySampler(store: store).sample()
+      try store.withValidatedConnection { connection in
+        try connection.run("""
+          UPDATE cluster_nodes SET (capacity_sha256, capacity_report_json, capacity_received_at_ms) =
+            (SELECT capacity_sha256, capacity_report_json, capacity_received_at_ms FROM cluster_nodes WHERE role = 'control')
+          WHERE node_uuid = ?
+          """, bindings: [.text(worker.nodeUUID.uuidString.lowercased())])
+      }
+      XCTAssertThrowsError(try roster.load(nameOrUUID: worker.nodeUUID.uuidString))
+    }
+  }
+
+  func testClusterNodeHealthMonitorPersistsGraceAndEventsThroughControlCLI() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let policy = try ClusterHeartbeatPolicy(notReadySeconds: 5, unknownSeconds: 45)
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain, heartbeatPolicy: policy)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let result = try runClusterInitCLI(client: client, home: home, requestID: "node-health-init")
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      let controlID = try XCTUnwrap(try clusterJSON(result)["controlNodeUUID"] as? String)
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let now = try XCTUnwrap(ClusterNodeRepository.milliseconds(Date()))
+      let worker = UUID()
+      try insertHealthWorker(worker, name: "aged-worker", receipt: now - 10_000, expiry: now + 300_000, into: store)
+
+      let deadline = ContinuousClock.now + .seconds(12)
+      var conditions = try healthEvents(store: store, nodeID: worker)
+      while conditions.isEmpty, ContinuousClock.now < deadline {
+        Thread.sleep(forTimeInterval: 0.1)
+        conditions = try healthEvents(store: store, nodeID: worker)
+      }
+      XCTAssertEqual(conditions, ["NotReady"])
+      XCTAssertEqual(try healthEvents(store: store, nodeID: try XCTUnwrap(UUID(uuidString: controlID))), ["Ready"])
+      XCTAssertEqual(try store.withValidatedConnection(readOnly: true) { connection in
+        try connection.query("SELECT heartbeat_not_ready_ms, heartbeat_unknown_ms FROM cluster_identity")
+      }, [["5000", "45000"]])
+
+      let shown = try runClusterCLI(
+        ["node", "show", "aged-worker", "--json"], client: client, home: home, requestID: "node-health-show"
+      )
+      XCTAssertEqual(shown.exitCode, 0, shown.standardError)
+      let node = try XCTUnwrap(try clusterJSON(shown)["node"] as? [String: Any])
+      XCTAssertEqual(node["condition"] as? String, "NotReady")
+      XCTAssertEqual(node["capacityStatus"] as? String, "unavailable")
+      XCTAssertEqual(try healthEvents(store: store, nodeID: worker), ["NotReady"])
+
+      let events = try runClusterCLI(
+        ["events", "--type", "cluster.node.condition-changed", "--output", "json"],
+        client: client, home: home, requestID: "node-health-events", revision: .previous
+      )
+      XCTAssertEqual(events.exitCode, 0, events.standardError)
+      let returned = try XCTUnwrap(try clusterJSON(events)["events"] as? [[String: Any]])
+      XCTAssertEqual(returned.count, 2)
+      XCTAssertTrue(returned.contains { event in
+        guard let encoded = event["payloadJSONRedacted"] as? String,
+              let fields = try? JSONSerialization.jsonObject(with: Data(encoded.utf8)) as? [String: String]
+        else { return false }
+        return fields["nodeUUID"] == worker.uuidString.lowercased() && fields["nodeCondition"] == "NotReady"
+      })
+    }
+  }
+
+  func testNodeHealthGraceBoundariesPreserveExactWorkerEventsAndSpecialStates() throws {
+    try withPrivateHome { home in
+      let keychain = try makeClusterKeychain(in: home)
+      defer { SecKeychainDelete(keychain) }
+      let fixture = try makeService(home: home, role: .control, clusterKeychain: keychain)
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let client = try clusterControlClient(socketPath: fixture.socketPath)
+      let result = try runClusterInitCLI(client: client, home: home, requestID: "node-health-boundaries")
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      fixture.service.stop()
+      let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let initial = Date(timeIntervalSince1970: 1_800_000_000)
+      let stamp = try XCTUnwrap(ClusterNodeRepository.milliseconds(initial))
+      let live = UUID(), missing = UUID(), future = UUID(), expired = UUID(), skewed = UUID(), revoked = UUID()
+      try insertHealthWorker(live, name: "live", receipt: stamp, expiry: stamp + 300_000, condition: "Unknown", into: store)
+      try insertHealthWorker(missing, name: "missing", receipt: nil, expiry: stamp + 300_000, into: store)
+      try insertHealthWorker(future, name: "future", receipt: stamp + 300_000, expiry: stamp + 400_000, into: store)
+      try insertHealthWorker(expired, name: "expired", receipt: stamp, expiry: stamp, into: store)
+      try insertHealthWorker(skewed, name: "skewed", receipt: stamp - 300_000, expiry: stamp + 300_000,
+                             condition: "VersionSkew", into: store)
+      try insertHealthWorker(revoked, name: "revoked", receipt: stamp, expiry: stamp + 300_000,
+                             revokedAt: stamp, into: store)
+      let roster = ClusterNodeRepository(store: store)
+      XCTAssertEqual(try roster.load(nameOrUUID: "live", now: initial)?.condition, "Ready")
+      XCTAssertEqual(try roster.load(nameOrUUID: "missing", now: initial)?.condition, "Unknown")
+      XCTAssertEqual(try roster.load(nameOrUUID: "future", now: initial)?.condition, "Unknown")
+      XCTAssertEqual(try roster.load(nameOrUUID: "expired", now: initial)?.condition, "Unknown")
+      XCTAssertEqual(try roster.load(nameOrUUID: "skewed", now: initial)?.condition, "VersionSkew")
+      XCTAssertEqual(try roster.load(nameOrUUID: "revoked", now: initial)?.condition, "Revoked")
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), [])
+
+      let health = ClusterHeartbeatRepository(store: store)
+      let policy = try ClusterHeartbeatPolicy(notReadySeconds: 5, unknownSeconds: 11)
+      try health.refreshConditions(policy: policy, now: initial)
+      try health.refreshConditions(now: initial.addingTimeInterval(4))
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), ["Ready"])
+      try health.refreshConditions(now: initial.addingTimeInterval(5))
+      try health.refreshConditions(now: initial.addingTimeInterval(10))
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), ["Ready", "NotReady"])
+      try health.refreshConditions(now: initial.addingTimeInterval(11))
+
+      try store.withValidatedConnection { connection in
+        try connection.run("UPDATE cluster_nodes SET last_heartbeat_at_ms = ? WHERE node_uuid = ?",
+                           bindings: [.int64(stamp + 12_000), .text(live.uuidString.lowercased())])
+      }
+      let after = initial.addingTimeInterval(12)
+      try ClusterHeartbeatRepository(store: SQLiteStateStore(configuration: fixture.stateConfiguration))
+        .refreshConditions(now: after)
+      XCTAssertEqual(try roster.load(nameOrUUID: "live", now: after)?.condition, "Ready")
+      XCTAssertEqual(try healthEvents(store: store, nodeID: live), ["Ready", "NotReady", "Unknown", "Ready"])
+      XCTAssertEqual(try healthEvents(store: store, nodeID: skewed), [])
+      XCTAssertEqual(try healthEvents(store: store, nodeID: revoked), [])
+    }
+  }
+
+  func testNodeHealthDaemonGraceArgumentsRequireAnExactOrderedControlPair() throws {
+    let base = ["--foreground", "--role", "control"]
+    let options = ["--node-not-ready-after", "10", "--node-unknown-after", "45"]
+    let home = "/private/tmp/hostwright-role-test"
+    guard case .run(let config) = try DaemonCommand.parse(arguments: base + options, homeDirectory: home, environment: [:])
+    else { return XCTFail("Expected daemon run configuration") }
+    XCTAssertEqual(config.clusterHeartbeatPolicy, try ClusterHeartbeatPolicy(notReadySeconds: 10, unknownSeconds: 45))
+    for arguments in [
+      base + ["--node-not-ready-after", "5"],
+      base + ["--node-not-ready-after", "4", "--node-unknown-after", "120"],
+      base + ["--node-not-ready-after", "30", "--node-unknown-after", "30"],
+      base + ["--node-not-ready-after", "30", "--node-unknown-after", "86401"],
+      base + options + ["--node-not-ready-after", "11"],
+      ["--foreground", "--role", "standalone", "--config", "/private/tmp/example.yml"] + options
+    ] {
+      XCTAssertThrowsError(try DaemonCommand.parse(arguments: arguments, homeDirectory: home, environment: [:]))
+    }
+  }
+
+  private func insertHealthWorker(
+    _ node: UUID, name: String, receipt: Int64?, expiry: Int64, condition: String = "Ready",
+    revokedAt: Int64? = nil, into store: SQLiteStateStore
+  ) throws {
+    try store.withValidatedConnection { connection in
+      let fingerprint = SQLiteValue.text(String(repeating: "a", count: 64))
+      try connection.run("""
+        INSERT INTO cluster_nodes (
+          node_uuid, name, role, address, condition, versions_json, certificate_generation,
+          last_heartbeat_at_ms, leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256, revoked_at_ms
+        ) VALUES (?, ?, 'worker', '192.0.2.10:4431', ?, '{}', 1, ?, ?, ?, ?, ?)
+        """, bindings: [
+          .text(node.uuidString.lowercased()), .text(name), .text(condition), receipt.map(SQLiteValue.int64) ?? .null,
+          .int64(expiry), fingerprint, fingerprint, revokedAt.map(SQLiteValue.int64) ?? .null
+        ])
+    }
+  }
+
+  private func healthEvents(store: SQLiteStateStore, nodeID: UUID) throws -> [String] {
+    try store.events.loadAll().compactMap { event in
+      guard event.type == "cluster.node.condition-changed", event.source == "cluster" else { return nil }
+      let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(event.payloadJSONRedacted.utf8)) as? [String: String])
+      guard payload["nodeUUID"] == nodeID.uuidString.lowercased() else { return nil }
+      XCTAssertNotNil(payload["clusterOperationUUID"].flatMap(UUID.init(uuidString:)))
+      return try XCTUnwrap(payload["nodeCondition"])
+    }
+  }
+
+  func testDaemonRoleOptInAndExactClusterInitArguments() throws {
+    let control = try DaemonCommand.parse(
+      arguments: ["--foreground", "--role", "control"],
+      homeDirectory: "/private/tmp/hostwright-role-test", environment: [:]
+    )
+    guard case .run(let configuration) = control else { return XCTFail("Expected a daemon configuration") }
+    XCTAssertEqual(configuration.role, .control)
+    XCTAssertEqual(configuration.configPath, "")
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground", "--role", "worker"]))
+    XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--foreground"]))
+    XCTAssertThrowsError(try CLIControlRoute.classify(arguments: ["cluster", "init", "--state-db", "/tmp/wrong.sqlite"]))
+  }
+
+  private func clusterControlClient(socketPath: String) throws -> PersistentControlClient {
+    let identity = try DarwinCurrentControlCodeIdentity.inspect()
+    return PersistentControlClient(
+      socketPath: socketPath,
+      serverTrustPolicy: PersistentControlServerTrustPolicy(
+        pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash]
+      )
+    )
+  }
+
+  private func runClusterInitCLI(
+    client: PersistentControlClient, home: URL, requestID: String
+  ) throws -> CLIRunResult {
+    try runClusterCLI(["cluster", "init", "--json"], client: client, home: home, requestID: requestID)
+  }
+
+  private func runClusterCLI(
+    _ arguments: [String], client: PersistentControlClient, home: URL, requestID: String,
+    revision: ControlProtocolRevision = .current
+  ) throws -> CLIRunResult {
+    var transport = HostwrightCommandTransportEnvironment.live
+    transport.socketPath = { client.socketPath }
+    transport.workingDirectory = { home.path }
+    transport.requestID = { requestID }
+    transport.persistentSend = { _, request in
+      XCTAssertEqual(request.protocolRevision, revision)
+      return try client.send(request)
+    }
+    return HostwrightCommandRunner.run(arguments: arguments, environment: transport)
+  }
+
+  private func clusterJSON(_ result: CLIRunResult) throws -> [String: Any] {
+    try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+  }
+
+  private func makeClusterKeychain(in home: URL) throws -> SecKeychain {
+    let password = Data(UUID().uuidString.utf8)
+    var created: SecKeychain?
+    let status = home.appendingPathComponent("cluster.keychain-db").path.withCString { path in
+      password.withUnsafeBytes { bytes in
+        SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &created)
+      }
+    }
+    XCTAssertEqual(status, errSecSuccess)
+    let keychain = try XCTUnwrap(created)
+    let unlock = password.withUnsafeBytes { bytes in
+      SecKeychainUnlock(keychain, UInt32(bytes.count), bytes.baseAddress, true)
+    }
+    XCTAssertEqual(unlock, errSecSuccess)
+    return keychain
   }
 
   func testPersistentPluginReadTraversesAuthenticationRBACAndAuditPipeline() throws {
@@ -514,12 +1200,16 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
   private func makeService(
     home: URL,
     explicitStateName: String? = nil,
-    runtimeAdapter: any RuntimeAdapter = DaemonControlTestRuntimeAdapter()
+    runtimeAdapter: any RuntimeAdapter = DaemonControlTestRuntimeAdapter(),
+    role: DaemonRole = .standalone,
+    clusterKeychain: SecKeychain? = nil,
+    heartbeatPolicy: ClusterHeartbeatPolicy? = nil
   ) throws -> (
     service: any DaemonControlServing,
     socketPath: String,
     statePath: String,
-    accessLockPath: String
+    accessLockPath: String,
+    stateConfiguration: StateStoreConfiguration
   ) {
     let defaultResolution = try HostwrightLocalPathResolver.resolve(
       homeDirectory: home.path,
@@ -570,10 +1260,12 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     try Data("version: 3\nproject: daemon-control-tests\nservices: {}\n".utf8).write(to: configPath)
     try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: configPath.path)
     let configuration = DaemonConfiguration(
-      configPath: configPath.path,
+      role: role,
+      configPath: role == .control ? "" : configPath.path,
       stateStoreConfiguration: stateConfiguration,
       lockFilePath: resolution.layout.daemonLock,
-      maxIterations: 1
+      maxIterations: 1,
+      clusterHeartbeatPolicy: heartbeatPolicy
     )
     var commandEnvironment = CLIEnvironment.live
     commandEnvironment.runtimeAdapter = { runtimeAdapter }
@@ -581,11 +1273,13 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     return (
       try HostwrightDaemonControlService.make(
         configuration: configuration,
-        commandEnvironment: commandEnvironment
+        commandEnvironment: commandEnvironment,
+        clusterKeychain: clusterKeychain
       ),
       resolution.layout.controlSocket,
       resolution.stateDatabasePath,
-      try stateConfiguration.maintenancePaths().accessLockPath
+      try stateConfiguration.maintenancePaths().accessLockPath,
+      stateConfiguration
     )
   }
 

@@ -12,11 +12,8 @@ public enum DaemonMode: String, Equatable, Sendable {
     case managedService = "managed-service"
 }
 
-public enum DaemonWakeReason: String, Equatable, Sendable {
-    case scheduled
-    case configurationChanged
-    case systemWake
-    case shutdownRequested
+public enum DaemonRole: String, Equatable, Sendable {
+    case standalone, control
 }
 
 public protocol DaemonControlServing: Sendable {
@@ -26,6 +23,7 @@ public protocol DaemonControlServing: Sendable {
 
 public struct DaemonConfiguration: Equatable, Sendable {
     public let mode: DaemonMode
+    public let role: DaemonRole
     public let configPath: String
     public let stateStoreConfiguration: StateStoreConfiguration
     public var stateDatabasePath: String { stateStoreConfiguration.databasePath }
@@ -35,9 +33,11 @@ public struct DaemonConfiguration: Equatable, Sendable {
     public let maxBackoffSeconds: Int
     public let maximumParallelism: Int
     public let maxIterations: Int?
+    public let clusterHeartbeatPolicy: ClusterHeartbeatPolicy?
 
     public init(
         mode: DaemonMode = .foregroundDev,
+        role: DaemonRole = .standalone,
         configPath: String,
         stateDatabasePath: String,
         lockFilePath: String? = nil,
@@ -45,9 +45,11 @@ public struct DaemonConfiguration: Equatable, Sendable {
         jitterSeconds: Int = 0,
         maxBackoffSeconds: Int = 300,
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
-        maxIterations: Int? = nil
+        maxIterations: Int? = nil,
+        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil
     ) {
         self.mode = mode
+        self.role = role
         self.configPath = configPath
         self.stateStoreConfiguration = StateStoreConfiguration(explicitDatabasePath: stateDatabasePath)
         self.lockFilePath = lockFilePath ?? "\(stateDatabasePath).hostwrightd.lock"
@@ -56,10 +58,12 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maxBackoffSeconds = maxBackoffSeconds
         self.maximumParallelism = maximumParallelism
         self.maxIterations = maxIterations
+        self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
     }
 
     public init(
         mode: DaemonMode = .foregroundDev,
+        role: DaemonRole = .standalone,
         configPath: String,
         stateStoreConfiguration: StateStoreConfiguration,
         lockFilePath: String,
@@ -67,9 +71,11 @@ public struct DaemonConfiguration: Equatable, Sendable {
         jitterSeconds: Int = 0,
         maxBackoffSeconds: Int = 300,
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
-        maxIterations: Int? = nil
+        maxIterations: Int? = nil,
+        clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil
     ) {
         self.mode = mode
+        self.role = role
         self.configPath = configPath
         self.stateStoreConfiguration = stateStoreConfiguration
         self.lockFilePath = lockFilePath
@@ -78,15 +84,20 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maxBackoffSeconds = maxBackoffSeconds
         self.maximumParallelism = maximumParallelism
         self.maxIterations = maxIterations
+        self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
     }
 
     public func validate() throws {
-        guard !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+        guard clusterHeartbeatPolicy == nil || role == .control else {
+            throw DaemonError.invalidConfiguration("Node heartbeat grace requires --role control.")
+        }
+        guard (role == .control && configPath.isEmpty)
+                || !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw DaemonError.invalidConfiguration("--config <path> is required.")
         }
         if mode == .managedService {
             do {
-                guard try HostwrightLocalPathResolver.normalizedAbsolutePath(
+                guard try configPath.isEmpty || HostwrightLocalPathResolver.normalizedAbsolutePath(
                     configPath,
                     role: "managed daemon configuration"
                 ) == configPath else {
@@ -152,11 +163,6 @@ public enum DaemonError: Error, Equatable, CustomStringConvertible, Sendable {
             return "Could not use daemon lock file \(path): \(message)"
         }
     }
-}
-
-public protocol DaemonClock: AnyObject {
-    func timestamp() -> String
-    func sleep(seconds: Int) async throws -> DaemonWakeReason
 }
 
 public protocol DaemonInstanceLock: AnyObject {
@@ -407,6 +413,7 @@ public struct DaemonLoopRunner {
     }
 
     private func runIteration(iteration: Int, store: SQLiteStateStore) async throws -> IterationResult {
+        if configuration.role == .control && configuration.configPath.isEmpty { return .success }
         let traceID = HostwrightResourceUUID.legacy(
             kind: "daemon-trace",
             identifier: idGenerator("trace-daemon-\(iteration)")
@@ -1725,46 +1732,6 @@ public struct DaemonLoopRunner {
     public static func deterministicJitter(iteration: Int, maximum: Int) -> Int {
         guard maximum > 0 else { return 0 }
         return Int(stableHash(String(iteration)).prefix(4), radix: 16).map { $0 % (maximum + 1) } ?? 0
-    }
-}
-
-public final class SystemDaemonClock: DaemonClock {
-    private let shutdownToken: DaemonShutdownToken
-    private let configurationMonitor: DaemonConfigurationChangeMonitor?
-    private let formatter = ISO8601DateFormatter()
-
-    public init(
-        shutdownToken: DaemonShutdownToken,
-        configurationMonitor: DaemonConfigurationChangeMonitor? = nil
-    ) {
-        self.shutdownToken = shutdownToken
-        self.configurationMonitor = configurationMonitor
-    }
-
-    public func timestamp() -> String {
-        formatter.string(from: Date())
-    }
-
-    public func sleep(seconds: Int) async throws -> DaemonWakeReason {
-        guard seconds > 0 else {
-            if configurationMonitor?.consumePendingChange() == true {
-                return .configurationChanged
-            }
-            return shutdownToken.isShutdownRequested ? .shutdownRequested : .scheduled
-        }
-
-        for _ in 0..<seconds {
-            for _ in 0..<10 {
-                if shutdownToken.isShutdownRequested {
-                    return .shutdownRequested
-                }
-                if configurationMonitor?.consumePendingChange() == true {
-                    return .configurationChanged
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        return shutdownToken.isShutdownRequested ? .shutdownRequested : .scheduled
     }
 }
 

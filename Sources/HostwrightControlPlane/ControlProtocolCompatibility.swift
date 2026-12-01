@@ -1,6 +1,6 @@
 import Foundation
 
-/// Compatibility rules for the additive 2.2 control envelope revision.
+/// Compatibility rules for the additive 2.3 control envelope revision.
 ///
 /// Authentication intentionally remains the frozen 2.1 subprotocol. There is
 /// no client hello in the existing handshake, so changing its revision would
@@ -13,7 +13,7 @@ public enum ControlProtocolCompatibility {
     "hostwright-control-credential-proof-v2.1"
 
   public static func supportsRequestRevision(_ revision: ControlProtocolRevision) -> Bool {
-    revision == .previous || revision == .current
+    revision == .previous || revision == .scheduler || revision == .current
   }
 
   public static func supportsResponseRevision(_ revision: ControlProtocolRevision) -> Bool {
@@ -28,6 +28,8 @@ public enum ControlProtocolCompatibility {
     switch operation {
     case "scheduler.status", "scheduler.plan", "scheduler.simulate",
       "scheduler.explain", "scheduler.apply", "scheduler.release":
+      return .scheduler
+    case "cluster.init", "node.add", "node.list", "node.show":
       return .current
     default:
       return nil
@@ -40,7 +42,7 @@ public enum ControlProtocolCompatibility {
   ) -> Bool {
     guard supportsRequestRevision(revision) else { return false }
     guard let required = requiredRevision(for: operation) else { return true }
-    return revision == required
+    return revision == required || (required == .scheduler && revision == .current)
   }
 
   public static func validateAuthenticationRevision(

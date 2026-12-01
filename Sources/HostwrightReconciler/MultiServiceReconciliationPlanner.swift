@@ -1,103 +1,7 @@
 import Foundation
 import HostwrightCore
 import HostwrightRuntime
-
-public enum MultiServiceReconciliationMode: String, Equatable, Sendable {
-    case up
-    case down
-    case remove
-}
-
-public enum MultiServiceReconciliationError: Error, Equatable, Sendable {
-    case invalidParallelism(Int)
-    case projectMismatch(expected: String, actual: String)
-    case duplicateDesiredIdentity(String)
-    case invalidReplicaSet(String)
-    case inconsistentReplicaDependencies(String)
-    case duplicateDependency(service: String, dependency: String)
-    case missingDependency(service: String, dependency: String)
-    case dependencyCycle([String])
-    case duplicateObservedIdentity(String)
-    case duplicateObservedResourceIdentifier(String)
-    case unmanagedResourceCollision(String)
-    case ownershipRequired(String)
-    case desiredSpecificationDriftRequiresUpdate([String])
-    case unsafeObservedState(identity: String, state: RuntimeLifecycleState)
-    case unsatisfiedDependency(service: String, dependency: String, condition: RuntimeDependencyCondition)
-    case duplicatePlanNode(String)
-    case invalidPlanDependency(node: String, dependency: String)
-    case internalPlanCycle([String])
-}
-
-public struct MultiServiceLifecycleNodeDraft: Equatable, Sendable {
-    public let key: String
-    public let action: LifecyclePlanAction
-    public let identity: RuntimeServiceIdentity
-    public let resourceIdentifier: String
-    public let desiredService: DesiredRuntimeService?
-    public let dependencies: [String]
-    public let preconditions: [LifecyclePlanCondition]
-    public let postconditions: [LifecyclePlanCondition]
-    public let requiresReobservationAfter: Bool
-
-    public init(
-        key: String,
-        action: LifecyclePlanAction,
-        identity: RuntimeServiceIdentity,
-        resourceIdentifier: String,
-        desiredService: DesiredRuntimeService?,
-        dependencies: [String] = [],
-        preconditions: [LifecyclePlanCondition] = [],
-        postconditions: [LifecyclePlanCondition] = [],
-        requiresReobservationAfter: Bool = true
-    ) {
-        self.key = key
-        self.action = action
-        self.identity = identity
-        self.resourceIdentifier = resourceIdentifier
-        self.desiredService = desiredService
-        self.dependencies = dependencies.sorted()
-        self.preconditions = preconditions.sorted { $0.orderingKey < $1.orderingKey }
-        self.postconditions = postconditions.sorted { $0.orderingKey < $1.orderingKey }
-        self.requiresReobservationAfter = requiresReobservationAfter
-    }
-}
-
-public struct MultiServiceReconciliationWave: Equatable, Sendable {
-    public let index: Int
-    public let nodes: [MultiServiceLifecycleNodeDraft]
-    public let requiresReobservationAfter: Bool
-
-    public init(index: Int, nodes: [MultiServiceLifecycleNodeDraft]) {
-        self.index = index
-        self.nodes = nodes.sorted { $0.key < $1.key }
-        self.requiresReobservationAfter = !nodes.isEmpty
-    }
-}
-
-public struct MultiServiceReconciliationPlan: Equatable, Sendable {
-    public let mode: MultiServiceReconciliationMode
-    public let waves: [MultiServiceReconciliationWave]
-    public let untouchedObservedResourceIdentifiers: [String]
-
-    public init(
-        mode: MultiServiceReconciliationMode,
-        waves: [MultiServiceReconciliationWave],
-        untouchedObservedResourceIdentifiers: [String]
-    ) {
-        self.mode = mode
-        self.waves = waves
-        self.untouchedObservedResourceIdentifiers = untouchedObservedResourceIdentifiers.sorted()
-    }
-
-    public var nodes: [MultiServiceLifecycleNodeDraft] {
-        waves.flatMap(\.nodes)
-    }
-
-    public var mutatesRuntime: Bool {
-        nodes.contains { $0.action.mutatesRuntime }
-    }
-}
+import HostwrightState
 
 public struct MultiServiceReconciliationPlanner: Sendable {
     public static let maximumParallelism = 32
@@ -118,6 +22,60 @@ public struct MultiServiceReconciliationPlanner: Sendable {
         mode: MultiServiceReconciliationMode = .up,
         unmanagedResourceIdentifiers: Set<String> = []
     ) throws -> MultiServiceReconciliationPlan {
+        try plan(
+            desired: desired, observed: observed, previousDesired: previousDesired, mode: mode,
+            unmanagedResourceIdentifiers: unmanagedResourceIdentifiers, placement: nil, previousPlacement: nil
+        )
+    }
+
+    public func plan(
+        placement: ClusterPlacementSlice,
+        observed: ObservedRuntimeState,
+        previousPlacement: ClusterPlacementSlice? = nil,
+        mode: MultiServiceReconciliationMode = .up,
+        unmanagedResourceIdentifiers: Set<String> = []
+    ) throws -> MultiServiceReconciliationPlan {
+        try plan(
+            placement: placement, observed: observed, previousPlacement: previousPlacement,
+            mode: mode, unmanagedResourceIdentifiers: unmanagedResourceIdentifiers, remoteDependencyExecution: false
+        )
+    }
+
+    package func plan(
+        placement: ClusterPlacementSlice,
+        observed: ObservedRuntimeState,
+        previousPlacement: ClusterPlacementSlice? = nil,
+        mode: MultiServiceReconciliationMode = .up,
+        unmanagedResourceIdentifiers: Set<String> = [],
+        remoteDependencyExecution: Bool
+    ) throws -> MultiServiceReconciliationPlan {
+        if let previousPlacement {
+            guard previousPlacement.projectUUID == placement.projectUUID,
+                  previousPlacement.nodeUUID == placement.nodeUUID else {
+                throw MultiServiceReconciliationError.clusterPlacementScopeMismatch
+            }
+        }
+        let remoteDependencies = placement.remoteDependencies + (previousPlacement?.remoteDependencies ?? [])
+        guard remoteDependencyExecution || remoteDependencies.isEmpty else {
+            throw MultiServiceReconciliationError.remoteDependenciesRequireClusterExecution(remoteDependencies)
+        }
+        return try plan(
+            desired: placement.mapping.desiredState, observed: observed,
+            previousDesired: previousPlacement?.mapping.desiredState, mode: mode,
+            unmanagedResourceIdentifiers: unmanagedResourceIdentifiers, placement: placement,
+            previousPlacement: previousPlacement
+        )
+    }
+
+    private func plan(
+        desired: DesiredRuntimeState,
+        observed: ObservedRuntimeState,
+        previousDesired: DesiredRuntimeState?,
+        mode: MultiServiceReconciliationMode,
+        unmanagedResourceIdentifiers: Set<String>,
+        placement: ClusterPlacementSlice?,
+        previousPlacement: ClusterPlacementSlice?
+    ) throws -> MultiServiceReconciliationPlan {
         guard observed.projectName == desired.projectName else {
             throw MultiServiceReconciliationError.projectMismatch(
                 expected: desired.projectName,
@@ -131,9 +89,9 @@ public struct MultiServiceReconciliationPlanner: Sendable {
             )
         }
 
-        let desiredTopology = try Self.validateTopology(desired)
+        let desiredTopology = try Self.validateTopology(desired, placement: placement)
         let previousTopology = try previousDesired.map {
-            try Self.validateTopology($0, allowsEphemeralRuns: true)
+            try Self.validateTopology($0, allowsEphemeralRuns: true, placement: previousPlacement)
         }
         let teardownTopology = Self.mergedTopology(
             current: desiredTopology,
@@ -181,6 +139,7 @@ public struct MultiServiceReconciliationPlanner: Sendable {
                 desiredTopology: desiredTopology,
                 previousTopology: previousTopology,
                 observedByIdentity: observedByIdentity,
+                placement: placement,
                 specs: &specs
             )
         case .down:
@@ -232,9 +191,17 @@ public struct MultiServiceReconciliationPlanner: Sendable {
             .map(\.resourceIdentifier)
         let untouched = Set(untouchedObserved).union(unmanagedResourceIdentifiers).sorted()
 
+        let currentPlacements = try placement?.ownershipPlacements() ?? [:]
+        let formerPlacements = try previousPlacement?.ownershipPlacements() ?? [:]
+        guard currentPlacements.allSatisfy({ identity, binding in
+            formerPlacements[identity].map { $0 == binding } ?? true
+        }) else {
+            throw MultiServiceReconciliationError.clusterPlacementScopeMismatch
+        }
+        let placements = formerPlacements.merging(currentPlacements) { _, current in current }
         return MultiServiceReconciliationPlan(
             mode: mode,
-            waves: try makeWaves(specs),
+            waves: try makeWaves(specs, placements: placements),
             untouchedObservedResourceIdentifiers: untouched
         )
     }
@@ -245,6 +212,7 @@ public struct MultiServiceReconciliationPlanner: Sendable {
         desiredTopology: ServiceTopology,
         previousTopology: ServiceTopology?,
         observedByIdentity: [RuntimeServiceIdentity: ObservedRuntimeService],
+        placement: ClusterPlacementSlice?,
         specs: inout [String: NodeSpec]
     ) throws {
         let orderedDesired = desired.services.sorted(by: Self.serviceOrdering)
@@ -252,7 +220,7 @@ public struct MultiServiceReconciliationPlanner: Sendable {
             orderedDesired.flatMap(\.dependencies)
                 .filter { $0.condition == .completed }
                 .map(\.serviceName)
-        )
+        ).union(placement?.completionServices ?? [])
         var createKeyByIdentity: [RuntimeServiceIdentity: String] = [:]
         var startKeyByIdentity: [RuntimeServiceIdentity: String] = [:]
         var readinessPrerequisiteByIdentity: [RuntimeServiceIdentity: String] = [:]
@@ -543,7 +511,7 @@ public struct MultiServiceReconciliationPlanner: Sendable {
             }
         }
 
-        if previousDesired == nil {
+        if placement == nil, previousDesired == nil {
             let currentServiceNames = Set(desired.services.map(\.logicalServiceName))
             let inferred = observedByIdentity.values
                 .filter {
@@ -725,7 +693,8 @@ public struct MultiServiceReconciliationPlanner: Sendable {
     }
 
     private func makeWaves(
-        _ specs: [String: NodeSpec]
+        _ specs: [String: NodeSpec],
+        placements: [RuntimeServiceIdentity: ClusterOwnershipPlacement]
     ) throws -> [MultiServiceReconciliationWave] {
         for spec in specs.values {
             for dependency in spec.dependencies where specs[dependency] == nil {
@@ -749,7 +718,10 @@ public struct MultiServiceReconciliationPlanner: Sendable {
                 throw MultiServiceReconciliationError.internalPlanCycle(remaining.keys.sorted())
             }
             let selected = Array(ready.prefix(parallelism))
-            let nodes = selected.map { specs[$0]!.draft }
+            let nodes = selected.map {
+                let spec = specs[$0]!
+                return spec.draft(clusterPlacement: placements[spec.observedIdentity])
+            }
             waves.append(MultiServiceReconciliationWave(index: waves.count, nodes: nodes))
             for key in selected {
                 remaining.removeValue(forKey: key)
@@ -764,7 +736,8 @@ public struct MultiServiceReconciliationPlanner: Sendable {
 
     private static func validateTopology(
         _ state: DesiredRuntimeState,
-        allowsEphemeralRuns: Bool = false
+        allowsEphemeralRuns: Bool = false,
+        placement: ClusterPlacementSlice? = nil
     ) throws -> ServiceTopology {
         let servicesByIdentity = try uniqueServices(state.services)
         let topologyServices = try servicesByIdentity.values.filter { service in
@@ -790,10 +763,17 @@ public struct MultiServiceReconciliationPlanner: Sendable {
             grouping: topologyServices,
             by: \.logicalServiceName
         )
+        let assigned = placement.map {
+            Dictionary(grouping: $0.replicas, by: \.serviceName).mapValues { $0.map(\.replicaIndex) }
+        }
+        if let assigned, let mismatch = Set(assigned.keys).symmetricDifference(grouped.keys).sorted().first {
+            throw MultiServiceReconciliationError.invalidReplicaSet(mismatch)
+        }
         var dependenciesByService: [String: [RuntimeServiceDependency]] = [:]
 
         for (serviceName, replicas) in grouped {
             let sortedReplicas = replicas.sorted(by: serviceOrdering)
+            let assignedIndexes = assigned?[serviceName] ?? Array(0..<sortedReplicas.count)
             guard !serviceName.isEmpty,
                   sortedReplicas.allSatisfy({
                       $0.logicalServiceName == serviceName &&
@@ -806,7 +786,7 @@ public struct MultiServiceReconciliationPlanner: Sendable {
                           ) &&
                           $0.replicaIndex >= 0
                   }),
-                  sortedReplicas.map(\.replicaIndex) == Array(0..<sortedReplicas.count) else {
+                  sortedReplicas.map(\.replicaIndex) == assignedIndexes else {
                 throw MultiServiceReconciliationError.invalidReplicaSet(serviceName)
             }
 
@@ -829,6 +809,10 @@ public struct MultiServiceReconciliationPlanner: Sendable {
 
         for (serviceName, dependencies) in dependenciesByService {
             for dependency in dependencies where grouped[dependency.serviceName] == nil {
+                if placement?.remoteDependencies.contains(where: {
+                    $0.dependent.serviceName == serviceName && $0.requiredReplica.serviceName == dependency.serviceName
+                        && $0.condition == dependency.condition
+                }) == true { continue }
                 throw MultiServiceReconciliationError.missingDependency(
                     service: serviceName,
                     dependency: dependency.serviceName
@@ -865,8 +849,9 @@ public struct MultiServiceReconciliationPlanner: Sendable {
     private static func validateAcyclic(
         _ dependenciesByService: [String: [RuntimeServiceDependency]]
     ) throws {
-        var remaining = dependenciesByService.mapValues {
-            Set($0.map(\.serviceName))
+        // Cross-node prerequisites are validated above and ordered by the cluster action graph.
+        var remaining = dependenciesByService.mapValues { dependencies in
+            Set(dependencies.lazy.map(\.serviceName).filter { dependenciesByService[$0] != nil })
         }
         while !remaining.isEmpty {
             let ready = remaining
@@ -1215,7 +1200,7 @@ private struct NodeSpec {
         self.postconditions = postconditions
     }
 
-    var draft: MultiServiceLifecycleNodeDraft {
+    func draft(clusterPlacement: ClusterOwnershipPlacement?) -> MultiServiceLifecycleNodeDraft {
         MultiServiceLifecycleNodeDraft(
             key: key,
             action: action,
@@ -1224,7 +1209,8 @@ private struct NodeSpec {
             desiredService: desiredService,
             dependencies: Array(dependencies),
             preconditions: preconditions,
-            postconditions: postconditions
+            postconditions: postconditions,
+            clusterPlacement: clusterPlacement
         )
     }
 }

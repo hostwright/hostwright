@@ -331,6 +331,7 @@ let package = Package(
             name: "HostwrightNetworkHelperCore",
             dependencies: [
                 "HostwrightNetworking",
+                "HostwrightSocketSupport",
                 "HostwrightNetworkProviders",
                 "HostwrightRuntime",
                 .product(name: "X509", package: "swift-certificates")
@@ -339,6 +340,7 @@ let package = Package(
                 .linkedFramework("Security")
             ]
         ),
+        .target(name: "HostwrightSocketSupport"),
         .target(name: "HostwrightCore"),
         .target(
             name: "HostwrightReleaseQualification",

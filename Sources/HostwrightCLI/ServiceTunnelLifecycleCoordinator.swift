@@ -245,7 +245,8 @@ enum ServiceTunnelLifecycleCoordinator {
                 peerCertificateSHA256:
                     trust.peerCertificateSHA256,
                 peerIdentityURI: peerIdentityURI,
-                serviceTarget: serviceTarget
+                serviceTarget: serviceTarget,
+                maximumConnections: route.maximumConnections
             )
         case .dialer:
             guard let peerDNSName = trust.peerDNSName,
@@ -272,7 +273,8 @@ enum ServiceTunnelLifecycleCoordinator {
                     try HostwrightTunnelEndpoint(
                         host: bindEndpoint.host,
                         port: bindEndpoint.port
-                    )
+                    ),
+                maximumConnections: route.maximumConnections
             )
         }
     }
@@ -469,7 +471,8 @@ enum ServiceTunnelLifecycleCoordinator {
                 bindEndpoint: declaration.bindEndpoint,
                 forwardEndpoint: forwardEndpoint,
                 authenticatedEndpoints: endpoints,
-                relayEndpoint: relay
+                relayEndpoint: relay,
+                maximumConnections: declaration.maximumConnections
             )
         }
     }

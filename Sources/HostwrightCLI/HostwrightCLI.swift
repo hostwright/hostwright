@@ -436,6 +436,8 @@ public enum HostwrightCLI {
             return try options.run(environment: environment)
         case .clusterInit(let output):
             return try ClusterInitCommand.run(output: output, environment: environment)
+        case .nodeJoin(let rejoin, let output):
+            return try ClusterWorkerJoinCommand.run(rejoin: rejoin, output: output, environment: environment)
         case .nodeStatus(let action, let output):
             return try NodeStatusCommand.run(action, output: output, environment: environment)
         case .initManifest:
@@ -678,7 +680,7 @@ public enum HostwrightCLI {
       hostwright migrate preview <path> [--json|--output text|json]
       hostwright init
       hostwright cluster init [--json | --output text|json]
-      hostwright node add <name> --address <host:port>
+    \(ClusterWorkerJoinCommand.nodeHelpText)
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
       hostwright plan-stack-update <current> <desired> [--output text|json]
@@ -687,8 +689,6 @@ public enum HostwrightCLI {
       hostwright status [path] [--state-db <path>] [--output text|json] [--runtime-provider auto|apple-cli|containerization]
       hostwright apply [path] [--state-db <path>] --confirm-plan <hash> [--runtime-provider auto|apple-cli|containerization] [--team-profile <path> --approval-record <path>]
       hostwright scheduler status|plan|simulate|explain|apply|release (--request <path>|--stdin) [--json|--output text|json]
-      hostwright node list [--after <name>] [--json|--output text|json]
-      hostwright node show <name|uuid> [--json|--output text|json]
       hostwright up [path] [--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
       hostwright down [path] [--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
       hostwright run [path] --service <name> [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]

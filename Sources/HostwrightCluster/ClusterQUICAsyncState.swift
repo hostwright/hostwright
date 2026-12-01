@@ -105,6 +105,7 @@ final class QUICClosure: Sendable {
         var askedToCancel = false
         var terminal = false
         var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+        var releaseWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
     private let state = Mutex(State())
@@ -119,17 +120,32 @@ final class QUICClosure: Sendable {
     }
 
     func signal() {
-        let waiters = state.withLock { state in
+        let (waiters, releases) = state.withLock { state in
             state.terminal = true
             let values = Array(state.waiters.values)
+            let releases = state.releaseWaiters
             state.waiters.removeAll()
-            return values
+            state.releaseWaiters.removeAll()
+            return (values, releases)
         }
         for waiter in waiters { waiter.resume() }
+        for waiter in releases { waiter.resume() }
     }
 
-    func wait() async {
-        try? await withQUICTimeout(.seconds(2)) {
+    func wait() async { try? await waitForTerminal() }
+
+    // Closing a port lease must outlive cancellation of the operation that owned it.
+    func waitForPortRelease() async {
+        await withCheckedContinuation { waiter in
+            state.withLock { state in
+                if state.terminal { waiter.resume() }
+                else { state.releaseWaiters.append(waiter) }
+            }
+        }
+    }
+
+    func waitForTerminal(timeout: Duration = .seconds(2)) async throws {
+        try await withQUICTimeout(timeout) {
             let id = UUID()
             try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { (waiter: CheckedContinuation<Void, Error>) in
@@ -158,5 +174,45 @@ func withQUICTimeout<Result: Sendable>(
         defer { group.cancelAll() }
         guard let value = try await group.next() else { throw ClusterQUICLinkError.closed }
         return value
+    }
+}
+
+final class QUICAcceptedGroups: Sendable {
+    private struct State {
+        var accepting = true
+        var groups: [UUID: QUICGroup] = [:]
+    }
+
+    private let limit: Int
+    private let state = Mutex(State())
+
+    init(limit: Int) { self.limit = limit }
+
+    func start(_ group: QUICGroup, id: UUID) throws -> QUICReadiness {
+        try state.withLock { state in
+            guard state.accepting else { throw ClusterQUICLinkError.closed }
+            guard state.groups.count < limit else { throw ClusterQUICLinkError.streamLimit }
+            state.groups[id] = group
+            return group.start()
+        }
+    }
+
+    func remove(_ id: UUID) {
+        _ = state.withLock { $0.groups.removeValue(forKey: id) }
+    }
+
+    func cancel() {
+        let groups = state.withLock { state in
+            state.accepting = false
+            return Array(state.groups.values)
+        }
+        for group in groups { group.cancel() }
+    }
+
+    func drainForPortRelease() async {
+        let groups = state.withLock { Array($0.groups.values) }
+        await withTaskGroup(of: Void.self) { tasks in
+            for group in groups { tasks.addTask { await group.waitForPortRelease() } }
+        }
     }
 }

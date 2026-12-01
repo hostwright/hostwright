@@ -83,13 +83,16 @@ package struct ClusterWorkerResetRepository: Sendable {
 
     private func stage(confirmation: String?, removal: ClusterWorkerRemovalIntent?) throws -> Reset {
         let proof = try removal.map(Self.digest)
+        func requireReplay(_ saved: Reset) throws {
+            let matches = removal.map { saved.id == $0.id && saved.removalProofSHA256 == proof }
+                ?? (confirmation == saved.planSHA256)
+            guard matches else { throw ClusterWorkerResetError.confirmationMismatch }
+        }
         return try store.withValidatedConnection { connection in
             try connection.transaction {
                 let saved = try Self.status(connection)
                 if let saved, saved.completed, try Self.membership(connection) == nil {
-                    guard saved.removalProofSHA256 == proof, removal?.id == saved.id || confirmation == saved.planSHA256 else {
-                        throw ClusterWorkerResetError.confirmationMismatch
-                    }
+                    try requireReplay(saved)
                     return saved
                 }
 
@@ -110,10 +113,10 @@ package struct ClusterWorkerResetRepository: Sendable {
                     ) else { throw ClusterWorkerResetError.removalAuthorityMismatch }
                 }
                 if let saved, !saved.completed {
-                    guard saved.clusterUUID == member.clusterUUID, saved.nodeUUID == member.nodeUUID,
-                          saved.planSHA256 == sha, saved.removalProofSHA256 == proof, removal?.id == nil || removal?.id == saved.id else {
+                    guard saved.clusterUUID == member.clusterUUID, saved.nodeUUID == member.nodeUUID, saved.planSHA256 == sha else {
                         throw ClusterWorkerResetError.confirmationMismatch
                     }
+                    try requireReplay(saved)
                     return saved
                 }
                 guard try connection.query("""

@@ -9,6 +9,135 @@ import HostwrightControlPlane
 import HostwrightState
 
 final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
+    func testOfflineResetReplaysTheSameReceiptAfterCredentialDeletionAndRestart() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "hostwright-offline-reset-\(UUID().uuidString)", isDirectory: true
+        )
+        try FileManager.default.createDirectory(
+            at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try WorkerRemovalLoopbackFixture(root: root)
+        let repository = ClusterWorkerResetRepository(store: fixture.workerStore)
+        let original = ClusterWorkerReset(store: fixture.workerStore)
+        let confirmation = try original.preview().sha256()
+        let unexpectedRuntime: ClusterWorkerReset.RuntimeResolver = { _ in
+            throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest
+        }
+
+        do {
+            _ = try await original.confirmOffline(planSHA256: String(repeating: "0", count: 64), runtime: unexpectedRuntime)
+            XCTFail("An incorrect confirmation staged the reset")
+        } catch ClusterWorkerResetError.confirmationMismatch {}
+        XCTAssertNil(try repository.status())
+
+        let pending = try repository.stageOffline(confirmation: confirmation)
+        let owner = try XCTUnwrap(repository.credentialOwners(for: pending).first)
+        // Exercise the crash boundary after credential deletion has been durably recorded.
+        try repository.recordCredentialRemoval(owner, reset: pending)
+        XCTAssertTrue(try repository.credentialOwners(for: pending).isEmpty)
+
+        let reopened = SQLiteStateStore(configuration: fixture.workerStore.configuration)
+        let reset = ClusterWorkerReset(store: reopened)
+        let completed = try await reset.confirmOffline(planSHA256: confirmation, runtime: unexpectedRuntime)
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.id, pending.id)
+        XCTAssertEqual(completed.nodeUUID, fixture.workerUUID)
+        XCTAssertEqual(completed.planSHA256, confirmation)
+        XCTAssertNil(completed.removalProofSHA256)
+        let repeated = try await reset.confirmOffline(planSHA256: confirmation, runtime: unexpectedRuntime)
+        XCTAssertEqual(repeated, completed)
+        XCTAssertThrowsError(try reset.preview()) { XCTAssertEqual($0 as? ClusterWorkerResetError, .workerRequired) }
+        let events = try reopened.events.loadAll().filter { $0.type == "cluster.node.reset" }
+        XCTAssertEqual(events.count, 1)
+    }
+
+    func testLocalConfirmationResumesRemotelyStagedResetAfterLostAcknowledgement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-remote-reset-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try WorkerRemovalLoopbackFixture(root: root)
+        let removals = ClusterWorkerRemovalRepository(store: fixture.controlStore)
+        let authority = try XCTUnwrap(removals.controlAuthority())
+        let intent = try removals.revokeWorker(fixture.workerUUID, authority: authority, operationUUID: UUID())
+        let payload = try ControlPlaneCanonicalJSON.encode(intent)
+        let repository = ClusterWorkerResetRepository(store: fixture.workerStore)
+        let unexpectedRuntime: ClusterWorkerReset.RuntimeResolver = { _ in
+            throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest
+        }
+        let removal = ClusterWorkerRemovalHandler(reset: ClusterWorkerReset(store: fixture.workerStore), runtime: unexpectedRuntime)
+        let pending = try await fixture.withPeers(server: fixture.originalServer) { control, worker in
+            async let serving: Void = ClusterEnrolledHeartbeat.serve(
+                on: worker, timeout: fixture.timeout, authorityForEpoch: { try fixture.authority(for: worker, epoch: $0) },
+                sample: { throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest }, removal: removal
+            )
+            try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+                on: control, identity: fixture.client.localIdentity, membershipEpoch: fixture.epoch,
+                purpose: .removal, timeout: fixture.timeout
+            )
+            let stream = try await control.openStream()
+            defer { stream.cancel() }
+            try await stream.sendFrame(ClusterWorkerRemovalWire.request, maximumPayloadBytes: 1)
+            try await stream.sendFrame(payload, maximumPayloadBytes: 4_096)
+            try await stream.finishSending()
+            let staged = try await withQUICTimeout(fixture.timeout) {
+                while true {
+                    if let staged = try repository.status() { return staged }
+                    try await Task.sleep(for: .milliseconds(25))
+                }
+            }
+            // The controller drops the connection without consuming the acknowledgement.
+            control.cancel()
+            worker.cancel()
+            try await serving
+            return staged
+        }
+        XCTAssertFalse(pending.completed)
+        XCTAssertEqual(pending.id, intent.id)
+        XCTAssertEqual(pending.removalProofSHA256, ClusterEnrollmentToken.digest(payload))
+        let confirmation = try repository.preview().sha256()
+        XCTAssertEqual(confirmation, pending.planSHA256)
+        let wrongSHA = String(repeating: confirmation.first == "0" ? "1" : "0", count: 64)
+        var altered = try XCTUnwrap(JSONSerialization.jsonObject(with: payload) as? [String: Any])
+        altered["revokedAtMilliseconds"] = intent.revokedAtMilliseconds + 1
+        let changedIntent = try JSONDecoder().decode(
+            ClusterWorkerRemovalIntent.self, from: JSONSerialization.data(withJSONObject: altered)
+        )
+        XCTAssertThrowsError(try repository.stageRemoval(changedIntent)) {
+            XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
+        }
+        XCTAssertThrowsError(try repository.stageOffline(confirmation: wrongSHA)) {
+            XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
+        }
+        XCTAssertEqual(try repository.status(), pending)
+
+        // The test leaves no persistent credentials or runtime targets for the resumed reset.
+        let owner = try XCTUnwrap(repository.credentialOwners(for: pending).first)
+        try repository.recordCredentialRemoval(owner, reset: pending)
+        XCTAssertTrue(try repository.credentialOwners(for: pending).isEmpty)
+        let reopened = SQLiteStateStore(configuration: fixture.workerStore.configuration)
+        let reset = ClusterWorkerReset(store: reopened)
+        let completed = try await reset.confirmOffline(planSHA256: confirmation, runtime: unexpectedRuntime)
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(completed.id, pending.id)
+        XCTAssertEqual(completed.removalProofSHA256, pending.removalProofSHA256)
+        XCTAssertEqual(completed.planSHA256, confirmation)
+        XCTAssertThrowsError(try ClusterWorkerMembershipRepository(store: reopened).workerCredential())
+
+        let reopenedState = ClusterWorkerResetRepository(store: reopened)
+        XCTAssertThrowsError(try reopenedState.stageOffline(confirmation: wrongSHA)) {
+            XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
+        }
+        XCTAssertThrowsError(try reopenedState.stageRemoval(changedIntent)) {
+            XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
+        }
+        let finalReset = ClusterWorkerReset(store: SQLiteStateStore(configuration: reopened.configuration))
+        let replay = try await finalReset.confirmOffline(planSHA256: confirmation, runtime: unexpectedRuntime)
+        XCTAssertEqual(replay, completed)
+        XCTAssertEqual(try reopenedState.stageRemoval(intent), completed)
+        XCTAssertEqual(try reopened.events.loadAll().filter { $0.type == "cluster.node.reset" }.count, 1)
+    }
+
     func testRevokedWorkerLosesLiveStreamsAndOnlyCleanupCanReconnect() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-quic-removal-\(UUID().uuidString)", isDirectory: true

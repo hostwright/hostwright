@@ -87,8 +87,9 @@ hostwright node reset --dry-run --json
 hostwright node reset --confirm-plan <sha256> --json
 ```
 
-Use the plan digest returned by the dry run. If cleanup is interrupted, repeat
-the same confirmation. Publish revocation on the control Mac with `node remove`.
+Use the plan digest returned by the dry run. If the connection drops after
+remote cleanup starts, the same local confirmation resumes that reset.
+Publish revocation on the control Mac with `node remove`.
 
 ## Back up the control store
 

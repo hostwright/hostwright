@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightImport
 import HostwrightManifest
@@ -10,6 +11,7 @@ private enum CriticalFuzzTarget: String, CaseIterable {
   case manifestV3 = "manifest-v3"
   case composeImport = "compose-import"
   case controlStreamV21 = "control-stream-v2.1"
+  case clusterLinkFrameV1 = "cluster-link-frame-v1"
   case containerizationHelperV1 = "containerization-helper-v1"
   case appleContainerJSON = "apple-container-json"
   case releaseQualificationJSON = "release-qualification-json"
@@ -28,6 +30,13 @@ private enum CriticalFuzzTarget: String, CaseIterable {
       else { return }
       _ = try? ControlStreamFrameContract.validate(frame, direction: .clientToServer)
       _ = try? ControlStreamFrameContract.validate(frame, direction: .serverToClient)
+    case .clusterLinkFrameV1:
+      guard let frame = try? ClusterLinkFrame.decodeSingleFrame(data) else { return }
+      _ = try? ClusterSessionWireContract.decodeChallenge(frame)
+      _ = try? ClusterSessionWireContract.decodeProof(frame)
+      _ = try? ClusterSessionWireContract.decodeSession(frame)
+      _ = try? ClusterSessionWireContract.decodeHandoff(frame)
+      _ = try? ClusterRemoteOperationIntentWireContract.decode(frame)
     case .containerizationHelperV1:
       guard
         data.count <= ContainerizationHelperProtocolV1.maximumPayloadBytes

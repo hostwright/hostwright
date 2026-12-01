@@ -1,3 +1,4 @@
+import Darwin
 import Dispatch
 import Foundation
 import HostwrightSecrets
@@ -82,7 +83,7 @@ final class ClusterEnrollmentAuthorityTests: XCTestCase {
     }
 
     func testRestartRedeemsOnlyBoundProofAndSignsSeparateKeychainWorkerKeys() throws {
-        try withEnrollmentFixture { fixture in
+        try withNoninteractiveEnrollmentFixture { fixture in
             let token = try fixture.authority().issue(nodeName: "Worker-A", address: "Worker-A.local:04443")
             XCTAssertEqual(token.invitation.nodeName, "worker-a")
             XCTAssertEqual(token.invitation.nodeAddress, "worker-a.local:4443")
@@ -190,7 +191,7 @@ final class ClusterEnrollmentAuthorityTests: XCTestCase {
     }
 
     func testExpiredInvitationRefusesAtDeadlineAndDeletesOnlyItsKeychainItem() throws {
-        try withEnrollmentFixture { fixture in
+        try withNoninteractiveEnrollmentFixture { fixture in
             let token = try fixture.authority().issue(nodeName: "worker-deadline", address: "[::1]:4443")
             XCTAssertThrowsError(try fixture.authority().issue(nodeName: "WORKER-DEADLINE", address: "127.0.0.1:5555")) {
                 XCTAssertEqual($0 as? ClusterEnrollmentStateError, .unavailableName)
@@ -565,6 +566,17 @@ private struct EnrollmentFixture {
     }
 }
 
+private func withNoninteractiveEnrollmentFixture(_ test: (EnrollmentFixture) throws -> Void) throws {
+    // File Keychains can ignore per-query interaction options.
+    var previousInteraction = DarwinBoolean(false)
+    try requireEnrollmentKeychainSuccess(SecKeychainGetUserInteractionAllowed(&previousInteraction))
+    try requireEnrollmentKeychainSuccess(SecKeychainSetUserInteractionAllowed(false))
+    defer {
+        XCTAssertEqual(SecKeychainSetUserInteractionAllowed(previousInteraction.boolValue), errSecSuccess)
+    }
+    try withEnrollmentFixture(test)
+}
+
 private func withEnrollmentFixture(_ test: (EnrollmentFixture) throws -> Void) throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(
         "hostwright-enrollment-\(UUID().uuidString)", isDirectory: true
@@ -574,9 +586,9 @@ private func withEnrollmentFixture(_ test: (EnrollmentFixture) throws -> Void) t
     )
     defer { try? FileManager.default.removeItem(at: root) }
     let control = try makeKeychain(root.appendingPathComponent("control.keychain-db"))
-    defer { SecKeychainDelete(control) }
+    defer { XCTAssertEqual(SecKeychainDelete(control), errSecSuccess) }
     let worker = try makeKeychain(root.appendingPathComponent("worker.keychain-db"))
-    defer { SecKeychainDelete(worker) }
+    defer { XCTAssertEqual(SecKeychainDelete(worker), errSecSuccess) }
     let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite").path)
     try store.migrate()
     _ = try ClusterControlBootstrap(store: store, keychain: control).initialize()
@@ -594,11 +606,18 @@ private func makeKeychain(_ url: URL) throws -> SecKeychain {
             SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &result)
         }
     }
-    XCTAssertEqual(created, errSecSuccess)
+    try requireEnrollmentKeychainSuccess(created)
     let keychain = try XCTUnwrap(result)
     let unlocked = password.withUnsafeBytes { bytes in
         SecKeychainUnlock(keychain, UInt32(bytes.count), bytes.baseAddress, true)
     }
-    XCTAssertEqual(unlocked, errSecSuccess)
+    if unlocked != errSecSuccess {
+        XCTAssertEqual(SecKeychainDelete(keychain), errSecSuccess)
+        try requireEnrollmentKeychainSuccess(unlocked)
+    }
     return keychain
+}
+
+private func requireEnrollmentKeychainSuccess(_ status: OSStatus) throws {
+    guard status == errSecSuccess else { throw ClusterCertificateLifecycleError.keychainFailure(status) }
 }

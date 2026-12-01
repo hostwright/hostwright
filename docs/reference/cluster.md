@@ -34,6 +34,37 @@ initialize a control node. Read the command's structured error before moving
 or replacing state. See [local control and daemon commands](cli.md#hostwright-daemon-)
 and [the cluster architecture decision](../design/adr-0018-multi-mac-cluster-mode.md).
 
+## Enroll a worker
+
+Unlock each daemon owner's Keychain in the macOS session that will run the
+daemon. The daemon uses that Keychain for audit signing and cluster credentials.
+When launching over SSH, unlock it in the same session before starting the
+foreground daemon.
+
+On the worker, bootstrap the local CLI identity and start the worker daemon.
+Substitute the worker's interface and reachable address. Permit the control
+Mac's address or trusted subnet.
+
+```bash
+hostwright daemon bootstrap-identities --json
+hostwrightd --foreground --role worker \
+  --cluster-bind-interface en0 --cluster-bind-address 192.0.2.20 \
+  --cluster-bind-port 8443 --cluster-allow-peer 192.0.2.10/32
+```
+
+On the control Mac, issue an invitation directly to an interactive terminal.
+The address must point to the worker listener. The invitation expires after
+15 minutes.
+
+```bash
+hostwright node add build-worker --address 192.0.2.20:8443
+```
+
+On the worker, run `hostwright node join --json`, paste the invitation, and
+press Enter. The command reads the invitation with terminal echo disabled.
+On control, run `hostwright node show build-worker --json` to confirm the
+worker's node UUID.
+
 ## Back up the control store
 
 With the daemon available, run:

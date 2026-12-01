@@ -16,6 +16,13 @@ package struct ClusterWorkerJoinResult: Sendable {
 }
 
 enum ClusterWorkerJoinCommand {
+    static let nodeHelpText = """
+      hostwright node add <name> --address <host:port>
+      hostwright node join [--json | --output text|json]
+      hostwright node list [--after <name>] [--json|--output text|json]
+      hostwright node show <name|uuid> [--json|--output text|json]
+    """
+
     static func run(rejoin: Bool, output: CLIOutputFormat, environment: CLIEnvironment) throws -> CLIRunResult {
         guard let join = environment.joinClusterWorker else {
             throw HostwrightDiagnostic(
@@ -59,6 +66,14 @@ enum ClusterWorkerJoinCommand {
 }
 
 extension CLICommand {
+    static func clusterNodeCommand(arguments: [String]) throws -> CLICommand {
+        switch arguments.dropFirst().first {
+        case "add": return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
+        case "join": return try nodeJoinCommand(arguments: arguments)
+        default: return try nodeStatusCommand(arguments: arguments)
+        }
+    }
+
     static func nodeJoinCommand(arguments: [String]) throws -> CLICommand {
         let rejoin = arguments.dropFirst(2).first == "--rejoin"
         let offset = rejoin ? 3 : 2
@@ -68,7 +83,7 @@ extension CLICommand {
         case ["--output", "text"]: return .nodeJoin(rejoin: rejoin, output: .text)
         case ["--output", "json"]: return .nodeJoin(rejoin: rejoin, output: .json)
         default:
-            throw CLIUsageError("Use node join [--rejoin] [--output text|json] and enter the invitation through protected stdin.")
+            throw CLIUsageError("Use node join [--output text|json] and enter the invitation through protected stdin.")
         }
     }
 }

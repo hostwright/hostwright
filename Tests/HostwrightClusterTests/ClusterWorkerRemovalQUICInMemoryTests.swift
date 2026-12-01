@@ -233,11 +233,10 @@ private struct WorkerRemovalLoopbackFixture: Sendable {
     private func acceptedSession(
         on link: ClusterQUICLink, purpose: ClusterEnrolledLinkHandshake.Purpose
     ) async throws -> ClusterLinkWorkerSession {
-        let (session, _) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
+        let (session, acceptedPurpose) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
             on: link, timeout: timeout, authorityForEpoch: { try authority(for: link, epoch: $0) }
-        ) { proposed in
-            guard proposed == purpose else { throw Failure.unexpectedRequest }
-        }
+        )
+        guard acceptedPurpose == purpose else { throw Failure.unexpectedRequest }
         return session
     }
 }

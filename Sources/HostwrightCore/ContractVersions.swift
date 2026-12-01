@@ -1,6 +1,8 @@
 public enum HostwrightContractVersions {
     public static let manifest = 3
     public static let controlAPI = 2
+    public static let controlAPIRevision = "2.3"
+    public static let clusterProtocol = 1
     public static let runtimeProviderAPI = 2
     public static let storageProviderAPI = 1
     public static let networkProviderSPI = 1
@@ -16,6 +18,8 @@ public struct HostwrightContractSnapshot: Codable, Equatable, Sendable {
     public let networkProviderSPI: Int
     public let pluginABI: Int
     public let stateSchema: Int
+    public let controlAPIRevision: String?
+    public let clusterProtocol: Int?
 
     public init(
         manifest: Int = HostwrightContractVersions.manifest,
@@ -26,7 +30,9 @@ public struct HostwrightContractSnapshot: Codable, Equatable, Sendable {
         networkProviderSPI: Int =
             HostwrightContractVersions.networkProviderSPI,
         pluginABI: Int = HostwrightContractVersions.pluginABI,
-        stateSchema: Int = HostwrightContractVersions.stateSchema
+        stateSchema: Int = HostwrightContractVersions.stateSchema,
+        controlAPIRevision: String? = HostwrightContractVersions.controlAPIRevision,
+        clusterProtocol: Int? = HostwrightContractVersions.clusterProtocol
     ) {
         self.manifest = manifest
         self.controlAPI = controlAPI
@@ -35,5 +41,7 @@ public struct HostwrightContractSnapshot: Codable, Equatable, Sendable {
         self.networkProviderSPI = networkProviderSPI
         self.pluginABI = pluginABI
         self.stateSchema = stateSchema
+        self.controlAPIRevision = controlAPIRevision
+        self.clusterProtocol = clusterProtocol
     }
 }

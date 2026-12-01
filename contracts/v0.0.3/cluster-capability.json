@@ -1,0 +1,18 @@
+{
+  "identifier": "multi-host.cluster",
+  "title": "Multi-Mac cluster control and workers",
+  "state": "experimental",
+  "phase": 6,
+  "issue": 555,
+  "reason": "The development capability covers one control Mac and enrolled workers over an authenticated cluster link. Signed physical multi-host qualification remains required.",
+  "requiredEvidence": [
+    "unit-contract",
+    "local-integration",
+    "live-runtime",
+    "distribution-artifact",
+    "migration-upgrade",
+    "security-assessment",
+    "resilience-chaos",
+    "multi-host"
+  ]
+}

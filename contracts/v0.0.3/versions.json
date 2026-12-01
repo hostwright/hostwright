@@ -3,6 +3,8 @@
   "releaseTarget": "v0.0.3",
   "manifest": 3,
   "controlAPI": 2,
+  "controlAPIRevision": "2.3",
+  "clusterProtocol": 1,
   "runtimeProviderAPI": 2,
   "storageProviderAPI": 1,
   "networkProviderSPI": 1,

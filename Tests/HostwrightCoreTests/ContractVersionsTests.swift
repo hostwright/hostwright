@@ -16,6 +16,9 @@ final class ContractVersionsTests: XCTestCase {
         )
         XCTAssertEqual(HostwrightContractVersions.manifest, 3)
         XCTAssertEqual(HostwrightContractVersions.controlAPI, 2)
+        XCTAssertEqual(HostwrightContractVersions.controlAPIRevision, "2.3")
+        XCTAssertEqual(HostwrightContractVersions.clusterProtocol, 1)
+        XCTAssertGreaterThanOrEqual(HostwrightContractVersions.stateSchema, 25)
         XCTAssertEqual(HostwrightContractVersions.runtimeProviderAPI, 2)
         XCTAssertEqual(HostwrightContractVersions.storageProviderAPI, 1)
         XCTAssertEqual(HostwrightContractVersions.networkProviderSPI, 1)
@@ -55,6 +58,7 @@ final class ContractVersionsTests: XCTestCase {
             "interop.docker-compose": .unavailable,
             "interop.kubernetes": .unavailable,
             "cloud.control-plane": .unavailable,
+            "multi-host.cluster": .experimental,
             "multi-host.ha": .unavailable,
             "team.mdm": .unavailable,
         ]
@@ -113,6 +117,8 @@ final class ContractVersionsTests: XCTestCase {
             let releaseTarget: String
             let manifest: Int
             let controlAPI: Int
+            let controlAPIRevision: String
+            let clusterProtocol: Int
             let runtimeProviderAPI: Int
             let storageProviderAPI: Int
             let networkProviderSPI: Int
@@ -126,6 +132,9 @@ final class ContractVersionsTests: XCTestCase {
         XCTAssertEqual(golden.releaseTarget, HostwrightIdentity.releaseTarget)
         XCTAssertEqual(golden.manifest, HostwrightContractVersions.manifest)
         XCTAssertEqual(golden.controlAPI, HostwrightContractVersions.controlAPI)
+        XCTAssertEqual(golden.controlAPIRevision, HostwrightContractVersions.controlAPIRevision)
+        XCTAssertEqual(golden.clusterProtocol, HostwrightContractVersions.clusterProtocol)
+        XCTAssertEqual(try JSONDecoder().decode(HostwrightContractSnapshot.self, from: data), HostwrightCapabilityCatalog.report.contracts)
         XCTAssertEqual(golden.runtimeProviderAPI, HostwrightContractVersions.runtimeProviderAPI)
         XCTAssertEqual(
             golden.storageProviderAPI,
@@ -137,6 +146,33 @@ final class ContractVersionsTests: XCTestCase {
         )
         XCTAssertEqual(golden.pluginABI, HostwrightContractVersions.pluginABI)
         XCTAssertEqual(golden.stateSchema, HostwrightContractVersions.stateSchema)
+    }
+
+    func testClusterCapabilityGoldenPreservesQualificationRequirements() throws {
+        let fixture = try Data(contentsOf: contractRoot().appendingPathComponent("cluster-capability.json"))
+        let golden = try JSONDecoder().decode(HostwrightCapability.self, from: fixture)
+        let report = HostwrightCapabilityCatalog.report
+        XCTAssertEqual(report.capabilities.first { $0.identifier == "multi-host.cluster" }, golden)
+        XCTAssertEqual(golden.state, .experimental)
+        XCTAssertEqual(golden.issue, 555)
+        XCTAssertEqual(
+            Set(golden.requiredEvidence),
+            [.unitContract, .localIntegration, .liveRuntime, .distributionArtifact, .migrationUpgrade,
+             .securityAssessment, .resilienceChaos, .multiHost]
+        )
+        XCTAssertEqual(report.capabilities.first { $0.identifier == "multi-host.ha" }?.state, .unavailable)
+    }
+
+    func testHistoricalContractSnapshotDoesNotInferNewRevisions() throws {
+        let fixture = contractRoot().deletingLastPathComponent().appendingPathComponent("v0.0.2/versions.json")
+        let historical = try JSONDecoder().decode(HostwrightContractSnapshot.self, from: Data(contentsOf: fixture))
+        XCTAssertEqual(historical.controlAPI, 2)
+        XCTAssertEqual(historical.stateSchema, 24)
+        XCTAssertNil(historical.controlAPIRevision)
+        XCTAssertNil(historical.clusterProtocol)
+        let encoded = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(historical)) as? [String: Any])
+        XCTAssertNil(encoded["controlAPIRevision"])
+        XCTAssertNil(encoded["clusterProtocol"])
     }
 
     private func contractRoot() -> URL {

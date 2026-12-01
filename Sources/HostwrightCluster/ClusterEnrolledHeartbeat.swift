@@ -46,6 +46,32 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
 
+        package func prepareRotation(timeout: Duration) async throws -> ClusterWorkerCertificateRotationRequest {
+            guard case .prepared(let request) = try await rotation(.prepare, timeout: timeout) else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            return request
+        }
+
+        package func stageRotation(
+            _ certificates: ClusterWorkerEnrollmentCertificates, rotationUUID: UUID, timeout: Duration
+        ) async throws {
+            guard case .staged(let id) = try await rotation(.stage(rotationUUID, certificates), timeout: timeout),
+                  id == rotationUUID else { throw ClusterEnrolledLinkError.invalidHandshake }
+        }
+
+        private func rotation(
+            _ action: ClusterWorkerRotationWire.Action, timeout: Duration
+        ) async throws -> ClusterWorkerRotationWire.Outcome {
+            try await withQUICTimeout(timeout) {
+                let stream = try await openStream()
+                defer { stream.cancel() }
+                let result = try await ClusterWorkerRotationWire.send(action, on: stream)
+                try requireUnfenced()
+                return result
+            }
+        }
+
         package func removeWorker(_ intent: ClusterWorkerRemovalIntent, timeout: Duration) async throws {
             fence()
             defer { cancel() }
@@ -55,7 +81,8 @@ package enum ClusterEnrolledHeartbeat {
                   worker.identity.clusterID == ClusterID(uuid: intent.clusterUUID),
                   worker.identity.generation.value == UInt64(exactly: intent.authorityGeneration),
                   worker.authorityCertificateSHA256 == intent.authoritySHA256,
-                  worker.certificateSHA256 == intent.activeLeaves?.serverSHA256 else {
+                  worker.certificateSHA256 == intent.activeLeaves?.serverSHA256
+                    || worker.certificateSHA256 == intent.rotation?.leaves.serverSHA256 else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
             try await withQUICTimeout(timeout) {
@@ -134,15 +161,56 @@ package enum ClusterEnrolledHeartbeat {
         }
     }
 
+    package static func confirmRotation(
+        _ rotationUUID: UUID, on link: ClusterQUICLink, controlIdentity: ClusterNodeAgentTransportIdentity,
+        membershipEpoch: ClusterMembershipEpoch, timeout: Duration,
+        publish: @escaping @Sendable (ClusterCertificatePeer) throws -> Void
+    ) async throws {
+        defer { link.cancel() }
+        guard case .server(let worker) = link.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        try await withQUICTimeout(timeout) {
+            try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+                on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, purpose: .rotation, timeout: timeout
+            )
+            try Task.checkCancellation()
+            try publish(worker)
+            let stream = try await link.openStream()
+            defer { stream.cancel() }
+            guard case .confirmed(let id) = try await ClusterWorkerRotationWire.send(.confirm(rotationUUID), on: stream),
+                  id == rotationUUID else { throw ClusterEnrolledLinkError.invalidHandshake }
+        }
+    }
+
+    package struct WorkerRotation: Sendable {
+        let service: ClusterWorkerCertificateRotation
+        let localMembershipEpoch: Int64
+        let localServerSHA256: String
+        let proofOnly: Bool
+
+        package init(service: ClusterWorkerCertificateRotation, localMembershipEpoch: Int64, localServerSHA256: String, proofOnly: Bool) {
+            self.service = service
+            self.localMembershipEpoch = localMembershipEpoch
+            self.localServerSHA256 = localServerSHA256
+            self.proofOnly = proofOnly
+        }
+    }
+
     package static func serve(
         on link: ClusterQUICLink, timeout: Duration,
         authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
-        removal: ClusterWorkerRemovalHandler? = nil
+        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil
     ) async throws {
         do {
             let (session, purpose) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
-                on: link, timeout: timeout, authorityForEpoch: authorityForEpoch
+                on: link, timeout: timeout, authorityForEpoch: authorityForEpoch,
+                authorizePurpose: { purpose in
+                    switch purpose {
+                    case .heartbeat where rotation?.proofOnly == true, .rotation where rotation == nil:
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    default: break
+                    }
+                }
             )
             await withDiscardingTaskGroup { streams in
                 for await stream in link.inboundStreams {
@@ -151,7 +219,8 @@ package enum ClusterEnrolledHeartbeat {
                         do {
                             try await withQUICTimeout(timeout) {
                                 try await serveRequest(
-                                    on: stream, link: link, session: session, purpose: purpose, sample: sample, removal: removal
+                                    on: stream, link: link, session: session, purpose: purpose, sample: sample,
+                                    removal: removal, rotation: rotation
                                 )
                             }
                         } catch {}
@@ -168,12 +237,19 @@ package enum ClusterEnrolledHeartbeat {
 
     private static func serveRequest(
         on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
-        purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport, removal: ClusterWorkerRemovalHandler?
+        purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
+        removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?
     ) async throws {
         switch try await stream.receiveFrame(maximumPayloadBytes: 1) {
         case capacityRequest where purpose == .heartbeat:
             try await serveReport(on: stream, session: session, sample: sample)
-        case ClusterWorkerRemovalWire.request:
+        case ClusterWorkerRotationWire.marker:
+            guard let rotation else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try await ClusterWorkerRotationWire.serve(
+                on: stream, session: session, purpose: purpose, rotation: rotation.service,
+                localMembershipEpoch: rotation.localMembershipEpoch, localServerSHA256: rotation.localServerSHA256
+            )
+        case ClusterWorkerRemovalWire.request where purpose != .rotation:
             guard let removal else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRemovalWire.receive(on: stream, link: link, session: session, handler: removal)
         default:

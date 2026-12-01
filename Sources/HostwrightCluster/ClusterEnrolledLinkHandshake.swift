@@ -11,6 +11,7 @@ package enum ClusterEnrolledLinkHandshake {
     enum Purpose: UInt8, Sendable {
         case heartbeat = 2
         case removal = 3
+        case rotation = 4
     }
 
     private static let sessionOpeningBytes = 9
@@ -28,12 +29,14 @@ package enum ClusterEnrolledLinkHandshake {
 
     static func acceptEnrolledSession(
         on link: ClusterQUICLink, timeout: Duration,
-        authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority
+        authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
+        authorizePurpose: @escaping @Sendable (Purpose) throws -> Void
     ) async throws -> (ClusterLinkWorkerSession, Purpose) {
         try await accept(on: link, openingLimit: sessionOpeningBytes, timeout: timeout) { opening in
             guard opening.count == sessionOpeningBytes, let marker = opening.first, let purpose = Purpose(rawValue: marker) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
+            try authorizePurpose(purpose)
             let epoch = opening.dropFirst().reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
             guard epoch > 0 else { throw ClusterEnrolledLinkError.invalidHandshake }
             return (try authorityForEpoch(ClusterMembershipEpoch(epoch)), purpose)

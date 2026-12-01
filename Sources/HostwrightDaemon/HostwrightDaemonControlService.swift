@@ -599,7 +599,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     self.listener = listener
     stopped = false
     clusterLinkTask = Self.clusterHeartbeats(
-      store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks, environment: commandEnvironment
+      store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks, environment: commandEnvironment, keychain: clusterKeychain
     )
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)

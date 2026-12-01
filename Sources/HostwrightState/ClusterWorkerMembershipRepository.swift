@@ -110,12 +110,14 @@ package struct ClusterWorkerMembershipRepository: Sendable {
 
     package func workerCredential() throws -> Credential {
         try store.withValidatedConnection(readOnly: true) { connection in
-            try connection.transaction {
-                try requireWorkerStore(on: connection)
-                guard let credential = try credential(on: connection) else { throw ClusterWorkerCredentialError.unavailable }
-                return credential
-            }
+            try connection.transaction { try workerCredential(on: connection) }
         }
+    }
+
+    func workerCredential(on connection: SQLiteConnection) throws -> Credential {
+        try requireWorkerStore(on: connection)
+        guard let credential = try credential(on: connection) else { throw ClusterWorkerCredentialError.unavailable }
+        return credential
     }
 
     private func requireWorkerStore(on connection: SQLiteConnection) throws {

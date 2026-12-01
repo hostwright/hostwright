@@ -194,7 +194,7 @@ package struct ClusterCertificateRotationRepository: Sendable {
         if committed {
             guard active.server == server, active.client == client else { throw ClusterCertificateRotationError.unavailable }
         } else {
-            guard active.server == pending[3], active.client == pending[4], active.expiresAt > now else {
+            guard active.server == pending[3], active.client == pending[4] else {
                 throw ClusterCertificateRotationError.unavailable
             }
         }

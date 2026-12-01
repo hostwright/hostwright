@@ -58,19 +58,24 @@ extension HostwrightDaemonControlService {
 
   static func clusterHeartbeats(
     store: SQLiteStateStore, control: ClusterEnrollmentAuthority?, worker: DaemonClusterEnrollment.Worker?,
-    links: DaemonClusterControlLinks, environment: CLIEnvironment
+    links: DaemonClusterControlLinks, environment: CLIEnvironment, keychain: SecKeychain?
   ) -> Task<Void, Never>? {
     if let control {
+      let rotation = keychain.map { ClusterControlCertificateRotation(store: store, keychain: $0) }
+        ?? ClusterControlCertificateRotation(store: store)
       return Task {
         await withTaskGroup(of: Void.self) { tasks in
           tasks.addTask { await DaemonClusterEnrollment.poll(control) }
-          tasks.addTask { await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links) }
+          tasks.addTask {
+            await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation)
+          }
           await tasks.waitForAll()
         }
       }
     }
     guard let worker, let reset = environment.clusterWorkerReset else { return nil }
     let removal = ClusterWorkerRemovalHandler(reset: reset, runtime: environment.runtimeAdapterForProvider)
-    return Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal) }
+    let rotation = ClusterWorkerCertificateRotation(store: store, keychain: keychain)
+    return Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation) }
   }
 }

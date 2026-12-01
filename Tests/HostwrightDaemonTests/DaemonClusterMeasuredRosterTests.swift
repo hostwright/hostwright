@@ -16,10 +16,13 @@ import HostwrightPolicy
 
 final class DaemonClusterMeasuredRosterTests: XCTestCase {
     func testNativeWorkerMeasurementReachesAuthenticatedShowAndList() async throws {
-        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
+        let requestedRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("hw-502-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: requestedRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: requestedRoot) }
+        let canonicalRoot = try XCTUnwrap(realpath(requestedRoot.path, nil))
+        defer { free(canonicalRoot) }
+        let root = URL(fileURLWithPath: String(cString: canonicalRoot), isDirectory: true)
         let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
         let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try controlStore.migrate()

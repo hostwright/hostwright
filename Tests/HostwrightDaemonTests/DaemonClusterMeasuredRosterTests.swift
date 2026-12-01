@@ -16,7 +16,7 @@ import HostwrightPolicy
 
 final class DaemonClusterMeasuredRosterTests: XCTestCase {
     func testNativeWorkerMeasurementReachesAuthenticatedShowAndList() async throws {
-        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+        let root = URL(fileURLWithPath: "/private/tmp", isDirectory: true)
             .appendingPathComponent("hw-502-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }

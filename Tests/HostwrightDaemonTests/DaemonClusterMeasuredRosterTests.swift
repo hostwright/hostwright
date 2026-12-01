@@ -10,6 +10,7 @@ import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightControlSecurity
 import HostwrightControlTransport
+import HostwrightCore
 @testable import HostwrightDaemon
 import HostwrightPolicy
 @testable import HostwrightState
@@ -89,7 +90,7 @@ private struct MeasuredWorkerLink: Sendable {
         let generation = try ClusterCertificateGeneration(1)
         var createdCA: RotationLoopbackCA?
         let identity = try ClusterControlIdentityRepository(store: controlStore).initialize(
-            productVersion: "0.0.3", hasPersistedCredentials: { false }, recover: { _, _ in nil }
+            productVersion: HostwrightIdentity.version, hasPersistedCredentials: { false }, recover: { _, _ in nil }
         ) { cluster, node in
             let ca = try RotationLoopbackCA(cluster: .init(uuid: cluster), generation: generation, now: now) {
                 ClusterCertificateIdentityHandle(identity: $0, certificateChain: $1, credential: $2)

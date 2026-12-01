@@ -330,6 +330,15 @@ enum DaemonClusterHeartbeats {
                     catch { return }
                 }
             }
+            if transport.proofRotation == nil {
+                tasks.addTask {
+                    while !Task.isCancelled {
+                        do { try await Task.sleep(for: .seconds(30)) }
+                        catch { return }
+                        try? rotation.cleanupRetiredCredentials()
+                    }
+                }
+            }
             _ = await tasks.next()
             listener.cancel()
             tasks.cancelAll()

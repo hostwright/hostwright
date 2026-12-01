@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import HostwrightControlPlane
 import HostwrightCore
 
 public enum ControlUnaryInputError: Error, Equatable, Sendable {
@@ -46,6 +47,53 @@ public final class OwnedInputDescriptor: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     authorizationCheck = check
+  }
+
+  package func writeTerminal(
+    peer: UnixPeerIdentity, maximumBytes: Int, deadline: ControlTransportDeadline, produce: () throws -> Data
+  ) throws {
+    lock.lock()
+    defer { lock.unlock() }
+    guard descriptor >= 0, !consumed, consumer == "node.add", let check = authorizationCheck,
+      (1...65_536).contains(maximumBytes) else { throw ControlUnaryInputError.unexpectedDescriptor }
+    let flags = fcntl(descriptor, F_GETFL)
+    var metadata = stat()
+    let session = getsid(peer.pid)
+    guard flags >= 0, flags & O_ACCMODE != O_RDONLY, isatty(descriptor) == 1,
+      fstat(descriptor, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFCHR,
+      metadata.st_uid == peer.effectiveUID, session > 0, tcgetsid(descriptor) == session
+    else { throw ControlTransportError.invalidDescriptor }
+    func assertActive() throws {
+      if HostwrightCancellationContext.token?.isCancelled == true { throw CancellationError() }
+      try deadline.assertActive()
+    }
+    try assertActive()
+    try check()
+    try assertActive()
+    consumed = true
+    let data = try produce()
+    guard (1...maximumBytes).contains(data.count) else { throw ControlUnaryInputError.tooLarge }
+    guard fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else { throw ControlTransportError.ioFailure }
+    defer { _ = fcntl(descriptor, F_SETFL, flags) }
+    try check()
+    guard getsid(peer.pid) == session, tcgetsid(descriptor) == session else { throw ControlTransportError.invalidDescriptor }
+    try data.withUnsafeBytes { bytes in
+      guard let base = bytes.baseAddress else { throw ControlTransportError.ioFailure }
+      var offset = 0
+      while offset < bytes.count {
+        try assertActive()
+        let remaining = try deadline.remainingTimeInterval()
+        var entry = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+        let ready = Darwin.poll(&entry, 1, Int32(max(1, min(50, Int(ceil(remaining * 1_000))))))
+        if ready == 0 || (ready < 0 && errno == EINTR) { continue }
+        guard ready > 0, entry.revents & Int16(POLLERR | POLLHUP | POLLNVAL) == 0 else { throw ControlTransportError.ioFailure }
+        try assertActive()
+        let count = Darwin.write(descriptor, base.advanced(by: offset), bytes.count - offset)
+        if count < 0 && [EINTR, EAGAIN, EWOULDBLOCK].contains(errno) { continue }
+        guard count > 0 else { throw ControlTransportError.ioFailure }
+        offset += count
+      }
+    }
   }
 
   public func read(maximumBytes: Int, deadline: ControlTransportDeadline) throws -> Data {

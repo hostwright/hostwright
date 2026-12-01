@@ -1,0 +1,154 @@
+import Foundation
+import HostwrightSecrets
+import HostwrightState
+@preconcurrency import Security
+
+public struct ClusterEnrollmentAuthority: @unchecked Sendable {
+    private let repository: ClusterEnrollmentRepository
+    private let configuration: StateStoreConfiguration
+    private let keychain: MacOSKeychainSecretStore
+    private let keychainService: String
+    private let credentialKeychain: SecKeychain?
+    private let clock: @Sendable () -> Date
+
+    public init(store: SQLiteStateStore) {
+        self.init(store: store, credentialKeychain: nil, clock: Date.init)
+    }
+
+    package init(store: SQLiteStateStore, keychain: SecKeychain, clock: @escaping @Sendable () -> Date = Date.init) {
+        self.init(store: store, credentialKeychain: keychain, clock: clock)
+    }
+
+    private init(store: SQLiteStateStore, credentialKeychain: SecKeychain?, clock: @escaping @Sendable () -> Date) {
+        repository = ClusterEnrollmentRepository(store: store)
+        configuration = store.configuration
+        self.credentialKeychain = credentialKeychain
+        self.clock = clock
+        if let credentialKeychain {
+            keychain = MacOSKeychainSecretStore(keychain: credentialKeychain)
+        } else {
+            keychain = MacOSKeychainSecretStore()
+        }
+        keychainService = "dev.hostwright.cluster.enrollment.\(ClusterEnrollmentToken.digest(Data(store.path.utf8)))"
+    }
+
+    public func issue(nodeName: String, address: String) throws -> ClusterEnrollmentToken {
+        let endpoint = try ClusterEnrollmentAddress(address)
+        try pruneExpired()
+        let now = clock()
+        let tokenID = UUID()
+        let secret = try ClusterEnrollmentToken.newSecret()
+        let reference = try keychainReference(for: tokenID)
+        let invitation = try repository.reserve(
+            tokenID: tokenID, secretSHA256: ClusterEnrollmentToken.digest(secret),
+            nodeName: nodeName.lowercased(), nodeAddress: endpoint.value,
+            nowMilliseconds: ClusterEnrollmentToken.milliseconds(now),
+            verifyAuthority: verifyControlCredentials,
+            saveSecret: {
+                _ = try keychain.create(
+                    reference: reference, value: HostwrightSecretValue(secret.base64EncodedString()), itemID: tokenID
+                )
+            }
+        )
+        return try ClusterEnrollmentToken(invitation: invitation, secret: secret)
+    }
+
+    public func makeChallenge() throws -> Data {
+        try ClusterEnrollmentToken.newSecret()
+    }
+
+    public func controlProof(
+        tokenID: UUID, requests: ClusterWorkerCertificateRequests, channelBinding: Data, challenge: Data
+    ) throws -> Data {
+        let (token, _) = try load(tokenID: tokenID, now: clock())
+        let context = try requests.proofContext(channelBinding: channelBinding, challenge: challenge)
+        return try token.proof(by: .control, context: context, now: clock())
+    }
+
+    public func enrollWorkerWithReceipt(
+        tokenID: UUID, proof: Data, requests: ClusterWorkerCertificateRequests, channelBinding: Data, challenge: Data
+    ) throws -> ClusterWorkerEnrollmentReceipt {
+        let (token, digest) = try load(tokenID: tokenID, now: clock())
+        let context = try requests.proofContext(channelBinding: channelBinding, challenge: challenge)
+        try token.verify(proof: proof, by: .worker, context: context, now: clock())
+        let keys = try requests.validatedPublicKeys(for: token.invitation)
+        let result = try repository.enroll(
+            token.invitation, secretSHA256: digest, nowMilliseconds: { try ClusterEnrollmentToken.milliseconds(clock()) }
+        ) {
+            let certificates = try controlLifecycle().signWorkerKeys(keys, for: token.invitation, now: clock())
+            return try ClusterEnrollmentRepository.SignedWorker(
+                authorityDER: certificates.authorityDER, serverDER: certificates.nodeAgentServerDER,
+                clientDER: certificates.nodeAgentClientDER, leafExpiresAtMilliseconds: certificates.leafExpiresAtMilliseconds()
+            )
+        }
+        // SQLite already fences redemption. Expiry cleanup can retry an interrupted Keychain deletion.
+        try? discardSecret(tokenID)
+        return try ClusterWorkerEnrollmentReceipt(
+            certificates: ClusterWorkerEnrollmentCertificates(
+                authorityDER: result.worker.authorityDER, nodeAgentServerDER: result.worker.serverDER,
+                nodeAgentClientDER: result.worker.clientDER
+            ),
+            membershipEpoch: result.membershipEpoch
+        )
+    }
+
+    package func withdraw(_ invitation: ClusterEnrollmentInvitation) throws {
+        try repository.withdraw(invitation) {
+            try discardSecret(invitation.tokenID)
+        }
+    }
+
+    public func pruneExpired() throws {
+        try repository.pruneExpired(at: ClusterEnrollmentToken.milliseconds(clock()), removeSecret: discardSecret)
+    }
+
+    private func load(tokenID: UUID, now: Date) throws -> (ClusterEnrollmentToken, String) {
+        let record = try repository.available(tokenID: tokenID, nowMilliseconds: ClusterEnrollmentToken.milliseconds(now))
+        let encoded: String
+        do {
+            let reference = try keychainReference(for: tokenID)
+            guard try keychain.check(reference: reference).itemID == tokenID else {
+                throw ClusterEnrollmentError.missingSecret
+            }
+            encoded = try keychain.readString(reference: reference)
+        } catch {
+            throw ClusterEnrollmentError.missingSecret
+        }
+        guard let secret = Data(base64Encoded: encoded), secret.count == 32,
+              ClusterEnrollmentToken.digest(secret) == record.secretSHA256 else {
+            throw ClusterEnrollmentError.missingSecret
+        }
+        return (try ClusterEnrollmentToken(invitation: record.invitation, secret: secret), record.secretSHA256)
+    }
+
+    private func controlLifecycle() throws -> ClusterCertificateLifecycle {
+        let metadata = try ClusterCertificateLifecycle.controlMetadataDirectory(for: configuration)
+        if let credentialKeychain {
+            return try ClusterCertificateLifecycle(metadataDirectory: metadata, keychain: credentialKeychain)
+        }
+        return try ClusterCertificateLifecycle(metadataDirectory: metadata)
+    }
+
+    private func verifyControlCredentials(_ invitation: ClusterEnrollmentInvitation) throws {
+        let lifecycle = try controlLifecycle()
+        guard let metadata = try lifecycle.recoverControlIdentity(
+            clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.controlNodeUUID)
+        ), metadata.currentGeneration.value == UInt64(invitation.authorityGeneration),
+           metadata.generations.contains(where: {
+               $0.generation == metadata.currentGeneration &&
+               $0.authority.authority.certificateSHA256 == invitation.authoritySHA256
+           }) else {
+            throw ClusterEnrollmentStateError.controlUnavailable
+        }
+    }
+
+    private func discardSecret(_ tokenID: UUID) throws {
+        do {
+            try keychain.delete(reference: keychainReference(for: tokenID), expectedItemID: tokenID)
+        } catch SecretStoreError.notFound {}
+    }
+
+    private func keychainReference(for tokenID: UUID) throws -> HostwrightSecretReference {
+        try HostwrightSecretReference(service: keychainService, account: tokenID.uuidString.lowercased())
+    }
+}

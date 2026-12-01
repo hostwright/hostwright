@@ -222,22 +222,20 @@ final class SQLiteConnection {
     }
 
     func query(_ sql: String, bindings: [SQLiteValue] = []) throws -> [[String?]] {
+        var rows: [[String?]] = []
+        try forEachRow(sql, bindings: bindings) { rows.append($0) }
+        return rows
+    }
+
+    func forEachRow(
+        _ sql: String, bindings: [SQLiteValue] = [], _ body: ([String?]) throws -> Void
+    ) throws {
         let statement = try prepare(sql)
         try statement.bind(bindings)
 
-        var rows: [[String?]] = []
-        while true {
-            switch try statement.step() {
-            case .row:
-                let columnCount = sqlite3_column_count(statement.rawPointer)
-                var row: [String?] = []
-                for index in 0..<columnCount {
-                    row.append(statement.columnText(index))
-                }
-                rows.append(row)
-            case .done:
-                return rows
-            }
+        while case .row = try statement.step() {
+            let columnCount = sqlite3_column_count(statement.rawPointer)
+            try body((0..<columnCount).map(statement.columnText))
         }
     }
 

@@ -44,7 +44,7 @@ final class SchedulerCLIParityTests: XCTestCase {
             "{\"decision\":{\"kind\":\"plan\"},\"inputDigest\":\"\(String(repeating: "a", count: 64))\"}\n"
         )
         XCTAssertEqual(capture.request?.operation, "scheduler.plan")
-        XCTAssertEqual(capture.request?.protocolRevision, .current)
+        XCTAssertEqual(capture.request?.protocolRevision, .scheduler)
         XCTAssertNil(capture.request?.idempotencyKey)
         XCTAssertEqual(capture.filePath, "/client/project/scheduler.json")
         XCTAssertEqual(capture.request?.body, try ControlPlaneJSONValue.decode(bodyData))
@@ -72,7 +72,7 @@ final class SchedulerCLIParityTests: XCTestCase {
         XCTAssertTrue(result.standardOutput.contains("Scheduler operation: scheduler.apply"))
         XCTAssertTrue(result.standardOutput.contains("\"status\":\"fenced\""))
         XCTAssertEqual(capture.request?.operation, "scheduler.apply")
-        XCTAssertEqual(capture.request?.protocolRevision, .current)
+        XCTAssertEqual(capture.request?.protocolRevision, .scheduler)
         XCTAssertEqual(capture.request?.idempotencyKey, "scheduler-request")
         XCTAssertEqual(capture.request?.body, try ControlPlaneJSONValue.decode(bodyData))
         XCTAssertEqual(capture.standardInputReads, 1)
@@ -99,7 +99,7 @@ final class SchedulerCLIParityTests: XCTestCase {
 
         XCTAssertEqual(result.exitCode, 0, result.standardError)
         XCTAssertEqual(capture.request?.operation, "scheduler.release")
-        XCTAssertEqual(capture.request?.protocolRevision, .current)
+        XCTAssertEqual(capture.request?.protocolRevision, .scheduler)
         XCTAssertEqual(capture.request?.idempotencyKey, "scheduler-request")
         XCTAssertEqual(capture.request?.body, try ControlPlaneJSONValue.decode(bodyData))
         XCTAssertEqual(capture.standardInputReads, 1)
@@ -130,7 +130,7 @@ final class SchedulerCLIParityTests: XCTestCase {
 
             XCTAssertEqual(result.exitCode, 0, result.standardError)
             XCTAssertEqual(capture.request?.operation, "scheduler.\(action.rawValue)")
-            XCTAssertEqual(capture.request?.protocolRevision, .current)
+            XCTAssertEqual(capture.request?.protocolRevision, .scheduler)
             XCTAssertEqual(capture.request?.body, try ControlPlaneJSONValue.decode(bodyData))
         }
     }

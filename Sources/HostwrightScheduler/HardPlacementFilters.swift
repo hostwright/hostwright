@@ -426,8 +426,13 @@ public struct HardPlacementFilterEvaluator: Sendable {
     ) -> [PlacementFilterReason] {
         let available = Set(node.capabilities)
         return workload.requiredCapabilities.compactMap { capability in
-            guard !available.contains(capability) else {
-                return nil
+            let message: String
+            if let feature = SchedulerControlHostFeature(rawValue: capability) {
+                guard workload.controlHostNodeID != node.nodeID else { return nil }
+                message = feature.description
+            } else {
+                guard !available.contains(capability) else { return nil }
+                message = "Node is missing required capability \(capability)."
             }
             return reason(
                 filter: .capabilities,
@@ -435,7 +440,7 @@ public struct HardPlacementFilterEvaluator: Sendable {
                 workload: workload,
                 node: node,
                 detail: "capability:\(capability)",
-                message: "Node is missing required capability \(capability)."
+                message: message
             )
         }
     }

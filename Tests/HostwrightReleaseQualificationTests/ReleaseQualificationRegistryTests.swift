@@ -1720,7 +1720,7 @@ final class ReleaseQualificationRegistryTests: XCTestCase {
             $0 == "feec8f5d501dcce89dcc6ee2b5b155dfd9b1dbb4408efb02399f9b2adfebf588"
         })
         XCTAssertTrue(validators[1].identity.arguments.contains {
-            $0 == "8e5425c09326fb80705e459ffee008f3406ae3163b3266e3d8e85476f05fa98d"
+            $0 == "bd66d6b23b58702fb6624c52ed19d067e8378dcc1305ff51f782f6316a1b9755"
         })
         XCTAssertEqual(validators[0].durationMilliseconds, 42)
         XCTAssertEqual(validators[0].standardOutputBytes, 22)

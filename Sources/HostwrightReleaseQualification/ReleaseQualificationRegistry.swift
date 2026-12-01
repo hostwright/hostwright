@@ -315,9 +315,9 @@ public struct ReleaseQualificationDefaultRegistry {
             id: "documentation-current-truth-validator",
             relativePath: "scripts/check-current-truth.py",
             sha256: try! ReleaseQualificationSHA256(
-                "8e5425c09326fb80705e459ffee008f3406ae3163b3266e3d8e85476f05fa98d"
+                "bd66d6b23b58702fb6624c52ed19d067e8378dcc1305ff51f782f6316a1b9755"
             ),
-            sizeBytes: 7_149,
+            sizeBytes: 8_398,
             expectation: .accept
         )
         return ReleaseQualificationRegistry(lanes: [
@@ -1453,7 +1453,7 @@ public struct ReleaseQualificationLocalLaneRunner: Sendable {
         )
         let entries = try parseDocumentationTree(treeResult.standardOutput)
         let selected = entries.filter {
-            Self.documentationSnapshotPaths.contains($0.path) ||
+            Self.documentationSnapshotPaths.contains($0.path) || $0.path == "contracts/v0.0.3/versions.json" ||
                 ($0.path.hasPrefix("docs/") &&
                     ($0.path.hasSuffix(".md") || $0.path.hasSuffix(".mdx"))) ||
                 ($0.path.hasPrefix("examples/") && $0.path.hasSuffix("/hostwright.yaml"))

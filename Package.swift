@@ -267,6 +267,7 @@ let package = Package(
             name: "HostwrightDaemon",
             dependencies: [
                 "HostwrightCLI",
+                "HostwrightCluster",
                 "HostwrightCommandTransport",
                 "HostwrightControl",
                 "HostwrightControlPlane",
@@ -659,6 +660,8 @@ let package = Package(
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
                 "HostwrightNetworking",
+                "HostwrightSecrets",
+                "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
             ],
             linkerSettings: [
@@ -1022,6 +1025,7 @@ let package = Package(
             dependencies: [
                 "HostwrightCluster",
                 "HostwrightSecrets",
+                "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
             ],
             resources: [.copy("Fixtures/ManagedEtcdSupervisorFixture.swift")]

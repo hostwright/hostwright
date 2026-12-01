@@ -56,8 +56,6 @@ struct StorageVolumeOperationIntent: Codable, Equatable, Sendable {
 }
 
 enum StorageLifecycleCoordinator {
-    static let topologyNodeID = "local-apple-silicon"
-
     static func repairRecoverableCreateMetadata(
         observation: LocalStorageObservation,
         store: SQLiteStateStore,
@@ -216,28 +214,6 @@ enum StorageLifecycleCoordinator {
             observed.dataPath == intent.expectedDataPath
     }
 
-    static func namedVolumeSources(
-        manifest: HostwrightManifest,
-        projectResourceUUID: String,
-        providerRootURL: URL
-    ) -> [String: String] {
-        Dictionary(
-            uniqueKeysWithValues: manifest.volumes.keys.sorted().map {
-                name in
-                let volumeID = volumeID(
-                    projectResourceUUID: projectResourceUUID,
-                    name: name
-                )
-                let path = providerRootURL
-                    .appendingPathComponent("volumes", isDirectory: true)
-                    .appendingPathComponent(volumeID, isDirectory: true)
-                    .appendingPathComponent("data", isDirectory: true)
-                    .standardizedFileURL.path
-                return (name, path)
-            }
-        )
-    }
-
     static func reconcileNamedVolumes(
         manifest: HostwrightManifest,
         preparation: LifecycleCommandPreparation,
@@ -247,7 +223,8 @@ enum StorageLifecycleCoordinator {
         store: SQLiteStateStore,
         environment: CLIEnvironment
     ) async throws -> StorageLifecycleReconciliationResult {
-        guard !manifest.volumes.isEmpty else {
+        let declarations = manifest.volumes
+        guard !declarations.isEmpty else {
             return StorageLifecycleReconciliationResult(
                 volumesByName: [:],
                 newlyAttachedIDs: []
@@ -260,6 +237,21 @@ enum StorageLifecycleCoordinator {
                 .storageInvalid,
                 "The project storage identity is not a canonical UUID."
             )
+        }
+
+        let topology = ClusterVolumeTopologyRepository(store: store)
+        let local = try topology.localNode()
+        let localNode = local?.id.uuidString.lowercased() ?? topologyNodeID
+        guard local?.isControl != false else {
+            throw diagnostic(.storageConflict, "Named volumes on a worker require a verified cluster assignment.")
+        }
+        if let local {
+            let owners = try topology.owners(
+                projectUUID: projectUUID, localProjectID: preparation.projectID, volumes: Set(declarations.keys)
+            )
+            if let remote = owners.keys.sorted().first(where: { owners[$0] != local.id }) {
+                throw diagnostic(.storageConflict, "Named volume '\(remote)' belongs to a worker. Use its cluster assignment.")
+            }
         }
 
         let provider = try await environment.storageProvider()
@@ -276,7 +268,7 @@ enum StorageLifecycleCoordinator {
                 "Named volumes require the built-in signed hostwright-local provider."
             )
         }
-        guard manifest.volumes.values.allSatisfy({
+        guard declarations.values.allSatisfy({
             $0.provider == descriptor.providerID
         }) else {
             throw diagnostic(
@@ -326,8 +318,8 @@ enum StorageLifecycleCoordinator {
         let providerRootURL = environment.storageProviderRootURL()
 
         var reconciled: [String: StorageStateVolumeRecord] = [:]
-        for name in manifest.volumes.keys.sorted() {
-            guard let declaration = manifest.volumes[name],
+        for name in declarations.keys.sorted() {
+            guard let declaration = declarations[name],
                   let expectedPath = sources[name] else {
                 throw diagnostic(
                     .storageInvalid,
@@ -342,6 +334,9 @@ enum StorageLifecycleCoordinator {
                 name: name
             )
             let persisted = stateByName[name]
+            if let persisted, persisted.topologyNodeID != localNode, persisted.topologyNodeID != topologyNodeID {
+                throw diagnostic(.storageConflict, "Named volume '\(name)' belongs to a different node.")
+            }
             let deletedPredecessor =
                 persisted?.lifecycleState == .deleted
                     ? persisted
@@ -441,6 +436,7 @@ enum StorageLifecycleCoordinator {
                     projectID: preparation.projectID,
                     projectUUID: projectUUID,
                     projectGeneration: preparation.projectGeneration,
+                    topologyNodeID: deletedPredecessor?.topologyNodeID ?? localNode,
                     planSHA256: planSHA256,
                     capabilitySHA256: capabilitySHA256,
                     providerRootURL: providerRootURL,
@@ -528,14 +524,14 @@ enum StorageLifecycleCoordinator {
             }
         }
 
-        let nodeUUID = HostwrightResourceUUID.legacy(
-            kind: "storage-node",
-            identifier: topologyNodeID
-        )
         var newlyAttached: [String] = []
         for spec in specsByKey.values.sorted(by: {
             $0.orderingKey < $1.orderingKey
         }) {
+            let topologyNodeID = spec.volume.topologyNodeID
+            let nodeUUID = topologyNodeID == Self.topologyNodeID
+                ? HostwrightResourceUUID.legacy(kind: "storage-node", identifier: topologyNodeID)
+                : topologyNodeID
             let attachmentID = HostwrightResourceUUID.legacy(
                 kind: "storage-attachment",
                 identifier:
@@ -552,7 +548,7 @@ enum StorageLifecycleCoordinator {
             if let existingState,
                existingState.checkpoint == .attachedCommitted,
                existingState.lifecycleState == .attached {
-                guard providerAttachment(
+                guard existingState.nodeID == topologyNodeID, existingState.nodeUUID == nodeUUID, providerAttachment(
                     attachmentID,
                     in: currentObservation
                 ).map({
@@ -1558,6 +1554,7 @@ enum StorageLifecycleCoordinator {
         projectID: String,
         projectUUID: UUID,
         projectGeneration: Int,
+        topologyNodeID: String,
         planSHA256: String,
         capabilitySHA256: String,
         providerRootURL: URL,
@@ -1581,6 +1578,7 @@ enum StorageLifecycleCoordinator {
             declaration: declaration,
             capacityBytes: desiredCapacity,
             expectedDataPath: expectedPath,
+            topologyNodeID: topologyNodeID,
             planSHA256: planSHA256,
             store: store
         )
@@ -1717,6 +1715,7 @@ enum StorageLifecycleCoordinator {
             declaration: declaration,
             capacityBytes: desiredCapacity,
             expectedDataPath: expectedPath,
+            topologyNodeID: existing.topologyNodeID,
             planSHA256: planSHA256,
             store: store
         )
@@ -1864,16 +1863,16 @@ enum StorageLifecycleCoordinator {
         let nowMilliseconds = Int64(
             Date().timeIntervalSince1970 * 1_000
         )
-        let allocatedBytes = try state.allocatedCapacityBytes(
-            topologyNodeID: topologyNodeID
-        )
-        let allocatedInodes = Int64(
-            try state.loadVolumes(
-                topologyNodeID: topologyNodeID
-            ).filter {
-                $0.lifecycleState != .deleted
-            }.count
-        )
+        let topologyNodeID = try localTopologyNodeID(store: store)
+        let ownedTopology = Set([topologyNodeID, Self.topologyNodeID])
+        let allocatedBytes = try ownedTopology.reduce(Int64(0)) { total, node in
+            let (sum, overflow) = try total.addingReportingOverflow(state.allocatedCapacityBytes(topologyNodeID: node))
+            guard !overflow else { throw diagnostic(.storageConflict, "Local volume capacity exceeds the accounting limit.") }
+            return sum
+        }
+        let allocatedInodes = try ownedTopology.reduce(Int64(0)) { total, node in
+            total + Int64(try state.loadVolumes(topologyNodeID: node).filter { $0.lifecycleState != .deleted }.count)
+        }
         let prior = try state.latestCapacitySample(
             providerID: LocalStorageProviderContract.providerID,
             topologyNodeID: topologyNodeID
@@ -2078,6 +2077,7 @@ enum StorageLifecycleCoordinator {
         declaration: HostwrightVolumeDeclaration,
         capacityBytes: Int64,
         expectedDataPath: String,
+        topologyNodeID: String,
         planSHA256: String,
         store: SQLiteStateStore
     ) throws -> OperationGroupRecord {
@@ -2333,16 +2333,6 @@ enum StorageLifecycleCoordinator {
                 "Named volume '\(record.name)' failed exact provider verification for: \(mismatches.joined(separator: ", "))."
             )
         }
-    }
-
-    private static func volumeID(
-        projectResourceUUID: String,
-        name: String
-    ) -> String {
-        HostwrightResourceUUID.legacy(
-            kind: "storage-volume",
-            identifier: "\(projectResourceUUID):\(name)"
-        )
     }
 
     private static func capacityBytes(_ value: String) throws -> Int64 {

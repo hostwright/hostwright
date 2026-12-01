@@ -6,6 +6,7 @@ import X509
 
 @testable import HostwrightCluster
 import HostwrightControlPlane
+import HostwrightScheduler
 @testable import HostwrightState
 
 final class ClusterRotationQUICInMemoryTests: XCTestCase {
@@ -156,7 +157,7 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         let fixture = try RotationLoopbackFixture(root: root)
 
         let first = try await fixture.withPeers(server: fixture.originalServer) { control, worker in
-            async let serving: Void = fixture.servePreparation(on: worker, stage: false)
+            async let serving: Void = fixture.servePreparation(on: worker, stage: nil)
             let session = try await fixture.heartbeat(on: control)
             defer { session.cancel() }
             let request = try await session.prepareRotation(timeout: fixture.timeout)
@@ -164,18 +165,14 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
             return request
         }
         XCTAssertEqual(try fixture.membership.workerCredential().owner, fixture.originalOwner)
-        let replayed = try await fixture.withPeers(server: fixture.originalServer) { control, worker in
-            async let serving: Void = fixture.servePreparation(on: worker, stage: true)
-            let session = try await fixture.heartbeat(on: control)
-            defer { session.cancel() }
-            let request = try await session.prepareRotation(timeout: fixture.timeout)
-            let certificates = try fixture.issue(request, from: session.worker)
-            try await session.stageRotation(certificates, rotationUUID: request.rotationUUID, timeout: fixture.timeout)
-            try await serving
-            return request
-        }
+        let replayed = try await fixture.prepareAndStage(delivery: .dropAfterStage)
         XCTAssertEqual(replayed, first)
-        XCTAssertEqual(try fixture.candidate(first.rotationUUID).committed, false)
+        let staged = try fixture.controlRotation.controlRotationCandidate(
+            nodeUUID: fixture.workerUUID, nowMilliseconds: ClusterEnrollmentToken.milliseconds(Date())
+        )
+        XCTAssertEqual(staged.rotationUUID, first.rotationUUID)
+        XCTAssertEqual(staged.serverSHA256, fixture.newServerSHA256)
+        XCTAssertFalse(staged.committed)
         XCTAssertEqual(try fixture.membership.workerCredential().owner, fixture.originalOwner)
         XCTAssertEqual(try fixture.workerRotation.proof(id: first.rotationUUID)?.promoted, false)
 
@@ -219,7 +216,7 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(try fixture.candidate(first.rotationUUID).committed, false)
 
         try await fixture.withPeers(server: fixture.replacementServer) { control, worker in
-            async let serving: Void = fixture.serveConfirmation(on: worker, rotationUUID: first.rotationUUID, drop: true)
+            async let serving: Void = fixture.serveConfirmation(on: worker, rotationUUID: first.rotationUUID, delivery: .dropBeforePromotion)
             do {
                 try await fixture.confirm(on: control, rotationUUID: first.rotationUUID)
                 XCTFail("Confirmation completed after the worker lost the connection")
@@ -231,7 +228,7 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(try fixture.workerRotation.proof(id: first.rotationUUID)?.promoted, false)
 
         try await fixture.withPeers(server: fixture.replacementServer) { control, worker in
-            async let serving: Void = fixture.serveConfirmation(on: worker, rotationUUID: first.rotationUUID, drop: false)
+            async let serving: Void = fixture.serveConfirmation(on: worker, rotationUUID: first.rotationUUID, delivery: .reply)
             try await fixture.confirm(on: control, rotationUUID: first.rotationUUID)
             try await serving
         }
@@ -250,6 +247,111 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
             fixture.workerUUID, authority: controlAuthority, presentedLeaf: .server(fixture.newServerSHA256)
         ))
     }
+
+    func testRotationReconnectsWithThePromotedLeafAfterLosingItsAcknowledgement() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-promoted-rotation-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try RotationLoopbackFixture(root: root)
+        let staged = try await fixture.prepareAndStage()
+        let rotation = staged.rotationUUID
+        XCTAssertFalse(try fixture.candidate(rotation).committed)
+        XCTAssertEqual(try fixture.membership.workerCredential().owner, fixture.originalOwner)
+
+        try await fixture.withPeers(server: fixture.replacementServer) { control, worker in
+            async let serving: Void = fixture.serveConfirmation(on: worker, rotationUUID: rotation, delivery: .dropAfterPromotion)
+            do {
+                try await fixture.confirm(on: control, rotationUUID: rotation)
+                XCTFail("The controller received a confirmation that the worker dropped after promotion.")
+            } catch {}
+            try await serving
+        }
+
+        let reopenedControl = SQLiteStateStore(configuration: fixture.controlStore.configuration)
+        let reopenedWorker = SQLiteStateStore(configuration: fixture.workerStore.configuration)
+        let memberships = ClusterWorkerMembershipRepository(store: reopenedWorker)
+        let workerRotation = ClusterWorkerCertificateRotationRepository(store: reopenedWorker)
+        let active = try memberships.workerCredential()
+        XCTAssertEqual(active.owner, rotation)
+        XCTAssertEqual(active.serverSHA256, fixture.newServerSHA256)
+        XCTAssertEqual(active.clientSHA256, fixture.newClientSHA256)
+        XCTAssertEqual(active.membershipEpoch, fixture.membershipEpoch)
+        XCTAssertEqual(try workerRotation.proof(id: rotation)?.promoted, true)
+        XCTAssertNil(try workerRotation.proof(id: nil))
+
+        let removals = ClusterWorkerRemovalRepository(store: reopenedControl)
+        let authority = try XCTUnwrap(removals.controlAuthority())
+        let rotations = ClusterCertificateRotationRepository(store: reopenedControl)
+        let now = Date()
+        let timestamp = try ClusterEnrollmentToken.milliseconds(now)
+        let candidate = try rotations.controlRotationCandidate(nodeUUID: fixture.workerUUID, nowMilliseconds: timestamp)
+        XCTAssertTrue(candidate.committed)
+        XCTAssertEqual(candidate.rotationUUID, rotation)
+        XCTAssertEqual(candidate.serverSHA256, active.serverSHA256)
+        XCTAssertEqual(try rotations.enrolledWorkerServer(nodeUUID: fixture.workerUUID, nowMilliseconds: timestamp).fingerprint,
+                       active.serverSHA256)
+        XCTAssertThrowsError(try removals.requireActiveWorker(
+            fixture.workerUUID, authority: authority, presentedLeaf: .server(fixture.oldServerSHA256)
+        )) {
+            XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied)
+        }
+
+        let observed = ISO8601DateFormatter().string(from: now)
+        let report = try ClusterNodeCapacityReport(
+            capacity: SchedulerNodeCapacitySnapshot(
+                nodeID: fixture.workerUUID, capacity: ResourceVector(["cpu": 4, "memory": 4_294_967_296]),
+                generation: 1, observedAt: observed
+            ), pressure: SchedulerHostPressureRecord(
+                nodeID: fixture.workerUUID, posture: SchedulerHostPosture(), generation: 1, observedAt: observed,
+                evidenceDigest: String(repeating: "a", count: 64), policyState: SchedulerHostPressurePolicyState(
+                    version: SchedulerHostPressurePolicyState.currentVersion, reasonCodes: [.allowed],
+                    nextHysteresisState: SchedulerHostPressureHysteresisState(
+                        posture: .allowed, consecutiveClearObservations: 0, version: SchedulerHostPressurePolicyState.currentVersion
+                    )
+                )
+            )
+        )
+        let roster = ClusterNodeRepository(store: reopenedControl)
+        try await fixture.withPeers(server: fixture.replacementServer) { control, worker in
+            async let serving: Void = ClusterEnrolledHeartbeat.serve(
+                on: worker, timeout: fixture.timeout,
+                authorityForEpoch: { epoch in
+                    guard try memberships.workerCredential() == active, try workerRotation.proof(id: nil) == nil else {
+                        throw RotationLoopbackFixture.Failure.unexpectedPeer
+                    }
+                    return try fixture.authority(for: worker, epoch: epoch)
+                }, sample: { report }
+            )
+            let session = try await fixture.heartbeat(on: control)
+            defer { session.cancel() }
+            XCTAssertEqual(session.worker.certificateSHA256, active.serverSHA256)
+            let received = try await session.readCapacity(timeout: fixture.timeout)
+            XCTAssertEqual(received, report)
+            try roster.recordWorkerReport(
+                received, authenticatedWorker: .init(
+                    clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerUUID, certificateGeneration: authority.authorityGeneration,
+                    authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
+                ), authority: authority
+            )
+            session.cancel()
+            worker.cancel()
+            try await serving
+        }
+
+        XCTAssertEqual(try roster.load(nameOrUUID: fixture.workerUUID.uuidString)?.condition, "Ready")
+        XCTAssertEqual(try memberships.workerCredential(), active)
+        XCTAssertEqual(try reopenedControl.withValidatedConnection(readOnly: true) {
+            try $0.query("SELECT rotation_uuid, committed FROM cluster_control_certificate_rotations")
+        }, [[rotation.uuidString.lowercased(), "1"]])
+        XCTAssertEqual(try reopenedWorker.withValidatedConnection(readOnly: true) {
+            try $0.query("SELECT rotation_uuid FROM cluster_worker_certificate_rotation")
+        }, [[rotation.uuidString.lowercased()]])
+        let owners = try reopenedWorker.withValidatedConnection(readOnly: true) {
+            try $0.query("SELECT owner_uuid FROM cluster_worker_credential_owners ORDER BY owner_uuid")
+        }
+        let expectedOwners: [[String?]] = [fixture.originalOwner, rotation].map { $0.uuidString.lowercased() }.sorted().map { [$0] }
+        XCTAssertEqual(owners, expectedOwners)
+    }
 }
 
 /// The test peer uses the real handshake and state repositories. Its response loop stands in
@@ -257,6 +359,14 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
 private struct RotationLoopbackFixture: Sendable {
     enum Failure: Error {
         case unexpectedPeer, unexpectedRequest
+    }
+
+    enum StageDelivery: Equatable, Sendable {
+        case reply, dropAfterStage
+    }
+
+    enum ConfirmationDelivery: Equatable, Sendable {
+        case reply, dropBeforePromotion, dropAfterPromotion
     }
 
     let timeout: Duration = .seconds(5)
@@ -452,7 +562,28 @@ private struct RotationLoopbackFixture: Sendable {
         try await session.close()
     }
 
-    func servePreparation(on link: ClusterQUICLink, stage: Bool) async throws {
+    func prepareAndStage(delivery: StageDelivery = .reply) async throws -> ClusterWorkerCertificateRotationRequest {
+        try await withPeers(server: originalServer) { control, worker in
+            async let serving: Void = servePreparation(on: worker, stage: delivery)
+            let session = try await heartbeat(on: control)
+            defer { session.cancel() }
+            let request = try await session.prepareRotation(timeout: timeout)
+            let certificates = try issue(request, from: session.worker)
+            switch delivery {
+            case .reply:
+                try await session.stageRotation(certificates, rotationUUID: request.rotationUUID, timeout: timeout)
+            case .dropAfterStage:
+                do {
+                    try await session.stageRotation(certificates, rotationUUID: request.rotationUUID, timeout: timeout)
+                    XCTFail("The controller accepted a Stage acknowledgement that the worker dropped.")
+                } catch {}
+            }
+            try await serving
+            return request
+        }
+    }
+
+    func servePreparation(on link: ClusterQUICLink, stage: StageDelivery?) async throws {
         let session = try await acceptedSession(on: link, purpose: .heartbeat)
         try await withQUICTimeout(timeout) {
             var streams = link.inboundStreams.makeAsyncIterator()
@@ -467,7 +598,7 @@ private struct RotationLoopbackFixture: Sendable {
                 return String(decoding: try ControlPlaneCanonicalJSON.encode(requests), as: UTF8.self)
             }
             try await Self.reply(.prepared(.init(rotationUUID: pending.id, requests: requests)), to: prepare, on: prepareStream)
-            if stage {
+            if let stage {
                 let available = await streams.next()
                 let stageStream = try XCTUnwrap(available)
                 defer { stageStream.cancel() }
@@ -480,13 +611,18 @@ private struct RotationLoopbackFixture: Sendable {
                     XCTAssertEqual(record.requestsJSON, String(decoding: try ControlPlaneCanonicalJSON.encode(requests), as: UTF8.self))
                     return try verifiedReplacement(certificates)
                 } install: { _ in }
+                if stage == .dropAfterStage {
+                    XCTAssertEqual(try workerRotation.proof(id: id)?.promoted, false)
+                    link.cancel()
+                    return
+                }
                 try await Self.reply(.staged(id), to: prepareStage, on: stageStream)
             }
         }
         try await session.close()
     }
 
-    func serveConfirmation(on link: ClusterQUICLink, rotationUUID: UUID, drop: Bool) async throws {
+    func serveConfirmation(on link: ClusterQUICLink, rotationUUID: UUID, delivery: ConfirmationDelivery) async throws {
         let session = try await acceptedSession(on: link, purpose: .rotation)
         try await withQUICTimeout(timeout) {
             var streams = link.inboundStreams.makeAsyncIterator()
@@ -497,7 +633,7 @@ private struct RotationLoopbackFixture: Sendable {
             guard case .confirm(let id) = request.action, id == rotationUUID else { throw Failure.unexpectedRequest }
             XCTAssertEqual(try candidate(id).committed, true, "Publish must be durable before the confirmation crosses the link")
             XCTAssertEqual(try membership.workerCredential().owner, originalOwner)
-            if drop {
+            if delivery == .dropBeforePromotion {
                 link.cancel()
                 return
             }
@@ -510,6 +646,10 @@ private struct RotationLoopbackFixture: Sendable {
                 }
             } verifyInstalled: { _ in
                 try verifiedReplacement(replacement)
+            }
+            if delivery == .dropAfterPromotion {
+                link.cancel()
+                return
             }
             try await Self.reply(.confirmed(id), to: request, on: stream)
         }

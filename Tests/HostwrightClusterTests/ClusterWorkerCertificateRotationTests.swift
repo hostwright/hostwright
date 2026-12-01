@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Security
 import XCTest
@@ -8,6 +9,7 @@ final class ClusterWorkerCertificateRotationTests: XCTestCase {
     func testRotationRecoversAcrossIsolatedKeychainAndSQLiteBoundaries() throws {
         try withFixture { fixture in
             let old = try fixture.membership.workerCredential()
+            XCTAssertEqual(old.expiresAtMilliseconds, try ClusterEnrollmentToken.milliseconds(fixture.issuedAt.addingTimeInterval(7 * 86_400)))
             let rotation = fixture.worker()
             XCTAssertThrowsError(try rotation.request(now: fixture.issuedAt)) {
                 XCTAssertEqual($0 as? ClusterCertificateRotationError, .notDue)
@@ -34,6 +36,7 @@ final class ClusterWorkerCertificateRotationTests: XCTestCase {
             XCTAssertEqual(try request.requests.validatedPublicKeys(clusterUUID: old.clusterUUID, nodeUUID: old.nodeUUID).server,
                            try prepared.validatedPublicKeys(clusterUUID: old.clusterUUID, nodeUUID: old.nodeUUID).server)
             let next = try fixture.issue(request)
+            XCTAssertEqual(try next.leafExpiresAtMilliseconds(), try ClusterEnrollmentToken.milliseconds(fixture.due.addingTimeInterval(7 * 86_400)))
             let control = try fixture.controlPeer(at: fixture.due)
             XCTAssertThrowsError(try restarted.stage(
                 next, rotationUUID: request.rotationUUID, authenticatedControl: control,
@@ -137,13 +140,19 @@ final class ClusterWorkerCertificateRotationTests: XCTestCase {
     }
 
     private func withFixture(_ exercise: (RotationFixture) throws -> Void) throws {
+        var previousInteraction = DarwinBoolean(false)
+        try requireKeychainSuccess(SecKeychainGetUserInteractionAllowed(&previousInteraction))
+        try requireKeychainSuccess(SecKeychainSetUserInteractionAllowed(false))
+        defer {
+            XCTAssertEqual(SecKeychainSetUserInteractionAllowed(previousInteraction.boolValue), errSecSuccess)
+        }
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-worker-rotation-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let controlKeychain = try makeKeychain(root.appendingPathComponent("control.keychain-db"))
-        defer { SecKeychainDelete(controlKeychain) }
+        defer { XCTAssertEqual(SecKeychainDelete(controlKeychain), errSecSuccess) }
         let workerKeychain = try makeKeychain(root.appendingPathComponent("worker.keychain-db"))
-        defer { SecKeychainDelete(workerKeychain) }
+        defer { XCTAssertEqual(SecKeychainDelete(workerKeychain), errSecSuccess) }
         let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
         let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try controlStore.migrate()
@@ -192,14 +201,18 @@ final class ClusterWorkerCertificateRotationTests: XCTestCase {
                 SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &created)
             }
         }
-        XCTAssertEqual(status, errSecSuccess)
+        try requireKeychainSuccess(status)
         let keychain = try XCTUnwrap(created)
         let unlock = password.withUnsafeBytes { SecKeychainUnlock(keychain, UInt32($0.count), $0.baseAddress, true) }
         guard unlock == errSecSuccess else {
-            SecKeychainDelete(keychain)
+            XCTAssertEqual(SecKeychainDelete(keychain), errSecSuccess)
             throw ClusterCertificateLifecycleError.keychainFailure(unlock)
         }
         return keychain
+    }
+
+    private func requireKeychainSuccess(_ status: OSStatus) throws {
+        guard status == errSecSuccess else { throw ClusterCertificateLifecycleError.keychainFailure(status) }
     }
 }
 

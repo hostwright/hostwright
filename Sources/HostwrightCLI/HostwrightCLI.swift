@@ -436,6 +436,8 @@ public enum HostwrightCLI {
             return try options.run(environment: environment)
         case .clusterInit(let output):
             return try ClusterInitCommand.run(output: output, environment: environment)
+        case .nodeJoin(let rejoin, let output):
+            return try ClusterWorkerJoinCommand.run(rejoin: rejoin, output: output, environment: environment)
         case .nodeStatus(let action, let output):
             return try NodeStatusCommand.run(action, output: output, environment: environment)
         case .initManifest:
@@ -679,6 +681,7 @@ public enum HostwrightCLI {
       hostwright init
       hostwright cluster init [--json | --output text|json]
       hostwright node add <name> --address <host:port>
+      hostwright node join [--rejoin] [--json | --output text|json]
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
       hostwright plan-stack-update <current> <desired> [--output text|json]

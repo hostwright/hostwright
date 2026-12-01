@@ -23,7 +23,7 @@ final class Phase01ContractCLITests: XCTestCase {
         XCTAssertEqual(first.standardOutput, second.standardOutput)
         let report = try JSONDecoder().decode(HostwrightCapabilityReport.self, from: Data(first.standardOutput.utf8))
         XCTAssertEqual(report.productVersion, HostwrightIdentity.version)
-        XCTAssertEqual(report.releaseTarget, "v0.0.2")
+        XCTAssertEqual(report.releaseTarget, HostwrightIdentity.releaseTarget)
         XCTAssertFalse(report.capabilities.isEmpty)
     }
 

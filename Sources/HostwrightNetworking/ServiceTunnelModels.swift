@@ -202,6 +202,8 @@ public struct HostwrightTunnelTrust: Codable, Equatable, Sendable {
 public struct HostwrightTunnelDeclaration: Codable, Equatable, Sendable {
     public static let maximumDeclarations = 64
     public static let maximumAuthenticatedEndpoints = 8
+    public static let defaultMaximumConnections = 8
+    public static let connectionLimit = 32
 
     public let targetService: String
     public let targetPort: Int
@@ -212,6 +214,7 @@ public struct HostwrightTunnelDeclaration: Codable, Equatable, Sendable {
     public let authenticatedEndpoints: [HostwrightTunnelManifestEndpoint]
     public let relayEndpoint: HostwrightTunnelManifestEndpoint?
     public let bonjourDiscovery: Bool
+    public let maximumConnections: Int?
 
     public init(
         targetService: String,
@@ -222,7 +225,8 @@ public struct HostwrightTunnelDeclaration: Codable, Equatable, Sendable {
         bindEndpoint: HostwrightTunnelBindEndpoint? = nil,
         authenticatedEndpoints: [HostwrightTunnelManifestEndpoint] = [],
         relayEndpoint: HostwrightTunnelManifestEndpoint? = nil,
-        bonjourDiscovery: Bool = true
+        bonjourDiscovery: Bool = true,
+        maximumConnections: Int? = nil
     ) {
         self.targetService = targetService
         self.targetPort = targetPort
@@ -236,6 +240,7 @@ public struct HostwrightTunnelDeclaration: Codable, Equatable, Sendable {
         }
         self.relayEndpoint = relayEndpoint
         self.bonjourDiscovery = bonjourDiscovery
+        self.maximumConnections = maximumConnections
     }
 
     public init(
@@ -262,7 +267,7 @@ public struct HostwrightTunnelDeclaration: Codable, Equatable, Sendable {
     private enum CodingKeys: String, CodingKey {
         case targetService, targetPort, peerUUID, role, trust
         case bindEndpoint, authenticatedEndpoints, relayEndpoint
-        case bonjourDiscovery
+        case bonjourDiscovery, maximumConnections
     }
 
     public init(from decoder: Decoder) throws {
@@ -307,7 +312,8 @@ public struct HostwrightTunnelDeclaration: Codable, Equatable, Sendable {
                 try values.decodeIfPresent(
                     Bool.self,
                     forKey: .bonjourDiscovery
-                ) ?? true
+                ) ?? true,
+            maximumConnections: try values.decodeIfPresent(Int.self, forKey: .maximumConnections)
         )
     }
 }
@@ -360,8 +366,9 @@ public struct HostwrightTunnelRoute: Codable, Equatable, Sendable {
     public let forwardEndpoint: HostwrightTunnelEndpoint?
     public let authenticatedEndpoints: [HostwrightTunnelEndpoint]
     public let relayEndpoint: HostwrightTunnelEndpoint?
+    public let maximumConnections: Int?
 
-    public init(routeUUID: String = HostwrightResourceUUID.generate(), projectUUID: String, peerUUID: String, generation: Int64, providerID: String, providerGeneration: Int64, fencingToken: String, operationGroupID: String, desiredSHA256: String, role: HostwrightTunnelRole, trust: HostwrightTunnelTrust? = nil, bindEndpoint: HostwrightTunnelBindEndpoint? = nil, forwardEndpoint: HostwrightTunnelEndpoint? = nil, authenticatedEndpoints: [HostwrightTunnelEndpoint], relayEndpoint: HostwrightTunnelEndpoint? = nil) throws {
+    public init(routeUUID: String = HostwrightResourceUUID.generate(), projectUUID: String, peerUUID: String, generation: Int64, providerID: String, providerGeneration: Int64, fencingToken: String, operationGroupID: String, desiredSHA256: String, role: HostwrightTunnelRole, trust: HostwrightTunnelTrust? = nil, bindEndpoint: HostwrightTunnelBindEndpoint? = nil, forwardEndpoint: HostwrightTunnelEndpoint? = nil, authenticatedEndpoints: [HostwrightTunnelEndpoint], relayEndpoint: HostwrightTunnelEndpoint? = nil, maximumConnections: Int? = nil) throws {
         guard HostwrightResourceUUID.isValid(routeUUID),
               HostwrightResourceUUID.isValid(projectUUID),
               HostwrightResourceUUID.isValid(peerUUID),
@@ -374,7 +381,10 @@ public struct HostwrightTunnelRoute: Codable, Equatable, Sendable {
                   (48...57).contains($0) || (97...102).contains($0)
               }),
               (!authenticatedEndpoints.isEmpty || role == .listener),
-              Set(authenticatedEndpoints).count == authenticatedEndpoints.count else {
+              Set(authenticatedEndpoints).count == authenticatedEndpoints.count,
+              maximumConnections.map({
+                  role != .localLoopback && (1...HostwrightTunnelDeclaration.connectionLimit).contains($0)
+              }) != false else {
             throw HostwrightTunnelError.invalidRoute
         }
         switch role {
@@ -418,6 +428,7 @@ public struct HostwrightTunnelRoute: Codable, Equatable, Sendable {
         self.forwardEndpoint = forwardEndpoint
         self.authenticatedEndpoints = authenticatedEndpoints.sorted { ($0.host, $0.port) < ($1.host, $1.port) }
         self.relayEndpoint = relayEndpoint
+        self.maximumConnections = maximumConnections
     }
 
     public init(
@@ -462,7 +473,7 @@ public struct HostwrightTunnelRoute: Codable, Equatable, Sendable {
         case routeUUID, projectUUID, peerUUID, generation, providerID
         case providerGeneration, fencingToken, operationGroupID, desiredSHA256
         case role, trust, bindEndpoint, forwardEndpoint
-        case authenticatedEndpoints, relayEndpoint
+        case authenticatedEndpoints, relayEndpoint, maximumConnections
     }
 
     public init(from decoder: Decoder) throws {
@@ -482,7 +493,8 @@ public struct HostwrightTunnelRoute: Codable, Equatable, Sendable {
             bindEndpoint: values.decodeIfPresent(HostwrightTunnelBindEndpoint.self, forKey: .bindEndpoint),
             forwardEndpoint: values.decodeIfPresent(HostwrightTunnelEndpoint.self, forKey: .forwardEndpoint),
             authenticatedEndpoints: values.decode([HostwrightTunnelEndpoint].self, forKey: .authenticatedEndpoints),
-            relayEndpoint: values.decodeIfPresent(HostwrightTunnelEndpoint.self, forKey: .relayEndpoint)
+            relayEndpoint: values.decodeIfPresent(HostwrightTunnelEndpoint.self, forKey: .relayEndpoint),
+            maximumConnections: values.decodeIfPresent(Int.self, forKey: .maximumConnections)
         )
     }
 }

@@ -115,9 +115,7 @@ lines	path
 943	Sources/HostwrightManifest/ManifestCanonicalEncoder.swift
 942	Sources/HostwrightCLI/UnattendedLifecycleReconciler.swift
 942	Sources/HostwrightState/StateUpgradeService.swift
-935	Sources/HostwrightNetworkHelperCore/NetworkHelperTLS.swift
 932	Sources/HostwrightCore/SecureSubprocess.swift
-922	Sources/HostwrightNetworkHelperCore/NetworkHelperProtocol.swift
 910	Sources/HostwrightReconciler/ManifestRuntimeMapper.swift
 907	Sources/HostwrightSecrets/SecretProviders.swift
 899	Sources/HostwrightState/AcceleratorStateRecords.swift

@@ -21,6 +21,7 @@ P = load("native_preparer", "prepare-native-runtime-provenance.py")
 FIXTURE = load("native_fixture", "test-runtime-provenance.py")
 FINAL = load("final_preparer", "prepare-runtime-provenance.py")
 V = P.V
+VERSION = FINAL.A.RELEASE_LINE.target()[1:]
 
 
 class NativePreparationTests(unittest.TestCase):
@@ -154,7 +155,7 @@ class NativePreparationTests(unittest.TestCase):
         proof_ref = final["oci"]["links"][0]["sdkRecovery"]["proof"]
         self.assertEqual((harness.root / "final" / proof_ref["path"]).read_bytes(), V.canonical(proof))
         archive = harness.root / "sdk-source.tar.gz"
-        FINAL.A.assemble(harness.root / "final", archive, "0.0.2",
+        FINAL.A.assemble(harness.root / "final", archive, VERSION,
             dict(head=harness.commit, clean=True, gitStatusSHA256=V.digest(b"")),
             (harness.output / "upstream/kernel-source-signature.json").read_bytes())
         with tarfile.open(archive) as source:
@@ -214,7 +215,7 @@ class NativePreparationTests(unittest.TestCase):
         self.assertEqual(selected["generatedHeaders"][0]["compilerArguments"], header["compilerArguments"])
         archive = self.root / "source.tar.gz"
         receipt = (self.output / "upstream/kernel-source-signature.json").read_bytes()
-        FINAL.A.assemble(self.root / "final", archive, "0.0.2",
+        FINAL.A.assemble(self.root / "final", archive, VERSION,
                          dict(head=self.commit, clean=True, gitStatusSHA256=V.digest(b"")), receipt)
         with tarfile.open(archive) as source:
             for name, data in inputs.items():
@@ -249,7 +250,7 @@ class NativePreparationTests(unittest.TestCase):
         self.assertEqual((self.output / selected["compilerInputs"]["path"]).read_bytes(), raw)
         final = self.prepare_final()
         archive = self.root / "source.tar.gz"
-        FINAL.A.assemble(self.root / "final", archive, "0.0.2",
+        FINAL.A.assemble(self.root / "final", archive, VERSION,
             dict(head=self.commit, clean=True, gitStatusSHA256=V.digest(b"")),
             (self.output / "upstream/kernel-source-signature.json").read_bytes())
         with tarfile.open(archive) as source:

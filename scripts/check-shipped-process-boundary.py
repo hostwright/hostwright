@@ -22,8 +22,10 @@ NON_PRODUCT_QUALIFICATION_TARGETS = {
     "HostwrightLocalIntegrationTool",
     QUALIFICATION_TARGET,
 }
-TEST_SUPPORT_TARGET = "HostwrightTestSupport"
-TEST_SUPPORT_PATH = "Tests/HostwrightTestSupport"
+TEST_SUPPORT_TARGET_PATHS = {
+    "HostwrightTestSupport": "Tests/HostwrightTestSupport",
+    "HostwrightClusterTestSupport": "Tests/HostwrightClusterTestSupport",
+}
 PROCESS_CALL = re.compile(r"(?:\bFoundation\s*\.\s*)?\bProcess\s*\(")
 
 DIRECT_CLI_ALLOWED = {
@@ -152,8 +154,8 @@ def validate(package: dict[str, Any], root: Path) -> None:
         if name in QUALIFICATION_TARGET_PATHS:
             require(path == QUALIFICATION_TARGET_PATHS[name],
                     f"{name} must use its exact qualification path")
-        elif name == TEST_SUPPORT_TARGET:
-            require(path == TEST_SUPPORT_PATH, "test support target must use its exact Tests path")
+        elif name in TEST_SUPPORT_TARGET_PATHS:
+            require(path == TEST_SUPPORT_TARGET_PATHS[name], f"{name} must use its exact Tests path")
         else:
             require(path.startswith("Sources/") and path.count("/") >= 1,
                     f"non-test target outside Sources: {name} -> {path}")
@@ -196,8 +198,8 @@ def validate(package: dict[str, Any], root: Path) -> None:
                 continue
             require(name in target_map, f"product {product_name} reaches unknown target {name}")
             closure.add(name)
-            require(name != TEST_SUPPORT_TARGET,
-                    f"product {product_name} reaches test-only support target")
+            require(name not in TEST_SUPPORT_TARGET_PATHS,
+                    f"product {product_name} reaches test-only support target {name}")
             pending.extend(sorted(local_dependencies[name]))
         for qualification_target in NON_PRODUCT_QUALIFICATION_TARGETS:
             require(qualification_target not in closure,
@@ -270,24 +272,16 @@ def self_test() -> None:
         unknown["targets"][0]["dependencies"] = [{"byName": ["Unknown", None]}]
         expect_failure(unknown, root, "ambiguous nonlocal")
 
-        support = fixture(root)
-        support["targets"].append({
-            "name": TEST_SUPPORT_TARGET,
-            "type": "regular",
-            "path": TEST_SUPPORT_PATH,
-            "dependencies": [],
-        })
-        (root / TEST_SUPPORT_PATH).mkdir(parents=True, exist_ok=True)
-        validate(support, root)
-        support_leak = fixture(root, dependency=TEST_SUPPORT_TARGET)
-        support_leak["targets"].append({
-            "name": TEST_SUPPORT_TARGET,
-            "type": "regular",
-            "path": TEST_SUPPORT_PATH,
-            "dependencies": [],
-        })
-        (root / TEST_SUPPORT_PATH).mkdir(parents=True, exist_ok=True)
-        expect_failure(support_leak, root, "test-only support target")
+        for name, path in TEST_SUPPORT_TARGET_PATHS.items():
+            support = fixture(root, dependency="Core")
+            target = {"name": name, "type": "regular", "path": path, "dependencies": []}
+            support["targets"].append(target)
+            (root / path).mkdir(parents=True, exist_ok=True)
+            validate(support, root)
+            support["targets"][1]["dependencies"] = [{"target": [name, None]}]
+            expect_failure(support, root, f"reaches test-only support target {name}")
+            target["path"] = "Sources/Core"
+            expect_failure(support, root, f"{name} must use its exact Tests path")
 
         tunnel = fixture(root, product_target="HostwrightTunnelQualificationTool")
         tunnel["targets"].append({

@@ -240,6 +240,8 @@ public enum CLICommand: Equatable, Sendable {
     case clusterInit(output: CLIOutputFormat)
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
+    case nodeRemove(ClusterNodeRemoveOptions)
+    case nodeReset(ClusterWorkerResetOptions)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
@@ -390,18 +392,6 @@ public enum CLICommand: Equatable, Sendable {
         default:
             throw CLIUsageError("Unknown command '\(first)'.")
         }
-    }
-
-    public static func outputFormatHint(arguments: [String]) -> CLIOutputFormat? {
-        if arguments.contains("--json") {
-            return .json
-        }
-        guard let outputIndex = arguments.firstIndex(of: "--output"),
-              arguments.indices.contains(arguments.index(after: outputIndex))
-        else {
-            return nil
-        }
-        return CLIOutputFormat(rawValue: arguments[arguments.index(after: outputIndex)])
     }
 
     private static func daemonCommand(arguments: [String]) throws -> CLICommand {

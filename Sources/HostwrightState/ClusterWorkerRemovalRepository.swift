@@ -50,7 +50,7 @@ package struct ClusterWorkerRemovalIntent: Codable, Equatable, Sendable {
             && (rotation == nil || (activeLeaves != nil && rotation?.leaves.isValid == true))
     }
 
-    fileprivate func validate() throws {
+    package func validate() throws {
         guard isValid else { throw ClusterWorkerRemovalError.invalidRecord }
     }
 }
@@ -73,6 +73,21 @@ package struct ClusterWorkerRemovalRepository: Sendable {
 
     package func controlAuthority() throws -> ClusterWorkerRemovalAuthority? {
         try store.withValidatedConnection(readOnly: true, Self.controlAuthority)
+    }
+
+    package func workerUUID(nameOrUUID identifier: String) throws -> UUID? {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            if let uuid = UUID(uuidString: identifier) {
+                return try connection.query(
+                    "SELECT node_uuid FROM cluster_nodes WHERE role = 'worker' AND node_uuid = ?",
+                    bindings: [.text(uuid.uuidString.lowercased())]
+                ).first?[0].flatMap(UUID.init(uuidString:))
+            }
+            return try connection.query(
+                "SELECT node_uuid FROM cluster_nodes WHERE role = 'worker' AND name = ?",
+                bindings: [.text(identifier)]
+            ).first?[0].flatMap(UUID.init(uuidString:))
+        }
     }
 
     package func removal(for nodeUUID: UUID) throws -> ClusterWorkerRemovalIntent? {

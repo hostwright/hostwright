@@ -8,37 +8,42 @@ package enum ClusterEnrolledLinkError: Error, Equatable, Sendable {
 
 package enum ClusterEnrolledLinkHandshake {
     private static let enrolled = Data([1])
-    private static let heartbeat = UInt8(2)
-    private static let heartbeatOpeningBytes = 9
+    enum Purpose: UInt8, Sendable {
+        case heartbeat = 2
+        case removal = 3
+    }
+
+    private static let sessionOpeningBytes = 9
     private static let challengeLimit = 1_024
 
     package static func acceptWorker(
         on link: ClusterQUICLink, authority: ClusterSessionAuthority, timeout: Duration
     ) async throws -> ClusterLinkWorkerSession {
-        try await accept(on: link, openingLimit: enrolled.count, timeout: timeout) { opening in
+        let (session, _) = try await accept(on: link, openingLimit: enrolled.count, timeout: timeout) { opening in
             guard opening == enrolled else { throw ClusterEnrolledLinkError.invalidHandshake }
-            return authority
+            return (authority, ())
         }
+        return session
     }
 
-    package static func acceptHeartbeat(
+    static func acceptEnrolledSession(
         on link: ClusterQUICLink, timeout: Duration,
         authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority
-    ) async throws -> ClusterLinkWorkerSession {
-        try await accept(on: link, openingLimit: heartbeatOpeningBytes, timeout: timeout) { opening in
-            guard opening.count == heartbeatOpeningBytes, opening.first == heartbeat else {
+    ) async throws -> (ClusterLinkWorkerSession, Purpose) {
+        try await accept(on: link, openingLimit: sessionOpeningBytes, timeout: timeout) { opening in
+            guard opening.count == sessionOpeningBytes, let marker = opening.first, let purpose = Purpose(rawValue: marker) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
             let epoch = opening.dropFirst().reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
             guard epoch > 0 else { throw ClusterEnrolledLinkError.invalidHandshake }
-            return try authorityForEpoch(ClusterMembershipEpoch(epoch))
+            return (try authorityForEpoch(ClusterMembershipEpoch(epoch)), purpose)
         }
     }
 
-    private static func accept(
+    private static func accept<Context: Sendable>(
         on link: ClusterQUICLink, openingLimit: Int, timeout: Duration,
-        authority: @escaping @Sendable (Data) throws -> ClusterSessionAuthority
-    ) async throws -> ClusterLinkWorkerSession {
+        authority: @escaping @Sendable (Data) throws -> (ClusterSessionAuthority, Context)
+    ) async throws -> (ClusterLinkWorkerSession, Context) {
         do {
             return try await withQUICTimeout(timeout) {
                 var streams = link.inboundStreams.makeAsyncIterator()
@@ -47,9 +52,8 @@ package enum ClusterEnrolledLinkHandshake {
                 guard let opening = try await handshake.receiveFrame(maximumPayloadBytes: openingLimit) else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
-                let session = try ClusterLinkWorkerSession(
-                    authenticatedPeer: link.authenticatedPeer, authority: authority(opening)
-                )
+                let (authorized, context) = try authority(opening)
+                let session = try ClusterLinkWorkerSession(authenticatedPeer: link.authenticatedPeer, authority: authorized)
                 do {
                     let challenge = try await session.issueChallenge(nowMilliseconds: milliseconds())
                     try await handshake.sendFrame(challenge, maximumPayloadBytes: challengeLimit)
@@ -60,7 +64,7 @@ package enum ClusterEnrolledLinkHandshake {
                     _ = try await session.acceptProof(proof, nowMilliseconds: milliseconds())
                     try await handshake.sendFrame(enrolled, maximumPayloadBytes: 1)
                     try await handshake.finishSending()
-                    return session
+                    return (session, context)
                 } catch {
                     try? await session.close()
                     throw error
@@ -81,12 +85,12 @@ package enum ClusterEnrolledLinkHandshake {
         )
     }
 
-    package static func authenticateHeartbeat(
+    static func authenticateEnrolledSession(
         on link: ClusterQUICLink, identity: ClusterNodeAgentTransportIdentity,
-        membershipEpoch: ClusterMembershipEpoch, timeout: Duration
+        membershipEpoch: ClusterMembershipEpoch, purpose: Purpose, timeout: Duration
     ) async throws {
         guard membershipEpoch.value > 0 else { throw ClusterEnrolledLinkError.invalidHandshake }
-        var opening = Data([heartbeat])
+        var opening = Data([purpose.rawValue])
         withUnsafeBytes(of: membershipEpoch.value.bigEndian) { opening.append(contentsOf: $0) }
         try await authenticate(
             on: link, identity: identity, membershipEpoch: membershipEpoch, opening: opening, timeout: timeout

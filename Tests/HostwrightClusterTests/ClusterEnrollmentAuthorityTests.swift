@@ -10,6 +10,77 @@ import X509
 @testable import HostwrightState
 
 final class ClusterEnrollmentAuthorityTests: XCTestCase {
+    func testRemovedEnrollmentReplayCannotRecreateWorkerKeychainOwner() throws {
+        try withEnrollmentFixture { fixture in
+            let workerStore = SQLiteStateStore(path: fixture.root.appendingPathComponent("worker-state.sqlite").path)
+            try workerStore.migrate()
+            let authority = fixture.authority()
+            let installation = ClusterWorkerEnrollmentInstallation(store: workerStore, keychain: fixture.workerKeychain)
+            let token = try authority.issue(nodeName: "removed-worker", address: "removed-worker.local:4443")
+            let invitation = token.invitation
+            let requests = try installation.prepare(for: token, now: fixture.issuedAt)
+            let challenge = try authority.makeChallenge()
+            let binding = try ClusterEnrollmentToken.newSecret()
+            let context = try requests.proofContext(channelBinding: binding, challenge: challenge)
+            let proof = try token.proof(by: .worker, context: context, now: fixture.issuedAt)
+            let receipt = try authority.enrollWorkerWithReceipt(
+                tokenID: invitation.tokenID, proof: proof, requests: requests, channelBinding: binding, challenge: challenge
+            )
+            let controlIdentity = try authority.controlClientIdentity()
+            let control = try token.pinnedVerifier(authorityDER: receipt.certificates.authorityDER).verify(
+                peerCertificateDER: controlIdentity.credential.certificateDER,
+                expectedIdentity: token.certificateIdentity(node: invitation.controlNodeUUID, role: .nodeAgentClient),
+                nowMilliseconds: UInt64(ClusterEnrollmentToken.milliseconds(fixture.issuedAt))
+            )
+            try installation.install(receipt, for: token, matching: requests, authenticatedControl: control, now: fixture.issuedAt)
+
+            let removals = ClusterWorkerRemovalRepository(store: fixture.store)
+            let controlAuthority = try XCTUnwrap(removals.controlAuthority())
+            let intent = try removals.revokeWorker(invitation.workerNodeUUID, authority: controlAuthority,
+                                                  operationUUID: UUID(), now: fixture.issuedAt)
+            let reset = try ClusterWorkerReset(store: workerStore, keychain: fixture.workerKeychain)
+                .stageRemoval(intent, authenticatedControl: control, now: fixture.issuedAt)
+            let journal = ClusterWorkerResetRepository(store: workerStore)
+            XCTAssertNotNil(reset.removalProofSHA256)
+            let keychain = ClusterCertificateKeychainStore(keychain: fixture.workerKeychain)
+            let owners = try journal.credentialOwners(for: reset)
+            XCTAssertEqual(owners.map(\.id), [invitation.tokenID])
+            for owner in owners {
+                try keychain.removeWorkerCredentialPair(
+                    clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID),
+                    generation: ClusterCertificateGeneration(UInt64(owner.generation)), owner: owner.id
+                )
+                try journal.recordCredentialRemoval(owner, reset: reset)
+            }
+            try journal.finish(reset)
+            XCTAssertEqual(try journal.status()?.completed, true)
+
+            XCTAssertThrowsError(try installation.prepare(for: token, now: fixture.issuedAt)) {
+                XCTAssertEqual($0 as? ClusterWorkerCredentialError, .invalidAuthority)
+            }
+            XCTAssertThrowsError(try installation.install(
+                receipt, for: token, matching: requests, authenticatedControl: control, now: fixture.issuedAt
+            )) {
+                XCTAssertEqual($0 as? ClusterWorkerCredentialError, .invalidAuthority)
+            }
+            XCTAssertThrowsError(try keychain.prepareWorkerCertificateRequests(for: token, createIfMissing: false))
+            try workerStore.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertTrue(try connection.query("SELECT 1 FROM cluster_worker_credential_owners").isEmpty)
+            }
+
+            let fresh = try authority.issue(nodeName: "fresh-worker", address: "fresh-worker.local:4443")
+            XCTAssertEqual(fresh.invitation.clusterUUID, invitation.clusterUUID)
+            XCTAssertNotEqual(fresh.invitation.workerNodeUUID, invitation.workerNodeUUID)
+            let freshKeys = try installation.prepare(for: fresh, now: fixture.issuedAt).validatedPublicKeys(for: fresh.invitation)
+            XCTAssertNotEqual(freshKeys.server, try requests.validatedPublicKeys(for: invitation).server)
+            try workerStore.withValidatedConnection(readOnly: true) { connection in
+                XCTAssertEqual(try connection.query("SELECT owner_uuid, node_uuid FROM cluster_worker_credential_owners"), [[
+                    fresh.invitation.tokenID.uuidString.lowercased(), fresh.invitation.workerNodeUUID.uuidString.lowercased()
+                ]])
+            }
+        }
+    }
+
     func testRestartRedeemsOnlyBoundProofAndSignsSeparateKeychainWorkerKeys() throws {
         try withEnrollmentFixture { fixture in
             let token = try fixture.authority().issue(nodeName: "Worker-A", address: "Worker-A.local:04443")

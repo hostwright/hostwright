@@ -89,6 +89,10 @@ public enum CLIControlAuthorizationScopeResolver {
         arguments: [String],
         environment: CLIEnvironment
     ) throws -> CLIControlAuthorizationScope {
+        if case .nodeRemove(let options) = command {
+            let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier)
+            return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())
+        }
         let explicitProject = option("--project", in: arguments)
         let explicitServices = options("--service", in: arguments)
         let manifestPath = manifestPath(for: command)

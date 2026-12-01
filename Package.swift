@@ -219,6 +219,7 @@ let package = Package(
         .target(
             name: "HostwrightCLI",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlSecurity",
                 "HostwrightCore",
                 "HostwrightDaemonCore",
@@ -662,6 +663,7 @@ let package = Package(
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
                 "HostwrightNetworking",
+                "HostwrightRuntime",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
@@ -1038,6 +1040,8 @@ let package = Package(
             dependencies: [
                 "HostwrightCluster",
                 "HostwrightClusterTestSupport",
+                "HostwrightCore",
+                "HostwrightRuntime",
                 "HostwrightScheduler",
                 "HostwrightSecrets",
                 "HostwrightState",

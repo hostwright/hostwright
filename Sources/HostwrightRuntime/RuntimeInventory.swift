@@ -311,109 +311,6 @@ public struct RuntimeInventoryUsage: Codable, Equatable, Hashable, Sendable {
     }
 }
 
-public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable {
-    public let runtimeID: String
-    public let name: String
-    public let imageID: String?
-    public let imageReference: String
-    public let lifecycle: RuntimeInventoryLifecycleState
-    public let health: RuntimeInventoryHealth
-    public let labels: [RuntimeInventoryLabel]
-    public let ownership: RuntimeInventoryOwnershipEvidence?
-    public let initConfiguration: RuntimeInventoryInitConfiguration
-    public let ports: [RuntimeInventoryPort]
-    public let publishedSockets: [RuntimeUnixSocketPublication]
-    public let mounts: [RuntimeInventoryMount]
-    public let networks: [RuntimeInventoryNetworkAttachment]
-    public let allocation: RuntimeInventoryAllocation?
-    public let usage: RuntimeInventoryUsage?
-    public let services: [RuntimeInventoryService]
-
-    private enum CodingKeys: String, CodingKey {
-        case runtimeID
-        case name
-        case imageID
-        case imageReference
-        case lifecycle
-        case health
-        case labels
-        case ownership
-        case initConfiguration
-        case ports
-        case publishedSockets
-        case mounts
-        case networks
-        case allocation
-        case usage
-        case services
-    }
-
-    public init(
-        runtimeID: String,
-        name: String,
-        imageID: String? = nil,
-        imageReference: String,
-        lifecycle: RuntimeInventoryLifecycleState,
-        health: RuntimeInventoryHealth,
-        labels: [RuntimeInventoryLabel],
-        ownership: RuntimeInventoryOwnershipEvidence? = nil,
-        initConfiguration: RuntimeInventoryInitConfiguration,
-        ports: [RuntimeInventoryPort],
-        publishedSockets: [RuntimeUnixSocketPublication] = [],
-        mounts: [RuntimeInventoryMount],
-        networks: [RuntimeInventoryNetworkAttachment],
-        allocation: RuntimeInventoryAllocation? = nil,
-        usage: RuntimeInventoryUsage? = nil,
-        services: [RuntimeInventoryService]
-    ) {
-        self.runtimeID = runtimeID
-        self.name = name
-        self.imageID = imageID
-        self.imageReference = imageReference
-        self.lifecycle = lifecycle
-        self.health = health
-        self.labels = labels
-        self.ownership = ownership
-        self.initConfiguration = initConfiguration
-        self.ports = ports
-        self.publishedSockets = publishedSockets
-        self.mounts = mounts
-        self.networks = networks
-        self.allocation = allocation
-        self.usage = usage
-        self.services = services
-    }
-
-    public init(from decoder: Decoder) throws {
-        let values = try decoder.container(keyedBy: CodingKeys.self)
-        runtimeID = try values.decode(String.self, forKey: .runtimeID)
-        name = try values.decode(String.self, forKey: .name)
-        imageID = try values.decodeIfPresent(String.self, forKey: .imageID)
-        imageReference = try values.decode(String.self, forKey: .imageReference)
-        lifecycle = try values.decode(RuntimeInventoryLifecycleState.self, forKey: .lifecycle)
-        health = try values.decode(RuntimeInventoryHealth.self, forKey: .health)
-        labels = try values.decode([RuntimeInventoryLabel].self, forKey: .labels)
-        ownership = try values.decodeIfPresent(
-            RuntimeInventoryOwnershipEvidence.self,
-            forKey: .ownership
-        )
-        initConfiguration = try values.decode(
-            RuntimeInventoryInitConfiguration.self,
-            forKey: .initConfiguration
-        )
-        ports = try values.decode([RuntimeInventoryPort].self, forKey: .ports)
-        publishedSockets = try values.decodeIfPresent(
-            [RuntimeUnixSocketPublication].self,
-            forKey: .publishedSockets
-        ) ?? []
-        mounts = try values.decode([RuntimeInventoryMount].self, forKey: .mounts)
-        networks = try values.decode([RuntimeInventoryNetworkAttachment].self, forKey: .networks)
-        allocation = try values.decodeIfPresent(RuntimeInventoryAllocation.self, forKey: .allocation)
-        usage = try values.decodeIfPresent(RuntimeInventoryUsage.self, forKey: .usage)
-        services = try values.decode([RuntimeInventoryService].self, forKey: .services)
-    }
-}
-
 public struct RuntimeInventoryImageVariant: Codable, Equatable, Hashable, Sendable {
     public let digest: String
     public let architecture: String
@@ -679,6 +576,7 @@ public enum RuntimeInventoryBuilder {
             health: container.health,
             labels: container.labels,
             ownership: container.ownership,
+            initExit: container.initExit,
             initConfiguration: container.initConfiguration,
             ports: container.ports,
             publishedSockets: container.publishedSockets,
@@ -775,6 +673,15 @@ public enum RuntimeInventoryBuilder {
             throw RuntimeInventoryError.limitExceeded
         }
         let ownership = try normalize(container.ownership)
+        let initExit = try container.initExit.map { exit in
+            guard container.lifecycle == .exited, ownership?.providerID == .appleContainerization,
+                  RuntimeExitedInstance(runtimeInstanceID: container.runtimeID, initExit: exit).isValid else {
+                throw RuntimeInventoryError.malformedRecord
+            }
+            return RuntimeInventoryInitExit(
+                operationID: try text(exit.operationID, redactionPolicy: redactionPolicy), exitCode: exit.exitCode
+            )
+        }
         let labels = try normalizeLabels(
             container.labels,
             ownership: ownership,
@@ -810,6 +717,7 @@ public enum RuntimeInventoryBuilder {
             health: health,
             labels: labels,
             ownership: ownership,
+            initExit: initExit,
             initConfiguration: try normalize(
                 container.initConfiguration,
                 redactionPolicy: redactionPolicy

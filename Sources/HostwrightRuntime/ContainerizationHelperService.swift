@@ -328,35 +328,6 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
     }
 }
 
-public struct ContainerizationHelperMutationPayload: Codable, Equatable, Sendable {
-    public let resourceIdentifier: String
-    public let resourceUUID: String
-    public let expectedOwnership: RuntimeInventoryOwnershipEvidence?
-
-    public init(resourceIdentifier: String, resourceUUID: String,
-                expectedOwnership: RuntimeInventoryOwnershipEvidence? = nil) {
-        self.resourceIdentifier = resourceIdentifier
-        self.resourceUUID = resourceUUID
-        self.expectedOwnership = expectedOwnership
-    }
-}
-
-public struct ContainerizationHelperMutationResult: Codable, Equatable, Sendable {
-    public let resourceIdentifier: String
-    public let lifecycle: RuntimeInventoryLifecycleState
-    public let verified: Bool
-
-    public init(
-        resourceIdentifier: String,
-        lifecycle: RuntimeInventoryLifecycleState,
-        verified: Bool
-    ) {
-        self.resourceIdentifier = resourceIdentifier
-        self.lifecycle = lifecycle
-        self.verified = verified
-    }
-}
-
 public struct ContainerizationHelperCancellationPayload: Codable, Equatable, Sendable {
     public let targetRequestID: UUID
 
@@ -902,6 +873,12 @@ public actor ContainerizationHelperDispatcher {
             validate: { request in
                 _ = try Self.requireMutation(request, resourceUUID: request.payload.resourceUUID)
                 try Self.requireText(request.payload.resourceIdentifier)
+                if let exit = request.payload.expectedExitedInstance {
+                    guard operation == .start, exit.isValid,
+                          let prior = request.payload.expectedOwnership, prior.fencingToken == request.mutationContext?.fencingToken else {
+                        throw ContainerizationHelperServiceError.invalidPayload
+                    }
+                }
                 if let prior = request.payload.expectedOwnership {
                     guard HostwrightResourceUUID.isValid(prior.resourceUUID),
                           HostwrightResourceUUID.isValid(prior.projectUUID),

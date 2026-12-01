@@ -200,10 +200,15 @@ class RuntimeProvenanceAssemblerTests(unittest.TestCase):
                 stdout.write(json.dumps(value).encode())
                 return subprocess.CompletedProcess(command, 0)
             with mock.patch("subprocess.run", side_effect=authenticated):
+                version = ASSEMBLER.RELEASE_LINE.target().removeprefix("v")
                 consumed = CORRESPONDING_SOURCE.verify(
                     first, expected_source=manifest["sourceCommit"],
-                    expected_version=ASSEMBLER.RELEASE_LINE.target().removeprefix("v"),
+                    expected_version=version,
                 )
+                with self.assertRaisesRegex(ValueError, "differs from accepted source/version"):
+                    CORRESPONDING_SOURCE.verify(
+                        first, expected_source=manifest["sourceCommit"], expected_version=version + "-rc.1"
+                    )
             self.assertEqual(consumed["releaseSourceRevision"], manifest["sourceCommit"])
 
     def test_missing_changed_extra_and_symlink_inputs_are_rejected(self):

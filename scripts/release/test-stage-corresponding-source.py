@@ -3,6 +3,7 @@ import copy,importlib.util,pathlib,subprocess,tempfile,unittest
 from unittest import mock
 spec=importlib.util.spec_from_file_location('fixtures',pathlib.Path(__file__).with_name('test-staged-release.py'));fixtures=importlib.util.module_from_spec(spec);spec.loader.exec_module(fixtures)
 source=fixtures.stage.source_stage
+VERSION=fixtures.FIXTURE_VERSION
 spec=importlib.util.spec_from_file_location('signature',pathlib.Path(__file__).with_name('verify-kernel-source-signature.py'));signature=importlib.util.module_from_spec(spec);spec.loader.exec_module(signature)
 spec=importlib.util.spec_from_file_location('bundle',pathlib.Path(__file__).with_name('corresponding-source.py'));bundle_verifier=importlib.util.module_from_spec(spec);spec.loader.exec_module(bundle_verifier)
 class SourceTests(unittest.TestCase):
@@ -13,7 +14,7 @@ class SourceTests(unittest.TestCase):
    for diagnostic,expected in [(b'archive checksum mismatch', 'archive checksum mismatch'),(b'', '(no stderr)'),(b'x'*9000+b'\xffsignature rejected','[stderr truncated to final 8192 bytes]')]:
     error=subprocess.CalledProcessError(17,['verifier'],stderr=diagnostic)
     with mock.patch.object(source.subprocess,'run',side_effect=error):
-     with self.assertRaises(ValueError) as failure:source.install(stage,prepared/'source','a'*40,'0.0.2')
+     with self.assertRaises(ValueError) as failure:source.install(stage,prepared/'source','a'*40,VERSION)
     message=str(failure.exception)
     self.assertIn('independent source verifier failed with exit 17:',message);self.assertIn(expected,message)
     self.assertLess(len(message),8300)
@@ -23,26 +24,26 @@ class SourceTests(unittest.TestCase):
   with tempfile.TemporaryDirectory() as temporary:
    root=pathlib.Path(temporary);fixtures.source_fixture(root)
    path=root/'source/source-manifest.json';original=source.parse(path.read_bytes())
-   for update in [dict(version='0.0.2-rc.1'),dict(releaseSourceRevision='b'*40),dict(upstreamSignatureVerified=False),dict(preparedSourceState=dict(head='a'*40,clean=False,gitStatusSHA256=source.EMPTY_STATUS_SHA256)),dict(preparedSourceState=dict(head='a'*40,clean=True,gitStatusSHA256='0'*64))]:
+   for update in [dict(version=VERSION+'-rc.1'),dict(releaseSourceRevision='b'*40),dict(upstreamSignatureVerified=False),dict(preparedSourceState=dict(head='a'*40,clean=False,gitStatusSHA256=source.EMPTY_STATUS_SHA256)),dict(preparedSourceState=dict(head='a'*40,clean=True,gitStatusSHA256='0'*64))]:
     body=copy.deepcopy(original);body.update(update)
-    with self.assertRaises(ValueError):source.validate_manifest(body,'a'*40,'0.0.2')
+    with self.assertRaises(ValueError):source.validate_manifest(body,'a'*40,VERSION)
  def test_missing_extra_tampered_and_symlink_assets_refused(self):
   with tempfile.TemporaryDirectory() as temporary:
    root=pathlib.Path(temporary);binding=fixtures.source_fixture(root);directory=root/'source';archive=directory/binding['archive']['fileName']
    archive.write_bytes(b'tampered')
-   with self.assertRaises(ValueError):source.descriptor(root,'a'*40,'0.0.2')
+   with self.assertRaises(ValueError):source.descriptor(root,'a'*40,VERSION)
    archive.unlink()
-   with self.assertRaises(ValueError):source.descriptor(root,'a'*40,'0.0.2')
+   with self.assertRaises(ValueError):source.descriptor(root,'a'*40,VERSION)
    archive.symlink_to(directory/'source-manifest.json')
-   with self.assertRaises(ValueError):source.descriptor(root,'a'*40,'0.0.2')
+   with self.assertRaises(ValueError):source.descriptor(root,'a'*40,VERSION)
  def test_failed_install_cleans_only_new_source_directory(self):
   with tempfile.TemporaryDirectory() as temporary:
    root=pathlib.Path(temporary);prepared=root/'prepared';prepared.mkdir();fixtures.source_fixture(prepared);stage=root/'stage';stage.mkdir();(stage/'historic').write_bytes(b'preserve')
    with mock.patch.object(source,'verify_contract',side_effect=ValueError('unqualified runtime')):
-    with self.assertRaises(ValueError):source.install(stage,prepared/'source','a'*40,'0.0.2')
+    with self.assertRaises(ValueError):source.install(stage,prepared/'source','a'*40,VERSION)
    self.assertFalse((stage/'source').exists());self.assertEqual((stage/'historic').read_bytes(),b'preserve')
    (stage/'source').mkdir();(stage/'source/owned-by-other').write_bytes(b'preserve')
-   with self.assertRaises(ValueError):source.install(stage,prepared/'source','a'*40,'0.0.2')
+   with self.assertRaises(ValueError):source.install(stage,prepared/'source','a'*40,VERSION)
    self.assertEqual((stage/'source/owned-by-other').read_bytes(),b'preserve')
  def test_contract_invokes_independent_verifier_and_compares_product_source_evidence(self):
   import io,tarfile,zipfile,subprocess
@@ -58,13 +59,14 @@ class SourceTests(unittest.TestCase):
    def write_product(body):
     with zipfile.ZipFile(product,'w') as zip:zip.writestr('artifact/share/doc/hostwright/runtime-license-inventory.json',source.canonical(body))
     (release/'release-manifest.json').write_bytes(source.canonical(dict(artifactID='artifact',archive=dict(fileName=product.name,sha256=source.sha(product)))))
-   write_product(runtime);binding=source.descriptor(root,'a'*40,'0.0.2')
-   verified=dict(archiveSHA256=binding['archive']['sha256'],manifestSHA256=binding['manifest']['sha256'],releaseSourceRevision='a'*40,version='0.0.2')
+   write_product(runtime);binding=source.descriptor(root,'a'*40,VERSION)
+   verified=dict(archiveSHA256=binding['archive']['sha256'],manifestSHA256=binding['manifest']['sha256'],releaseSourceRevision='a'*40,version=VERSION)
    with mock.patch.object(source.subprocess,'run',return_value=subprocess.CompletedProcess([],0,stdout=source.canonical(verified))) as verifier:
-    self.assertEqual(source.verify_contract(root,'a'*40,'0.0.2'),binding)
+    self.assertEqual(source.verify_contract(root,'a'*40,VERSION),binding)
     argv=verifier.call_args.args[0]
     self.assertEqual(argv[argv.index('--expected-manifest-sha256')+1],binding['manifest']['sha256'])
     self.assertEqual(argv[argv.index('--expected-source')+1],'a'*40)
+    self.assertEqual(argv[argv.index('--expected-version')+1],VERSION)
     self.assertEqual(argv[argv.index('--staged-root')+1],str(root))
    with source.runtime_verifier().open_source_archive(archive) as opened:
     with self.assertRaisesRegex(ValueError,'legacy runtime source'):
@@ -113,9 +115,9 @@ class SourceTests(unittest.TestCase):
     archive.writestr('artifact/share/doc/hostwright/runtime-license-inventory.json',source.canonical(runtime))
     archive.writestr('artifact/share/hostwright/containerization/kernel/vmlinux',payload)
    (release/'release-manifest.json').write_bytes(source.canonical(dict(artifactID='artifact',archive=dict(fileName=product.name,sha256=source.sha(product)))))
-   binding=source.descriptor(root,'a'*40,'0.0.2')
+   binding=source.descriptor(root,'a'*40,VERSION)
    def verify():
-    return bundle_verifier.verify(bundle,binding['archive']['sha256'],binding['manifest']['sha256'],'a'*40,'0.0.2',staged_root=root)
+    return bundle_verifier.verify(bundle,binding['archive']['sha256'],binding['manifest']['sha256'],'a'*40,VERSION,staged_root=root)
    runtime_verifier=bundle_verifier.runtime_verifier()
    with mock.patch.object(bundle_verifier,'runtime_verifier',return_value=runtime_verifier),mock.patch.object(runtime_verifier,'open_source_archive',wraps=runtime_verifier.open_source_archive) as open_archive,mock.patch.object(bundle_verifier,'staged_product_verifier',return_value=source),mock.patch.object(source,'qualified_runtime',return_value={'verified':True}) as validator:
     self.assertEqual(verify()['archiveSHA256'],binding['archive']['sha256'])

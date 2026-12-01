@@ -485,11 +485,14 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
       "HOSTWRIGHT_NODE_ADD_TEST_SOCKET": socket,
       "HOSTWRIGHT_NODE_ADD_TEST_DIRECTORY": home.path,
     ]) { _, value in value }
-    let path = strdup(executable)
+    let path = executable.withCString { strdup($0) }
     defer { free(path) }
-    var arguments = [executable, "-XCTest", selector, bundle].map { strdup($0) } + [nil]
+    let command = [executable, "-XCTest", selector, bundle]
+    var arguments = command.map { argument in argument.withCString { strdup($0) } }
+    arguments.append(nil)
     defer { for argument in arguments { free(argument) } }
-    var variables = environment.map { strdup("\($0.key)=\($0.value)") } + [nil]
+    var variables = environment.map { entry in "\(entry.key)=\(entry.value)".withCString { strdup($0) } }
+    variables.append(nil)
     defer { for variable in variables { free(variable) } }
     guard let path, arguments.dropLast().allSatisfy({ $0 != nil }),
           variables.dropLast().allSatisfy({ $0 != nil }) else { throw POSIXError(.ENOMEM) }

@@ -8,6 +8,17 @@ import unittest
 
 
 class RuntimeIngredientGateTests(unittest.TestCase):
+    def test_final_assembly_preflights_checkout_and_binds_attested_loader(self):
+        workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/runtime-ingredients.yml").read_text()
+        final = workflow.split("\n  runtime-provenance:\n", 1)[1]
+        inventory = final.index('validate-third-party-notices.py --root "$GITHUB_WORKSPACE" --require-qualified')
+        self.assertLess(final.index('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"'), inventory)
+        self.assertLess(inventory, final.index("Download the successful native producer fragment"))
+        self.assertLess(final.index('for subject in loader-build-inputs.tar.gz hostwright-netfilter-first'), final.index(
+            'cmp "$RUNNER_TEMP/runtime-loader/hostwright-netfilter-first"'))
+        self.assertLess(final.index('cmp "$RUNNER_TEMP/runtime-loader/hostwright-netfilter-first"'),
+                        final.index("Prepare and verify the combined runtime source closure"))
+
     def test_upload_retains_all_checksummed_evidence_without_build_caches(self):
         workflow = (Path(__file__).resolve().parents[2] / ".github/workflows/runtime-ingredients.yml").read_text()
         step = workflow.split("      - name: Retain rebuilt ingredients for the reviewed pin update\n")[1].split("      - name:")[0]

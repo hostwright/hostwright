@@ -525,6 +525,8 @@ ADR 0009 rules apply: one source of truth, unsupported fields fail, and a breaki
 
 ## 6. Work plan
 
+The [workstream index](WORKSTREAM_INDEX.md) links each work item to its GitHub issue.
+
 V3-xx IDs are stable identifiers. Follow the dependency column and publish two or three related, dependency-ready GitHub issues at a time. Include the verified acceptance results in the PR, confirm closure after merge, and then publish the next batch. Start with [V3-11](https://github.com/hostwright/hostwright/issues/458) and [V3-12](https://github.com/hostwright/hostwright/issues/459).
 
 Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a short exit note in the issue. The definition of done for each issue is code, unit tests, an integration test where a boundary is crossed, docs in the same PR, and review.

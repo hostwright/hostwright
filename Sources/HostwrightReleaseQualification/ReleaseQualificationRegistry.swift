@@ -1453,9 +1453,9 @@ public struct ReleaseQualificationLocalLaneRunner: Sendable {
         )
         let entries = try parseDocumentationTree(treeResult.standardOutput)
         let selected = entries.filter {
-            Self.documentationSnapshotPaths.contains($0.path) || $0.path == "contracts/v0.0.3/versions.json" ||
-                ($0.path.hasPrefix("docs/") &&
-                    ($0.path.hasSuffix(".md") || $0.path.hasSuffix(".mdx"))) ||
+            Self.documentationSnapshotPaths.contains($0.path) ||
+                $0.path.wholeMatch(of: /contracts\/v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\/versions\.json/) != nil ||
+                ($0.path.hasPrefix("docs/") && ($0.path.hasSuffix(".md") || $0.path.hasSuffix(".mdx"))) ||
                 ($0.path.hasPrefix("examples/") && $0.path.hasSuffix("/hostwright.yaml"))
         }
         guard selected.allSatisfy({ $0.size <= ReleaseQualificationLimits.maximumSourceFileBytes }) else {

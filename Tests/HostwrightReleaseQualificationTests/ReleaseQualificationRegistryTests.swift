@@ -132,7 +132,7 @@ private func releaseQualificationRepositoryCommit(
     return commit
 }
 
-private func runReleaseQualificationGit(
+func runReleaseQualificationGit(
     _ arguments: [String],
     in root: URL
 ) throws {

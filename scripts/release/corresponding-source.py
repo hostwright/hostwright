@@ -10,9 +10,19 @@ import os
 import pathlib
 import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 import shutil
+
+RELEASE_LINE = sys.modules.get('hostwright_release_line')
+if RELEASE_LINE is None:
+    line_spec = importlib.util.spec_from_file_location(
+        'hostwright_release_line', pathlib.Path(__file__).with_name('release_line.py')
+    )
+    RELEASE_LINE = importlib.util.module_from_spec(line_spec)
+    sys.modules['hostwright_release_line'] = RELEASE_LINE
+    line_spec.loader.exec_module(RELEASE_LINE)
 
 PINS = dict(kernelVersion='6.18.15', kernelConfigurationVersion='186',
             kernelSourceSHA256='7c716216c3c4134ed0de69195701e677577bbcdd3979f331c182acd06bf2f170',
@@ -203,7 +213,11 @@ def verify(bundle, expected_archive=None, expected_manifest=None, expected_sourc
 
 
 def valid_version(version):
-    return re.fullmatch(r'0\.0\.2(?:-dev\.(?:[1-9][0-9]{0,2})|-rc\.(?:[1-9][0-9]?))?',version) is not None
+    try:
+        RELEASE_LINE.shape(version)
+        return True
+    except ValueError:
+        return False
 
 
 def source_state(root):
@@ -337,7 +351,7 @@ def prepare(args):
     for source in sorted((root/'ThirdPartyLicenses/runtime-sdk-source-notices').rglob('*')):
         if source.is_file():add('licenses/sdk-candidate/'+str(source.relative_to(root/'ThirdPartyLicenses/runtime-sdk-source-notices')),source)
     add('SOURCE_DISTRIBUTION.md',root/'docs/reference/corresponding-source-bundle.md')
-    for name in ['corresponding-source.py','verify-kernel-source-signature.py']:
+    for name in ['corresponding-source.py','release_line.py','verify-kernel-source-signature.py']:
         if (root/'scripts/release'/name).exists():add('verification/'+name,root/'scripts/release'/name)
     records=[]
     for path,file in sorted(inputs.items()):

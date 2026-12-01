@@ -21,6 +21,7 @@ def module(name, filename):
 assembler = module('assembler', 'assemble-qualification.py')
 fixtures = module('fixtures', 'test-staged-release.py')
 stage = assembler.staged
+FIXTURE_VERSION = fixtures.FIXTURE_VERSION
 
 
 class AssemblyTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class AssemblyTests(unittest.TestCase):
         self.raw.mkdir()
         (self.bundle / 'release').mkdir(parents=True)
         (self.bundle / 'Formula').mkdir()
-        manifest = dict(sourceCommit='a'*40, packageVersion='0.0.2', releaseTag='v0.0.2')
+        manifest = dict(sourceCommit='a'*40, packageVersion=FIXTURE_VERSION, releaseTag='v' + FIXTURE_VERSION)
         for key, name in [('archive','artifact.zip'), ('package','artifact.pkg'),
                           ('archiveSBOM','archive.spdx.json'), ('packageSBOM','pkg.spdx.json')]:
             path = self.bundle / 'release' / name
@@ -46,7 +47,7 @@ class AssemblyTests(unittest.TestCase):
         (self.bundle / 'release/release-manifest.json').write_text(json.dumps(manifest))
         (self.bundle / 'Formula/hostwright.rb').write_text('formula')
         self.binding = fixtures.source_fixture(self.bundle)
-        inventory = stage.inventory(self.bundle, 'a'*40, '0.0.2', '123', '1')
+        inventory = stage.inventory(self.bundle, 'a'*40, FIXTURE_VERSION, '123', '1')
         (self.bundle / 'stage-inventory.json').write_text(json.dumps(inventory))
         inventory_hash = stage.digest(self.bundle / 'stage-inventory.json')
         self.inputs = dict(kind='hostwright.qualification-inputs.v1', gates={})
@@ -64,7 +65,7 @@ class AssemblyTests(unittest.TestCase):
             self.inputs['gates'][name] = f'{name}/complete.json'
         self.input_path = self.raw / 'qualification-inputs.json'
         self.input_path.write_text(json.dumps(self.inputs))
-        self.args = argparse.Namespace(commit='a'*40, version='0.0.2', run='123', attempt='1',
+        self.args = argparse.Namespace(commit='a'*40, version=FIXTURE_VERSION, run='123', attempt='1',
             stage=self.bundle,
             input_root=self.raw, inputs='qualification-inputs.json', output=self.root / 'export')
 
@@ -79,7 +80,7 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(digest, stage.digest(output / 'evidence-inventory.json'))
         self.assertEqual(set(inventory['files']), {p.relative_to(output).as_posix()
             for p in output.rglob('*') if p.is_file() and p.name != 'evidence-inventory.json'})
-        fixtures.retention.retain(output, self.root / 'retained', digest, 'a'*40, '0.0.2')
+        fixtures.retention.retain(output, self.root / 'retained', digest, 'a'*40, FIXTURE_VERSION)
         args = argparse.Namespace(**vars(self.args), evidence=output, producer='maintainer', acceptance_run='456')
         args.output = self.root / 'accepted.json'
         with mock.patch.object(stage.source_stage, 'verify_contract', return_value=self.binding):
@@ -87,7 +88,7 @@ class AssemblyTests(unittest.TestCase):
         self.assertEqual(set(stage.load(args.output)['gates']), stage.REQUIRED_GATES)
         receipt = stage.load(args.output)
         command = [sys.executable, str(pathlib.Path(__file__).with_name('staged-release.py')),
-                   'receipt', '--root', str(self.bundle), '--commit', 'a'*40, '--version', '0.0.2',
+                   'receipt', '--root', str(self.bundle), '--commit', 'a'*40, '--version', FIXTURE_VERSION,
                    '--run', '123', '--attempt', '1', '--receipt', str(args.output)]
         self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
         for field, value in [('gates', {}), ('qualificationPolicy', 'old'), ('inventorySHA256', 'f'*64)]:
@@ -104,7 +105,7 @@ class AssemblyTests(unittest.TestCase):
     def test_invalid_lane_never_creates_an_export(self):
         path = self.raw / 'working-product/complete.json'
         original = self.reports['working-product']
-        changes = [('sourceCommit','b'*40), ('version','0.0.2-rc.2'), ('status','blocked'),
+        changes = [('sourceCommit','b'*40), ('version',f'{FIXTURE_VERSION}-rc.2'), ('status','blocked'),
                    ('executionMode','mock'), ('sourceCleanAfter',False),
                    ('cleanupStatus','failed'), ('inventorySHA256','f'*64),
                    ('passedChecks',[]), ('attachments',{}), ('blockers',['unsupported'])]

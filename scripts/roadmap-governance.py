@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate the v0.0.2 roadmap and enforce evidence-gated closure."""
+"""Validate the active release roadmap and enforce evidence-gated PR closure."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from release.release_line import roadmap_dir, shape
+
 
 ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_MANIFEST = ROOT / "docs" / "roadmap" / "v0.0.2" / "issues.json"
+HISTORICAL_MANIFEST = ROOT / "docs" / "roadmap" / "v0.0.2" / "issues.json"
 REPOSITORY = "hostwright/hostwright"
 RELEASE_LABEL = "roadmap:v0.0.2"
 ASSIGNEE = "d3v07"
@@ -65,8 +67,46 @@ def require(condition: bool, message: str) -> None:
         raise GovernanceError(message)
 
 
+def validate_work_plan(document: dict[str, Any]) -> dict[str, Any]:
+    release = document.get("release")
+    try:
+        stable_release = isinstance(release, str) and release.startswith("v") and shape(release[1:])[1] == "stable"
+    except ValueError:
+        stable_release = False
+    require(stable_release, "work plan requires a stable release target")
+    require(document.get("repository") == REPOSITORY, f"roadmap repository must be {REPOSITORY}")
+    phases = document.get("phases")
+    require(isinstance(phases, list) and phases, "roadmap requires phases")
+    for number, phase in enumerate(phases):
+        require(isinstance(phase, dict) and type(phase.get("number")) is int
+                and phase["number"] == number and isinstance(phase.get("title"), str)
+                and phase["title"].strip(), "roadmap phases must be titled and contiguous from zero")
+    issues = document.get("issues")
+    require(isinstance(issues, list) and issues, "roadmap requires issues")
+    numbers = set()
+    markers = set()
+    occupied_phases = set()
+    for issue in issues:
+        require(isinstance(issue, dict), "every roadmap issue must be an object")
+        number, marker, phase, title = (issue.get(key) for key in ("number", "marker", "phase", "title"))
+        require(type(number) is int and number > 0 and number not in numbers, "roadmap issue numbers must be positive and unique")
+        require(isinstance(marker, str) and re.fullmatch(r"[A-Z][0-9]+-[0-9]+", marker)
+                and marker not in markers, "roadmap work item markers must be unique")
+        require(type(phase) is int and 0 <= phase < len(phases), f"issue #{number} has an unknown phase")
+        require(isinstance(title, str) and title.strip() and "\n" not in title, f"issue #{number} has an invalid title")
+        numbers.add(number)
+        markers.add(marker)
+        occupied_phases.add(phase)
+    require(occupied_phases == set(range(len(phases))), "each roadmap phase requires an issue")
+    return document
+
+
 def validate_manifest(path: Path) -> dict[str, Any]:
     document = load_json(path)
+    if re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", path.parent.name):
+        require(document.get("release") == path.parent.name, "roadmap release differs from its directory")
+    if document.get("schemaVersion") == 3:
+        return validate_work_plan(document)
     require(document.get("schemaVersion") == 2, "roadmap schemaVersion must be 2")
     require(document.get("repository") == REPOSITORY, f"roadmap repository must be {REPOSITORY}")
     require(document.get("release") == "v0.0.2", "roadmap release must be v0.0.2")
@@ -249,7 +289,7 @@ def check_pull_request(event_path: Path, manifest_path: Path) -> None:
         return
 
     errors: list[str] = []
-    deferred = {issue["number"] for issue in document["issues"] if issue["releaseDisposition"] == "deferred"}
+    deferred = {issue["number"] for issue in document["issues"] if issue.get("releaseDisposition") == "deferred"}
     if closure_numbers & deferred:
         errors.append("deferred issues must close explicitly as not_planned, never through implementation closure keywords")
     if "status:verification" not in labels_from(event, "pull_request"):
@@ -322,8 +362,14 @@ def enforce_issue_closure(event_path: Path, manifest_path: Path, token: str) -> 
     require(isinstance(issue, dict) and isinstance(issue.get("number"), int), "event has no issue number")
     number = issue["number"]
     roadmap_by_number = {record["number"]: record for record in document["issues"]}
+    if document["schemaVersion"] == 3:
+        if number not in roadmap_by_number and manifest_path != HISTORICAL_MANIFEST:
+            enforce_issue_closure(event_path, HISTORICAL_MANIFEST, token)
+        elif number in roadmap_by_number:
+            print(f"roadmap governance: issue #{number} follows its {document['release']} work-item acceptance criteria")
+        return
     if number not in roadmap_by_number:
-        print(f"roadmap governance: issue #{number} is outside the v0.0.2 roadmap")
+        print(f"roadmap governance: issue #{number} is outside the {document['release']} roadmap")
         return
 
     record = roadmap_by_number[number]
@@ -384,7 +430,7 @@ Closes #{issue_number}
 
 def self_test(manifest_path: Path) -> None:
     document = validate_manifest(manifest_path)
-    target = next(issue["number"] for issue in document["issues"] if issue["kind"] == "workstream")
+    target = next(issue["number"] for issue in document["issues"] if issue.get("kind", "workstream") == "workstream")
     valid_event = {
         "pull_request": {
             "body": valid_evidence_body(target),
@@ -417,6 +463,9 @@ def self_test(manifest_path: Path) -> None:
             require("Dirty must be false" in str(error), "invalid dirty evidence did not fail for the expected reason")
         else:
             raise GovernanceError("invalid dirty evidence unexpectedly passed")
+    if document["schemaVersion"] == 3:
+        print("roadmap governance: work-plan self-test passed")
+        return
     deferred = next(issue for issue in document["issues"] if issue["releaseDisposition"] == "deferred")
     required = next(issue for issue in document["issues"] if issue["releaseDisposition"] == "required")
     deferred_closed = {"state": "closed", "state_reason": "not_planned", "body": SCOPE_URL}
@@ -467,25 +516,26 @@ def self_test(manifest_path: Path) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("command", choices=["validate", "check-pr", "enforce-closure", "self-test"])
-    parser.add_argument("--manifest", type=Path, default=DEFAULT_MANIFEST)
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument("--event", type=Path, default=Path(os.environ.get("GITHUB_EVENT_PATH", "")))
     arguments = parser.parse_args()
 
     try:
+        manifest = arguments.manifest or roadmap_dir(ROOT) / "issues.json"
         if arguments.command == "validate":
-            document = validate_manifest(arguments.manifest)
-            print(f"roadmap governance: validated {len(document['issues'])} v0.0.2 issues")
+            document = validate_manifest(manifest)
+            print(f"roadmap governance: validated {len(document['issues'])} {document['release']} issues")
         elif arguments.command == "check-pr":
             require(str(arguments.event), "--event or GITHUB_EVENT_PATH is required")
-            check_pull_request(arguments.event, arguments.manifest)
+            check_pull_request(arguments.event, manifest)
         elif arguments.command == "enforce-closure":
             require(str(arguments.event), "--event or GITHUB_EVENT_PATH is required")
             token = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
             require(bool(token), "GH_TOKEN or GITHUB_TOKEN is required")
-            enforce_issue_closure(arguments.event, arguments.manifest, token or "")
+            enforce_issue_closure(arguments.event, manifest, token or "")
         else:
-            self_test(arguments.manifest)
-    except GovernanceError as error:
+            self_test(manifest)
+    except (GovernanceError, OSError, ValueError) as error:
         print(f"roadmap governance failed: {error}", file=sys.stderr)
         return 1
     return 0

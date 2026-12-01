@@ -797,7 +797,8 @@ final class NetworkHelperServiceTunnelManager:
                 route: wireRoute,
                 credentials: credentials,
                 host: endpoint.host,
-                port: endpoint.port
+                port: endpoint.port,
+                maximumConnections: execution.effectiveMaximumConnections
             )
             do {
                 try listener.start(
@@ -853,6 +854,7 @@ final class NetworkHelperServiceTunnelManager:
             let forwarder = try HostwrightTunnelLocalForwarder(
                 initialTunnel: connection,
                 endpoint: localForwardEndpoint,
+                maximumConnections: execution.effectiveMaximumConnections,
                 connect: connect
             )
             do {
@@ -968,8 +970,7 @@ final class NetworkHelperServiceTunnelManager:
             metrics: controller.metrics(
                 routeUUID: route.routeUUID
             ),
-            reconnectDelayMilliseconds:
-                reconnectDelayMilliseconds
+            reconnectDelayMilliseconds: reconnectDelayMilliseconds
         )
     }
 
@@ -994,9 +995,7 @@ final class NetworkHelperServiceTunnelManager:
         drain: Bool
     ) {
         switch session.transport {
-        case .listener(let listener, let forwarder):
-            forwarder.stop()
-            listener.stop()
+        case .listener(_, let forwarder): forwarder.stop()
         case .dialer(let connection, let forwarder):
             forwarder.stop()
             if drain {

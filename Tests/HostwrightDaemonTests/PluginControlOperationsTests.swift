@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import HostwrightCore
 import XCTest
 
 @testable import HostwrightControlPlane
@@ -507,7 +508,7 @@ final class PluginControlOperationsTests: XCTestCase {
         signerIdentifier: signerIdentifier, source: source)
       let unsigned = PluginPackageManifest(
         identifier: "dev.hostwright.plugin", packageVersion: version,
-        hostwrightCompatibility: ">=0.0.2,<0.0.3", providerKind: .wasi, entrypoint: "plugin.wasm",
+        hostwrightCompatibility: "=\(HostwrightIdentity.releaseTarget.dropFirst())", providerKind: .wasi, entrypoint: "plugin.wasm",
         grants: [PluginGrant(capability: .diagnostics, scope: "read")],
         artifactDigest: try XCTUnwrap(contentDigests.first(where: { $0.path == "plugin.wasm" })?.digest),
         contentDigests: contentDigests, provenance: provenance,

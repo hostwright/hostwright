@@ -68,24 +68,6 @@ public enum HostwrightCLI {
         }
     }
 
-    public static func usageFailure(
-        _ error: CLIUsageError,
-        output: CLIOutputFormat = .text
-    ) -> CLIRunResult {
-        failure(
-            code: .commandUsage,
-            message: "\(error.message)\n\n\(helpText)",
-            output: output
-        )
-    }
-
-    public static func diagnosticFailure(
-        _ diagnostic: HostwrightDiagnostic,
-        output: CLIOutputFormat = .text
-    ) -> CLIRunResult {
-        failure(code: diagnostic.code, message: diagnostic.message, output: output)
-    }
-
     public static func renderControlEventStream(
         stateDatabasePath: String,
         projectName: String?,
@@ -1296,7 +1278,7 @@ public enum HostwrightCLI {
         issues.map(\.rendered).joined(separator: "\n") + "\n"
     }
 
-    private static func failure(code: HostwrightErrorCode, message: String, output: CLIOutputFormat = .text) -> CLIRunResult {
+    static func failure(code: HostwrightErrorCode, message: String, output: CLIOutputFormat = .text) -> CLIRunResult {
         let exitCode = CLIExitCode.mapped(from: code)
         let redactedMessage = RuntimeRedactionPolicy.default.redact(message)
         if output == .json {

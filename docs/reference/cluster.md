@@ -73,6 +73,19 @@ administration permission for that worker. The result includes the worker UUID,
 the new membership epoch, and the revocation operation UUID. Run
 `hostwright node show build-worker --json` to read the recorded `Revoked` condition.
 
+The control daemon fences the worker's live connection and tries to deliver a
+scoped cleanup request. On receipt, the worker stops its cluster-owned replicas
+and removes its cluster credentials. If cleanup cannot reach the worker, run the
+reset locally through its daemon with the control Mac offline if needed.
+
+```bash
+hostwright node reset --dry-run --json
+hostwright node reset --confirm-plan <sha256> --json
+```
+
+Use the plan digest returned by the dry run. If cleanup is interrupted, repeat
+the same confirmation. Publish revocation on the control Mac with `node remove`.
+
 ## Back up the control store
 
 With the daemon available, run:

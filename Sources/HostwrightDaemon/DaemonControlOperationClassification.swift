@@ -1,3 +1,5 @@
+import CryptoKit
+import Foundation
 import HostwrightCommandTransport
 import HostwrightControlPlane
 
@@ -28,4 +30,17 @@ enum DaemonControlOperationClassification {
       }
       return mutatingOperations.contains(request.operation)
     }
+}
+
+extension HostwrightDaemonControlService {
+  static func lifecycleOperationIdentity(
+    subjectID: String, request: ControlRequestEnvelope
+  ) throws -> String {
+    let identity = try ControlPlaneCanonicalJSON.encode([
+      subjectID, request.operation,
+      request.idempotencyKey == nil ? "request-id" : "idempotency-key",
+      request.idempotencyKey ?? request.requestID
+    ])
+    return SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
+  }
 }

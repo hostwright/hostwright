@@ -394,18 +394,6 @@ public enum CLICommand: Equatable, Sendable {
         }
     }
 
-    public static func outputFormatHint(arguments: [String]) -> CLIOutputFormat? {
-        if arguments.contains("--json") {
-            return .json
-        }
-        guard let outputIndex = arguments.firstIndex(of: "--output"),
-              arguments.indices.contains(arguments.index(after: outputIndex))
-        else {
-            return nil
-        }
-        return CLIOutputFormat(rawValue: arguments[arguments.index(after: outputIndex)])
-    }
-
     private static func daemonCommand(arguments: [String]) throws -> CLICommand {
         guard arguments.count >= 2 else {
             throw CLIUsageError(

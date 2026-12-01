@@ -14,7 +14,9 @@ extension HostwrightDaemonControlService {
     environment.initializeCluster = nil
     environment.issueClusterInvitation = nil
     environment.joinClusterWorker = nil
-    environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(store: store, keychain: clusterKeychain) : nil
+    environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(
+      store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
+    ) : nil
     environment.clusterNodeRoster = nil
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil

@@ -6,14 +6,23 @@ import HostwrightState
 package struct ClusterWorkerReset: @unchecked Sendable {
     package typealias RuntimeResolver = @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter
 
+    package enum RuntimeMode: Equatable, Sendable {
+        case production
+        #if HOSTWRIGHT_TEST_RUNTIME
+        case isolatedRecording
+        #endif
+    }
+
     private let store: SQLiteStateStore
     private let repository: ClusterWorkerResetRepository
     private let isolatedKeychain: SecKeychain?
+    private let runtimeMode: RuntimeMode
 
-    package init(store: SQLiteStateStore, keychain: SecKeychain? = nil) {
+    package init(store: SQLiteStateStore, keychain: SecKeychain? = nil, runtimeMode: RuntimeMode = .production) {
         self.store = store
         repository = ClusterWorkerResetRepository(store: store)
         isolatedKeychain = keychain
+        self.runtimeMode = runtimeMode
     }
 
     package func preview() throws -> ClusterWorkerResetRepository.Plan {
@@ -69,7 +78,7 @@ package struct ClusterWorkerReset: @unchecked Sendable {
             guard capabilities.descriptor.providerID == provider else { throw ClusterWorkerResetError.cleanupIncomplete }
             for target in grouped[provider, default: []] {
                 try Task.checkCancellation()
-                guard try Self.isRunning(target, in: await adapter.inventory()) else { continue }
+                guard try Self.isRunning(target, in: await adapter.inventory(), mode: runtimeMode) else { continue }
                 let ownership = target.ownership
                 let context = RuntimeMutationContext(
                     providerID: provider, capabilitySHA256: capabilities.canonicalSHA256,
@@ -84,7 +93,9 @@ package struct ClusterWorkerReset: @unchecked Sendable {
                     confirmation: RuntimeMutationConfirmation(confirmed: true, reason: "Confirmed worker reset",
                                                               planHash: reset.planSHA256, context: context)
                 )
-                guard try !Self.isRunning(target, in: await adapter.inventory()) else { throw ClusterWorkerResetError.cleanupIncomplete }
+                guard try !Self.isRunning(target, in: await adapter.inventory(), mode: runtimeMode) else {
+                    throw ClusterWorkerResetError.cleanupIncomplete
+                }
             }
         }
         while true {
@@ -109,11 +120,19 @@ package struct ClusterWorkerReset: @unchecked Sendable {
         return completed
     }
 
-    static func isRunning(_ target: ClusterWorkerResetRepository.Target, in inventory: RuntimeInventory) throws -> Bool {
+    static func isRunning(
+        _ target: ClusterWorkerResetRepository.Target, in inventory: RuntimeInventory, mode: RuntimeMode = .production
+    ) throws -> Bool {
         let provider = target.ownership.providerID
-        guard (provider == .appleContainerCLI && inventory.authority == .appleContainerCLIRuntimeList)
-            || (provider == .appleContainerization && inventory.authority == .appleContainerizationRuntimeList)
-        else { throw ClusterWorkerResetError.cleanupIncomplete }
+        let authorized = switch inventory.authority {
+        case .appleContainerCLIRuntimeList: provider == .appleContainerCLI
+        case .appleContainerizationRuntimeList: provider == .appleContainerization
+        #if HOSTWRIGHT_TEST_RUNTIME
+        case .testRecordingRuntimeLedger: mode == .isolatedRecording && provider == .appleContainerCLI
+        #endif
+        case .incomplete: false
+        }
+        guard authorized else { throw ClusterWorkerResetError.cleanupIncomplete }
         let matches = inventory.containers.filter {
             $0.ownership?.resourceUUID == target.ownership.resourceUUID || $0.name == target.resourceIdentifier
                 || $0.runtimeID == target.resourceIdentifier

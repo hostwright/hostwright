@@ -1048,6 +1048,7 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     try withPrivateHome { home in
       let fixture = try makeService(home: home, role: .worker)
       let store = SQLiteStateStore(configuration: fixture.stateConfiguration)
+      let cluster = UUID().uuidString.lowercased()
       let control = UUID().uuidString.lowercased()
       let project = HostwrightResourceUUID.legacy(kind: "project", identifier: "project-cluster-owned")
       let digest = String(repeating: "a", count: 64)
@@ -1058,14 +1059,15 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
               singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
               certificate_generation, membership_epoch
             ) VALUES (1, ?, ?, ?, ?, 1, 1)
-            """, bindings: [.text(UUID().uuidString.lowercased()), .text(UUID().uuidString.lowercased()),
+            """, bindings: [.text(cluster), .text(UUID().uuidString.lowercased()),
                             .text(control), .text(digest)])
           try connection.run("""
             INSERT INTO cluster_accepted_assignments (
-              assignment_uuid, project_uuid, generation, fencing_token, manifest_sha256, placement_map_sha256, node_plan_sha256
-            ) VALUES (?, ?, 1, ?, ?, ?, ?)
-            """, bindings: [.text(UUID().uuidString.lowercased()), .text(project), .text(UUID().uuidString.lowercased()),
-                            .text(digest), .text(digest), .text(digest)])
+              assignment_uuid, project_uuid, cluster_uuid, generation, fencing_token, manifest_sha256,
+              placement_map_sha256, node_plan_sha256
+            ) VALUES (?, ?, ?, 1, ?, ?, ?, ?)
+            """, bindings: [.text(UUID().uuidString.lowercased()), .text(project), .text(cluster),
+                            .text(UUID().uuidString.lowercased()), .text(digest), .text(digest), .text(digest)])
         }
       }
       let manifest = home.appendingPathComponent("owned.yaml")

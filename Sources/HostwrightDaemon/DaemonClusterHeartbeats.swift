@@ -14,6 +14,23 @@ enum DaemonClusterHeartbeats {
         let session: ClusterEnrolledHeartbeat.ControlSession
     }
 
+    static func start(
+        store: SQLiteStateStore, control: ClusterEnrollmentAuthority?, worker: DaemonClusterEnrollment.Worker?
+    ) -> Task<Void, Never>? {
+        if let control {
+            return Task {
+                await withTaskGroup(of: Void.self) { tasks in
+                    tasks.addTask { await DaemonClusterEnrollment.poll(control) }
+                    tasks.addTask { await Self.control(store: store, enrollment: control) }
+                    await tasks.waitForAll()
+                }
+            }
+        }
+        return worker.map { enrollment in
+            Task { await Self.worker(store: store, enrollment: enrollment) }
+        }
+    }
+
     static func control(store: SQLiteStateStore, enrollment: ClusterEnrollmentAuthority) async {
         let authorityRepository = ClusterWorkerRemovalRepository(store: store)
         let endpoints = ClusterWorkerEndpointRepository(store: store)

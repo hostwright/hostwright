@@ -50,6 +50,44 @@ final class ClusterWorkerCapacityIngestTests: XCTestCase {
         }
     }
 
+    func testCustomGracePersistsTransitionsAndRecoversOnFreshHeartbeat() throws {
+        try withFixture { fixture in
+            let heartbeat = ClusterHeartbeatRepository(store: fixture.store)
+            let policy = try ClusterHeartbeatPolicy(notReadySeconds: 5, unknownSeconds: 20)
+            try heartbeat.refreshConditions(policy: policy, now: fixture.now)
+            try fixture.record(fixture.report())
+
+            for (elapsed, expected) in [(4.0, "Ready"), (5.0, "NotReady"), (19.0, "NotReady"), (20.0, "Unknown"), (21.0, "Unknown")] {
+                let now = fixture.now.addingTimeInterval(elapsed)
+                try heartbeat.refreshConditions(now: now)
+                XCTAssertEqual(try fixture.roster.load(nameOrUUID: "worker", now: now)?.condition, expected)
+            }
+            XCTAssertEqual(try fixture.conditions(), ["Ready", "NotReady", "Unknown"])
+
+            try fixture.record(fixture.report(pressureGeneration: 2, observedAt: 22), at: 22)
+            XCTAssertEqual(try fixture.roster.load(nameOrUUID: "worker", now: fixture.now.addingTimeInterval(22))?.condition, "Ready")
+            XCTAssertEqual(try fixture.conditions(), ["Ready", "NotReady", "Unknown", "Ready"])
+        }
+    }
+
+    func testEarlierAuthorityGenerationDoesNotKeepAWorkerReady() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            try fixture.store.withValidatedConnection { connection in
+                try connection.transaction {
+                    try connection.run("UPDATE cluster_identity SET certificate_generation = 2 WHERE singleton = 1")
+                    try connection.run("UPDATE cluster_nodes SET certificate_generation = 2 WHERE role = 'control'")
+                }
+            }
+            let now = fixture.now.addingTimeInterval(1)
+            try ClusterHeartbeatRepository(store: fixture.store).refreshConditions(now: now)
+            let worker = try XCTUnwrap(fixture.roster.load(nameOrUUID: "worker", now: now))
+            XCTAssertEqual(worker.condition, "Unknown")
+            XCTAssertEqual(worker.capacityStatus, .stale)
+            XCTAssertEqual(try fixture.conditions(), ["Ready", "Unknown"])
+        }
+    }
+
     func testRechecksExactPeerAndDurableMembershipBeforeWriting() throws {
         try withFixture { fixture in
             let report = try fixture.report()

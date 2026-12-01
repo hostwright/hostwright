@@ -30,8 +30,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private var stopped = false
   private var connections = Set<Int32>()
   private var clusterCapacityTimer: DispatchSourceTimer?
-  private var clusterEnrollmentTask: Task<Void, Never>?
-  private var clusterHeartbeatTask: Task<Void, Never>?
+  private var clusterLinkTask: Task<Void, Never>?
   private let clusterCapacityQueue = DispatchQueue(label: "dev.hostwright.cluster.capacity")
   private let connectionGroup = DispatchGroup()
   private let acceptQueue = DispatchQueue(label: "dev.hostwright.control.accept")
@@ -608,12 +607,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     lock.lock()
     self.listener = listener
     stopped = false
-    if let enrollmentAuthority {
-      clusterEnrollmentTask = Task { await DaemonClusterEnrollment.poll(enrollmentAuthority) }
-      clusterHeartbeatTask = Task { await DaemonClusterHeartbeats.control(store: store, enrollment: enrollmentAuthority) }
-    } else if let workerEnrollment {
-      clusterHeartbeatTask = Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: workerEnrollment) }
-    }
+    clusterLinkTask = DaemonClusterHeartbeats.start(store: store, control: enrollmentAuthority, worker: workerEnrollment)
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)
       let heartbeats = ClusterHeartbeatRepository(store: store)
@@ -869,14 +863,11 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     self.listener = nil
     let capacityTimer = clusterCapacityTimer
     clusterCapacityTimer = nil
-    let enrollmentTask = clusterEnrollmentTask
-    clusterEnrollmentTask = nil
-    let heartbeatTask = clusterHeartbeatTask
-    clusterHeartbeatTask = nil
+    let linkTask = clusterLinkTask
+    clusterLinkTask = nil
     lock.unlock()
     capacityTimer?.cancel()
-    enrollmentTask?.cancel()
-    heartbeatTask?.cancel()
+    linkTask?.cancel()
     if capacityTimer != nil { clusterCapacityQueue.sync {} }
     listener?.closeAndRemoveOwnedSocket()
     if DispatchQueue.getSpecific(key: acceptQueueKey) == nil {

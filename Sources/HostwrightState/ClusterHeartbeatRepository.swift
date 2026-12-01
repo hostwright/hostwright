@@ -35,10 +35,12 @@ package struct ClusterHeartbeatRepository: Sendable {
         WITH clock(now_ms) AS (VALUES (?)),
         evidence AS (
             SELECT n.*, c.recovery_hold, clock.now_ms, c.heartbeat_not_ready_ms, c.heartbeat_unknown_ms,
+                n.certificate_generation = c.certificate_generation AS current_generation,
                 CASE
                     WHEN n.role = 'control' AND n.certificate_generation = c.certificate_generation
                         AND n.capacity_report_json IS NOT NULL THEN n.capacity_received_at_ms
-                    WHEN n.role = 'worker' AND n.leaf_expires_at_ms > clock.now_ms THEN n.last_heartbeat_at_ms
+                    WHEN n.role = 'worker' AND n.certificate_generation = c.certificate_generation
+                        AND n.leaf_expires_at_ms > clock.now_ms THEN n.last_heartbeat_at_ms
                 END AS receipt_ms
             FROM cluster_nodes n
             JOIN cluster_identity c ON c.singleton = 1 AND c.certificate_generation IS NOT NULL

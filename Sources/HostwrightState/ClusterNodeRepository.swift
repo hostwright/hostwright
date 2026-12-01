@@ -79,7 +79,7 @@ package struct ClusterNodeRepository: Sendable {
     private static let roster = ClusterHeartbeatRepository.conditionQuery + "\n" + """
         SELECT node_uuid, name, role, current_condition, cordoned, last_heartbeat_at_ms,
                capacity_received_at_ms, capacity_sha256, capacity_report_json, recovery_hold,
-               revoked_at_ms, requires_reauthorization, leaf_expires_at_ms
+               revoked_at_ms, requires_reauthorization, leaf_expires_at_ms, current_generation
         FROM roster
         """
 
@@ -228,7 +228,7 @@ package struct ClusterNodeRepository: Sendable {
     }
 
     private static func status(_ row: [String?], now current: Int64) throws -> ClusterNodeStatusRecord {
-        guard row.count == 13, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
+        guard row.count == 14, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
               let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3] else {
             throw ClusterNodeReportError.invalidReport
         }
@@ -236,7 +236,7 @@ package struct ClusterNodeRepository: Sendable {
         let receivedAt = row[6].flatMap(Int64.init)
         let capacityStatus: ClusterNodeStatusRecord.CapacityStatus
         if let capacity, let receivedAt {
-            let validIdentity = row[9] == "0" && row[10] == nil && row[11] == "0"
+            let validIdentity = row[9] == "0" && row[10] == nil && row[11] == "0" && row[13] == "1"
                 && (role == .control || row[12].flatMap(Int64.init).map { $0 > current } == true)
             capacityStatus = validIdentity && isCurrent(capacity, receivedAt: receivedAt, now: current, remote: role == .worker)
                 ? .current : .stale

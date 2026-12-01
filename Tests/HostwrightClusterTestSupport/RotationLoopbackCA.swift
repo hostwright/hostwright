@@ -1,25 +1,32 @@
 import Foundation
 @preconcurrency import Security
-import XCTest
 import X509
 
-@testable import HostwrightCluster
+import HostwrightCluster
 import HostwrightControlPlane
 
-struct RotationLoopbackCA {
-    struct Leaf {
-        let handle: ClusterCertificateIdentityHandle
-        let key: Certificate.PrivateKey
-        let expiry: Date
+package struct RotationLoopbackCA {
+    package typealias MakeIdentityHandle = (SecIdentity, [SecCertificate], ClusterCertificateLeafCredential) -> ClusterCertificateIdentityHandle
+
+    private enum FixtureError: Error { case ephemeralKey, certificateIdentity }
+
+    package struct Leaf {
+        package let handle: ClusterCertificateIdentityHandle
+        package let key: Certificate.PrivateKey
+        package let expiry: Date
     }
 
-    let cluster: ClusterID
-    let generation: ClusterCertificateGeneration
-    let authority: ClusterCertificateAuthority
-    let certificate: Certificate
-    let key: Certificate.PrivateKey
+    package let cluster: ClusterID
+    package let generation: ClusterCertificateGeneration
+    package let authority: ClusterCertificateAuthority
+    package let certificate: Certificate
+    package let key: Certificate.PrivateKey
+    private let makeIdentityHandle: MakeIdentityHandle
 
-    init(cluster: ClusterID, generation: ClusterCertificateGeneration, now: Date) throws {
+    package init(
+        cluster: ClusterID, generation: ClusterCertificateGeneration, now: Date,
+        makeIdentityHandle: @escaping MakeIdentityHandle
+    ) throws {
         let key = try Certificate.PrivateKey(Self.inMemoryKey())
         let name = try DistinguishedName { CommonName("Hostwright Loopback CA") }
         let certificate = try Certificate(
@@ -39,16 +46,19 @@ struct RotationLoopbackCA {
         self.generation = generation
         self.key = key
         self.certificate = certificate
+        self.makeIdentityHandle = makeIdentityHandle
         self.authority = try .init(
             clusterID: cluster, generation: generation, certificateDER: Data(certificate.serializeAsPEM().derBytes)
         )
     }
 
-    func leaf(node: ClusterNodeID, role: ClusterCertificateRole, lifetime: TimeInterval, now: Date) throws -> Leaf {
+    package func leaf(node: ClusterNodeID, role: ClusterCertificateRole, lifetime: TimeInterval, now: Date) throws -> Leaf {
         let privateKey = try Self.inMemoryKey()
         let leafKey = try Certificate.PrivateKey(privateKey)
         let identity = try ClusterCertificateIdentity(clusterID: cluster, nodeID: node, role: role, generation: generation)
-        let authorityKeyIdentifier = try XCTUnwrap(certificate.extensions.subjectKeyIdentifier?.keyIdentifier)
+        guard let authorityKeyIdentifier = try certificate.extensions.subjectKeyIdentifier?.keyIdentifier else {
+            throw FixtureError.certificateIdentity
+        }
         let subject = try DistinguishedName { CommonName("Hostwright Loopback \(role.rawValue)") }
         let certificate = try Certificate(
             version: .v3, serialNumber: .init(), publicKey: leafKey.publicKey,
@@ -64,16 +74,18 @@ struct RotationLoopbackCA {
             }, issuerPrivateKey: key
         )
         let der = try Data(certificate.serializeAsPEM().derBytes)
-        let securityCertificate = try XCTUnwrap(SecCertificateCreateWithData(nil, der as CFData))
-        let signingIdentity = try XCTUnwrap(SecIdentityCreate(nil, securityCertificate, privateKey))
-        let certificateAuthority = try XCTUnwrap(SecCertificateCreateWithData(nil, authority.certificateDER as CFData))
+        guard let securityCertificate = SecCertificateCreateWithData(nil, der as CFData),
+              let signingIdentity = SecIdentityCreate(nil, securityCertificate, privateKey),
+              let certificateAuthority = SecCertificateCreateWithData(nil, authority.certificateDER as CFData) else {
+            throw FixtureError.certificateIdentity
+        }
         // Transport validates the DER and SecIdentity, and does not resolve these opaque fields.
         let references = try ClusterCertificateOwnedReferences(
             keyPersistentReference: Data([1]), certificatePersistentReference: Data([2])
         )
         let credential = try ClusterCertificateLeafCredential(identity: identity, certificateDER: der, references: references)
         return Leaf(
-            handle: ClusterCertificateIdentityHandle(identity: signingIdentity, certificateChain: [certificateAuthority], credential: credential),
+            handle: makeIdentityHandle(signingIdentity, [certificateAuthority], credential),
             key: leafKey, expiry: try Certificate(derEncoded: Array(der)).notValidAfter
         )
     }
@@ -84,10 +96,12 @@ struct RotationLoopbackCA {
             kSecAttrKeyType: kSecAttrKeyTypeECSECPrimeRandom, kSecAttrKeySizeInBits: 256,
             kSecAttrIsSensitive: true, kSecAttrIsExtractable: false, kSecPrivateKeyAttrs: properties
         ]
-        let key = try XCTUnwrap(SecKeyCreateRandomKey(attributes as CFDictionary, nil))
-        let actual = try XCTUnwrap(SecKeyCopyAttributes(key) as NSDictionary?)
-        XCTAssertEqual((actual[kSecAttrIsPermanent] as? NSNumber)?.boolValue, false)
-        XCTAssertEqual((actual[kSecAttrIsExtractable] as? NSNumber)?.boolValue, false)
+        guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, nil),
+              let actual = SecKeyCopyAttributes(key) as NSDictionary?,
+              (actual[kSecAttrIsPermanent] as? NSNumber)?.boolValue == false,
+              (actual[kSecAttrIsExtractable] as? NSNumber)?.boolValue == false else {
+            throw FixtureError.ephemeralKey
+        }
         return key
     }
 }

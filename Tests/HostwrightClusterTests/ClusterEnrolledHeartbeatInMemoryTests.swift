@@ -3,6 +3,7 @@ import Network
 import XCTest
 
 @testable import HostwrightCluster
+import HostwrightClusterTestSupport
 import HostwrightControlPlane
 import HostwrightScheduler
 import HostwrightState
@@ -96,7 +97,9 @@ private struct HeartbeatFixture {
         let workerUUID = UUID()
         let workerID = ClusterNodeID(uuid: workerUUID)
         let generation = try ClusterCertificateGeneration(1)
-        let authority = try RotationLoopbackCA(cluster: cluster, generation: generation, now: now)
+        let authority = try RotationLoopbackCA(cluster: cluster, generation: generation, now: now) {
+            ClusterCertificateIdentityHandle(identity: $0, certificateChain: $1, credential: $2)
+        }
         let controlLeaf = try authority.leaf(node: controlID, role: .nodeAgentClient, lifetime: 600, now: now)
         let workerLeaf = try authority.leaf(node: workerID, role: .nodeAgentServer, lifetime: 600, now: now)
         let trust = try ClusterCertificateTrustBundle(clusterID: cluster, activeGeneration: generation, authorities: [authority.authority])

@@ -1,0 +1,252 @@
+import Darwin
+import Foundation
+import Network
+import XCTest
+
+import HostwrightCLI
+@testable import HostwrightCluster
+import HostwrightClusterTestSupport
+import HostwrightCommandTransport
+import HostwrightControlPlane
+import HostwrightControlSecurity
+import HostwrightControlTransport
+@testable import HostwrightDaemon
+import HostwrightPolicy
+import HostwrightState
+
+final class DaemonClusterMeasuredRosterTests: XCTestCase {
+    func testNativeWorkerMeasurementReachesAuthenticatedShowAndList() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
+            .appendingPathComponent("hw-502-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try controlStore.migrate()
+        try workerStore.migrate()
+        let fixture = try MeasuredWorkerLink(controlStore: controlStore)
+        let roster = ClusterNodeRepository(store: controlStore)
+        let cli = try MeasuredRosterControlCLI(root: root, store: controlStore, roster: roster)
+        let show = ["node", "show", fixture.workerID.uuidString.lowercased(), "--json"]
+
+        let unreported = try await cli.run(show, as: Show.self).node
+        XCTAssertEqual(unreported.nodeUUID, fixture.workerID)
+        XCTAssertEqual(unreported.capacityStatus, "unavailable")
+        XCTAssertNil(unreported.capacity)
+
+        try ClusterControlCapacitySampler(store: controlStore).sample()
+        let received = try await fixture.ingestMeasurement(from: workerStore, into: roster)
+        XCTAssertEqual(received.capacity.nodeID, fixture.workerID)
+        XCTAssertEqual(received.pressure.nodeID, fixture.workerID)
+        XCTAssertGreaterThan(received.capacity.capacity["cpu"], 0)
+        XCTAssertGreaterThan(received.capacity.capacity["memory"], 0)
+        XCTAssertEqual(try workerStore.schedulerAdmissions.nodeCapacity(nodeID: fixture.workerID), received.capacity)
+        XCTAssertEqual(try workerStore.schedulerAdmissions.hostPressure(nodeID: fixture.workerID), received.pressure)
+
+        let shown = try await cli.run(show, as: Show.self).node
+        XCTAssertEqual(shown.nodeUUID, fixture.workerID)
+        XCTAssertEqual(shown.capacityStatus, "current")
+        XCTAssertEqual(shown.capacity, received)
+        let listed = try await cli.run(["node", "list", "--json"], as: List.self).nodes
+        XCTAssertEqual(listed.count, 2)
+        XCTAssertEqual(listed.first { $0.nodeUUID == fixture.workerID }, shown)
+        let control = try XCTUnwrap(listed.first { $0.nodeUUID == fixture.authority.controlNodeUUID })
+        XCTAssertEqual(control.capacityStatus, "current")
+        XCTAssertEqual(control.capacity?.capacity.nodeID, fixture.authority.controlNodeUUID)
+        XCTAssertEqual(control.capacity?.pressure.nodeID, fixture.authority.controlNodeUUID)
+
+        let receipt = try XCTUnwrap(shown.capacityReceivedAtMilliseconds)
+        let stale = try XCTUnwrap(roster.load(
+            nameOrUUID: fixture.workerID.uuidString,
+            now: Date(timeIntervalSince1970: Double(receipt) / 1_000 + 31)
+        ))
+        XCTAssertEqual(stale.capacityStatus, .stale)
+        XCTAssertEqual(stale.capacity, received)
+    }
+
+    private struct Show: Decodable, Sendable { let node: Node }
+    private struct List: Decodable, Sendable { let nodes: [Node] }
+
+    private struct Node: Decodable, Equatable, Sendable {
+        let nodeUUID: UUID
+        let capacityStatus: String
+        let capacityReceivedAtMilliseconds: Int64?
+        let capacity: ClusterNodeCapacityReport?
+    }
+}
+
+private struct MeasuredWorkerLink: Sendable {
+    let workerID: UUID
+    let authority: ClusterWorkerRemovalAuthority
+    private let control: ClusterNodeAgentTransportSecurityAdapter
+    private let worker: ClusterNodeAgentTransportSecurityAdapter
+
+    init(controlStore: SQLiteStateStore) throws {
+        let now = Date()
+        let generation = try ClusterCertificateGeneration(1)
+        var createdCA: RotationLoopbackCA?
+        let identity = try ClusterControlIdentityRepository(store: controlStore).initialize(
+            productVersion: "0.0.3", hasPersistedCredentials: { false }, recover: { _, _ in nil }
+        ) { cluster, node in
+            let ca = try RotationLoopbackCA(cluster: .init(uuid: cluster), generation: generation, now: now) {
+                ClusterCertificateIdentityHandle(identity: $0, certificateChain: $1, credential: $2)
+            }
+            createdCA = ca
+            return try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: ca.authority.certificateDER)
+        }
+        let authority = try XCTUnwrap(ClusterWorkerRemovalRepository(store: controlStore).controlAuthority())
+        let ca = try XCTUnwrap(createdCA)
+        let clusterID = ClusterID(uuid: identity.clusterUUID)
+        let controlID = ClusterNodeID(uuid: identity.controlNodeUUID)
+        let workerID = UUID()
+        let workerNodeID = ClusterNodeID(uuid: workerID)
+        let controlLeaf = try ca.leaf(node: controlID, role: .nodeAgentClient, lifetime: 600, now: now)
+        let workerLeaf = try ca.leaf(node: workerNodeID, role: .nodeAgentServer, lifetime: 600, now: now)
+        let workerClientLeaf = try ca.leaf(node: workerNodeID, role: .nodeAgentClient, lifetime: 600, now: now)
+        let trust = try ClusterCertificateTrustBundle(clusterID: clusterID, activeGeneration: generation, authorities: [ca.authority])
+        let timestamp = try ClusterEnrolledLinkHandshake.milliseconds()
+        self.control = try ClusterNodeAgentTransportSecurityAdapter(
+            side: .client, clusterID: clusterID, localNodeID: controlID, peerNodeID: workerNodeID,
+            peerGeneration: generation, localIdentity: controlLeaf.handle, trustBundle: trust, nowMilliseconds: timestamp
+        )
+        self.worker = try ClusterNodeAgentTransportSecurityAdapter(
+            side: .server, clusterID: clusterID, localNodeID: workerNodeID, peerNodeID: controlID,
+            peerGeneration: generation, localIdentity: workerLeaf.handle, trustBundle: trust, nowMilliseconds: timestamp
+        )
+        self.workerID = workerID
+        self.authority = authority
+        try controlStore.withValidatedConnection { connection in
+            try connection.run("""
+                INSERT INTO cluster_nodes (node_uuid, name, role, condition, versions_json, address, certificate_generation,
+                    leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256)
+                VALUES (?, 'measured-worker', 'worker', 'Unknown', '{}', '127.0.0.1:4431', 1, ?, ?, ?)
+                """, bindings: [
+                    .text(workerID.uuidString.lowercased()), .int64(Int64(workerLeaf.expiry.timeIntervalSince1970 * 1_000)),
+                    .text(workerLeaf.handle.credential.certificateSHA256), .text(workerClientLeaf.handle.credential.certificateSHA256)
+                ])
+        }
+    }
+
+    func ingestMeasurement(from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository) async throws -> ClusterNodeCapacityReport {
+        let timeout = Duration.seconds(5)
+        let workerID = self.workerID
+        let sampler = ClusterControlCapacitySampler(store: workerStore)
+        let epoch = ClusterMembershipEpoch(try XCTUnwrap(UInt64(exactly: authority.membershipEpoch)))
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: worker)
+        let report: ClusterNodeCapacityReport
+        do {
+            async let accepted = withQUICTimeout(timeout) {
+                var arrivals = listener.links.makeAsyncIterator()
+                let next = await arrivals.next()
+                return try XCTUnwrap(next)
+            }
+            let link = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: control, handshakeTimeout: timeout)
+            defer { link.cancel() }
+            let servingLink = try await accepted
+            defer { servingLink.cancel() }
+            guard case .client(let peer) = servingLink.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+            let serving = Task {
+                try await ClusterEnrolledHeartbeat.serve(
+                    on: servingLink, timeout: timeout, authorityForEpoch: { proposed in
+                        guard proposed == epoch else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                        return try ClusterSessionAuthority(
+                            clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+                            membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
+                            credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer)
+                        )
+                    }, sample: { try sampler.measure(nodeID: workerID) }
+                )
+            }
+            defer { serving.cancel() }
+            let session = try await ClusterEnrolledHeartbeat.establishControl(
+                on: link, controlIdentity: control.localIdentity, membershipEpoch: epoch, timeout: timeout
+            )
+            report = try await session.readCapacity(timeout: timeout)
+            try roster.recordWorkerReport(report, authenticatedWorker: .init(
+                clusterUUID: authority.clusterUUID, nodeUUID: workerID, certificateGeneration: authority.authorityGeneration,
+                authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
+            ), authority: authority)
+        } catch {
+            await listener.shutdown()
+            throw error
+        }
+        await listener.shutdown()
+        return report
+    }
+
+    private struct LiveControlLeaf: ClusterSessionCredentialGenerationAuthorizing {
+        let peer: ClusterCertificatePeer
+
+        func permits(_ credential: ClusterSessionCredential, nowMilliseconds: UInt64) throws -> Bool {
+            try credential == peer.sessionCredential()
+                && peer.notValidBeforeMilliseconds <= nowMilliseconds && nowMilliseconds < peer.notValidAfterMilliseconds
+        }
+    }
+}
+
+private struct MeasuredRosterControlCLI: Sendable {
+    private let listener: ControlUnixSocketListener
+    private let server: PersistentControlConnectionServer
+    private let transport: HostwrightCommandTransportEnvironment
+
+    init(root: URL, store: SQLiteStateStore, roster: ClusterNodeRepository) throws {
+        let subject = "measured-roster-owner"
+        let now = ISO8601DateFormatter().string(from: Date())
+        let identity = try DarwinCurrentControlCodeIdentity.inspect()
+        try store.controlIdentities.bootstrap(ControlPeerIdentityRecord(
+            subjectID: subject, userID: UInt32(geteuid()), codeIdentity: identity,
+            declaredBySubjectID: subject, declaredAt: now, updatedAt: now
+        ))
+        try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subject, timestamp: now)
+        let adapter = try SQLiteControlIdentitySecurityAdapter(store: store, sessionLifetime: 60)
+        let sockets = try ControlUnixSocketListener(path: root.appendingPathComponent("control.sock").path)
+        let authenticator = ControlPeerAuthenticator(
+            policy: try ControlPeerTrustPolicy(expectedUserID: UInt32(geteuid()), pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash]),
+            subjectResolver: adapter, sessionStore: adapter
+        )
+        var environment = CLIEnvironment.live
+        environment.clusterNodeRoster = roster
+        let commandEnvironment = environment
+        let authorization = RBACAuthorizationEngine(repository: store.rbac)
+        self.server = try PersistentControlConnectionServer(
+            authenticator: authenticator, requestRepository: ControlRequestRepository(store: store),
+            daemonGeneration: 1, socketIdentity: sockets.identity, mutatingOperations: [],
+            requestPreparer: { _, request in
+                let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: commandEnvironment))
+                return try PersistentControlPreparedRequest(request: prepared.request, execution: { _, _ in
+                    try CLIControlCommandExecutor.execute(prepared: prepared)
+                })
+            },
+            auditRecorder: TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore()),
+            authorizer: { peer, request, time in
+                try authorization.authorize(subject: peer.binding.subject, request: request, at: time)
+            }
+        ) { _, _, _ in
+            throw PersistentControlServerError.invalidRequest
+        }
+        self.listener = sockets
+        let client = PersistentControlClient(
+            socketPath: sockets.path,
+            serverTrustPolicy: PersistentControlServerTrustPolicy(pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash])
+        )
+        var transport = HostwrightCommandTransportEnvironment.live
+        transport.socketPath = { client.socketPath }
+        transport.workingDirectory = { root.path }
+        transport.persistentSend = { _, request in try client.send(request) }
+        self.transport = transport
+    }
+
+    func run<Output: Decodable & Sendable>(_ arguments: [String], as output: Output.Type) async throws -> Output {
+        let serving = Task.detached { [listener, server] in
+            let descriptor = try listener.accept(timeoutMilliseconds: 10_000)
+            defer { _ = Darwin.close(descriptor) }
+            try server.serve(descriptor: descriptor)
+        }
+        let result = await Task.detached { [transport] in
+            HostwrightCommandRunner.run(arguments: arguments, environment: transport)
+        }.value
+        try await serving.value
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        return try JSONDecoder().decode(output, from: Data(result.standardOutput.utf8))
+    }
+}

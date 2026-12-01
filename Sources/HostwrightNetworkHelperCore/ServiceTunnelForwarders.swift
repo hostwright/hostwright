@@ -290,7 +290,7 @@ final class HostwrightTunnelLocalForwarder:
     }
 }
 
-private struct HostwrightTunnelForwarding: Sendable {
+struct HostwrightTunnelForwarding: Sendable {
     private static let writeTimeoutMilliseconds: Int64 = 30_000
     private static let channel = 1
 

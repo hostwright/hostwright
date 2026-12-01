@@ -897,7 +897,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
         }
     }
 
-    private func reserve(_ bytes: Int) throws {
+    func reserve(_ bytes: Int) throws {
         try stateLock.withLock {
             guard outstandingFrames <
                     Self.maximumOutstandingFrames,
@@ -910,7 +910,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
         }
     }
 
-    private func release(_ bytes: Int) {
+    func release(_ bytes: Int) {
         stateLock.withLock {
             outstandingFrames -= 1
             outstandingBytes -= bytes

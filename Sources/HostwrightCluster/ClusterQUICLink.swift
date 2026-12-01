@@ -104,7 +104,7 @@ public final class ClusterQUICListener: Sendable {
 
     public func cancel() { listener.cancel() }
 
-    package func shutdown() async { try? await listener.shutdown() }
+    package func shutdown() async { await listener.shutdown() }
 }
 
 /// A join-only link cannot be used as an enrolled node link.
@@ -190,7 +190,7 @@ final class ClusterEnrollmentQUICListener: Sendable {
         return ClusterEnrollmentQUICListener(listener: listener)
     }
 
-    func shutdown() async throws { try await listener.shutdown() }
+    func shutdown() async { await listener.shutdown() }
 }
 
 private final class QUICListener<Link: Sendable>: Sendable {
@@ -300,8 +300,8 @@ private final class QUICListener<Link: Sendable>: Sendable {
             acceptedGroups.cancel()
             nativeClosure.cancel { listener.cancel() }
             await admission.shutdown()
-            async let drained: Void? = try? acceptedGroups.drain()
-            await nativeClosure.wait()
+            async let drained: Void = acceptedGroups.drainForPortRelease()
+            await nativeClosure.waitForPortRelease()
             _ = await drained
             throw error
         }
@@ -314,13 +314,13 @@ private final class QUICListener<Link: Sendable>: Sendable {
         Task { await admission.shutdown() }
     }
 
-    func shutdown() async throws {
+    func shutdown() async {
         cancel()
         await admission.shutdown()
         defer { listener.withLock { $0 = nil } }
-        async let drained: Void = acceptedGroups.drain()
-        try await nativeClosure.waitForTerminal()
-        try await drained
+        async let drained: Void = acceptedGroups.drainForPortRelease()
+        await nativeClosure.waitForPortRelease()
+        await drained
     }
 
     deinit { cancel() }
@@ -701,7 +701,7 @@ final class QUICGroup: Sendable {
 
     func waitForShutdown() async { await nativeClosure.wait() }
 
-    func waitForTerminal() async throws { try await nativeClosure.waitForTerminal() }
+    func waitForPortRelease() async { await nativeClosure.waitForPortRelease() }
 
     private static func startStream(
         _ connection: NWConnection,

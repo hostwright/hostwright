@@ -66,10 +66,10 @@ package enum ClusterEnrollmentQUICExchange {
                 throw ClusterQUICLinkError.closed
             }
         } catch {
-            try? await listener.shutdown()
+            await listener.shutdown()
             throw error
         }
-        try await listener.shutdown()
+        await listener.shutdown()
         return receipt
     }
 

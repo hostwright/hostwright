@@ -105,6 +105,7 @@ final class QUICClosure: Sendable {
         var askedToCancel = false
         var terminal = false
         var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+        var releaseWaiters: [CheckedContinuation<Void, Never>] = []
     }
 
     private let state = Mutex(State())
@@ -119,16 +120,29 @@ final class QUICClosure: Sendable {
     }
 
     func signal() {
-        let waiters = state.withLock { state in
+        let (waiters, releases) = state.withLock { state in
             state.terminal = true
             let values = Array(state.waiters.values)
+            let releases = state.releaseWaiters
             state.waiters.removeAll()
-            return values
+            state.releaseWaiters.removeAll()
+            return (values, releases)
         }
         for waiter in waiters { waiter.resume() }
+        for waiter in releases { waiter.resume() }
     }
 
     func wait() async { try? await waitForTerminal() }
+
+    // Closing a port lease must outlive cancellation of the operation that owned it.
+    func waitForPortRelease() async {
+        await withCheckedContinuation { waiter in
+            state.withLock { state in
+                if state.terminal { waiter.resume() }
+                else { state.releaseWaiters.append(waiter) }
+            }
+        }
+    }
 
     func waitForTerminal(timeout: Duration = .seconds(2)) async throws {
         try await withQUICTimeout(timeout) {
@@ -195,11 +209,10 @@ final class QUICAcceptedGroups: Sendable {
         for group in groups { group.cancel() }
     }
 
-    func drain() async throws {
+    func drainForPortRelease() async {
         let groups = state.withLock { Array($0.groups.values) }
-        try await withThrowingTaskGroup(of: Void.self) { tasks in
-            for group in groups { tasks.addTask { try await group.waitForTerminal() } }
-            try await tasks.waitForAll()
+        await withTaskGroup(of: Void.self) { tasks in
+            for group in groups { tasks.addTask { await group.waitForPortRelease() } }
         }
     }
 }

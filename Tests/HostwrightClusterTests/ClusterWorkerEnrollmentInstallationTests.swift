@@ -179,7 +179,7 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         } catch {
             firstWorkerFailure = error
         }
-        try await listener.shutdown()
+        await listener.shutdown()
         XCTAssertTrue(String(describing: firstWorkerFailure).contains("worker membership interrupted over QUIC"))
         XCTAssertThrowsError(try worker.activeIdentity(role: .nodeAgentServer))
         try fixture.workerStore.withValidatedConnection { connection in
@@ -280,7 +280,7 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
             denied = error
         }
         let workerResult = await boundedWorker.result
-        try await listener.shutdown()
+        await listener.shutdown()
         try workerResult.get()
         XCTAssertEqual(denied as? ClusterEnrollmentError, .invalidProof)
         XCTAssertEqual(try authority.invitationsForDial(), [token.invitation])

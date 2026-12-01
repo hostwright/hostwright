@@ -663,6 +663,9 @@ public enum ManifestCanonicalEncoder {
                 lines.append("      host: \(quote(relay.host))")
                 lines.append("      port: \(relay.port)")
             }
+            if let maximumConnections = tunnel.maximumConnections {
+                lines.append("    maximumConnections: \(maximumConnections)")
+            }
             if !tunnel.bonjourDiscovery {
                 lines.append("    bonjourDiscovery: false")
             }
@@ -924,20 +927,5 @@ public enum ManifestCanonicalEncoder {
                 lines.append("        size: \(quote(size))")
             }
         }
-    }
-
-    private static func appendArray(_ values: [String], key: String, indent: Int, to lines: inout [String]) {
-        guard !values.isEmpty else { return }
-        lines.append("\(String(repeating: " ", count: indent))\(key): \(array(values))")
-    }
-
-    private static func array(_ values: [String]) -> String {
-        "[" + values.map(quote).joined(separator: ", ") + "]"
-    }
-
-    private static func quote(_ value: String) -> String {
-        let data = try? JSONSerialization.data(withJSONObject: [value], options: [.withoutEscapingSlashes])
-        let encoded = data.flatMap { String(data: $0, encoding: .utf8) } ?? "[\"\"]"
-        return String(encoded.dropFirst().dropLast())
     }
 }

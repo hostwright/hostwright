@@ -118,27 +118,6 @@ public enum ManifestValidator {
         }
     }
 
-    public static func validated(_ text: String) throws -> HostwrightManifest {
-        let manifest = try ManifestParser.parse(text)
-        let issues = validate(manifest)
-        if !issues.isEmpty {
-            throw ManifestParseError.failed(issues)
-        }
-        return manifest
-    }
-
-    public static func validated(
-        _ text: String,
-        cancellationCheck: @escaping @Sendable () -> Bool
-    ) throws -> HostwrightManifest {
-        let manifest = try ManifestParser.parse(text, cancellationCheck: cancellationCheck)
-        let issues = validate(manifest)
-        if !issues.isEmpty {
-            throw ManifestParseError.failed(issues)
-        }
-        return manifest
-    }
-
     static func normalizedNetworkCIDR(_ rawValue: String, ipv6: Bool) -> String? {
         NetworkCIDR(rawValue, family: ipv6 ? .ipv6 : .ipv4)?.canonicalValue
     }
@@ -1361,6 +1340,14 @@ public enum ManifestValidator {
                         path: "\(path).authenticatedEndpoints"
                     )
                 )
+            }
+            if let limit = tunnel.maximumConnections,
+               tunnel.role == .localLoopback || !(1...HostwrightTunnelDeclaration.connectionLimit).contains(limit) {
+                issues.append(ManifestIssue(
+                    code: .manifestValidationFailed,
+                    message: "Tunnel '\(name)' maximumConnections must be 1 through \(HostwrightTunnelDeclaration.connectionLimit) on a listener or dialer.",
+                    path: "\(path).maximumConnections"
+                ))
             }
             validateTunnelRole(tunnel, name: name, path: path, issues: &issues)
             for (index, endpoint) in tunnel.authenticatedEndpoints.enumerated() {

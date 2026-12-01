@@ -142,3 +142,9 @@ public enum ManifestMigrator {
         return migrated
     }
 }
+
+struct ManifestMigrationParseResult {
+    let manifest: HostwrightManifest
+    let usedLegacyFlatResources: Bool
+    let legacyFlatResourcePaths: [String]
+}

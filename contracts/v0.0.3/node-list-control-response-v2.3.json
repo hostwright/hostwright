@@ -1,0 +1,13 @@
+{
+  "apiVersion": 2,
+  "protocolRevision": "2.3",
+  "requestID": "node-list-golden-1",
+  "status": "completed",
+  "reasonCode": "completed",
+  "result": {
+    "resultSchemaVersion": 1,
+    "exitCode": 0,
+    "standardOutput": "{\"kind\":\"node.list\",\"nodes\":[]}\n",
+    "standardError": ""
+  }
+}

@@ -5,6 +5,10 @@ local state and Keychain. Use a CLI, daemon, and bootstrap companion from the
 same installation. For a private foreground setup, use the same
 [local path settings](local-paths.md) for all three.
 
+`hostwright capabilities --json` reports Control API major 2, revision 2.3,
+cluster protocol v1, and the current SQLite schema. The `multi-host.cluster`
+entry is experimental and lists the evidence required for qualification.
+
 ## Initialize a control node
 
 Enroll the local CLI identity using the authenticated daemon bootstrap command.

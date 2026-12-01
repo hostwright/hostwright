@@ -8,90 +8,50 @@ enum DaemonClusterHeartbeats {
     private static let interval = Duration.seconds(2)
     private static let handshakeTimeout = Duration.seconds(3)
     private static let exchangeTimeout = Duration.seconds(5)
-    private struct WorkerLink: Sendable {
-        let target: ClusterWorkerEndpointRepository.Endpoint
-        let authority: ClusterWorkerRemovalAuthority
-        let session: ClusterEnrolledHeartbeat.ControlSession
-    }
-
-    static func start(
-        store: SQLiteStateStore, control: ClusterEnrollmentAuthority?, worker: DaemonClusterEnrollment.Worker?
-    ) -> Task<Void, Never>? {
-        if let control {
-            return Task {
-                await withTaskGroup(of: Void.self) { tasks in
-                    tasks.addTask { await DaemonClusterEnrollment.poll(control) }
-                    tasks.addTask { await Self.control(store: store, enrollment: control) }
-                    await tasks.waitForAll()
-                }
-            }
-        }
-        return worker.map { enrollment in
-            Task { await Self.worker(store: store, enrollment: enrollment) }
-        }
-    }
-
-    static func control(store: SQLiteStateStore, enrollment: ClusterEnrollmentAuthority) async {
+    static func control(
+        store: SQLiteStateStore, enrollment: ClusterEnrollmentAuthority, links: DaemonClusterControlLinks
+    ) async {
         let authorityRepository = ClusterWorkerRemovalRepository(store: store)
         let endpoints = ClusterWorkerEndpointRepository(store: store)
         let roster = ClusterNodeRepository(store: store)
         let clock = ContinuousClock()
-        var links: [UUID: WorkerLink] = [:]
-        defer { closeAll(&links) }
+        defer { links.discardAbsent([]) }
         while !Task.isCancelled {
             let nextTick = clock.now + interval
             do {
                 if let authority = try authorityRepository.controlAuthority() {
                     try await sweep(authority: authority, enrollment: enrollment, endpoints: endpoints,
-                                    authorityRepository: authorityRepository, roster: roster, links: &links)
+                                    authorityRepository: authorityRepository, roster: roster, links: links)
                 } else {
-                    closeAll(&links)
+                    links.discardAbsent([])
                 }
             } catch {
-                closeAll(&links)
+                links.discardAbsent([])
             }
             do { try await clock.sleep(until: nextTick) }
             catch { return }
         }
     }
 
-    private static func closeAll(_ links: inout [UUID: WorkerLink]) {
-        for worker in links.values { worker.session.cancel() }
-        links.removeAll()
-    }
-
     private static func sweep(
         authority: ClusterWorkerRemovalAuthority, enrollment: ClusterEnrollmentAuthority,
         endpoints: ClusterWorkerEndpointRepository, authorityRepository: ClusterWorkerRemovalRepository,
-        roster: ClusterNodeRepository, links: inout [UUID: WorkerLink]
+        roster: ClusterNodeRepository, links: DaemonClusterControlLinks
     ) async throws {
         var seen = Set<UUID>()
-        defer {
-            for absent in Set(links.keys).subtracting(seen) {
-                links.removeValue(forKey: absent)?.session.cancel()
-            }
-        }
+        defer { links.discardAbsent(seen) }
         var targets = try endpoints.activeEndpoints(
             generation: authority.authorityGeneration, after: nil, limit: batchSize, now: Date()
         )
         while !Task.isCancelled && !targets.isEmpty {
-            await withTaskGroup(of: (UUID, WorkerLink?).self) { group in
+            await withDiscardingTaskGroup { group in
                 for target in targets {
                     seen.insert(target.nodeUUID)
-                    let previous = links[target.nodeUUID]
                     group.addTask {
-                        let current = try? await poll(
-                            target, authority: authority, previous: previous, enrollment: enrollment,
-                            authorityRepository: authorityRepository, roster: roster
+                        try? await poll(
+                            target, authority: authority, enrollment: enrollment,
+                            authorityRepository: authorityRepository, roster: roster, links: links
                         )
-                        return (target.nodeUUID, current)
-                    }
-                }
-                for await (node, current) in group {
-                    if let current {
-                        links[node] = current
-                    } else {
-                        links.removeValue(forKey: node)?.session.cancel()
                     }
                 }
             }
@@ -104,21 +64,24 @@ enum DaemonClusterHeartbeats {
 
     private static func poll(
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
-        previous: WorkerLink?, enrollment: ClusterEnrollmentAuthority,
-        authorityRepository: ClusterWorkerRemovalRepository, roster: ClusterNodeRepository
-    ) async throws -> WorkerLink {
-        try authorityRepository.requireActiveWorker(
-            target.nodeUUID, authority: authority, presentedLeaf: .server(target.serverSHA256)
-        )
-        let worker: WorkerLink
+        enrollment: ClusterEnrollmentAuthority, authorityRepository: ClusterWorkerRemovalRepository,
+        roster: ClusterNodeRepository, links: DaemonClusterControlLinks
+    ) async throws {
+        let previous = links.link(for: target.nodeUUID)
+        let worker: DaemonClusterControlLinks.Link
         if let previous, previous.target == target, previous.authority == authority {
+            do {
+                try authorityRepository.requireActiveWorker(
+                    target.nodeUUID, authority: authority, presentedLeaf: .server(target.serverSHA256)
+                )
+            } catch {
+                links.discard(previous)
+                throw error
+            }
             worker = previous
         } else {
-            previous?.session.cancel()
-            worker = WorkerLink(
-                target: target, authority: authority,
-                session: try await connect(target, authority: authority, enrollment: enrollment,
-                                           authorityRepository: authorityRepository)
+            worker = try await establish(
+                target, authority: authority, enrollment: enrollment, repository: authorityRepository, links: links
             )
         }
         do {
@@ -132,20 +95,68 @@ enum DaemonClusterHeartbeats {
                     presentedLeaf: .server(worker.session.worker.certificateSHA256)
                 ), authority: authority
             )
-            return worker
         } catch {
-            worker.session.cancel()
+            links.discard(worker)
             throw error
         }
     }
 
-    private static func connect(
+    private static func establish(
+        _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
+        enrollment: ClusterEnrollmentAuthority, repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks
+    ) async throws -> DaemonClusterControlLinks.Link {
+        let session = try await connect(target, authority: authority, enrollment: enrollment, authorityRepository: repository)
+        let entry = DaemonClusterControlLinks.Link(target: target, authority: authority, session: session)
+        do {
+            try links.register(entry, repository: repository)
+            return entry
+        } catch {
+            session.cancel()
+            throw error
+        }
+    }
+
+    static func connect(
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
         enrollment: ClusterEnrollmentAuthority, authorityRepository: ClusterWorkerRemovalRepository
     ) async throws -> ClusterEnrolledHeartbeat.ControlSession {
+        let presentedLeaf = ClusterWorkerRemovalRepository.PresentedLeaf.server(target.serverSHA256)
+        try authorityRepository.requireActiveWorker(target.nodeUUID, authority: authority, presentedLeaf: presentedLeaf)
+        guard let epoch = UInt64(exactly: authority.membershipEpoch) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let (link, identity) = try await connectPinned(target, authority: authority, enrollment: enrollment)
+        do {
+            try authorityRepository.requireActiveWorker(target.nodeUUID, authority: authority, presentedLeaf: presentedLeaf)
+            return try await ClusterEnrolledHeartbeat.establishControl(
+                on: link, controlIdentity: identity, membershipEpoch: ClusterMembershipEpoch(epoch), timeout: exchangeTimeout
+            )
+        } catch {
+            link.cancel()
+            throw error
+        }
+    }
+
+    static func deliverRevokedRemoval(
+        _ intent: ClusterWorkerRemovalIntent, enrollment: ClusterEnrollmentAuthority,
+        repository: ClusterWorkerRemovalRepository, endpoints: ClusterWorkerEndpointRepository
+    ) async throws {
+        guard try repository.removal(for: intent.workerUUID) == intent,
+              let authority = try repository.controlAuthority(), authority.clusterUUID == intent.clusterUUID,
+              authority.controlNodeUUID == intent.controlNodeUUID, authority.membershipEpoch >= intent.revokedEpoch,
+              authority.authorityGeneration == intent.authorityGeneration, authority.authoritySHA256 == intent.authoritySHA256,
+              let target = try endpoints.revokedEndpoint(for: intent) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let (link, identity) = try await connectPinned(target, authority: authority, enrollment: enrollment)
+        defer { link.cancel() }
+        guard try repository.controlAuthority() == authority,
+              try repository.removal(for: intent.workerUUID) == intent else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: link, controlIdentity: identity, timeout: .seconds(4))
+    }
+
+    private static func connectPinned(
+        _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
+        enrollment: ClusterEnrollmentAuthority
+    ) async throws -> (ClusterQUICLink, ClusterNodeAgentTransportIdentity) {
         let (identity, trust) = try enrollment.controlTransportMaterial(for: authority)
         guard let generation = UInt64(exactly: authority.authorityGeneration),
-              let epoch = UInt64(exactly: authority.membershipEpoch),
               trust.authorities.contains(where: { $0.generation.value == generation && $0.certificateSHA256 == authority.authoritySHA256 })
         else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         let address = try ClusterEnrollmentAddress(target.address)
@@ -158,33 +169,27 @@ enum DaemonClusterHeartbeats {
         let link = try await ClusterQUICLink.connect(
             host: NWEndpoint.Host(address.host), port: address.port, adapter: adapter, handshakeTimeout: handshakeTimeout
         )
-        do {
-            guard case .server(let peer) = link.authenticatedPeer, peer.certificateSHA256 == target.serverSHA256,
-                  peer.authorityCertificateSHA256 == authority.authoritySHA256 else {
-                throw ClusterEnrolledLinkError.unauthorizedPeer
-            }
-            try authorityRepository.requireActiveWorker(
-                target.nodeUUID, authority: authority, presentedLeaf: .server(peer.certificateSHA256)
-            )
-            return try await ClusterEnrolledHeartbeat.establishControl(
-                on: link, controlIdentity: adapter.localIdentity, membershipEpoch: ClusterMembershipEpoch(epoch), timeout: exchangeTimeout
-            )
-        } catch {
+        guard case .server(let peer) = link.authenticatedPeer, peer.certificateSHA256 == target.serverSHA256,
+              peer.authorityCertificateSHA256 == authority.authoritySHA256 else {
             link.cancel()
-            throw error
+            throw ClusterEnrolledLinkError.unauthorizedPeer
         }
+        return (link, adapter.localIdentity)
     }
 
-    static func worker(store: SQLiteStateStore, enrollment: DaemonClusterEnrollment.Worker) async {
+    static func worker(
+        store: SQLiteStateStore, enrollment: DaemonClusterEnrollment.Worker, removal: ClusterWorkerRemovalHandler
+    ) async {
         let membership = ClusterWorkerMembershipRepository(store: store)
         let sampler = ClusterControlCapacitySampler(store: store)
         while !Task.isCancelled {
             do {
+                try await removal.resumePending()
                 let credential = try membership.workerCredential()
                 _ = try await enrollment.withListenerPort {
                     let adapter = try enrollment.installation.serverTransport(for: credential, now: Date())
                     let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: adapter)
-                    await supervise(listener, membership: membership, credential: credential, sampler: sampler)
+                    await supervise(listener, membership: membership, credential: credential, sampler: sampler, removal: removal)
                 }
             } catch {}
             do { try await Task.sleep(for: interval) }
@@ -194,14 +199,15 @@ enum DaemonClusterHeartbeats {
 
     private static func supervise(
         _ listener: ClusterQUICListener, membership: ClusterWorkerMembershipRepository,
-        credential: ClusterWorkerMembershipRepository.Credential, sampler: ClusterControlCapacitySampler
+        credential: ClusterWorkerMembershipRepository.Credential, sampler: ClusterControlCapacitySampler,
+        removal: ClusterWorkerRemovalHandler
     ) async {
         await withTaskGroup(of: Void.self) { tasks in
             tasks.addTask {
                 await withDiscardingTaskGroup { peers in
                     for await link in listener.links {
                         peers.addTask {
-                            await serve(link, membership: membership, credential: credential, sampler: sampler)
+                            await serve(link, membership: membership, credential: credential, sampler: sampler, removal: removal)
                         }
                     }
                     peers.cancelAll()
@@ -209,10 +215,13 @@ enum DaemonClusterHeartbeats {
             }
             tasks.addTask {
                 while !Task.isCancelled {
-                    guard (try? membership.workerCredential()) == credential,
-                          let now = try? ClusterEnrolledLinkHandshake.milliseconds(),
-                          UInt64(exactly: credential.expiresAtMilliseconds).map({ $0 > now }) == true else { return }
-                    do { try await Task.sleep(for: interval) }
+                    let current = (try? membership.workerCredential()) == credential
+                    let now = try? ClusterEnrolledLinkHandshake.milliseconds()
+                    let unexpired = now.flatMap { observed in
+                        UInt64(exactly: credential.expiresAtMilliseconds).map { $0 > observed }
+                    } == true
+                    guard unexpired, current || removal.isAcknowledging else { return }
+                    do { try await Task.sleep(for: current ? interval : .milliseconds(100)) }
                     catch { return }
                 }
             }
@@ -225,7 +234,8 @@ enum DaemonClusterHeartbeats {
 
     private static func serve(
         _ link: ClusterQUICLink, membership: ClusterWorkerMembershipRepository,
-        credential: ClusterWorkerMembershipRepository.Credential, sampler: ClusterControlCapacitySampler
+        credential: ClusterWorkerMembershipRepository.Credential, sampler: ClusterControlCapacitySampler,
+        removal: ClusterWorkerRemovalHandler
     ) async {
         defer { link.cancel() }
         guard case .client(let control) = link.authenticatedPeer,
@@ -244,7 +254,7 @@ enum DaemonClusterHeartbeats {
                         credentialGenerationAuthorizer: WorkerGate(membership: membership, credential: credential)
                     )
                 },
-                sample: { try sampler.measure(nodeID: credential.nodeUUID) }
+                sample: { try sampler.measure(nodeID: credential.nodeUUID) }, removal: removal
             )
         } catch {}
     }

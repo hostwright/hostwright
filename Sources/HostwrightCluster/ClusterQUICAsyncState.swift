@@ -21,9 +21,13 @@ final class QUICActiveStreams: Sendable {
         _ = state.withLock { $0.cancellations.removeValue(forKey: id) }
     }
 
-    func close() {
+    func cancelCurrent() { cancelAll(closing: false) }
+
+    func close() { cancelAll(closing: true) }
+
+    private func cancelAll(closing: Bool) {
         let cancellations = state.withLock { state in
-            state.closed = true
+            if closing { state.closed = true }
             let pending = Array(state.cancellations.values)
             state.cancellations.removeAll()
             return pending

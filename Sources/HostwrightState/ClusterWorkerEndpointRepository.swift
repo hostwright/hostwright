@@ -13,6 +13,25 @@ package struct ClusterWorkerEndpointRepository: Sendable {
         self.store = store
     }
 
+    package func revokedEndpoint(for intent: ClusterWorkerRemovalIntent) throws -> Endpoint? {
+        guard let server = intent.activeLeaves?.serverSHA256,
+              let now = ClusterNodeRepository.milliseconds(Date()) else { return nil }
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            guard let address = try connection.query(
+                """
+                SELECT address FROM cluster_nodes
+                WHERE role = 'worker' AND node_uuid = ? AND revoked_at_ms = ?
+                  AND server_certificate_sha256 = ? AND leaf_expires_at_ms > ?
+                """,
+                bindings: [
+                    .text(intent.workerUUID.uuidString.lowercased()), .int64(intent.revokedAtMilliseconds),
+                    .text(server), .int64(now)
+                ]
+            ).first?.first ?? nil else { return nil }
+            return Endpoint(nodeUUID: intent.workerUUID, address: address, serverSHA256: server)
+        }
+    }
+
     package func activeEndpoints(
         generation: Int64, after cursor: UUID?, limit: Int, now: Date
     ) throws -> [Endpoint] {

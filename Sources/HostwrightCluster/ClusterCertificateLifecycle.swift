@@ -655,7 +655,7 @@ public struct ClusterCertificateIdentityHandle: @unchecked Sendable {
     public let certificateChain: [SecCertificate]
     public let credential: ClusterCertificateLeafCredential
 
-    fileprivate init(
+    init(
         identity: SecIdentity,
         certificateChain: [SecCertificate],
         credential: ClusterCertificateLeafCredential

@@ -1024,6 +1024,7 @@ let package = Package(
             name: "HostwrightClusterTests",
             dependencies: [
                 "HostwrightCluster",
+                "HostwrightScheduler",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")

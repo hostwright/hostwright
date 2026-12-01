@@ -6,9 +6,145 @@ import X509
 
 @testable import HostwrightCluster
 import HostwrightControlPlane
-import HostwrightState
+@testable import HostwrightState
 
 final class ClusterRotationQUICInMemoryTests: XCTestCase {
+    func testRotationRecoversFromInterruptedSQLiteWrites() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "hostwright-rotation-state-\(UUID().uuidString)", isDirectory: true
+        )
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try RotationLoopbackFixture(root: root)
+        let original = try fixture.membership.workerCredential()
+        let requestBytes = try ControlPlaneCanonicalJSON.encode(fixture.requests)
+        let requestJSON = String(decoding: requestBytes, as: UTF8.self)
+        let now = try ClusterEnrollmentToken.milliseconds(Date())
+        var preparedOwners: [UUID] = []
+
+        func prepare() throws -> ClusterWorkerCertificateRotationRepository.Stage {
+            try fixture.workerRotation.begin(now: now, expectedMembershipEpoch: original.membershipEpoch) { stage in
+                XCTAssertEqual(stage.membership, original)
+                preparedOwners.append(stage.id)
+                return requestJSON
+            }
+        }
+
+        try interruptWrite(in: fixture.workerStore, before: "UPDATE OF requests_json ON cluster_worker_certificate_rotation") {
+            _ = try prepare()
+        }
+        let id = try XCTUnwrap(preparedOwners.first)
+        XCTAssertEqual(try fixture.membership.workerCredential(), original)
+        XCTAssertNil(try fixture.workerRotation.proof(id: id))
+        let prepared = try prepare()
+        XCTAssertEqual(prepared.id, id)
+        XCTAssertEqual(prepared.requestsJSON, requestJSON)
+        XCTAssertEqual(preparedOwners, [id, id])
+
+        let replacement = try fixture.verifiedReplacement(fixture.replacement)
+        var issues = 0
+        func issue() throws -> String {
+            try fixture.controlRotation.prepareControlRotation(
+                nodeUUID: fixture.workerUUID, presentedSHA256: original.serverSHA256, rotationUUID: id,
+                requestsSHA256: ClusterEnrollmentToken.digest(requestBytes), now: now,
+                authorize: { scope in XCTAssertEqual(scope.authoritySHA256, original.authoritySHA256) }
+            ) { _ in
+                issues += 1
+                return replacement
+            }
+        }
+
+        try interruptWrite(in: fixture.controlStore, before: "INSERT ON cluster_control_certificate_rotations") {
+            _ = try issue()
+        }
+        XCTAssertThrowsError(try fixture.candidate(id))
+        let issued = try issue()
+        XCTAssertEqual(try issue(), issued)
+        XCTAssertEqual(issues, 2)
+
+        var installedOwners: [UUID] = []
+        func stage() throws {
+            try fixture.workerRotation.stage(id: id, now: now, expectedMembershipEpoch: original.membershipEpoch) { _ in
+                replacement
+            } install: { stage in
+                installedOwners.append(stage.id)
+            }
+        }
+
+        try interruptWrite(in: fixture.workerStore, before: "UPDATE OF certificates_json ON cluster_worker_certificate_rotation", stage)
+        XCTAssertNil(try fixture.workerRotation.proof(id: id))
+        XCTAssertEqual(try fixture.membership.workerCredential(), original)
+        try stage()
+        XCTAssertEqual(installedOwners, [id, id])
+        XCTAssertEqual(try fixture.workerRotation.proof(id: id)?.promoted, false)
+
+        let expired = original.expiresAtMilliseconds + 1_000
+        let resumed = Date(timeIntervalSince1970: Double(expired) / 1_000)
+        XCTAssertThrowsError(try fixture.controlRotation.enrolledWorkerServer(nodeUUID: fixture.workerUUID, nowMilliseconds: expired))
+        let endpoints = try ClusterWorkerEndpointRepository(store: fixture.controlStore).activeEndpoints(
+            generation: original.generation, after: nil, limit: 1, now: resumed
+        )
+        XCTAssertEqual(endpoints.map(\.nodeUUID), [fixture.workerUUID])
+
+        let verifier = try ClusterMutualTLSVerifier(trustBundle: fixture.trust)
+        let successor = try verifier.verify(
+            peerCertificateDER: fixture.replacement.nodeAgentServerDER,
+            expectedIdentity: fixture.replacementServer.localIdentity.certificateIdentity, nowMilliseconds: UInt64(expired)
+        )
+        let controller = ClusterControlCertificateRotation(store: fixture.controlStore)
+        func publish() throws {
+            try controller.publish(rotationUUID: id, authenticatedWorker: successor, now: resumed)
+        }
+
+        try interruptWrite(in: fixture.controlStore, before: "UPDATE OF committed ON cluster_control_certificate_rotations", publish)
+        XCTAssertFalse(try fixture.candidate(id).committed)
+        XCTAssertEqual(try fixture.controlRotation.enrolledWorkerServer(nodeUUID: fixture.workerUUID, nowMilliseconds: now).fingerprint,
+                       original.serverSHA256)
+        try publish()
+        XCTAssertTrue(try fixture.candidate(id).committed)
+        XCTAssertEqual(try fixture.controlRotation.enrolledWorkerServer(nodeUUID: fixture.workerUUID, nowMilliseconds: expired).fingerprint,
+                       successor.certificateSHA256)
+
+        func promote() throws {
+            try fixture.workerRotation.promote(id: id, now: expired, expectedMembershipEpoch: original.membershipEpoch) { active in
+                XCTAssertEqual(active.controlNodeUUID, original.controlNodeUUID)
+            } verifyInstalled: { _ in replacement }
+        }
+
+        try interruptWrite(in: fixture.workerStore, before: "UPDATE OF credential_owner_uuid ON cluster_membership", promote)
+        XCTAssertEqual(try fixture.membership.workerCredential(), original)
+        try promote()
+        let active = try fixture.membership.workerCredential()
+        XCTAssertEqual(active.owner, id)
+        XCTAssertEqual(active.serverSHA256, successor.certificateSHA256)
+        XCTAssertEqual(active.clientSHA256, fixture.newClientSHA256)
+        XCTAssertEqual(active.membershipEpoch, original.membershipEpoch)
+
+        var retiredOwners: [UUID] = []
+        func retire() throws {
+            try fixture.workerRotation.cleanupRetired { _, owner in retiredOwners.append(owner) }
+        }
+
+        try interruptWrite(in: fixture.workerStore, before: "DELETE ON cluster_worker_credential_owners", retire)
+        try retire()
+        try retire()
+        XCTAssertEqual(retiredOwners, [original.owner, original.owner])
+        XCTAssertEqual(try fixture.membership.workerCredential(), active)
+    }
+
+    private func interruptWrite(in store: SQLiteStateStore, before operation: String, _ action: () throws -> Void) throws {
+        try store.withValidatedConnection { connection in
+            try connection.run("""
+                CREATE TRIGGER interrupt_rotation_write BEFORE \(operation)
+                BEGIN SELECT RAISE(ABORT, 'rotation write interrupted'); END
+                """)
+        }
+        XCTAssertThrowsError(try action()) { error in
+            XCTAssertTrue(String(describing: error).contains("rotation write interrupted"), "\(error)")
+        }
+        try store.withValidatedConnection { try $0.run("DROP TRIGGER interrupt_rotation_write") }
+    }
+
     func testRotationPublishesOnlyTheStagedPeerAndResumesAfterLosingConfirmation() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-rotation-loopback-\(UUID().uuidString)", isDirectory: true
@@ -391,7 +527,7 @@ private struct RotationLoopbackFixture: Sendable {
         return session
     }
 
-    private func verifiedReplacement(
+    func verifiedReplacement(
         _ certificates: ClusterWorkerEnrollmentCertificates
     ) throws -> ClusterCertificateRotationRepository.Certificates {
         guard certificates == replacement, certificates.authorityDER == trust.authorities.first?.certificateDER else {

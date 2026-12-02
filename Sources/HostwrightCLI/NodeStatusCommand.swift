@@ -36,7 +36,7 @@ extension CLICommand {
         return .nodeStatus(action: action, output: output)
     }
 
-    private static func validatedNodeIdentifier(_ value: String) throws -> String {
+    static func validatedNodeIdentifier(_ value: String) throws -> String {
         guard value.range(of: "^[A-Za-z0-9][A-Za-z0-9._-]{0,252}$", options: .regularExpression) != nil,
               !value.contains(where: \.isNewline) else {
             throw CLIUsageError("Node names and UUIDs must contain 1–253 letters, digits, dots, underscores, or hyphens.")

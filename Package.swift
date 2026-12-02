@@ -219,6 +219,7 @@ let package = Package(
         .target(
             name: "HostwrightCLI",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlSecurity",
                 "HostwrightCore",
                 "HostwrightDaemonCore",
@@ -457,7 +458,8 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightNetworking",
                 "HostwrightSecrets"
-            ]
+            ],
+            swiftSettings: recordingRuntimeSettings
         ),
         .target(
             name: "HostwrightState",
@@ -662,10 +664,12 @@ let package = Package(
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
                 "HostwrightNetworking",
+                "HostwrightRuntime",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
             ],
+            swiftSettings: recordingRuntimeSettings,
             linkerSettings: [
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("Security")
@@ -1038,6 +1042,8 @@ let package = Package(
             dependencies: [
                 "HostwrightCluster",
                 "HostwrightClusterTestSupport",
+                "HostwrightCore",
+                "HostwrightRuntime",
                 "HostwrightScheduler",
                 "HostwrightSecrets",
                 "HostwrightState",

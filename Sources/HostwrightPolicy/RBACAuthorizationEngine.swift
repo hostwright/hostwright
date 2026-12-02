@@ -245,9 +245,16 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     case "metrics", "traces", "diagnostics":
       (resourceKind, verb) = (.observability, mappedVerb(subcommand, default: .get))
     case "migrate", "validate", "import-stack": (resourceKind, verb) = (.project, .plan)
-    case "node.add", "node.join":
-      guard commandOperation == request.operation, subcommand == (request.operation == "node.add" ? "add" : "node.join"),
+    case "node.add", "node.join", "node.remove":
+      let expectedSubcommand = request.operation == "node.join" ? "node.join" : String(request.operation.dropFirst(5))
+      guard commandOperation == request.operation, subcommand == expectedSubcommand,
         declaredMutation == true, project == nil, resource == nil else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      (resourceKind, verb) = (.clusterNode, .admin)
+    case "node.reset", "node.reset.preview":
+      guard commandOperation == request.operation, subcommand == request.operation,
+        declaredMutation == (request.operation == "node.reset"), project == nil, resource == nil else {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.clusterNode, .admin)

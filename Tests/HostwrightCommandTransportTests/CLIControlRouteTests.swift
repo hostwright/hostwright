@@ -31,6 +31,24 @@ final class CLIControlRouteTests: XCTestCase {
         XCTAssertThrowsError(try CLIControlRoute.classify(arguments: ["cluster", "events", "--watch"]))
     }
 
+    func testNodeRemoveUsesClusterAdminUnaryRouteWithoutProtectedInput() throws {
+        let arguments = ["node", "remove", "worker-1", "--json"]
+        let route = try CLIControlRoute.classify(arguments: arguments)
+        XCTAssertEqual(route.operation, "node.remove")
+        XCTAssertEqual(route.subcommand, "remove")
+        XCTAssertEqual(route.transport, .persistentControlAPI)
+        XCTAssertEqual(route.execution, .unary)
+        XCTAssertTrue(route.mutating)
+        XCTAssertFalse(try CLIControlCommandExecutor.requiresUnaryInput(CLICommand.parse(arguments: arguments)))
+        XCTAssertEqual(try CLIControlRoute.validate(request: request(route: route)), route)
+        let target = try RBACAuthorizationEngine.target(for: request(route: route))
+        XCTAssertEqual(target.resource, .clusterNode)
+        XCTAssertEqual(target.verb, .admin)
+        for invalid in [["node", "remove"], ["node", "remove", "name/path"], arguments + ["--state-db", "/tmp/state"]] {
+            XCTAssertThrowsError(try CLIControlRoute.classify(arguments: invalid))
+        }
+    }
+
     func testIdentityBootstrapUsesOnlyTheLocalBootstrapTransport() throws {
         let route = try CLIControlRoute.classify(arguments: [
             "daemon", "bootstrap-identities", "--json",

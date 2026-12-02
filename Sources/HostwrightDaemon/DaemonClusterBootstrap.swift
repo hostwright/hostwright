@@ -1,3 +1,4 @@
+import Foundation
 import HostwrightCLI
 import HostwrightCluster
 import HostwrightCore
@@ -7,22 +8,42 @@ import HostwrightState
 
 extension HostwrightDaemonControlService {
   static func configureClusterControl(
-    role: DaemonRole, store: SQLiteStateStore, clusterKeychain: SecKeychain?, environment: inout CLIEnvironment
+    role: DaemonRole, store: SQLiteStateStore, clusterKeychain: SecKeychain?,
+    links: DaemonClusterControlLinks, environment: inout CLIEnvironment
   ) -> ClusterEnrollmentAuthority? {
     environment.initializeCluster = nil
     environment.issueClusterInvitation = nil
     environment.joinClusterWorker = nil
+    environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(
+      store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
+    ) : nil
     environment.clusterNodeRoster = nil
+    environment.clusterWorkerRemovals = nil
+    environment.revokeClusterWorker = nil
     let enrollmentAuthority: ClusterEnrollmentAuthority?
     if role == .control {
       environment.clusterNodeRoster = ClusterNodeRepository(store: store)
+      let removals = ClusterWorkerRemovalRepository(store: store)
+      let endpoints = ClusterWorkerEndpointRepository(store: store)
+      environment.clusterWorkerRemovals = removals
       let bootstrap: ClusterControlBootstrap
+      let enrollment: ClusterEnrollmentAuthority
       if let clusterKeychain {
         bootstrap = ClusterControlBootstrap(store: store, keychain: clusterKeychain)
-        enrollmentAuthority = ClusterEnrollmentAuthority(store: store, keychain: clusterKeychain)
+        enrollment = ClusterEnrollmentAuthority(store: store, keychain: clusterKeychain)
       } else {
         bootstrap = ClusterControlBootstrap(store: store)
-        enrollmentAuthority = ClusterEnrollmentAuthority(store: store)
+        enrollment = ClusterEnrollmentAuthority(store: store)
+      }
+      enrollmentAuthority = enrollment
+      environment.revokeClusterWorker = { node, authority, operation in
+        try Task.checkCancellation()
+        let (intent, link) = try links.revoke(node, authority: authority, operation: operation, repository: removals)
+        if let link, (try? await link.session.removeWorker(intent, timeout: .seconds(4))) != nil { return intent }
+        try? await DaemonClusterHeartbeats.deliverRevokedRemoval(
+          intent, enrollment: enrollment, repository: removals, endpoints: endpoints
+        )
+        return intent
       }
       environment.initializeCluster = {
         do {
@@ -35,5 +56,28 @@ extension HostwrightDaemonControlService {
       enrollmentAuthority = nil
     }
     return enrollmentAuthority
+  }
+
+  static func clusterHeartbeats(
+    store: SQLiteStateStore, control: ClusterEnrollmentAuthority?, worker: DaemonClusterEnrollment.Worker?,
+    links: DaemonClusterControlLinks, environment: CLIEnvironment, keychain: SecKeychain?
+  ) -> Task<Void, Never>? {
+    if let control {
+      let rotation = keychain.map { ClusterControlCertificateRotation(store: store, keychain: $0) }
+        ?? ClusterControlCertificateRotation(store: store)
+      return Task {
+        await withTaskGroup(of: Void.self) { tasks in
+          tasks.addTask { await DaemonClusterEnrollment.poll(control) }
+          tasks.addTask {
+            await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation)
+          }
+          await tasks.waitForAll()
+        }
+      }
+    }
+    guard let worker, let reset = environment.clusterWorkerReset else { return nil }
+    let removal = ClusterWorkerRemovalHandler(reset: reset, runtime: environment.runtimeAdapterForProvider)
+    let rotation = ClusterWorkerCertificateRotation(store: store, keychain: keychain)
+    return Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation) }
   }
 }

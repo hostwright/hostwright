@@ -89,6 +89,43 @@ final class CLIUnaryInputRoutingTests: XCTestCase {
         }
     }
 
+    func testWorkerJoinTransmitsOnlyItsExactProtectedControlRoute() throws {
+        let calls = InputCalls()
+        let environment = makeEnvironment(
+            persistentSend: { _, _ in throw InputFailure.unexpected },
+            persistentInputSend: { _, request in
+                calls.record(request, input: true)
+                return completedInputResponse(request)
+            }
+        )
+        let legitimateArguments = ["node", "join", "--output", "json"]
+        XCTAssertEqual(HostwrightCommandRunner.run(arguments: legitimateArguments, environment: environment).exitCode, 0)
+        let request = try XCTUnwrap(calls.input.first)
+        let route = try XCTUnwrap(CLIControlRoute.validate(request: request))
+        XCTAssertEqual(request.protocolRevision, .current)
+        XCTAssertEqual(request.operation, "node.join")
+        XCTAssertEqual(route.subcommand, "node.join")
+        XCTAssertEqual(route.arguments, legitimateArguments)
+        XCTAssertEqual(route.execution, .unary)
+        XCTAssertTrue(route.mutating)
+        XCTAssertFalse(ControlProtocolCompatibility.acceptsRequest(operation: request.operation, revision: .scheduler))
+        XCTAssertTrue(CLIControlCommandExecutor.requiresUnaryInput(try CLICommand.parse(arguments: legitimateArguments)))
+
+        let refusedArgument = "hwjoin1.private-invitation-must-not-be-rendered"
+        for arguments in [
+            ["node", "join", refusedArgument],
+            ["node", "join", "--token", refusedArgument],
+            ["node", "join", "--output", refusedArgument],
+            ["node", "join", "--address", "127.0.0.1:12345"],
+        ] {
+            let result = HostwrightCommandRunner.run(arguments: arguments, environment: environment)
+            XCTAssertNotEqual(result.exitCode, 0)
+            XCTAssertFalse(result.standardOutput.contains(refusedArgument))
+            XCTAssertFalse(result.standardError.contains(refusedArgument))
+        }
+        XCTAssertEqual(calls.input.count, 1)
+    }
+
     func testUnavailableInputTransportNeverFallsBackToMutationOrLocalInput() {
         let calls = InputCalls()
         let environment = makeEnvironment(persistentSend: { _, request in

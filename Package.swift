@@ -514,8 +514,10 @@ let package = Package(
         .target(
             name: "HostwrightDaemonCore",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightCore",
                 "HostwrightManifest",
+                "HostwrightNetworkHelperCore",
                 "HostwrightObservability",
                 "HostwrightPolicy",
                 "HostwrightReconciler",
@@ -692,6 +694,15 @@ let package = Package(
                 "HostwrightSecrets"
             ],
             path: "Tests/HostwrightTestSupport"
+        ),
+        .target(
+            name: "HostwrightClusterTestSupport",
+            dependencies: [
+                "HostwrightCluster",
+                "HostwrightControlPlane",
+                .product(name: "X509", package: "swift-certificates")
+            ],
+            path: "Tests/HostwrightClusterTestSupport"
         ),
         .executableTarget(
             name: "HostwrightLocalIntegrationTool",
@@ -921,11 +932,13 @@ let package = Package(
             dependencies: [
                 "HostwrightCLI",
                 "HostwrightCluster",
+                "HostwrightClusterTestSupport",
                 "HostwrightCommandTransport",
                 "HostwrightDaemon",
                 "HostwrightDaemonCore",
                 "HostwrightHealth",
                 "HostwrightManifest",
+                "HostwrightPolicy",
                 "HostwrightRuntime",
                 "HostwrightScheduler",
                 "HostwrightState"
@@ -1024,6 +1037,8 @@ let package = Package(
             name: "HostwrightClusterTests",
             dependencies: [
                 "HostwrightCluster",
+                "HostwrightClusterTestSupport",
+                "HostwrightScheduler",
                 "HostwrightSecrets",
                 "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")

@@ -85,24 +85,32 @@ package struct ClusterWorkerRemovalRepository: Sendable {
         let timestamp = try Self.milliseconds(now)
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
-                guard let current = try Self.controlAuthority(connection) else {
-                    throw ClusterWorkerRemovalError.controlUnavailable
-                }
-                guard current == authority else { throw ClusterWorkerRemovalError.staleAuthority }
-                guard let node = try Self.loadNode(nodeUUID, on: connection), node.role == "worker",
-                      node.revokedAt == nil, !node.requiresReauthorization,
-                      node.generation == current.authorityGeneration, let expiresAt = node.expiresAt, expiresAt > timestamp,
-                      let leaves = node.leaves, leaves.isValid else {
-                    throw ClusterWorkerRemovalError.workerDenied
-                }
-                switch presentedLeaf {
-                case .server(let fingerprint) where fingerprint == leaves.serverSHA256,
-                     .client(let fingerprint) where fingerprint == leaves.clientSHA256:
-                    return
-                default:
-                    throw ClusterWorkerRemovalError.workerDenied
-                }
+                try Self.requireActiveWorker(nodeUUID, authority: authority, presentedLeaf: presentedLeaf,
+                                             nowMilliseconds: timestamp, on: connection)
             }
+        }
+    }
+
+    static func requireActiveWorker(
+        _ nodeUUID: UUID, authority: ClusterWorkerRemovalAuthority, presentedLeaf: PresentedLeaf,
+        nowMilliseconds: Int64, on connection: SQLiteConnection
+    ) throws {
+        guard let current = try Self.controlAuthority(connection) else {
+            throw ClusterWorkerRemovalError.controlUnavailable
+        }
+        guard current == authority else { throw ClusterWorkerRemovalError.staleAuthority }
+        guard let node = try Self.loadNode(nodeUUID, on: connection), node.role == "worker",
+              node.revokedAt == nil, !node.requiresReauthorization,
+              node.generation == current.authorityGeneration, let expiresAt = node.expiresAt, expiresAt > nowMilliseconds,
+              let leaves = node.leaves, leaves.isValid else {
+            throw ClusterWorkerRemovalError.workerDenied
+        }
+        switch presentedLeaf {
+        case .server(let fingerprint) where fingerprint == leaves.serverSHA256,
+             .client(let fingerprint) where fingerprint == leaves.clientSHA256:
+            return
+        default:
+            throw ClusterWorkerRemovalError.workerDenied
         }
     }
 

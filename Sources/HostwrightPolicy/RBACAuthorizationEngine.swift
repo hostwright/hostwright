@@ -245,8 +245,8 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     case "metrics", "traces", "diagnostics":
       (resourceKind, verb) = (.observability, mappedVerb(subcommand, default: .get))
     case "migrate", "validate", "import-stack": (resourceKind, verb) = (.project, .plan)
-    case "node.add":
-      guard commandOperation == request.operation, subcommand == "add",
+    case "node.add", "node.join":
+      guard commandOperation == request.operation, subcommand == (request.operation == "node.add" ? "add" : "node.join"),
         declaredMutation == true, project == nil, resource == nil else {
         throw RBACAuthorizationError.invalidTarget
       }

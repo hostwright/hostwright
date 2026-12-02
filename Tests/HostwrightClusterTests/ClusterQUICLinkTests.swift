@@ -4,8 +4,54 @@ import Security
 import XCTest
 
 @testable import HostwrightCluster
+import HostwrightState
 
 final class ClusterQUICLinkTests: XCTestCase {
+    func testEnrolledHeartbeatReusesTheAuthenticatedWorkerLink() async throws {
+        try await withCredentials { credentials in
+            try await withLoopbackPeers(credentials) { control, worker in
+                let epoch = ClusterMembershipEpoch(2)
+                let nodeID = try XCTUnwrap(UUID(uuidString: credentials.server.localIdentity.certificateIdentity.nodeID.rawValue))
+                let observedAt = ISO8601DateFormatter().string(from: Date())
+                let capacity = try ClusterNodeCapacityReport(
+                    capacity: SchedulerNodeCapacitySnapshot(
+                        nodeID: nodeID, capacity: .init(["cpu": 4, "memory": 4_000_000_000]),
+                        generation: 1, observedAt: observedAt
+                    ),
+                    pressure: SchedulerHostPressureRecord(
+                        nodeID: nodeID, posture: .init(), generation: 1, observedAt: observedAt,
+                        evidenceDigest: String(repeating: "a", count: 64),
+                        policyState: SchedulerHostPressurePolicyState(
+                            version: 1, reasonCodes: [.allowed],
+                            nextHysteresisState: SchedulerHostPressureHysteresisState(
+                                posture: .allowed, consecutiveClearObservations: 0, version: 1
+                            )
+                        )
+                    )
+                )
+                async let serving: Void = ClusterEnrolledHeartbeat.serve(
+                    on: worker, timeout: .seconds(5),
+                    authorityForEpoch: { proposed in
+                        XCTAssertEqual(proposed, epoch)
+                        return try workerSessionAuthority(for: worker, lifecycle: credentials.lifecycle, membershipEpoch: proposed)
+                    }, sample: { capacity }
+                )
+                let session = try await ClusterEnrolledHeartbeat.establishControl(
+                    on: control, controlIdentity: credentials.client.localIdentity, membershipEpoch: epoch,
+                    timeout: .seconds(5)
+                )
+                defer { session.cancel() }
+                let first = try await session.readCapacity(timeout: .seconds(5))
+                let second = try await session.readCapacity(timeout: .seconds(5))
+                session.cancel()
+                try await serving
+                XCTAssertEqual(session.worker.certificateSHA256, credentials.server.localIdentity.certificateSHA256)
+                XCTAssertEqual(first, capacity)
+                XCTAssertEqual(second, capacity)
+            }
+        }
+    }
+
     func testEnrolledHandshakeRejectsWrongMembershipEpoch() async throws {
         try await withCredentials { credentials in
             try await withLoopbackPeers(credentials) { control, worker in
@@ -249,6 +295,56 @@ final class ClusterQUICLinkTests: XCTestCase {
         }
     }
 
+    func testListenerShutdownDrainsRetainedGroupBeforeRebindingSamePort() async throws {
+        try await withCredentials { credentials in
+            let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: credentials.server)
+            defer { listener.cancel() }
+            async let accepting = withQUICTimeout(.seconds(5)) {
+                var links = listener.links.makeAsyncIterator()
+                let next = await links.next()
+                return try XCTUnwrap(next)
+            }
+            let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: credentials.client)
+            defer { control.cancel() }
+            let worker = try await accepting
+            let gracefulOutgoing = try await control.openStream()
+            let gracefulIncoming = try await withQUICTimeout(.seconds(5)) { try await nextStream(on: worker) }
+            try await withQUICTimeout(.seconds(5)) {
+                try await echo(Data([1]), outgoing: gracefulOutgoing, incoming: gracefulIncoming)
+                try await gracefulIncoming.shutdown()
+                try await gracefulOutgoing.shutdown()
+            }
+            let outgoing = try await control.openStream()
+            let incoming = try await withQUICTimeout(.seconds(5)) { try await nextStream(on: worker) }
+            defer { outgoing.cancel(); incoming.cancel() }
+
+            await listener.shutdown()
+            do {
+                _ = try await withQUICTimeout(.seconds(2)) { try await worker.openStream() }
+                XCTFail("The prior accepted group must close before the listener releases its port")
+            } catch ClusterQUICLinkError.closed {}
+
+            let policy = try ClusterNodeListenerPolicy(
+                interface: "lo0", address: "127.0.0.1", port: port, allowedPeerCIDRs: ["127.0.0.1/32"]
+            )
+            let replacement = try await ClusterQUICListener.listen(policy: policy, adapter: credentials.server)
+            defer { replacement.cancel() }
+            async let replacementAccepting = withQUICTimeout(.seconds(5)) {
+                var links = replacement.links.makeAsyncIterator()
+                let next = await links.next()
+                return try XCTUnwrap(next)
+            }
+            let secondControl = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: credentials.client)
+            defer { secondControl.cancel() }
+            let secondWorker = try await replacementAccepting
+            guard case .client(let peer) = secondWorker.authenticatedPeer else {
+                return XCTFail("The replacement listener must authenticate the control's expected TLS role")
+            }
+            XCTAssertEqual(peer.peer.certificateSHA256, credentials.client.localIdentity.certificateSHA256)
+            withExtendedLifetime(worker) {}
+        }
+    }
+
     func testWorkerCIDRPolicyRejectsLoopbackOutsideAllowlist() async throws {
         try await withCredentials { credentials in
             let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(
@@ -292,11 +388,12 @@ final class ClusterQUICLinkTests: XCTestCase {
 }
 
 private func workerSessionAuthority(
-    for link: ClusterQUICLink, lifecycle: ClusterCertificateLifecycle
+    for link: ClusterQUICLink, lifecycle: ClusterCertificateLifecycle, membershipEpoch: ClusterMembershipEpoch = .initial
 ) throws -> ClusterSessionAuthority {
     guard case .client(let peer) = link.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
     return try ClusterSessionAuthority(
         clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+        membershipEpoch: membershipEpoch,
         credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]), credentialGenerationAuthorizer: lifecycle
     )
 }

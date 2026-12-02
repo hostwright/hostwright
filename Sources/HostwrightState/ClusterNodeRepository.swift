@@ -2,6 +2,8 @@ import Foundation
 import HostwrightControlPlane
 
 package struct ClusterNodeCapacityReport: Codable, Equatable, Sendable {
+    package static let maximumEncodedBytes = 65_536
+
     package let capacity: SchedulerNodeCapacitySnapshot
     package let pressure: SchedulerHostPressureRecord
 
@@ -37,7 +39,7 @@ package struct ClusterNodeStatusRecord: Encodable, Sendable {
     package let capacity: ClusterNodeCapacityReport?
 }
 
-enum ClusterNodeReportError: Error, StateTransactionPreservedError {
+enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
     case invalidReport, staleReport, unauthorizedNode
 }
 
@@ -47,19 +49,37 @@ package struct ClusterNodeRepository: Sendable {
         package let certificateGeneration: Int64
     }
 
+    package struct AuthenticatedWorker: Sendable {
+        let clusterUUID: UUID
+        let nodeUUID: UUID
+        let certificateGeneration: Int64
+        let authoritySHA256: String
+        let presentedLeaf: ClusterWorkerRemovalRepository.PresentedLeaf
+
+        package init(
+            clusterUUID: UUID, nodeUUID: UUID, certificateGeneration: Int64, authoritySHA256: String,
+            presentedLeaf: ClusterWorkerRemovalRepository.PresentedLeaf
+        ) {
+            self.clusterUUID = clusterUUID
+            self.nodeUUID = nodeUUID
+            self.certificateGeneration = certificateGeneration
+            self.authoritySHA256 = authoritySHA256
+            self.presentedLeaf = presentedLeaf
+        }
+    }
+
     package struct Page: Sendable {
         package let nodes: [ClusterNodeStatusRecord]
         package let nextName: String?
     }
 
     package static let pageSize = 64
-    private static let maximumReportBytes = 65_536
     private static let maximumAgeMilliseconds: Int64 = 30_000
     private let store: SQLiteStateStore
     private static let roster = ClusterHeartbeatRepository.conditionQuery + "\n" + """
         SELECT node_uuid, name, role, current_condition, cordoned, last_heartbeat_at_ms,
                capacity_received_at_ms, capacity_sha256, capacity_report_json, recovery_hold,
-               revoked_at_ms, requires_reauthorization, leaf_expires_at_ms
+               revoked_at_ms, requires_reauthorization, leaf_expires_at_ms, current_generation
         FROM roster
         """
 
@@ -116,7 +136,7 @@ package struct ClusterNodeRepository: Sendable {
             throw ClusterNodeReportError.staleReport
         }
         let json = try ControlPlaneCanonicalJSON.encode(report)
-        guard json.count <= Self.maximumReportBytes else { throw ClusterNodeReportError.invalidReport }
+        guard json.count <= ClusterNodeCapacityReport.maximumEncodedBytes else { throw ClusterNodeReportError.invalidReport }
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 guard try Self.localControlIdentity(connection) == identity else {
@@ -152,8 +172,63 @@ package struct ClusterNodeRepository: Sendable {
         }
     }
 
+    package func recordWorkerReport(
+        _ report: ClusterNodeCapacityReport, authenticatedWorker worker: AuthenticatedWorker,
+        authority: ClusterWorkerRemovalAuthority, now: Date = Date()
+    ) throws {
+        guard worker.nodeUUID == report.capacity.nodeID, worker.clusterUUID == authority.clusterUUID,
+              worker.certificateGeneration == authority.authorityGeneration, worker.authoritySHA256 == authority.authoritySHA256 else {
+            throw ClusterNodeReportError.unauthorizedNode
+        }
+        guard let receivedAt = Self.milliseconds(now), let observedAt = Self.timestamp(report.pressure.observedAt),
+              Self.isCurrent(report, receivedAt: receivedAt, now: receivedAt, remote: true) else {
+            throw ClusterNodeReportError.staleReport
+        }
+        let json = try ControlPlaneCanonicalJSON.encode(report)
+        guard json.count <= ClusterNodeCapacityReport.maximumEncodedBytes else { throw ClusterNodeReportError.invalidReport }
+        let nodeID = worker.nodeUUID.uuidString.lowercased()
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try ClusterWorkerRemovalRepository.requireActiveWorker(
+                    worker.nodeUUID, authority: authority, presentedLeaf: worker.presentedLeaf,
+                    nowMilliseconds: receivedAt, on: connection
+                )
+                guard let row = try connection.query("""
+                    SELECT capacity_sha256, capacity_report_json, capacity_received_at_ms, last_heartbeat_at_ms, condition
+                    FROM cluster_nodes WHERE node_uuid = ?
+                    """, bindings: [.text(nodeID)]).first, let previousCondition = row[4] else {
+                    throw ClusterNodeReportError.invalidReport
+                }
+                guard receivedAt >= max(row[2].flatMap(Int64.init) ?? 0, row[3].flatMap(Int64.init) ?? 0) else {
+                    throw ClusterNodeReportError.staleReport
+                }
+                if let prior = try Self.report(for: worker.nodeUUID, digest: row[0], json: row[1]) {
+                    if prior == report { return }
+                    guard let priorObservedAt = Self.timestamp(prior.pressure.observedAt), observedAt >= priorObservedAt,
+                          report.pressure.generation > prior.pressure.generation,
+                          report.capacity.generation > prior.capacity.generation || report.capacity == prior.capacity else {
+                        throw ClusterNodeReportError.staleReport
+                    }
+                }
+                try connection.run("""
+                    UPDATE cluster_nodes SET capacity_sha256 = ?, capacity_report_json = ?, capacity_received_at_ms = ?,
+                        last_heartbeat_at_ms = ?
+                    WHERE node_uuid = ?
+                    """, bindings: [
+                        .text(report.capacity.capacityDigest), .text(String(decoding: json, as: UTF8.self)),
+                        .int64(receivedAt), .int64(receivedAt), .text(nodeID)
+                    ])
+                if previousCondition != ClusterHeartbeatRepository.Condition.versionSkew.rawValue {
+                    try ClusterHeartbeatRepository.transition(
+                        nodeID: nodeID, from: previousCondition, to: .ready, now: now, on: connection
+                    )
+                }
+            }
+        }
+    }
+
     private static func status(_ row: [String?], now current: Int64) throws -> ClusterNodeStatusRecord {
-        guard row.count == 13, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
+        guard row.count == 14, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
               let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3] else {
             throw ClusterNodeReportError.invalidReport
         }
@@ -161,9 +236,10 @@ package struct ClusterNodeRepository: Sendable {
         let receivedAt = row[6].flatMap(Int64.init)
         let capacityStatus: ClusterNodeStatusRecord.CapacityStatus
         if let capacity, let receivedAt {
-            let validIdentity = row[9] == "0" && row[10] == nil && row[11] == "0"
+            let validIdentity = row[9] == "0" && row[10] == nil && row[11] == "0" && row[13] == "1"
                 && (role == .control || row[12].flatMap(Int64.init).map { $0 > current } == true)
-            capacityStatus = validIdentity && isCurrent(capacity, receivedAt: receivedAt, now: current) ? .current : .stale
+            capacityStatus = validIdentity && isCurrent(capacity, receivedAt: receivedAt, now: current, remote: role == .worker)
+                ? .current : .stale
         } else {
             guard capacity == nil, receivedAt == nil else { throw ClusterNodeReportError.invalidReport }
             capacityStatus = .unavailable
@@ -177,7 +253,7 @@ package struct ClusterNodeRepository: Sendable {
 
     private static func report(for nodeUUID: UUID, digest: String?, json: String?) throws -> ClusterNodeCapacityReport? {
         guard let json else { return nil }
-        guard json.utf8.count <= maximumReportBytes, let report = try? JSONDecoder().decode(
+        guard json.utf8.count <= ClusterNodeCapacityReport.maximumEncodedBytes, let report = try? JSONDecoder().decode(
             ClusterNodeCapacityReport.self, from: Data(json.utf8)
         ), report.capacity.nodeID == nodeUUID, report.capacity.capacityDigest == digest else {
             throw ClusterNodeReportError.invalidReport
@@ -186,13 +262,16 @@ package struct ClusterNodeRepository: Sendable {
     }
 
     private static func isCurrent(
-        _ report: ClusterNodeCapacityReport, receivedAt: Int64, now: Int64
+        _ report: ClusterNodeCapacityReport, receivedAt: Int64, now: Int64, remote: Bool = false
     ) -> Bool {
-        guard let observation = try? SchedulerAdmissionValidation.timestamp(
-            report.pressure.observedAt, field: "cluster-pressure-observed-at"
-        ), let observedAt = milliseconds(observation) else { return false }
+        guard let observedAt = timestamp(report.pressure.observedAt) else { return false }
         return receivedAt <= now && now - receivedAt < maximumAgeMilliseconds
-            && observedAt <= now && now - observedAt < maximumAgeMilliseconds
+            && (remote || observedAt <= now) && abs(now - observedAt) < maximumAgeMilliseconds
+    }
+
+    private static func timestamp(_ value: String) -> Int64? {
+        let observation = try? SchedulerAdmissionValidation.timestamp(value, field: "cluster-pressure-observed-at")
+        return observation.flatMap(milliseconds)
     }
 
     static func milliseconds(_ date: Date) -> Int64? {

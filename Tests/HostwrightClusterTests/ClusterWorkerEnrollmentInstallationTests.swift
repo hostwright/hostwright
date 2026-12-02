@@ -344,6 +344,10 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
 
     @MainActor
     func testWorkerResetStagesExactRemovalAndResumesAfterCredentialCleanup() async throws {
+        var previousInteraction = DarwinBoolean(false)
+        try XCTUnwrap(SecKeychainGetUserInteractionAllowed(&previousInteraction) == errSecSuccess ? true : nil)
+        try XCTUnwrap(SecKeychainSetUserInteractionAllowed(false) == errSecSuccess ? true : nil)
+        defer { XCTAssertEqual(SecKeychainSetUserInteractionAllowed(previousInteraction.boolValue), errSecSuccess) }
         let fixture = try WorkerInstallationFixture.create()
         defer { fixture.cleanup() }
         let worker = fixture.worker()
@@ -388,9 +392,11 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         XCTAssertNotNil(staged.removalProofSHA256)
         XCTAssertFalse(staged.completed)
         XCTAssertThrowsError(try worker.activeIdentity(role: .nodeAgentClient, now: fixture.issuedAt))
-        XCTAssertThrowsError(try state.stageOffline(confirmation: staged.planSHA256)) {
+        let wrongConfirmation = String(repeating: staged.planSHA256.hasPrefix("a") ? "b" : "a", count: 64)
+        XCTAssertThrowsError(try state.stageOffline(confirmation: wrongConfirmation)) {
             XCTAssertEqual($0 as? ClusterWorkerResetError, .confirmationMismatch)
         }
+        XCTAssertEqual(try state.stageOffline(confirmation: staged.planSHA256), staged)
         let altered = ClusterWorkerRemovalIntent(
             id: intent.id, clusterUUID: intent.clusterUUID, controlNodeUUID: intent.controlNodeUUID, workerUUID: intent.workerUUID,
             authorityGeneration: intent.authorityGeneration, authoritySHA256: intent.authoritySHA256,

@@ -31,7 +31,7 @@ final class SchedulerGenericProviderAdmissionTests: XCTestCase {
       XCTAssertEqual(decision.workloadDecisions.first?.outcome, .placed)
       XCTAssertEqual(decision.workloadDecisions.first?.capacityExplanation?.chargedCapacity,
                      try ResourceVector(["cpu": 1, "memory": 512 * 1_024 * 1_024]))
-      XCTAssertThrowsError(try authority(projectUUID, decision, input)) { error in
+      XCTAssertThrowsError(try authority(projectUUID, decision, SchedulerPlanningSnapshot(input: input))) { error in
         XCTAssertEqual(error as? SchedulerControlOperationError, .authorityUnavailable)
       }
       XCTAssertThrowsError(try authority(projectUUID, decision, nil)) { error in
@@ -40,6 +40,7 @@ final class SchedulerGenericProviderAdmissionTests: XCTestCase {
       let response = try planResponse(
         input: input, repository: repository, authority: authority,
         pressureRefresher: HostwrightDaemonControlService.makeSchedulerPressureRefresher(
+          store: store,
           pressureCoordinator: SchedulerPressureAuthorityCoordinator(
             probe: SchedulerMacOSHostPressureProbe(), repository: repository, clock: { Date() }
           ), runtimeMetadata: metadata, runtimeVersion: {
@@ -80,7 +81,7 @@ final class SchedulerGenericProviderAdmissionTests: XCTestCase {
     let input = try rawInput(provider: .appleContainerCLI)
     let decision = try SchedulerEngine().plan(input)
     for suppliedInput in [input, nil] as [SchedulerEngineInput?] {
-      XCTAssertThrowsError(try authority(projectUUID, decision, suppliedInput)) { error in
+      XCTAssertThrowsError(try authority(projectUUID, decision, suppliedInput.map { SchedulerPlanningSnapshot(input: $0) })) { error in
         XCTAssertEqual(
           error as? RuntimeAdapterError,
           .runtimeUnavailable("Apple container CLI was not found on PATH.")
@@ -102,6 +103,7 @@ final class SchedulerGenericProviderAdmissionTests: XCTestCase {
     let response = try planResponse(
       input: input, repository: repository, authority: authority,
       pressureRefresher: HostwrightDaemonControlService.makeSchedulerPressureRefresher(
+          store: store,
         pressureCoordinator: SchedulerPressureAuthorityCoordinator(
           probe: SchedulerMacOSHostPressureProbe(), repository: repository, clock: { Date() }
         ), runtimeMetadata: metadata, runtimeVersion: runtimeVersion

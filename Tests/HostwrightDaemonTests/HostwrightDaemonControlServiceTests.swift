@@ -1001,19 +1001,31 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
   }
 
   func testProtectedNodeJoinThroughWorkerAndControlDaemons() throws {
+    // File Keychains can ignore per-query interaction options.
+    var previousInteraction = DarwinBoolean(false)
+    try requireKeychainSuccess(SecKeychainGetUserInteractionAllowed(&previousInteraction))
+    try requireKeychainSuccess(SecKeychainSetUserInteractionAllowed(false))
+    defer {
+      XCTAssertEqual(SecKeychainSetUserInteractionAllowed(previousInteraction.boolValue), errSecSuccess)
+    }
     try withPrivateHome { controlHome in
       try withPrivateHome { workerHome in
         let controlKeychain = try makeClusterKeychain(in: controlHome)
-        defer { SecKeychainDelete(controlKeychain) }
+        defer { XCTAssertEqual(SecKeychainDelete(controlKeychain), errSecSuccess) }
         let workerKeychain = try makeClusterKeychain(in: workerHome)
-        defer { SecKeychainDelete(workerKeychain) }
+        defer { XCTAssertEqual(SecKeychainDelete(workerKeychain), errSecSuccess) }
+        let controlAuditKeys = InMemoryAuditSigningKeyStore()
+        let workerAuditKeys = InMemoryAuditSigningKeyStore()
         let policy = try reserveLoopbackEnrollmentPort()
-        let initialControl = try makeService(home: controlHome, role: .control, clusterKeychain: controlKeychain)
+        let initialControl = try makeService(
+          home: controlHome, role: .control, clusterKeychain: controlKeychain, auditSigningKeyStore: controlAuditKeys
+        )
         let worker = try makeService(
-          home: workerHome, role: .worker, clusterKeychain: workerKeychain, clusterListenerPolicy: policy
+          home: workerHome, role: .worker, clusterKeychain: workerKeychain, clusterListenerPolicy: policy,
+          auditSigningKeyStore: workerAuditKeys, runtimeProviderProbes: { [] }
         )
         try worker.service.start()
-        defer { worker.service.stop() }
+        defer { stopClusterFixture(worker.service) }
         let workerClient = try clusterControlClient(socketPath: worker.socketPath)
         let controlStore = SQLiteStateStore(configuration: initialControl.stateConfiguration)
         let workerStore = SQLiteStateStore(configuration: worker.stateConfiguration)
@@ -1021,17 +1033,26 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         let token: ClusterEnrollmentToken
         do {
           try initialControl.service.start()
-          defer { initialControl.service.stop() }
+          defer { stopClusterFixture(initialControl.service) }
           let client = try clusterControlClient(socketPath: initialControl.socketPath)
           XCTAssertEqual(try runClusterInitCLI(client: client, home: controlHome, requestID: "join-init").exitCode, 0)
           token = try authority.issue(nodeName: "daemon-join-worker", address: "127.0.0.1:\(policy.port)")
         }
         let control = try makeService(
-          home: controlHome, role: .control, clusterKeychain: controlKeychain, bootstrapOwner: false
+          home: controlHome, role: .control, clusterKeychain: controlKeychain, bootstrapOwner: false,
+          auditSigningKeyStore: controlAuditKeys
         )
         try control.service.start()
-        defer { control.service.stop() }
+        defer { stopClusterFixture(control.service) }
         let controlClient = try clusterControlClient(socketPath: control.socketPath)
+        let reopened = SQLiteStateStore(configuration: control.stateConfiguration)
+        func availableInvitation() throws -> ClusterEnrollmentInvitation {
+          try ClusterEnrollmentRepository(store: reopened).available(
+            tokenID: token.invitation.tokenID,
+            nowMilliseconds: Int64(Date().timeIntervalSince1970 * 1_000)
+          ).invitation
+        }
+        XCTAssertEqual(try availableInvitation(), token.invitation)
         let exported = try token.exportForOperator()
         let route = try CLIControlRoute.classify(arguments: ["node", "join", "--json"]).withWorkingDirectory(workerHome.path)
         func join(requestID: String, timeoutMilliseconds: Int) throws -> CLIRunResult {
@@ -1054,6 +1075,9 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         XCTAssertEqual(output["nodeUUID"] as? String, node)
         let credential = try ClusterWorkerMembershipRepository(store: workerStore).workerCredential()
         XCTAssertEqual(output["membershipEpoch"] as? Int64, credential.membershipEpoch)
+        XCTAssertThrowsError(try availableInvitation()) {
+          XCTAssertEqual($0 as? ClusterEnrollmentStateError, .unavailableInvitation)
+        }
         let retry = try join(requestID: "join-worker-daemon-retry", timeoutMilliseconds: 2_000)
         XCTAssertEqual(retry.exitCode, 0)
         XCTAssertEqual((try clusterJSON(retry))["membershipEpoch"] as? Int64, credential.membershipEpoch)
@@ -1097,6 +1121,15 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         XCTAssertEqual(try ClusterWorkerMembershipRepository(store: workerStore).workerCredential(), credential)
       }
     }
+  }
+
+  private func stopClusterFixture(_ service: any DaemonControlServing) {
+    guard let controlService = service as? HostwrightDaemonControlService else {
+      service.stop()
+      XCTFail("Expected the daemon control service.")
+      return
+    }
+    XCTAssertNoThrow(try hostwrightWaitForAsync { await controlService.stopAndDrainClusterLink() })
   }
 
   func testWorkerAPIRejectsClusterOwnedMutationWithStableControlNodeError() throws {
@@ -1196,13 +1229,20 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
         SecKeychainCreate(path, UInt32(bytes.count), bytes.baseAddress, false, nil, &created)
       }
     }
-    XCTAssertEqual(status, errSecSuccess)
+    try requireKeychainSuccess(status)
     let keychain = try XCTUnwrap(created)
     let unlock = password.withUnsafeBytes { bytes in
       SecKeychainUnlock(keychain, UInt32(bytes.count), bytes.baseAddress, true)
     }
-    XCTAssertEqual(unlock, errSecSuccess)
+    if unlock != errSecSuccess {
+      XCTAssertEqual(SecKeychainDelete(keychain), errSecSuccess)
+      try requireKeychainSuccess(unlock)
+    }
     return keychain
+  }
+
+  private func requireKeychainSuccess(_ status: OSStatus) throws {
+    guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
   }
 
   func testPersistentPluginReadTraversesAuthenticationRBACAndAuditPipeline() throws {
@@ -1405,7 +1445,9 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     clusterKeychain: SecKeychain? = nil,
     heartbeatPolicy: ClusterHeartbeatPolicy? = nil,
     clusterListenerPolicy: ClusterNodeListenerPolicy? = nil,
-    bootstrapOwner: Bool = true
+    bootstrapOwner: Bool = true,
+    auditSigningKeyStore: (any AuditSigningKeyStoring)? = nil,
+    runtimeProviderProbes: (@Sendable () async -> [RuntimeProviderProbeResult])? = nil
   ) throws -> (
     service: any DaemonControlServing,
     socketPath: String,
@@ -1475,11 +1517,13 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     var commandEnvironment = CLIEnvironment.live
     commandEnvironment.runtimeAdapter = { runtimeAdapter }
     commandEnvironment.runtimeAdapterForProvider = { _ in runtimeAdapter }
+    if let runtimeProviderProbes { commandEnvironment.runtimeProviderProbes = runtimeProviderProbes }
     return (
       try HostwrightDaemonControlService.make(
         configuration: configuration,
         commandEnvironment: commandEnvironment,
-        clusterKeychain: clusterKeychain
+        clusterKeychain: clusterKeychain,
+        auditSigningKeyStore: auditSigningKeyStore
       ),
       resolution.layout.controlSocket,
       resolution.stateDatabasePath,

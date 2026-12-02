@@ -25,6 +25,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private let configuration: DaemonConfiguration
   private let commandEnvironment: CLIEnvironment
   private let clusterKeychain: SecKeychain?
+  private let auditSigningKeyStore: (any AuditSigningKeyStoring)?
   private let lock = NSLock()
   private var listener: ControlUnixSocketListener?
   private var stopped = false
@@ -43,30 +44,31 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
   private init(
     configuration: DaemonConfiguration,
     commandEnvironment: CLIEnvironment,
-    clusterKeychain: SecKeychain? = nil
+    clusterKeychain: SecKeychain?,
+    auditSigningKeyStore: (any AuditSigningKeyStoring)?
   ) {
     self.configuration = configuration
     self.commandEnvironment = commandEnvironment
     self.clusterKeychain = clusterKeychain
+    self.auditSigningKeyStore = auditSigningKeyStore
     acceptQueue.setSpecific(key: acceptQueueKey, value: ())
   }
 
   static func make(configuration: DaemonConfiguration) throws -> any DaemonControlServing {
-    HostwrightDaemonControlService(
-      configuration: configuration,
-      commandEnvironment: .live
-    )
+    try make(configuration: configuration, commandEnvironment: .live)
   }
 
   static func make(
     configuration: DaemonConfiguration,
     commandEnvironment: CLIEnvironment,
-    clusterKeychain: SecKeychain? = nil
+    clusterKeychain: SecKeychain? = nil,
+    auditSigningKeyStore: (any AuditSigningKeyStoring)? = nil
   ) throws -> any DaemonControlServing {
     HostwrightDaemonControlService(
       configuration: configuration,
       commandEnvironment: commandEnvironment,
-      clusterKeychain: clusterKeychain
+      clusterKeychain: clusterKeychain,
+      auditSigningKeyStore: auditSigningKeyStore
     )
   }
 
@@ -160,14 +162,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     )
     let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
     let commandEnvironment = mutableCommandEnvironment
-    let auditTrail = TamperEvidentAuditTrail(
-      store: store,
-      keyStore: try MacOSAuditSigningKeyStore(
-        service: MacOSAuditSigningKeyStore.serviceName(
-          stateDatabasePath: configuration.stateDatabasePath
-        )
-      )
-    )
+    let auditService = MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: authoritativeStatePath)
+    let auditKeys = try auditSigningKeyStore ?? MacOSAuditSigningKeyStore(service: auditService)
+    let auditTrail = TamperEvidentAuditTrail(store: store, keyStore: auditKeys)
     _ = try auditTrail.recoverPendingKeyRotation()
     switch auditTrail.verify().health {
     case .healthy:
@@ -177,13 +174,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     case .degraded, .tampered:
       throw PersistentControlServerError.persistenceFailed
     }
-    let streamCursorCodec = try ControlStreamCursorCodec(
-      keyStore: try MacOSAuditSigningKeyStore(
-        service: ControlStreamCursorCodec.keychainServiceName(
-          stateDatabasePath: configuration.stateDatabasePath
-        )
-      )
-    )
+    let cursorService = ControlStreamCursorCodec.keychainServiceName(stateDatabasePath: authoritativeStatePath)
+    let streamCursorCodec = try ControlStreamCursorCodec(keyStore: MacOSAuditSigningKeyStore(service: cursorService))
     let streamSources = DaemonControlStreamSourceFactory(
       store: store,
       cursorCodec: streamCursorCodec,
@@ -850,6 +842,12 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       metadata.st_mode & 0o777 == 0o600, metadata.st_size >= 0,
       metadata.st_size <= 16 * 1_024 * 1_024
     else { throw PersistentControlServerError.persistenceFailed }
+  }
+
+  func stopAndDrainClusterLink() async {
+    let linkTask = lock.withLock { clusterLinkTask }
+    stop()
+    await linkTask?.value
   }
 
   func stop() {

@@ -59,7 +59,13 @@ struct LocalLifecycleDaemonReconciler: DaemonReconciliationDriving {
             authorize: { plan in
                 try Self.authorize(plan: plan, request: request, subjectIDs: subjectIDs, store: store)
             },
-            refresh: hostContext.refresh
+            refresh: {
+                let host = try hostContext.refresh()
+                guard selected.allSatisfy({ $0.reservation.nodeID == host.capacity.nodeID }) else {
+                    throw SchedulerAdmissionError.staleInput(field: "daemon-local-node")
+                }
+                return host
+            }
         )
         return try await UnattendedLifecycleReconciler(environment: authorizedEnvironment)
             .reconcileAuthorized(request: request, schedulerAuthorityBinding: binding)

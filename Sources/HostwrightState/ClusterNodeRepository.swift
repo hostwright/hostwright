@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightScheduler
 
 package struct ClusterNodeCapacityReport: Codable, Equatable, Sendable {
     package static let maximumEncodedBytes = 65_536
@@ -37,6 +38,8 @@ package struct ClusterNodeStatusRecord: Encodable, Sendable {
     package let capacityReceivedAtMilliseconds: Int64?
     package let capacityStatus: CapacityStatus
     package let capacity: ClusterNodeCapacityReport?
+    package let labels: [String: String]?
+    package let taints: [NodeTaint]?
 }
 
 enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
@@ -76,12 +79,14 @@ package struct ClusterNodeRepository: Sendable {
     package static let pageSize = 64
     private static let maximumAgeMilliseconds: Int64 = 30_000
     private let store: SQLiteStateStore
-    private static let roster = ClusterHeartbeatRepository.conditionQuery + "\n" + """
+    package var metadata: ClusterNodeMetadataRepository { ClusterNodeMetadataRepository(store: store) }
+
+    private static let rosterProjection = ClusterHeartbeatRepository.conditionQuery + "\n" + """
         SELECT node_uuid, name, role, current_condition, cordoned, last_heartbeat_at_ms,
                capacity_received_at_ms, capacity_sha256, capacity_report_json, recovery_hold,
                revoked_at_ms, requires_reauthorization, leaf_expires_at_ms, current_generation
-        FROM roster
         """
+    private static let roster = rosterProjection + "\nFROM roster"
 
     package init(store: SQLiteStateStore) {
         self.store = store
@@ -104,7 +109,8 @@ package struct ClusterNodeRepository: Sendable {
         let id = UUID(uuidString: identifier)?.uuidString.lowercased()
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.query(
-                Self.roster + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
+                Self.rosterProjection + ", labels_json, taints_json FROM roster"
+                    + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
                 bindings: [.int64(current), optionalText(id), .text(identifier), optionalText(id)]
             ).first.map { try Self.status($0, now: current) }
         }
@@ -228,7 +234,7 @@ package struct ClusterNodeRepository: Sendable {
     }
 
     private static func status(_ row: [String?], now current: Int64) throws -> ClusterNodeStatusRecord {
-        guard row.count == 14, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
+        guard [14, 16].contains(row.count), let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
               let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3] else {
             throw ClusterNodeReportError.invalidReport
         }
@@ -244,10 +250,16 @@ package struct ClusterNodeRepository: Sendable {
             guard capacity == nil, receivedAt == nil else { throw ClusterNodeReportError.invalidReport }
             capacityStatus = .unavailable
         }
+        let metadata: ClusterNodeMetadata?
+        if row.count == 16, let labels = row[14], let taints = row[15] {
+            metadata = try ClusterNodeMetadata(labelsJSON: labels, taintsJSON: taints)
+        } else {
+            metadata = nil
+        }
         return ClusterNodeStatusRecord(
             nodeUUID: id, name: name, role: role, condition: condition, cordoned: row[4] == "1",
             lastHeartbeatAtMilliseconds: row[5].flatMap(Int64.init), capacityReceivedAtMilliseconds: receivedAt,
-            capacityStatus: capacityStatus, capacity: capacity
+            capacityStatus: capacityStatus, capacity: capacity, labels: metadata?.labels, taints: metadata?.taints
         )
     }
 

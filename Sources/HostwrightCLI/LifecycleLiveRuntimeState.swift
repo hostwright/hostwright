@@ -22,7 +22,6 @@ enum LifecycleSpecialExecutionError: Error, Equatable, Sendable {
     case invalidExactBinding
     case invalidHook
     case invalidProbe
-    case invalidCompletionCheckpoint
     case staleCapability
     case unavailable(String)
     case outputLimitExceeded

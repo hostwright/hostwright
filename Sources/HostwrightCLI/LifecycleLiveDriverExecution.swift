@@ -12,12 +12,37 @@ import HostwrightSecrets
 import HostwrightState
 import HostwrightStorage
 
+struct ClusterLifecycleExecutionContext: Sendable {
+    let assignment: ClusterAcceptedAssignment
+    let sessionAuthority: ClusterWorkerAssignmentAuthority
+}
+
 extension LifecycleLiveDriver {
     func execute(
         compiled: LifecycleCompiledCommand,
         preparation: LifecycleCommandPreparation,
         options: LifecycleCLIOptions
     ) throws -> LifecycleSagaExecutionResult {
+        guard compiled.plan.clusterScope == nil else {
+            throw ClusterAssignmentStateError.invalidAuthority
+        }
+        return try execute(compiled: compiled, preparation: preparation, options: options, cluster: nil)
+    }
+
+    func execute(
+        compiled: LifecycleCompiledCommand, preparation: LifecycleCommandPreparation,
+        options: LifecycleCLIOptions, cluster: ClusterLifecycleExecutionContext?
+    ) throws -> LifecycleSagaExecutionResult {
+        guard (compiled.plan.clusterScope == nil) == (cluster == nil) else {
+            throw ClusterAssignmentStateError.invalidAuthority
+        }
+        if let cluster {
+            guard compiled.plan.planSHA256 == cluster.assignment.binding.nodePlanSHA256,
+                  compiled.plan.clusterScope?.operationUUID == cluster.assignment.clusterOperationUUID,
+                  environment.lifecycleScheduler != nil else {
+                throw ClusterAssignmentStateError.invalidAuthority
+            }
+        }
         let options = options.withOperationIdempotencyKeySHA256(environment.lifecycleOperationIdempotencyKeySHA256)
         let store = SQLiteStateStore(
             configuration: try hostwrightStateStoreConfiguration(
@@ -25,8 +50,8 @@ extension LifecycleLiveDriver {
                 environment: environment
             )
         )
-        try store.migrate()
-        let manifestText = try hostwrightReadManifestText(
+        if cluster == nil { try store.migrate() }
+        let manifestText = try cluster?.assignment.inputs.canonicalManifest ?? hostwrightReadManifestText(
             path: options.manifestPath,
             environment: environment
         )
@@ -35,7 +60,7 @@ extension LifecycleLiveDriver {
             teamProfilePath: nil,
             environment: environment
         )
-        let executionManifestSHA256 = try lifecycleManifestSHA256(
+        let executionManifestSHA256 = try cluster?.assignment.binding.manifestSHA256 ?? lifecycleManifestSHA256(
             text: manifestText,
             manifest: validated.manifest
         )
@@ -98,12 +123,13 @@ extension LifecycleLiveDriver {
         let now = hostwrightTimestamp()
         try store.desiredStates.saveManifestSnapshot(
             projectID: preparation.projectID,
-            manifestPath: options.manifestPath,
+            manifestPath: cluster == nil ? options.manifestPath : nil,
             manifestHash: preparation.manifestSHA256,
             desiredGeneration: preparation.providerGeneration,
             manifest: validated.manifest,
             timestamp: now,
-            mutationProvider: preparation.providerID.rawValue
+            mutationProvider: preparation.providerID.rawValue,
+            projectResourceUUID: cluster == nil ? nil : preparation.projectResourceUUID
         )
         let networkReconciliation:
             NetworkLifecycleReconciliationResult?
@@ -187,15 +213,15 @@ extension LifecycleLiveDriver {
         let recoveryStateJSONRedacted = try recoverySnapshot.map(
             lifecycleRecoveryStateJSONRedacted
         )
-        let groupIdempotencyKey = options.operationIdempotencyKeySHA256 ??
-            compiled.plan.planSHA256
+        let groupIdempotencyKey = cluster == nil
+            ? options.operationIdempotencyKeySHA256 ?? compiled.plan.planSHA256 : compiled.plan.planSHA256
         let operationFencingToken = options.operationIdempotencyKeySHA256.map {
             HostwrightResourceUUID.legacy(
                 kind: "lifecycle-fencing",
                 identifier: $0
             )
         } ?? preparation.planFencingToken
-        let operationID = HostwrightResourceUUID.legacy(
+        let operationID = cluster?.assignment.clusterOperationUUID.uuidString.lowercased() ?? HostwrightResourceUUID.legacy(
             kind: "lifecycle-operation",
             identifier: groupIdempotencyKey
         )
@@ -293,7 +319,13 @@ extension LifecycleLiveDriver {
             finalizer: lifecycleFinalizer
         )
         let result = try hostwrightWaitForAsync {
-            try await executor.execute(
+            if let cluster {
+                return try await executor.executeAssigned(
+                    plan: compiled.plan, binding: cluster.assignment.binding, authority: cluster.sessionAuthority,
+                    groupID: groupID, lockOwner: "hostwright-worker:\(operationID)"
+                )
+            }
+            return try await executor.execute(
                 plan: compiled.plan,
                 operationID: operationID,
                 groupID: groupID,

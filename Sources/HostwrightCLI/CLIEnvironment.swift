@@ -20,6 +20,14 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var joinClusterWorker: (@Sendable (Data) async throws -> ClusterWorkerJoinResult)?
     package var clusterWorkerReset: ClusterWorkerReset?
     package var clusterWorkerResetRuntimeMode: ClusterWorkerReset.RuntimeMode = .production
+    package func authorizingClusterLifecycle(as subject: String) -> Self {
+        var copy = self
+        copy.clusterLifecycleSubjectID = subject
+        return copy
+    }
+
+    package var clusterLifecycleSubjectID: String?
+    package var runClusterLifecycle: (@Sendable (LifecycleCLIOptions, String, String) async throws -> CLIRunResult)?
     package var clusterNodeRoster: ClusterNodeRepository?
     package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?

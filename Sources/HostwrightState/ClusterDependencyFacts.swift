@@ -85,8 +85,63 @@ package struct ClusterDependencyFactRepository: Sendable {
         self.store = store
     }
 
+    package func recordLocal(
+        target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?,
+        assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date,
+        authority: ClusterWorkerAssignmentAuthority
+    ) throws -> ClusterDependencyFact {
+        let binding = assignment.binding
+        let placements = try JSONDecoder().decode(
+            StoredPlacementMap.self, from: Data(assignment.inputs.canonicalPlacementMapJSON.utf8)
+        )
+        guard target.projectUUID == binding.projectUUID, target.projectUUID == placements.projectUUID,
+              target.nodeUUID == assignment.nodeUUID, target.assignmentGeneration == binding.generation,
+              placements.replicas.contains(where: { replica in
+                  replica.nodeUUID == target.nodeUUID && replica.epoch == target.placementEpoch &&
+                      ClusterOwnershipPlacement.identifier(
+                          projectUUID: binding.projectUUID, service: replica.serviceName, replicaIndex: replica.replicaIndex,
+                          nodeUUID: replica.nodeUUID, epoch: replica.epoch
+                      ) == target.placementID.uuidString.lowercased()
+              }) else { throw ClusterDependencyFactError.unauthorizedSource }
+        let observed = try Self.milliseconds(observedAt)
+        let received = try Self.milliseconds(now)
+        guard observed <= received, observed >= received - Self.maximumReadyAgeMilliseconds else {
+            throw ClusterDependencyFactError.staleObservation
+        }
+        let sequenceKey: [SQLiteValue] = [
+            .text(binding.projectUUID.uuidString.lowercased()), .text(target.placementID.uuidString.lowercased())
+        ]
+        return try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                try assignment.requireCurrent(on: connection)
+                let sequences = try connection.query(
+                    "SELECT last_sequence FROM cluster_dependency_sequences WHERE project_uuid = ? AND placement_id = ?",
+                    bindings: sequenceKey
+                )
+                let prior = sequences.first?.first.flatMap { $0 }.flatMap(Int64.init) ?? 0
+                guard prior < Int64.max else { throw ClusterDependencyFactError.sequenceExhausted }
+                let fact = ClusterDependencyFact(
+                    clusterOperationUUID: assignment.clusterOperationUUID, target: target, sequence: prior + 1,
+                    state: state, observedAtMilliseconds: observed, resourceUUID: resourceUUID, restartVerified: nil
+                )
+                try fact.requireValid()
+                try receive(fact, receivedAt: received, on: connection)
+                try connection.run(
+                    """
+                    INSERT INTO cluster_dependency_sequences (project_uuid, placement_id, last_sequence) VALUES (?, ?, ?)
+                    ON CONFLICT(project_uuid, placement_id) DO UPDATE SET last_sequence = excluded.last_sequence
+                    """,
+                    bindings: sequenceKey + [.int64(fact.sequence)]
+                )
+                return fact
+            }
+        }
+    }
+
     package func receiveFromControl(
-        _ facts: [ClusterDependencyFact], scope: ClusterDependencyFactScope, now: Date
+        _ facts: [ClusterDependencyFact], scope: ClusterDependencyFactScope, now: Date,
+        authority: ClusterWorkerAssignmentAuthority? = nil
     ) throws {
         guard facts.count <= 4_096, Set(facts.map(\.target)).count == facts.count else {
             throw ClusterDependencyFactError.invalidFact
@@ -104,6 +159,7 @@ package struct ClusterDependencyFactRepository: Sendable {
         }
         try store.withValidatedConnection { connection in
             try connection.transaction {
+                try authority?.require(on: connection)
                 try scope.assignment.requireCurrent(on: connection)
                 for fact in facts {
                     do { try receive(fact, receivedAt: receivedAt, on: connection) }

@@ -17,12 +17,17 @@ extension HostwrightDaemonControlService {
     environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(
       store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
     ) : nil
+    environment.runClusterLifecycle = nil
     environment.clusterNodeRoster = nil
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil
     let enrollmentAuthority: ClusterEnrollmentAuthority?
     if role == .control {
       environment.clusterNodeRoster = ClusterNodeRepository(store: store)
+      let lifecycle = DaemonClusterLifecycleCommand(store: store, links: links)
+      environment.runClusterLifecycle = { options, manifest, subject in
+        try await lifecycle.run(options, text: manifest, subject: subject)
+      }
       let removals = ClusterWorkerRemovalRepository(store: store)
       let endpoints = ClusterWorkerEndpointRepository(store: store)
       environment.clusterWorkerRemovals = removals
@@ -78,6 +83,6 @@ extension HostwrightDaemonControlService {
     guard let worker, let reset = environment.clusterWorkerReset else { return nil }
     let removal = ClusterWorkerRemovalHandler(reset: reset, runtime: environment.runtimeAdapterForProvider)
     let rotation = ClusterWorkerCertificateRotation(store: store, keychain: keychain)
-    return Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation) }
+    return Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation, environment: environment) }
   }
 }

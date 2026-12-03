@@ -1,0 +1,123 @@
+import Foundation
+import HostwrightControlPlane
+import HostwrightCore
+import HostwrightState
+
+package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
+    package enum Command: String, Codable, Sendable { case up, down, remove, update }
+
+    private struct Generation: Codable, Equatable, Sendable {
+        let nodeUUID: UUID
+        let generation: Int64
+    }
+
+    package let requestUUID: UUID
+    package let targetNodeUUID: UUID
+    package let operationUUID: UUID
+    package let binding: ClusterAssignmentBinding?
+    package let offer: ClusterAssignmentOffer?
+    package let command: Command
+    package let timeoutSeconds: Int
+    package let parallelism: Int
+    package let controlRelease: String
+    private let generations: [Generation]
+
+    package init(
+        requestUUID: UUID = UUID(), targetNodeUUID: UUID, operationUUID: UUID,
+        binding: ClusterAssignmentBinding? = nil, offer: ClusterAssignmentOffer? = nil, command: Command, timeoutSeconds: Int,
+        parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version
+    ) throws {
+        self.requestUUID = requestUUID
+        self.targetNodeUUID = targetNodeUUID
+        self.operationUUID = operationUUID
+        self.binding = binding
+        self.offer = offer
+        self.command = command
+        self.timeoutSeconds = timeoutSeconds
+        self.parallelism = parallelism
+        self.controlRelease = controlRelease
+        generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
+            .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
+        try validate()
+    }
+
+    package var assignmentGenerations: [UUID: Int64] {
+        Dictionary(generations.map { ($0.nodeUUID, $0.generation) }, uniquingKeysWith: { first, _ in first })
+    }
+
+    func validate() throws {
+        guard (binding != nil) != (offer != nil), (1...300).contains(timeoutSeconds), (1...32).contains(parallelism),
+              (1...512).contains(generations.count), generations == generations.sorted(by: { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }),
+              Set(generations.map(\.nodeUUID)).count == generations.count, generations.allSatisfy({ $0.generation > 0 }),
+              assignmentGenerations[targetNodeUUID] == (binding?.generation ?? offer?.generation) else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        _ = try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: controlRelease)
+    }
+}
+
+enum ClusterWorkerPlanSliceWire {
+    static let marker = Data([45])
+    static let offerMarker = Data([46])
+    private static let maximumRequestBytes = 65_536
+    private static let maximumResponseBytes = 512
+
+    private struct Reply: Codable {
+        let requestUUID: UUID
+        let nodePlanSHA256: String
+    }
+
+    static func send(_ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream) async throws -> String {
+        try request.validate()
+        let offer = request.offer != nil
+        try await stream.sendFrame(offer ? offerMarker : marker, maximumPayloadBytes: 1)
+        try await stream.sendFrame(
+            ControlPlaneCanonicalJSON.encode(request),
+            maximumPayloadBytes: offer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
+        )
+        try await stream.finishSending()
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+        guard reply.requestUUID == request.requestUUID, validDigest(reply.nodePlanSHA256),
+              try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        return reply.nodePlanSHA256
+    }
+
+    static func serve(
+        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, isOffer: Bool,
+        planner: @Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String
+    ) async throws {
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        guard let bytes = try await stream.receiveFrame(
+                  maximumPayloadBytes: isOffer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
+              ),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let request = try JSONDecoder().decode(ClusterWorkerPlanSliceRequest.self, from: bytes)
+        try request.validate()
+        guard (request.offer != nil) == isOffer, try ControlPlaneCanonicalJSON.encode(request) == bytes else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.controlRelease).require(.assignment)
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let hash = try await planner(request, handoff)
+        try Task.checkCancellation()
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        try await stream.sendFrame(
+            ControlPlaneCanonicalJSON.encode(Reply(requestUUID: request.requestUUID, nodePlanSHA256: hash)),
+            maximumPayloadBytes: maximumResponseBytes
+        )
+        try await stream.finishSending()
+    }
+
+    private static func validDigest(_ value: String) -> Bool {
+        value.wholeMatch(of: /[0-9a-f]{64}/) != nil
+    }
+}

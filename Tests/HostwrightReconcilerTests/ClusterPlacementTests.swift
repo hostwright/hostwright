@@ -27,10 +27,25 @@ final class ClusterPlacementTests: XCTestCase {
                 Set(slice.replicas.map { $0.placementID(projectUUID: project) })
             )
             XCTAssertTrue(creations.allSatisfy { $0.clusterPlacement?.nodeUUID == node })
+            for creation in creations {
+                let desired = try XCTUnwrap(creation.desiredService)
+                let placement = try XCTUnwrap(creation.clusterPlacement)
+                let assigned = try XCTUnwrap(slice.replicas.first { $0.replicaIndex == desired.replicaIndex })
+                XCTAssertEqual(placement.epoch, assigned.epoch)
+            }
         }
         let local = ManifestRuntimeMapper.map(manifest)
         let workerSlice = try ManifestRuntimeMapper.mapClusterSlice(manifest, placements: placementMap, nodeUUID: worker)
         XCTAssertThrowsError(try planner.plan(placement: workerSlice.projecting(local.desiredState), observed: observed)) {
+            XCTAssertEqual($0 as? MultiServiceReconciliationError, .invalidReplicaSet("web"))
+        }
+
+        let extraReplica = try XCTUnwrap(local.desiredState.services.first { $0.replicaIndex == 0 })
+        let contaminated = workerSlice.projecting(DesiredRuntimeState(
+            projectName: workerSlice.mapping.desiredState.projectName,
+            services: workerSlice.mapping.desiredState.services + [extraReplica]
+        ))
+        XCTAssertThrowsError(try planner.plan(placement: contaminated, observed: observed)) {
             XCTAssertEqual($0 as? MultiServiceReconciliationError, .invalidReplicaSet("web"))
         }
 

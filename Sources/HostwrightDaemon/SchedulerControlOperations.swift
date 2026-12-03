@@ -4,15 +4,6 @@ import HostwrightCore
 import HostwrightScheduler
 import HostwrightState
 
-struct SchedulerControlAuthoritySnapshot: Sendable {
-  let projectUUID: String
-  let configDigest: String
-  let profileDigest: String
-  let lifecyclePlanDigest: String
-  let workloadBindings: [SchedulerDecisionWorkloadBinding]
-  let currentAuthorities: [UUID: SchedulerAdmissionCurrentAuthority]
-}
-
 enum SchedulerControlOperations {
   typealias RuntimeMutation = @Sendable (
     SchedulerReservationRecord,
@@ -36,10 +27,10 @@ enum SchedulerControlOperations {
   typealias AuthorityProvider = @Sendable (
     String,
     SchedulerDecision,
-    SchedulerEngineInput?
+    SchedulerPlanningSnapshot?
   ) throws -> SchedulerControlAuthoritySnapshot
   typealias ProjectResolver = @Sendable (String) throws -> String?
-  typealias PressureRefresher = @Sendable (SchedulerEngineInput) throws -> SchedulerEngineInput
+  typealias PressureRefresher = @Sendable (SchedulerEngineInput) throws -> SchedulerPlanningSnapshot
 
   static let readOperations: Set<String> = Set(
     SchedulerControlOperation.allCases.filter { !$0.isMutating }.map(\.rawValue)
@@ -294,9 +285,9 @@ enum SchedulerControlOperations {
         )
         schedulingInput = input
       }
-      if operation == .plan, let pressureRefresher {
-        schedulingInput = try pressureRefresher(schedulingInput)
-      }
+      let planning = try (operation == .plan ? pressureRefresher?(schedulingInput) : nil)
+        ?? SchedulerPlanningSnapshot(input: schedulingInput)
+      schedulingInput = planning.input
       let decision: SchedulerDecision
       switch operation {
       case .plan:
@@ -314,7 +305,7 @@ enum SchedulerControlOperations {
         let authority = try authorityProvider(
           scoped.projectID,
           decision,
-          schedulingInput
+          planning
         )
         guard let canonicalProjectUUID,
               authority.projectUUID.lowercased() == canonicalProjectUUID else {
@@ -333,7 +324,7 @@ enum SchedulerControlOperations {
         )
       }
 
-      let resultData = try ControlPlaneCanonicalJSON.encode(decision)
+      let resultData = try planning.encodeDecision(decision)
       guard resultData.count <= ControlPlaneContract.maximumResponseOrFrameBytes else {
         return failure(
           requestID: request.requestID,
@@ -401,10 +392,10 @@ enum SchedulerControlOperations {
     }
     let authority = try authorityProvider(data.projectID, artifact.decision, nil)
     guard authority.projectUUID == artifact.projectUUID,
-          let current = authority.currentAuthorities[data.workloadID],
           subjectID == nil || subjectID == storedBinding.ownerSubjectID else {
       throw SchedulerControlOperationError.staleAuthority
     }
+    let current = try authority.currentAuthority(for: storedBinding)
 
     let applied = try repository.applyDecision(
       decisionID: artifact.decisionID,
@@ -816,6 +807,7 @@ enum SchedulerControlOperationError: Error {
   case pressureUnavailable
   case preemptionExecutionUnavailable
   case runtimeMutationFailed
+  case remotePlacementRequiresAssignment
 
   var code: String {
     switch self {
@@ -823,6 +815,7 @@ enum SchedulerControlOperationError: Error {
     case .pressureUnavailable: "schedulerPressureUnavailable"
     case .preemptionExecutionUnavailable: "schedulerPreemptionAuthorityUnavailable"
     case .runtimeMutationFailed: "schedulerRuntimeMutationFailed"
+    case .remotePlacementRequiresAssignment: "schedulerRemotePlacementRequiresAssignment"
     case .staleDecision: "schedulerDecisionStale"
     case .staleAuthority: "schedulerAuthorityStale"
     case .invalidBody, .projectScope: "schedulerInvalidRequest"
@@ -833,7 +826,7 @@ enum SchedulerControlOperationError: Error {
     switch self {
     case .authorityUnavailable, .pressureUnavailable, .staleAuthority,
          .preemptionExecutionUnavailable, .runtimeMutationFailed: .internalError
-    case .invalidBody, .projectScope, .staleDecision: .invalidRequest
+    case .invalidBody, .projectScope, .staleDecision, .remotePlacementRequiresAssignment: .invalidRequest
     }
   }
 }

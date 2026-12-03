@@ -120,6 +120,14 @@ package struct ClusterNodeRepository: Sendable {
         try store.withValidatedConnection(readOnly: true, Self.localControlIdentity)
     }
 
+    package func requireStandaloneScheduling() throws {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            guard try connection.query("SELECT 1 FROM cluster_identity UNION ALL SELECT 1 FROM cluster_membership").isEmpty else {
+                throw SchedulerAdmissionError.staleInput(field: "cluster-control-identity")
+            }
+        }
+    }
+
     static func localControlIdentity(_ connection: SQLiteConnection) throws -> ControlIdentity? {
         let row = try connection.query("""
             SELECT n.node_uuid, n.certificate_generation

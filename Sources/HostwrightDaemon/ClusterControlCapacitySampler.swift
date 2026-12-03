@@ -1,9 +1,15 @@
 import Darwin
 import Foundation
+import HostwrightCore
 import HostwrightScheduler
 import HostwrightState
 
 struct ClusterControlCapacitySampler: Sendable {
+    // Preserve the node namespace used by existing standalone leases.
+    static let standaloneNodeID = UUID(uuidString: HostwrightResourceUUID.legacy(
+        kind: "scheduler-node", identifier: "local-mac"
+    ))!
+
     private let roster: ClusterNodeRepository
     private let admissions: SchedulerAdmissionRepository
 
@@ -18,7 +24,9 @@ struct ClusterControlCapacitySampler: Sendable {
         try roster.recordLocalControlReport(report, identity: identity, now: now)
     }
 
-    func measure(nodeID: UUID, now: Date = Date()) throws -> ClusterNodeCapacityReport {
+    func measure(
+        nodeID: UUID, now: Date = Date(), pressure: SchedulerPressureAuthorityCoordinator? = nil
+    ) throws -> ClusterNodeCapacityReport {
         let measured = try Self.hostCapacity()
         let prior = try admissions.nodeCapacity(nodeID: nodeID)
         let capacity: SchedulerNodeCapacitySnapshot
@@ -35,7 +43,7 @@ struct ClusterControlCapacitySampler: Sendable {
             ))
         }
 
-        let coordinator = SchedulerPressureAuthorityCoordinator(
+        let coordinator = pressure ?? SchedulerPressureAuthorityCoordinator(
             probe: SchedulerMacOSHostPressureProbe(), repository: admissions, clock: { now }
         )
         _ = try coordinator.refresh(nodeIDs: [nodeID])

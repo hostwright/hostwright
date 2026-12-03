@@ -1,0 +1,85 @@
+import Foundation
+import HostwrightControlPlane
+import HostwrightCore
+import HostwrightState
+
+package struct ClusterWorkerReadinessCollection: Codable, Sendable {
+    package let requestUUID: UUID
+    package let targetNodeUUID: UUID
+    package let operationUUID: UUID
+    package let binding: ClusterAssignmentBinding
+    package let targets: [ClusterDependencyTarget]
+    package let controlRelease: String
+
+    package init(
+        targetNodeUUID: UUID, operationUUID: UUID, binding: ClusterAssignmentBinding,
+        targets: [ClusterDependencyTarget], controlRelease: String = HostwrightIdentity.version
+    ) {
+        requestUUID = UUID()
+        self.targetNodeUUID = targetNodeUUID
+        self.operationUUID = operationUUID
+        self.binding = binding
+        self.targets = targets
+        self.controlRelease = controlRelease
+    }
+
+    fileprivate func validate() throws {
+        guard (1...256).contains(targets.count), Set(targets).count == targets.count,
+              targets.allSatisfy({
+                  $0.projectUUID == binding.projectUUID && $0.nodeUUID == targetNodeUUID &&
+                      $0.assignmentGeneration == binding.generation
+              }) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: controlRelease).require(.assignment)
+    }
+}
+
+enum ClusterWorkerReadinessCollectionWire {
+    static let marker = Data([49])
+    private static let maximumBytes = 262_144
+    typealias Handler = @Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact]
+
+    private struct Reply: Codable {
+        let requestUUID: UUID
+        let facts: [ClusterDependencyFact]
+
+        func validate(for request: ClusterWorkerReadinessCollection) throws {
+            guard requestUUID == request.requestUUID, facts.map(\.target) == request.targets,
+                  facts.allSatisfy({ $0.clusterOperationUUID == request.operationUUID }) else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            for fact in facts { try fact.requireValid() }
+        }
+    }
+
+    static func send(_ request: ClusterWorkerReadinessCollection, on stream: ClusterQUICStream) async throws -> [ClusterDependencyFact] {
+        try request.validate()
+        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(request), maximumPayloadBytes: maximumBytes)
+        try await stream.finishSending()
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+        guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        try reply.validate(for: request)
+        return reply.facts
+    }
+
+    static func serve(on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, handler: Handler) async throws {
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let request = try JSONDecoder().decode(ClusterWorkerReadinessCollection.self, from: bytes)
+        try request.validate()
+        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let reply = Reply(requestUUID: request.requestUUID, facts: try await handler(request, handoff))
+        try reply.validate(for: request)
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
+        try await stream.finishSending()
+    }
+}

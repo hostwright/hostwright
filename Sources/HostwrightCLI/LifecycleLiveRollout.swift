@@ -19,12 +19,6 @@ struct LifecycleHookCheckpoint: Codable, Equatable, Sendable {
     let diagnosticRedacted: String
 }
 
-struct LifecycleCompletionCheckpoint: Codable, Equatable, Sendable {
-    let schemaVersion: Int
-    let nodeKey: String
-    let diagnosticRedacted: String
-}
-
 private final class LifecycleHookOutputBudget: @unchecked Sendable {
     let lock = NSLock()
     private var consumedBytes = 0
@@ -503,42 +497,9 @@ extension LifecycleLiveEffects {
         context: LifecycleSagaContext,
         diagnostic: String
     ) throws {
-        let checkpoint = LifecycleCompletionCheckpoint(
-            schemaVersion: 1,
-            nodeKey: node.key,
-            diagnosticRedacted: RuntimeRedactionPolicy.default.redact(diagnostic)
-        )
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        let data = try encoder.encode(checkpoint)
-        guard let json = String(data: data, encoding: .utf8) else {
-            throw LifecycleSpecialExecutionError.invalidCompletionCheckpoint
-        }
-        let timestamp = hostwrightTimestamp()
-        try store.operationGroupSteps.append(
-            OperationGroupStepRecord(
-                id: HostwrightResourceUUID.generate(),
-                groupID: context.groupID,
-                stepKey: lifecycleCompletionStepKey(node.key),
-                direction: .forward,
-                plannedActionType: "completion-checkpoint",
-                serviceName: node.serviceName,
-                resourceIdentifier: node.resourceIdentifier,
-                stepIdempotencyKey:
-                    "completion:\(lifecycleTextSHA256("\(node.key):\(status.rawValue)"))",
-                status: status,
-                startedAt: status == .started ? timestamp : nil,
-                updatedAt: timestamp,
-                finishedAt: status == .started ? nil : timestamp,
-                lastErrorRedacted: status == .failed
-                    ? checkpoint.diagnosticRedacted
-                    : nil,
-                manualRecoveryHintRedacted: status == .failed
-                    ? "Preserve safe hold because a zero init-process exit was not proved."
-                    : "",
-                metadataJSONRedacted: json
-            ),
-            expectedFencingToken: context.fencingToken
+        try LifecycleCompletionCheckpointStore(store: store).save(
+            status, node: node, groupID: context.groupID, fence: context.fencingToken, diagnostic: diagnostic,
+            timestamp: hostwrightTimestamp()
         )
     }
 
@@ -546,21 +507,6 @@ extension LifecycleLiveEffects {
         node: LifecyclePlanNode,
         context: LifecycleSagaContext
     ) throws -> (OperationGroupStepStatus, LifecycleCompletionCheckpoint)? {
-        guard let record = try store.operationGroupSteps.latest(
-            groupID: context.groupID,
-            stepKey: lifecycleCompletionStepKey(node.key)
-        ) else {
-            return nil
-        }
-        guard let data = record.metadataJSONRedacted.data(using: .utf8),
-              let checkpoint = try? JSONDecoder().decode(
-                  LifecycleCompletionCheckpoint.self,
-                  from: data
-              ),
-              checkpoint.schemaVersion == 1,
-              checkpoint.nodeKey == node.key else {
-            throw LifecycleSpecialExecutionError.invalidCompletionCheckpoint
-        }
-        return (record.status, checkpoint)
+        try LifecycleCompletionCheckpointStore(store: store).load(node: node, groupID: context.groupID)
     }
 }

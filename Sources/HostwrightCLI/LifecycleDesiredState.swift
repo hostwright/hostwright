@@ -729,10 +729,6 @@ func lifecycleHookStepKey(_ nodeKey: String) -> String {
     "hook-\(lifecycleTextSHA256(nodeKey))"
 }
 
-func lifecycleCompletionStepKey(_ nodeKey: String) -> String {
-    "completion-\(lifecycleTextSHA256(nodeKey))"
-}
-
 func lifecycleEpochMilliseconds(_ timestamp: String) -> Int64? {
     let formatter = ISO8601DateFormatter()
     if let date = formatter.date(from: timestamp) {

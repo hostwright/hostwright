@@ -3552,6 +3552,9 @@ actor LifecycleLiveTestAdapter:
     private var includeMissingDesiredServices = false
     private var shouldFailNextObservation = false
     private var authoritativeInventory = false
+    private var inventoryHealth = RuntimeInventoryHealth(availability: .notConfigured)
+
+    func setInventoryHealth(_ health: RuntimeInventoryHealth) { inventoryHealth = health }
 
     func useAuthoritativeInventory() { authoritativeInventory = true }
 
@@ -4127,7 +4130,7 @@ actor LifecycleLiveTestAdapter:
             name: resource.resourceIdentifier,
             imageReference: resource.desired.image,
             lifecycle: resource.lifecycle,
-            health: RuntimeInventoryHealth(availability: .notConfigured),
+            health: inventoryHealth,
             labels: labels,
             ownership: resource.ownership,
             initConfiguration: RuntimeInventoryInitConfiguration(
@@ -4461,9 +4464,9 @@ struct LifecycleLiveDriverFixture {
         labels: [String: String] = [:],
         pressurePosture: SchedulerPressurePosture = .nominal,
         pressureReason: SchedulerHostPressureReasonCode = .allowed,
-        energy: SchedulerEnergyPosture = .balanced
+        energy: SchedulerEnergyPosture = .balanced,
+        nodeID: UUID = UUID(uuidString: "00000000-0000-0000-0000-000000009002")!
     ) throws -> CLIEnvironment {
-        let nodeID = UUID(uuidString: "00000000-0000-0000-0000-000000009002")!
         let store = self.store
         let snapshot = try store.schedulerAdmissions.recordNodeCapacity(snapshot: SchedulerNodeCapacitySnapshot(
             nodeID: nodeID, capacity: capacity ?? ResourceVector(["cpu": 4, "memory": 4_294_967_296]),
@@ -4912,7 +4915,7 @@ private func addOwnership(
     )
 }
 
-private func lifecycleLiveCapability(
+func lifecycleLiveCapability(
     build: String
 ) -> RuntimeCapabilitySnapshot {
     RuntimeCapabilitySnapshot(

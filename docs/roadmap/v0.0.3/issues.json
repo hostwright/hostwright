@@ -1,0 +1,563 @@
+{
+  "schemaVersion": 3,
+  "repository": "hostwright/hostwright",
+  "release": "v0.0.3",
+  "phases": [
+    {
+      "number": 0,
+      "title": "foundations (sprints 1–2)"
+    },
+    {
+      "number": 1,
+      "title": "a container on another Mac (sprints 3–5)"
+    },
+    {
+      "number": 2,
+      "title": "scheduling and node operations (sprints 6–7)"
+    },
+    {
+      "number": 3,
+      "title": "cross-Mac networking (sprints 8–10)"
+    },
+    {
+      "number": 4,
+      "title": "security completion (sprints 11–12)"
+    },
+    {
+      "number": 5,
+      "title": "resilience (sprints 13–15)"
+    },
+    {
+      "number": 6,
+      "title": "product surface (sprints 16–17)"
+    },
+    {
+      "number": 7,
+      "title": "proof and release (sprints 18–19)"
+    }
+  ],
+  "issues": [
+    {
+      "marker": "V3-01",
+      "number": 461,
+      "phase": 0,
+      "title": "Cache SwiftPM build output in PR CI"
+    },
+    {
+      "marker": "V3-02",
+      "number": 464,
+      "phase": 0,
+      "title": "Measure and raise compile parallelism"
+    },
+    {
+      "marker": "V3-03",
+      "number": 462,
+      "phase": 0,
+      "title": "Cancel superseded CI runs"
+    },
+    {
+      "marker": "V3-04",
+      "number": 463,
+      "phase": 0,
+      "title": "Run Swift/C CodeQL on main, weekly, and PRs that change Swift/C build inputs"
+    },
+    {
+      "marker": "V3-05",
+      "number": 490,
+      "phase": 0,
+      "title": "Trusted release reuses same-SHA CI and runs only the uncovered shards"
+    },
+    {
+      "marker": "V3-06",
+      "number": 491,
+      "phase": 0,
+      "title": "Fail fast in runtime ingredient pipelines"
+    },
+    {
+      "marker": "V3-07",
+      "number": 492,
+      "phase": 0,
+      "title": "Generalize release gates and the release pipeline beyond v0.0.2"
+    },
+    {
+      "marker": "V3-08",
+      "number": 477,
+      "phase": 0,
+      "title": "Measure coverage and time per suite; produce the removal list"
+    },
+    {
+      "marker": "V3-09",
+      "number": 481,
+      "phase": 0,
+      "title": "Remove prose-coupled and release-ceremony tests"
+    },
+    {
+      "marker": "V3-10",
+      "number": 482,
+      "phase": 0,
+      "title": "Nightly job for slow live and durable suites"
+    },
+    {
+      "marker": "V3-11",
+      "number": 458,
+      "phase": 0,
+      "title": "Restore the 104 deleted cluster tests"
+    },
+    {
+      "marker": "V3-12",
+      "number": 459,
+      "phase": 0,
+      "title": "ADR 0018: multi-Mac cluster mode"
+    },
+    {
+      "marker": "V3-13",
+      "number": 493,
+      "phase": 0,
+      "title": "Cluster threat model"
+    },
+    {
+      "marker": "V3-14",
+      "number": 472,
+      "phase": 0,
+      "title": "Spike: Local Network permission and the TLS exporter"
+    },
+    {
+      "marker": "V3-15",
+      "number": 474,
+      "phase": 0,
+      "title": "Spike: cloud Mac viability before renting"
+    },
+    {
+      "marker": "V3-16",
+      "number": 494,
+      "phase": 0,
+      "title": "Cluster observability scaffolding"
+    },
+    {
+      "marker": "V3-17",
+      "number": 468,
+      "phase": 0,
+      "title": "Fix stale docs"
+    },
+    {
+      "marker": "V3-18",
+      "number": 476,
+      "phase": 0,
+      "title": "Simulated-cluster test harness"
+    },
+    {
+      "marker": "V3-19",
+      "number": 470,
+      "phase": 0,
+      "title": "Test-only runtime build flavor (D19)"
+    },
+    {
+      "marker": "V3-90",
+      "number": 469,
+      "phase": 0,
+      "title": "Map existing cluster contracts to this plan"
+    },
+    {
+      "marker": "V3-91",
+      "number": 473,
+      "phase": 0,
+      "title": "Spike: link transport"
+    },
+    {
+      "marker": "V3-92",
+      "number": 495,
+      "phase": 0,
+      "title": "Spike: a second macOS user as a free real-container node"
+    },
+    {
+      "marker": "V3-20",
+      "number": 496,
+      "phase": 1,
+      "title": "Schema v25 cluster store"
+    },
+    {
+      "marker": "V3-21",
+      "number": 497,
+      "phase": 1,
+      "title": "`hostwright cluster init`"
+    },
+    {
+      "marker": "V3-22",
+      "number": 498,
+      "phase": 1,
+      "title": "Node link transport"
+    },
+    {
+      "marker": "V3-23",
+      "number": 499,
+      "phase": 1,
+      "title": "Stream layer"
+    },
+    {
+      "marker": "V3-24",
+      "number": 500,
+      "phase": 1,
+      "title": "Join flow"
+    },
+    {
+      "marker": "V3-25",
+      "number": 501,
+      "phase": 1,
+      "title": "Worker role in `hostwrightd`"
+    },
+    {
+      "marker": "V3-26",
+      "number": 502,
+      "phase": 1,
+      "title": "Node status and capacity"
+    },
+    {
+      "marker": "V3-31",
+      "number": 503,
+      "phase": 1,
+      "title": "Real nodes in the lifecycle scheduler"
+    },
+    {
+      "marker": "V3-85",
+      "number": 504,
+      "phase": 1,
+      "title": "Placement filter and placement IDs"
+    },
+    {
+      "marker": "V3-86",
+      "number": 505,
+      "phase": 1,
+      "title": "Multi-project daemon reconcile"
+    },
+    {
+      "marker": "V3-27",
+      "number": 506,
+      "phase": 1,
+      "title": "Assignment protocol"
+    },
+    {
+      "marker": "V3-28",
+      "number": 507,
+      "phase": 1,
+      "title": "Cluster dry run and confirm for `up`"
+    },
+    {
+      "marker": "V3-88",
+      "number": 508,
+      "phase": 1,
+      "title": "Cluster `down`"
+    },
+    {
+      "marker": "V3-29",
+      "number": 509,
+      "phase": 1,
+      "title": "Remote image preparation"
+    },
+    {
+      "marker": "V3-30",
+      "number": 510,
+      "phase": 1,
+      "title": "Remote logs, events, and cluster status"
+    },
+    {
+      "marker": "V3-32",
+      "number": 511,
+      "phase": 2,
+      "title": "Node labels and taints"
+    },
+    {
+      "marker": "V3-33",
+      "number": 512,
+      "phase": 2,
+      "title": "Preferred affinity, anti-affinity, `scheduleAnyway`"
+    },
+    {
+      "marker": "V3-34",
+      "number": 513,
+      "phase": 2,
+      "title": "Disruption budgets"
+    },
+    {
+      "marker": "V3-35",
+      "number": 514,
+      "phase": 2,
+      "title": "Cordon, uncordon, drain"
+    },
+    {
+      "marker": "V3-36",
+      "number": 515,
+      "phase": 2,
+      "title": "Placement explanations"
+    },
+    {
+      "marker": "V3-37",
+      "number": 516,
+      "phase": 2,
+      "title": "Replan on worker refusal"
+    },
+    {
+      "marker": "V3-38",
+      "number": 517,
+      "phase": 2,
+      "title": "Node-bound volumes"
+    },
+    {
+      "marker": "V3-87",
+      "number": 518,
+      "phase": 2,
+      "title": "Cross-node action graph"
+    },
+    {
+      "marker": "V3-89",
+      "number": 519,
+      "phase": 2,
+      "title": "Remaining verbs across nodes"
+    },
+    {
+      "marker": "V3-95",
+      "number": 520,
+      "phase": 2,
+      "title": "Host-bound features pinned to the control Mac"
+    },
+    {
+      "marker": "V3-40",
+      "number": 521,
+      "phase": 3,
+      "title": "Full-duplex tunnel forwarder"
+    },
+    {
+      "marker": "V3-41",
+      "number": 522,
+      "phase": 3,
+      "title": "Connection limits and backpressure"
+    },
+    {
+      "marker": "V3-42",
+      "number": 523,
+      "phase": 3,
+      "title": "Service streams over the node link"
+    },
+    {
+      "marker": "V3-43",
+      "number": 525,
+      "phase": 3,
+      "title": "Host access to tunnel handoff"
+    },
+    {
+      "marker": "V3-44",
+      "number": 526,
+      "phase": 3,
+      "title": "Cluster endpoint map and DNS"
+    },
+    {
+      "marker": "V3-45",
+      "number": 527,
+      "phase": 3,
+      "title": "Receiving-node L4 allowlist"
+    },
+    {
+      "marker": "V3-46",
+      "number": 528,
+      "phase": 3,
+      "title": "Ingress to remote replicas"
+    },
+    {
+      "marker": "V3-47",
+      "number": 529,
+      "phase": 3,
+      "title": "Worker-to-worker relay through the control Mac"
+    },
+    {
+      "marker": "V3-48",
+      "number": 530,
+      "phase": 3,
+      "title": "Network measurement harness"
+    },
+    {
+      "marker": "V3-49",
+      "number": 524,
+      "phase": 3,
+      "title": "Helper-to-daemon socket handoff"
+    },
+    {
+      "marker": "V3-50",
+      "number": 531,
+      "phase": 4,
+      "title": "Node authorization and cluster RBAC"
+    },
+    {
+      "marker": "V3-51",
+      "number": 532,
+      "phase": 4,
+      "title": "Certificate rotation"
+    },
+    {
+      "marker": "V3-52",
+      "number": 533,
+      "phase": 4,
+      "title": "`node remove` and `node reset`"
+    },
+    {
+      "marker": "V3-53",
+      "number": 534,
+      "phase": 4,
+      "title": "Secret delivery"
+    },
+    {
+      "marker": "V3-54",
+      "number": 535,
+      "phase": 4,
+      "title": "Delegated image trust"
+    },
+    {
+      "marker": "V3-55",
+      "number": 536,
+      "phase": 4,
+      "title": "Cross-node audit"
+    },
+    {
+      "marker": "V3-56",
+      "number": 537,
+      "phase": 4,
+      "title": "Listener hardening"
+    },
+    {
+      "marker": "V3-94",
+      "number": 538,
+      "phase": 4,
+      "title": "Re-enroll after certificate expiry"
+    },
+    {
+      "marker": "V3-57",
+      "number": 539,
+      "phase": 4,
+      "title": "Threat-model verification tests"
+    },
+    {
+      "marker": "V3-60",
+      "number": 540,
+      "phase": 5,
+      "title": "Node conditions"
+    },
+    {
+      "marker": "V3-61",
+      "number": 541,
+      "phase": 5,
+      "title": "Static stability"
+    },
+    {
+      "marker": "V3-62",
+      "number": 542,
+      "phase": 5,
+      "title": "Fenced reconcile on reconnect"
+    },
+    {
+      "marker": "V3-63",
+      "number": 543,
+      "phase": 5,
+      "title": "Automatic re-placement of stateless replicas"
+    },
+    {
+      "marker": "V3-64",
+      "number": 544,
+      "phase": 5,
+      "title": "Control Mac restart recovery"
+    },
+    {
+      "marker": "V3-65",
+      "number": 545,
+      "phase": 5,
+      "title": "Worker restart recovery"
+    },
+    {
+      "marker": "V3-66",
+      "number": 546,
+      "phase": 5,
+      "title": "Rolling update across nodes"
+    },
+    {
+      "marker": "V3-67",
+      "number": 547,
+      "phase": 5,
+      "title": "Fault-injection suite"
+    },
+    {
+      "marker": "V3-68",
+      "number": 548,
+      "phase": 5,
+      "title": "Control store backup, restore, and re-enrollment runbook"
+    },
+    {
+      "marker": "V3-93",
+      "number": 549,
+      "phase": 5,
+      "title": "Sleep and wake"
+    },
+    {
+      "marker": "V3-70",
+      "number": 550,
+      "phase": 6,
+      "title": "CLI polish"
+    },
+    {
+      "marker": "V3-71",
+      "number": 551,
+      "phase": 6,
+      "title": "Desktop cluster view"
+    },
+    {
+      "marker": "V3-72",
+      "number": 552,
+      "phase": 6,
+      "title": "Install and upgrade paths"
+    },
+    {
+      "marker": "V3-73",
+      "number": 553,
+      "phase": 6,
+      "title": "Version skew and upgrade"
+    },
+    {
+      "marker": "V3-74",
+      "number": 554,
+      "phase": 6,
+      "title": "Documentation"
+    },
+    {
+      "marker": "V3-75",
+      "number": 555,
+      "phase": 6,
+      "title": "Contract and capability bumps"
+    },
+    {
+      "marker": "V3-80",
+      "number": 556,
+      "phase": 7,
+      "title": "Proof scenario script"
+    },
+    {
+      "marker": "V3-81",
+      "number": 557,
+      "phase": 7,
+      "title": "Two consecutive green rehearsals"
+    },
+    {
+      "marker": "V3-82",
+      "number": 558,
+      "phase": 7,
+      "title": "Proof day"
+    },
+    {
+      "marker": "V3-83",
+      "number": 559,
+      "phase": 7,
+      "title": "Capability-gap matrix from the running product"
+    },
+    {
+      "marker": "V3-84",
+      "number": 560,
+      "phase": 7,
+      "title": "Release v0.0.3"
+    }
+  ]
+}

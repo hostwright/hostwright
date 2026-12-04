@@ -8,10 +8,6 @@ import HostwrightScheduler
 import HostwrightState
 
 enum LocalLifecycleScheduler {
-    static let nodeID = UUID(uuidString: HostwrightResourceUUID.legacy(
-        kind: "scheduler-node", identifier: "local-mac"
-    ))!
-
     static func rejection(
         request: ControlRequestEnvelope, repository: SchedulerAdmissionRepository
     ) throws -> ControlResponseEnvelope? {
@@ -49,8 +45,7 @@ enum LocalLifecycleScheduler {
     }
 
     static func supports(_ input: SchedulerEngineInput) -> Bool {
-        input.nodes.count == 1 &&
-            input.nodes.allSatisfy { RuntimeProviderID.knownValues.contains(RuntimeProviderID(rawValue: $0.snapshot.provider)) } &&
+        input.nodes.allSatisfy { RuntimeProviderID.knownValues.contains(RuntimeProviderID(rawValue: $0.snapshot.provider)) } &&
             input.fairnessStates.isEmpty && input.victimAllocations.isEmpty && input.disruptionBudgets.isEmpty &&
             input.overcommitRatios.isEmpty && !input.preemptionPolicy.preemptionAuthorized &&
             input.pendingWorkloads.allSatisfy { workload in
@@ -72,42 +67,28 @@ enum LocalLifecycleScheduler {
         pressure: SchedulerPressureAuthorityCoordinator
     ) -> LifecycleSchedulerContext {
         LifecycleSchedulerContext(subjectID: subjectID) {
-            let physicalMemory = ProcessInfo.processInfo.physicalMemory
-            let reserve = max(2 * 1_024 * 1_024 * 1_024, physicalMemory / 4)
-            guard physicalMemory > reserve, physicalMemory <= UInt64(Int64.max),
-                  ProcessInfo.processInfo.processorCount > 1 else {
-                throw SchedulerAdmissionError.invalidBinding(field: "local-host-capacity")
-            }
-            let capacity = try ResourceVector([
-                "cpu": Int64(ProcessInfo.processInfo.processorCount - 1),
-                "memory": Int64(physicalMemory - reserve)
-            ])
-            let repository = store.schedulerAdmissions
+            let roster = ClusterNodeRepository(store: store)
             let now = Date()
-            let existing = try repository.nodeCapacity(nodeID: nodeID)
-            let snapshot: SchedulerNodeCapacitySnapshot
-            if let existing, existing.capacity == capacity {
-                snapshot = existing
+            let report: ClusterNodeCapacityReport
+            let nodeLabel: String
+            if let control = try roster.localControlIdentity() {
+                report = try ClusterControlCapacitySampler(store: store).measure(nodeID: control.nodeUUID, now: now)
+                try roster.recordLocalControlReport(report, identity: control, now: now)
+                nodeLabel = try roster.load(nameOrUUID: control.nodeUUID.uuidString, now: now)?.name ?? "control"
             } else {
-                guard (existing?.generation ?? 0) < Int64.max else {
-                    throw SchedulerAdmissionError.invalidBinding(field: "local-capacity-generation")
-                }
-                snapshot = try repository.recordNodeCapacity(snapshot: SchedulerNodeCapacitySnapshot(
-                    nodeID: nodeID, capacity: capacity, generation: (existing?.generation ?? 0) + 1,
-                    observedAt: ISO8601DateFormatter().string(from: now)
-                ))
-            }
-            try pressure.refresh(nodeIDs: [nodeID])
-            guard let record = try repository.hostPressure(nodeID: nodeID) else {
-                throw SchedulerAdmissionError.staleInput(field: "local-pressure")
+                try roster.requireStandaloneScheduling()
+                report = try ClusterControlCapacitySampler(store: store).measure(
+                    nodeID: ClusterControlCapacitySampler.standaloneNodeID, now: now, pressure: pressure
+                )
+                nodeLabel = "local"
             }
             let config = try Data(contentsOf: URL(fileURLWithPath: configPath))
             let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
             return LifecycleSchedulerHostSnapshot(
-                capacity: snapshot, pressure: record,
+                capacity: report.capacity, pressure: report.pressure,
                 configDigest: SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined(),
                 profileDigest: SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined(),
-                labels: ["hostwright.io/node": "local", "hostwright.io/architecture": "arm64"],
+                labels: ["hostwright.io/node": nodeLabel, "hostwright.io/architecture": "arm64"],
                 observedAt: Date()
             )
         }

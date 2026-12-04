@@ -130,7 +130,8 @@ final class ServiceTunnelLifecycleCoordinatorTests:
                 port: 9443
             ),
             authenticatedEndpoints: [],
-            bonjourDiscovery: false
+            bonjourDiscovery: false,
+            maximumConnections: 4
         )
         let route = try XCTUnwrap(
             ServiceTunnelLifecycleCoordinator.routes(
@@ -141,6 +142,8 @@ final class ServiceTunnelLifecycleCoordinatorTests:
             ).first
         )
         XCTAssertEqual(route.role, .listener)
+        XCTAssertEqual(route.maximumConnections, 4)
+        XCTAssertEqual(try ServiceTunnelLifecycleCoordinator.helperExecution(route)?.effectiveMaximumConnections, 4)
         XCTAssertEqual(route.trust, declaration.trust)
         XCTAssertEqual(
             route.bindEndpoint,
@@ -187,6 +190,8 @@ final class ServiceTunnelLifecycleCoordinatorTests:
             ).first
         )
         XCTAssertEqual(route.role, .dialer)
+        XCTAssertNil(route.maximumConnections)
+        XCTAssertEqual(try ServiceTunnelLifecycleCoordinator.helperExecution(route)?.effectiveMaximumConnections, 8)
         XCTAssertEqual(route.generation, 1)
         XCTAssertNil(route.forwardEndpoint)
         XCTAssertEqual(

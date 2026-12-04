@@ -68,7 +68,7 @@ public struct ControlTransportDeadline: Sendable {
     )
   }
 
-  func remainingTimeInterval() throws -> TimeInterval {
+  package func remainingTimeInterval() throws -> TimeInterval {
     let now = monotonicNow()
     guard now < endUptimeNanoseconds else { throw ControlTransportError.deadlineExceeded }
     return TimeInterval(endUptimeNanoseconds - now) / 1_000_000_000

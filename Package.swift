@@ -219,6 +219,7 @@ let package = Package(
         .target(
             name: "HostwrightCLI",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlSecurity",
                 "HostwrightCore",
                 "HostwrightDaemonCore",
@@ -267,6 +268,7 @@ let package = Package(
             name: "HostwrightDaemon",
             dependencies: [
                 "HostwrightCLI",
+                "HostwrightCluster",
                 "HostwrightCommandTransport",
                 "HostwrightControl",
                 "HostwrightControlPlane",
@@ -331,6 +333,7 @@ let package = Package(
             name: "HostwrightNetworkHelperCore",
             dependencies: [
                 "HostwrightNetworking",
+                "HostwrightSocketSupport",
                 "HostwrightNetworkProviders",
                 "HostwrightRuntime",
                 .product(name: "X509", package: "swift-certificates")
@@ -339,6 +342,7 @@ let package = Package(
                 .linkedFramework("Security")
             ]
         ),
+        .target(name: "HostwrightSocketSupport"),
         .target(name: "HostwrightCore"),
         .target(
             name: "HostwrightReleaseQualification",
@@ -347,6 +351,7 @@ let package = Package(
         .executableTarget(
             name: "HostwrightCriticalFuzzer",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightControlPlane",
                 "HostwrightImport",
                 "HostwrightManifest",
@@ -453,7 +458,8 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightNetworking",
                 "HostwrightSecrets"
-            ]
+            ],
+            swiftSettings: recordingRuntimeSettings
         ),
         .target(
             name: "HostwrightState",
@@ -510,8 +516,10 @@ let package = Package(
         .target(
             name: "HostwrightDaemonCore",
             dependencies: [
+                "HostwrightCluster",
                 "HostwrightCore",
                 "HostwrightManifest",
+                "HostwrightNetworkHelperCore",
                 "HostwrightObservability",
                 "HostwrightPolicy",
                 "HostwrightReconciler",
@@ -655,8 +663,13 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightControlPlane",
                 "HostwrightKeychainSupport",
+                "HostwrightNetworking",
+                "HostwrightRuntime",
+                "HostwrightSecrets",
+                "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
             ],
+            swiftSettings: recordingRuntimeSettings,
             linkerSettings: [
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("Security")
@@ -685,6 +698,15 @@ let package = Package(
                 "HostwrightSecrets"
             ],
             path: "Tests/HostwrightTestSupport"
+        ),
+        .target(
+            name: "HostwrightClusterTestSupport",
+            dependencies: [
+                "HostwrightCluster",
+                "HostwrightControlPlane",
+                .product(name: "X509", package: "swift-certificates")
+            ],
+            path: "Tests/HostwrightClusterTestSupport"
         ),
         .executableTarget(
             name: "HostwrightLocalIntegrationTool",
@@ -914,11 +936,13 @@ let package = Package(
             dependencies: [
                 "HostwrightCLI",
                 "HostwrightCluster",
+                "HostwrightClusterTestSupport",
                 "HostwrightCommandTransport",
                 "HostwrightDaemon",
                 "HostwrightDaemonCore",
                 "HostwrightHealth",
                 "HostwrightManifest",
+                "HostwrightPolicy",
                 "HostwrightRuntime",
                 "HostwrightScheduler",
                 "HostwrightState"
@@ -1017,7 +1041,12 @@ let package = Package(
             name: "HostwrightClusterTests",
             dependencies: [
                 "HostwrightCluster",
+                "HostwrightClusterTestSupport",
+                "HostwrightCore",
+                "HostwrightRuntime",
+                "HostwrightScheduler",
                 "HostwrightSecrets",
+                "HostwrightState",
                 .product(name: "X509", package: "swift-certificates")
             ],
             resources: [.copy("Fixtures/ManagedEtcdSupervisorFixture.swift")]

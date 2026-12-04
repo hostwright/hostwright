@@ -17,6 +17,7 @@ public enum DoctorCheckIdentifier: String, Codable, Equatable, Sendable {
     case requiredTools
     case telemetryPolicy
     case resourceIntelligence
+    case workerSystemSleep
 }
 
 public enum DoctorReadinessState: String, CaseIterable, Codable, Equatable, Sendable {
@@ -185,6 +186,7 @@ public struct DoctorInputs: Equatable, Sendable {
     public let localPathResolution: HostwrightLocalPathResolution?
     public let localPathReadiness: HostwrightLocalPathReadiness?
     public let localPathPolicyError: String?
+    public let workerSleepStatus: WorkerSleepStatus?
 
     public init(
         operatingSystemDescription: String,
@@ -197,7 +199,8 @@ public struct DoctorInputs: Equatable, Sendable {
         resourceSnapshot: ResourceIntelligenceSnapshot? = nil,
         localPathResolution: HostwrightLocalPathResolution? = nil,
         localPathReadiness: HostwrightLocalPathReadiness? = nil,
-        localPathPolicyError: String? = nil
+        localPathPolicyError: String? = nil,
+        workerSleepStatus: WorkerSleepStatus? = nil
     ) {
         self.operatingSystemDescription = operatingSystemDescription
         self.platform = platform
@@ -215,6 +218,7 @@ public struct DoctorInputs: Equatable, Sendable {
         self.localPathResolution = localPathResolution
         self.localPathReadiness = localPathReadiness
         self.localPathPolicyError = localPathPolicyError
+        self.workerSleepStatus = workerSleepStatus
     }
 }
 
@@ -253,18 +257,22 @@ public enum HostwrightDoctor {
 
         checks.append(runtimeCLICheck(inputs))
         checks.append(runtimeServiceCheck(inputs.runtimeSnapshot))
-        checks.append(
-            DoctorCheck(
-                identifier: .manifestPresence,
-                status: inputs.manifestExists ? .ready : .degraded,
-                message: inputs.manifestExists
-                    ? "The project manifest is present."
-                    : "No project manifest was found in the current directory.",
-                remediation: inputs.manifestExists
-                    ? nil
-                    : "Run hostwright init or execute project commands with an explicit manifest path."
+        if let sleep = inputs.workerSleepStatus {
+            checks.append(workerSleepCheck(sleep))
+        } else {
+            checks.append(
+                DoctorCheck(
+                    identifier: .manifestPresence,
+                    status: inputs.manifestExists ? .ready : .degraded,
+                    message: inputs.manifestExists
+                        ? "The project manifest is present."
+                        : "No project manifest was found in the current directory.",
+                    remediation: inputs.manifestExists
+                        ? nil
+                        : "Run hostwright init or execute project commands with an explicit manifest path."
+                )
             )
-        )
+        }
         checks.append(statePathCheck(inputs))
         checks.append(stateIntegrityCheck(inputs.stateSnapshot))
         checks.append(statePermissionsCheck(inputs))
@@ -304,6 +312,20 @@ public enum HostwrightDoctor {
         }
 
         return DoctorReport(checks: checks, resourceReport: resourceReport)
+    }
+
+    private static func workerSleepCheck(_ status: WorkerSleepStatus) -> DoctorCheck {
+        let message: String
+        switch status {
+        case .disabled: message = "Automatic system sleep is disabled in the worker's configured power profiles."
+        case .enabled: message = "Automatic system sleep is enabled in at least one worker power profile."
+        case .unavailable: message = "The worker's automatic system sleep settings could not be read."
+        }
+        return DoctorCheck(
+            identifier: .workerSystemSleep, status: status == .disabled ? .ready : .degraded,
+            message: message,
+            remediation: status == .disabled ? nil : "Disable automatic system sleep in every power profile used by the worker."
+        )
     }
 
     private static func runtimeCLICheck(_ inputs: DoctorInputs) -> DoctorCheck {

@@ -129,84 +129,6 @@ public struct ImageTrustVerificationPolicy: Equatable, Sendable {
     }
 }
 
-public struct ImageTrustPolicyMaterial: Equatable, Sendable {
-    public let policySHA256: String
-    public let trustedRootSHA256: String?
-    public let authorityMaterialSHA256: [String: String]
-
-    public static func resolve(
-        _ policy: ImageTrustVerificationPolicy
-    ) throws -> ImageTrustPolicyMaterial {
-        let rootData = try policy.trustedRootPath.map {
-            try imageTrustSecureFileData(
-                path: $0,
-                maximumBytes: 8 * 1_024 * 1_024
-            )
-        }
-        var authorityDigests: [String: String] = [:]
-        for authority in policy.authorities where authority.kind == .keyed {
-            authorityDigests[authority.id] = imageTrustHexDigest(
-                try imageTrustSecureFileData(
-                    path: authority.publicKeyPath!,
-                    maximumBytes: 1 * 1_024 * 1_024
-                )
-            )
-        }
-        let rootDigest = rootData.map(imageTrustHexDigest)
-        let authorities = policy.authorities.map { authority -> [String: Any] in
-            var value: [String: Any] = [
-                "id": authority.id,
-                "kind": authority.kind.rawValue
-            ]
-            if let path = authority.publicKeyPath {
-                value["publicKeyPath"] = path
-                value["publicKeySHA256"] = authorityDigests[authority.id]!
-            }
-            if let issuer = authority.issuer {
-                value["issuer"] = issuer
-            }
-            if let identity = authority.identity {
-                value["identity"] = identity
-            }
-            if let notBefore = authority.notBefore {
-                value["notBeforeMilliseconds"] =
-                    Int64((notBefore.timeIntervalSince1970 * 1_000).rounded())
-            }
-            if let notAfter = authority.notAfter {
-                value["notAfterMilliseconds"] =
-                    Int64((notAfter.timeIntervalSince1970 * 1_000).rounded())
-            }
-            if let revokedAt = authority.revokedAt {
-                value["revokedAtMilliseconds"] =
-                    Int64((revokedAt.timeIntervalSince1970 * 1_000).rounded())
-            }
-            return value
-        }
-        var canonical: [String: Any] = [
-            "version": policy.version,
-            "threshold": policy.threshold,
-            "authorities": authorities
-        ]
-        if let path = policy.trustedRootPath,
-           let rootDigest {
-            canonical["trustedRootPath"] = path
-            canonical["trustedRootSHA256"] = rootDigest
-        }
-        guard JSONSerialization.isValidJSONObject(canonical),
-              let data = try? JSONSerialization.data(
-                  withJSONObject: canonical,
-                  options: [.sortedKeys, .withoutEscapingSlashes]
-              ) else {
-            throw ImageTrustVerifierError.invalidPolicy
-        }
-        return ImageTrustPolicyMaterial(
-            policySHA256: imageTrustHexDigest(data),
-            trustedRootSHA256: rootDigest,
-            authorityMaterialSHA256: authorityDigests
-        )
-    }
-}
-
 public struct SigstoreBundleEvidence: Equatable, Sendable {
     public static let mediaType =
         "application/vnd.dev.sigstore.bundle.v0.3+json"
@@ -692,7 +614,7 @@ func imageTrustSecureFileData(
     return data
 }
 
-private func imageTrustHexDigest(_ data: Data) -> String {
+func imageTrustHexDigest(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 

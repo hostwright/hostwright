@@ -81,6 +81,35 @@ final class EventWatchCLIIntegrationTests: XCTestCase {
         }
     }
 
+    func testClusterEventsUsesAppendOrderAndCarriesTheSharedOperationID() throws {
+        try withStore { store, path in
+            let operation = ClusterOperationContext()
+            let node = UUID()
+            try store.events.append([event("unrelated-1")])
+            try store.events.appendClusterEvent(.assignmentPlanned, operation: operation, nodeUUID: node)
+            try store.events.append([event("unrelated-2")])
+            try store.events.appendClusterEvent(.assignmentCompleted, operation: operation, nodeUUID: node)
+
+            let arguments = ["cluster", "events", "--state-db", path, "--limit", "1", "--output", "json"]
+            let first = HostwrightCLI.run(arguments: arguments, environment: environment())
+            XCTAssertEqual(first.exitCode, 0, first.standardError)
+            let firstJSON = try json(first.standardOutput)
+            XCTAssertEqual(firstJSON["kind"] as? String, "cluster.events")
+            XCTAssertEqual(firstJSON["moreAvailable"] as? Bool, true)
+            let firstEvents = try XCTUnwrap(firstJSON["events"] as? [[String: Any]])
+            XCTAssertEqual(firstEvents.compactMap { $0["type"] as? String }, ["cluster.assignment.planned"])
+            XCTAssertEqual(firstEvents.first?["clusterOperationUUID"] as? String, operation.clusterOperationUUID.uuidString.lowercased())
+
+            let cursor = try XCTUnwrap(firstJSON["nextCursor"] as? String)
+            let second = HostwrightCLI.run(arguments: arguments + ["--cursor", cursor], environment: environment())
+            XCTAssertEqual(second.exitCode, 0, second.standardError)
+            let secondJSON = try json(second.standardOutput)
+            let secondEvents = try XCTUnwrap(secondJSON["events"] as? [[String: Any]])
+            XCTAssertEqual(secondEvents.compactMap { $0["type"] as? String }, ["cluster.assignment.completed"])
+            XCTAssertEqual(secondEvents.first?["clusterOperationUUID"] as? String, operation.clusterOperationUUID.uuidString.lowercased())
+        }
+    }
+
     func testWatchWaitsForOneBoundedPageThenReturnsCursor() throws {
         try withStore { store, path in
             try store.events.append([event("event-existing")])

@@ -7,8 +7,8 @@ import hashlib
 import importlib.util
 import io
 import pathlib
-import re
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -19,6 +19,19 @@ SPEC = importlib.util.spec_from_file_location(
 )
 VERIFIER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFIER)
+RELEASE_LINE = sys.modules.get("hostwright_release_line")
+if RELEASE_LINE is None:
+    LINE_SPEC = importlib.util.spec_from_file_location("hostwright_release_line", HERE / "release_line.py")
+    RELEASE_LINE = importlib.util.module_from_spec(LINE_SPEC)
+    sys.modules["hostwright_release_line"] = RELEASE_LINE
+    LINE_SPEC.loader.exec_module(RELEASE_LINE)
+
+
+def runtime_version(version):
+    try:
+        return RELEASE_LINE.require_current(version)
+    except ValueError as error:
+        fail("invalid runtime corresponding-source version: " + str(error))
 
 
 def fail(message):
@@ -138,8 +151,7 @@ def assemble(input_root, output, version, prepared_source_state, signature_recei
         fail("runtime license inventory is not canonical JSON")
     if VERIFIER.digest(inventory_data) != manifest["runtimeInventorySHA256"]:
         fail("runtime license inventory digest mismatch")
-    if not re.fullmatch(r"0\.0\.2(?:-dev\.(?:[1-9][0-9]{0,2})|-rc\.(?:[1-9][0-9]?))?", version):
-        fail("invalid runtime corresponding-source version")
+    runtime_version(version)
     expected_state = {
         "head": manifest["sourceCommit"],
         "clean": True,

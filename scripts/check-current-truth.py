@@ -54,7 +54,7 @@ def require(condition: bool, message: str, errors: list[str]) -> None:
         errors.append(message)
 
 
-def validate_examples(errors: list[str]) -> None:
+def validate_examples(errors: list[str], manifest_version: int) -> None:
     inputs = PINNED_FILES if PINNED_FILES is not None else subprocess.check_output(
         ["git", "-C", str(ROOT), "ls-files", "-z"], text=True
     ).split("\0")
@@ -65,7 +65,34 @@ def validate_examples(errors: list[str]) -> None:
     require(bool(example_paths), "no executable manifest examples found", errors)
     for path in example_paths:
         content = read(path)
-        require(re.search(r"(?m)^version:\s*3\s*$", content) is not None, f"{path} is not Manifest v3", errors)
+        require(
+            re.search(rf"(?m)^version:\s*{manifest_version}\s*$", content) is not None,
+            f"{path} is not Manifest v{manifest_version}",
+            errors,
+        )
+
+
+CONTRACT_KEYS = ("manifest", "controlAPI", "runtimeProviderAPI", "storageProviderAPI", "networkProviderSPI", "pluginABI", "stateSchema")
+RELEASE_LINE = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+
+
+def release_contract(identity: str) -> tuple[str, str, str] | None:
+    target = re.search(r'releaseTarget = "v(' + RELEASE_LINE + r')"', identity)
+    if target is None:
+        return None
+    line = re.escape(target.group(1))
+    version = re.search(r'version = "(' + line + r'(?:-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?)"', identity)
+    if version is None:
+        return None
+    return version.group(1), "v" + target.group(1), f"contracts/v{target.group(1)}/versions.json"
+
+
+def contract_versions(source: str) -> dict[str, int] | None:
+    authority = source.split("public struct HostwrightContractSnapshot", 1)[0]
+    found = dict(re.findall(r"public static let (\w+) = ([0-9]+)\b", authority))
+    if any(key not in found for key in CONTRACT_KEYS):
+        return None
+    return {key: int(found[key]) for key in CONTRACT_KEYS}
 
 
 def main() -> int:
@@ -74,27 +101,30 @@ def main() -> int:
     contracts = read("Sources/HostwrightCore/ContractVersions.swift")
     evidence_models = read("Sources/HostwrightCore/EvidenceModels.swift")
 
-    version_match = re.search(r'version = "(0\.0\.2(?:-dev\.[1-9][0-9]{0,2}|-rc\.[1-9][0-9]?)?)"', identity)
-    require(version_match is not None, "HostwrightIdentity version is not a supported v0.0.2 release channel", errors)
-    if version_match is not None:
-        version_golden = json.loads(read("contracts/v0.0.2/versions.json"))
+    versions = contract_versions(contracts)
+    require(versions is not None, f"ContractVersions.swift must declare {', '.join(CONTRACT_KEYS)}", errors)
+    release = release_contract(identity)
+    require(release is not None, "HostwrightIdentity version is not a dev, rc, or stable release of its releaseTarget", errors)
+    if release is not None:
+        product_version, release_target, golden_path = release
+        version_golden = json.loads(read(golden_path))
         require(
-            version_golden.get("productVersion") == version_match.group(1),
+            version_golden.get("productVersion") == product_version
+            and version_golden.get("releaseTarget") == release_target,
             "HostwrightIdentity and the version golden disagree",
             errors,
         )
-        require(
-            version_golden.get("stateSchema") == 24,
-            "version golden stateSchema does not match the current schema authority",
-            errors,
-        )
-    require('releaseTarget = "v0.0.2"' in identity, "HostwrightIdentity release target is not v0.0.2", errors)
-    for fragment in ["manifest = 3", "controlAPI = 2", "runtimeProviderAPI = 2", "storageProviderAPI = 1", "pluginABI = 1", "stateSchema = 24"]:
-        require(fragment in contracts, f"missing contract truth: {fragment}", errors)
+        for key, value in (versions or {}).items():
+            require(version_golden.get(key) == value, f"version golden {key} does not match ContractVersions.swift", errors)
+    manifest_version = versions["manifest"] if versions is not None else None
 
     schema = json.loads(read("schemas/hostwright-yaml.schema.json"))
     version_schema = schema.get("properties", {}).get("version", {})
-    require(version_schema.get("const") == 3, "manifest JSON schema version is not const 3", errors)
+    require(
+        manifest_version is not None and version_schema.get("const") == manifest_version,
+        f"manifest JSON schema version is not const {manifest_version}",
+        errors,
+    )
     require("version" in schema.get("required", []), "manifest JSON schema does not require version", errors)
 
     model_evidence_classes = re.findall(r'case\s+\w+\s*=\s*"([a-z-]+)"', evidence_models.split("public enum HostwrightEvidenceStatus", 1)[0])
@@ -110,7 +140,8 @@ def main() -> int:
         errors,
     )
 
-    validate_examples(errors)
+    if manifest_version is not None:
+        validate_examples(errors, manifest_version)
 
     immutable = json.loads(read("docs/release/IMMUTABLE_RELEASES.json"))
     require(immutable.get("schemaVersion") == 1, "immutable release manifest schema is invalid", errors)
@@ -122,7 +153,7 @@ def main() -> int:
         for error in errors:
             print(f"current truth check failed: {error}", file=sys.stderr)
         return 1
-    print("current truth check: v0.0.2 contracts, examples, and immutable history agree")
+    print(f"current truth check: {release[1]} contracts, examples, and immutable history agree")
     return 0
 
 
@@ -138,19 +169,19 @@ def self_test() -> int:
             tracked.write_text("version: 2\n", encoding="utf-8")
             subprocess.run(["git", "-C", directory, "add", "examples"], check=True)
             errors: list[str] = []
-            validate_examples(errors)
+            validate_examples(errors, 3)
             assert errors == ["examples/checked-in/hostwright.yaml is not Manifest v3"], errors
             tracked.write_text("version: 3\n", encoding="utf-8")
             untracked = ROOT / "examples/demo/hostwright.yaml"
             untracked.parent.mkdir(parents=True)
             untracked.write_text("version: 2\n", encoding="utf-8")
             errors = []
-            validate_examples(errors)
+            validate_examples(errors, 3)
             assert not errors, errors
             PINNED_FILES = {"examples/explicit/hostwright.yaml": b"version: 2\n"}
             PINNED_ENTRIES = {}
             errors = []
-            validate_examples(errors)
+            validate_examples(errors, 3)
             assert errors == ["examples/explicit/hostwright.yaml is not Manifest v3"], errors
     finally:
         ROOT, PINNED_FILES, PINNED_ENTRIES = previous

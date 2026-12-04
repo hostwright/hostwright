@@ -20,7 +20,7 @@ final class ControlPlaneContractTests: XCTestCase {
 
   func testFrozenVersionsAndLimits() throws {
     XCTAssertEqual(ControlPlaneContract.apiVersion, 2)
-    XCTAssertEqual(ControlProtocolRevision.allCases.map(\.rawValue), ["2.0", "2.1", "2.2"])
+    XCTAssertEqual(ControlProtocolRevision.allCases.map(\.rawValue), ["2.0", "2.1", "2.2", "2.3"])
     XCTAssertEqual(
       [
         ControlPlaneContract.maximumRequestBytes, ControlPlaneContract.maximumResponseOrFrameBytes,
@@ -272,10 +272,16 @@ final class ControlPlaneContractTests: XCTestCase {
 
   func testAdditiveRevisionCompatibilityKeepsAuthenticationFrozen() throws {
     XCTAssertTrue(ControlProtocolCompatibility.supportsRequestRevision(.previous))
+    XCTAssertTrue(ControlProtocolCompatibility.supportsRequestRevision(.scheduler))
     XCTAssertTrue(ControlProtocolCompatibility.supportsRequestRevision(.current))
+    XCTAssertTrue(ControlProtocolCompatibility.acceptsRequest(operation: "scheduler.plan", revision: .scheduler))
+    XCTAssertTrue(ControlProtocolCompatibility.acceptsRequest(operation: "scheduler.plan", revision: .current))
+    XCTAssertFalse(ControlProtocolCompatibility.acceptsRequest(operation: "cluster.init", revision: .previous))
+    XCTAssertFalse(ControlProtocolCompatibility.acceptsRequest(operation: "cluster.init", revision: .scheduler))
+    XCTAssertTrue(ControlProtocolCompatibility.acceptsRequest(operation: "cluster.init", revision: .current))
     XCTAssertFalse(ControlProtocolCompatibility.supportsRequestRevision(.legacy))
     XCTAssertEqual(
-      ControlProtocolCompatibility.requiredRevision(for: "scheduler.plan"), .current)
+      ControlProtocolCompatibility.requiredRevision(for: "scheduler.plan"), .scheduler)
     XCTAssertEqual(
       ControlProtocolCompatibility.requiredRevision(for: "health.get"), nil)
 

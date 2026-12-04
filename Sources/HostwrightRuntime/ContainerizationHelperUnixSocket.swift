@@ -57,7 +57,8 @@ public struct ContainerizationHelperRuntimeDirectory: Sendable {
     public static func prepare(
         at directoryURL: URL,
         socketName: String = "containerization-helper.sock",
-        owner: uid_t = geteuid()
+        owner: uid_t = geteuid(),
+        createIfMissing: Bool = true
     ) throws -> ContainerizationHelperRuntimeDirectory {
         guard directoryURL.path.hasPrefix("/") else {
             throw ContainerizationHelperSocketError.pathMustBeAbsolute
@@ -76,7 +77,7 @@ public struct ContainerizationHelperRuntimeDirectory: Sendable {
         var created = false
         var metadata = stat()
         if lstat(directoryURL.path, &metadata) != 0 {
-            guard errno == ENOENT else {
+            guard errno == ENOENT, createIfMissing else {
                 throw ContainerizationHelperSocketError.unsafeRuntimeDirectory
             }
             guard mkdir(directoryURL.path, S_IRWXU) == 0 else {
@@ -201,6 +202,59 @@ public struct ContainerizationHelperRuntimeDirectory: Sendable {
         guard rmdir(directoryURL.path) == 0 else {
             throw ContainerizationHelperSocketError.cleanupFailed
         }
+    }
+
+    package func withConnectedSocket<T>(
+        timeoutMilliseconds: Int32, _ use: (Int32) throws -> T
+    ) throws -> T {
+        guard timeoutMilliseconds > 0 else { throw ContainerizationHelperSocketError.socketConfigurationFailed }
+        try validateCurrentDirectory()
+        let socketIdentity = try loadSocketIdentity()
+        let descriptor = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
+        guard descriptor >= 0 else { throw ContainerizationHelperSocketError.socketCreationFailed }
+        defer { Darwin.close(descriptor) }
+        let flags = fcntl(descriptor, F_GETFL)
+        guard flags >= 0, fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0,
+              fcntl(descriptor, F_SETFL, flags | O_NONBLOCK) == 0 else { throw ContainerizationHelperSocketError.socketConfigurationFailed }
+        var address = sockaddr_un()
+        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+        address.sun_family = sa_family_t(AF_UNIX)
+        let path = socketURL.path.utf8CString
+        let capacity = MemoryLayout.size(ofValue: address.sun_path)
+        guard path.count <= capacity else { throw ContainerizationHelperSocketError.pathTooLong }
+        withUnsafeMutableBytes(of: &address.sun_path) { target in
+            path.withUnsafeBytes { target.copyBytes(from: $0) }
+        }
+        let connected = withUnsafePointer(to: &address) { pointer in
+            pointer.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(descriptor, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
+            }
+        }
+        if connected != 0 {
+            guard errno == EINPROGRESS else {
+                throw ContainerizationHelperSocketError.socketConfigurationFailed
+            }
+            var event = pollfd(fd: descriptor, events: Int16(POLLOUT), revents: 0)
+            var failure: Int32 = 0
+            var size = socklen_t(MemoryLayout<Int32>.size)
+            guard Darwin.poll(&event, 1, timeoutMilliseconds) > 0,
+                  getsockopt(descriptor, SOL_SOCKET, SO_ERROR, &failure, &size) == 0 else {
+                throw ContainerizationHelperSocketError.socketConfigurationFailed
+            }
+            guard failure == 0 else { throw ContainerizationHelperSocketError.socketConfigurationFailed }
+        }
+        try validateCurrentDirectory()
+        guard try loadSocketIdentity() == socketIdentity else { throw ContainerizationHelperSocketError.socketPathReplaced }
+        return try use(descriptor)
+    }
+
+    private func loadSocketIdentity() throws -> ContainerizationHelperFileIdentity {
+        var metadata = stat()
+        guard lstat(socketURL.path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFSOCK,
+              metadata.st_uid == owner, metadata.st_mode & containerizationHelperAllPermissionBits == S_IRUSR | S_IWUSR else {
+            throw ContainerizationHelperSocketError.socketModeInvalid
+        }
+        return ContainerizationHelperFileIdentity(metadata)
     }
 
     public func validateCurrentDirectory() throws {

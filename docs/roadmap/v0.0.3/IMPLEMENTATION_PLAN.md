@@ -525,6 +525,8 @@ ADR 0009 rules apply: one source of truth, unsupported fields fail, and a breaki
 
 ## 6. Work plan
 
+The [workstream index](WORKSTREAM_INDEX.md) links each work item to its GitHub issue.
+
 V3-xx IDs are stable identifiers. Follow the dependency column and publish two or three related, dependency-ready GitHub issues at a time. Include the verified acceptance results in the PR, confirm closure after merge, and then publish the next batch. Start with [V3-11](https://github.com/hostwright/hostwright/issues/458) and [V3-12](https://github.com/hostwright/hostwright/issues/459).
 
 Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a short exit note in the issue. The definition of done for each issue is code, unit tests, an integration test where a boundary is crossed, docs in the same PR, and review.
@@ -545,7 +547,7 @@ Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a s
 | V3-10 | Nightly job for slow live and durable suites | V3-08 | PR `test` check under 15 min p50 after V3-01 to V3-10 |
 | V3-11 | Restore the 104 deleted cluster tests | none | Restored from `1c1ef7b9^`; the string-concatenation compile fix; the fixture loads; with the current Keychain test, 105 run: 104 pass and 1 skips without an etcd archive |
 | V3-12 | ADR 0018: multi-Mac cluster mode | none | Supersedes the single-host decisions; includes the section 12 gate table; maintainer approval recorded |
-| V3-13 | Cluster threat model | V3-12 | Covers every topic in section 12. Each threat maps to a mitigation and a test ID used in V3-57. |
+| V3-13 | [Cluster threat model](../../design/cluster-threat-model.md) | V3-12 | Covers every topic in section 12. Each threat maps to a mitigation and a test ID used in V3-57. |
 | V3-14 | Spike: Local Network permission and the TLS exporter | none | On the VM, with the signed binary's listener and dialer only, measure and record: when the prompt appears, and whether the decision survives restarts and signed upgrades. If it resets per build, D16's re-consent step and `LocalNetworkDenied` condition become required. Network.framework TLS exporter available for D8 channel binding, or the D8 fallback chosen. |
 | V3-15 | Spike: cloud Mac viability before renting | none | Answered from docs and support, no rental: GUI login session through Screen Sharing on EC2 Mac, auto-login, Keychain unlock, LaunchAgent in `gui/<uid>`, Apple `container` on EC2 metal, Scaleway macOS 26, dedicated-host quota request sent |
 | V3-16 | Cluster observability scaffolding | none | Event kinds, metrics, and `clusterOperationUUID` propagation from D18; `hostwright cluster events` reads them |
@@ -626,7 +628,7 @@ Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a s
 | V3-55 | Cross-node audit | V3-30 | Control audit for every remote op; worker audit for every executed assignment; shared `clusterOperationUUID` |
 | V3-56 | Listener hardening | V3-22 | Bind interface; IP allowlist; handshake and idle timeouts; rate limits; bounded frames; fuzz targets for every decoder |
 | V3-94 | Re-enroll after certificate expiry | V3-51 | `node add --rejoin` token bound to the existing node UUID; local ledger and accepted assignments kept and reconciled |
-| V3-57 | Threat-model verification tests | V3-13, V3-50 to V3-56 | One test per threat in V3-13, for example wrong CA, revoked certificate, replayed token, oversized frame, unauthorized stream, or secret on a disallowed node |
+| V3-57 | Threat-model verification tests | V3-13, V3-50 to V3-56 | Record evidence for each [V3-57 test ID](../../design/cluster-threat-model.md#threats-and-v3-57-verification), including wrong CA, revoked certificate, replayed token, oversized frame, unauthorized stream and secret on a disallowed node |
 
 **Exit:** the V3-57 suite passes, and a security review (Codex) of the cluster protocol and the threat model is complete.
 
@@ -655,7 +657,7 @@ Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a s
 | V3-71 | Desktop cluster view | V3-70 | Nodes, conditions, and placements; cordon and drain with confirmation; accessibility as in v0.0.2 |
 | V3-72 | Install and upgrade paths | V3-25 | `hostwright daemon install --role worker`; v0.0.2 standalone upgrades in place; `cluster init` adopts existing projects |
 | V3-73 | Version skew and upgrade | V3-22 | Observation-only session and `VersionSkew` condition per D16; re-placement ignores it; documented upgrade order, with the re-consent step if V3-14 requires it |
-| V3-74 | Documentation | V3-70 | Cluster guide, operations runbook, security guide, honest limitations from the section 1 matrix |
+| V3-74 | [Documentation](../../reference/cluster.md) | V3-70 | Cluster guide, operations runbook, security guide, honest limitations from the section 1 matrix |
 | V3-75 | Contract and capability bumps | V3-07 | Control API 2.3, cluster protocol v1, schema v25+, `multi-host.cluster`; tests and goldens |
 
 **Exit:** a clean install on T3 runs every proof scenario in rehearsal mode.

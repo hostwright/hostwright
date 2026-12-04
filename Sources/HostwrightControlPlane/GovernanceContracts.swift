@@ -109,10 +109,16 @@ public enum RBACResource: String, Codable, CaseIterable, Hashable, Sendable {
   case project, service, image, volume, registry
   case secretMetadata = "secret-metadata"
   case runtime, state, daemon, observability, audit, policy, profile, plugin, provider
+  case cluster
+  case clusterNode = "cluster-node"
+  case clusterPolicy = "cluster-policy"
+
+  package static let clusterResources: [Self] = [.cluster, .clusterNode, .clusterPolicy]
 }
 public enum RBACVerb: String, Codable, CaseIterable, Hashable, Sendable {
   case get, list, watch, plan, create, update, delete, start, stop, restart, execute, approve,
     delegate, admin
+  case cordon
 }
 public enum RBACScopeKind: String, Codable, CaseIterable, Sendable {
   case global, project, resource
@@ -186,7 +192,22 @@ public enum DefaultRolePolicy {
       role: .securityAdmin,
       resources: [.audit, .policy, .profile, .plugin, .provider, .secretMetadata],
       verbs: [.get, .list, .watch, .create, .update, .delete, .approve, .delegate, .admin]),
-    DefaultRolePermission(role: .owner, resources: RBACResource.allCases, verbs: RBACVerb.allCases),
+    DefaultRolePermission(role: .owner, resources: legacyOwnerResources, verbs: legacyOwnerVerbs),
+  ]
+
+  package static let clusterPermissions = [
+    DefaultRolePermission(role: .viewer, resources: [.cluster, .clusterNode], verbs: [.get, .list, .watch]),
+    DefaultRolePermission(role: .operator, resources: [.clusterNode], verbs: [.cordon]),
+    DefaultRolePermission(role: .owner, resources: RBACResource.clusterResources, verbs: legacyOwnerVerbs + [.cordon]),
+  ]
+
+  private static let legacyOwnerResources: [RBACResource] = [
+    .project, .service, .image, .volume, .registry, .secretMetadata, .runtime, .state, .daemon,
+    .observability, .audit, .policy, .profile, .plugin, .provider,
+  ]
+
+  private static let legacyOwnerVerbs: [RBACVerb] = [
+    .get, .list, .watch, .plan, .create, .update, .delete, .start, .stop, .restart, .execute, .approve, .delegate, .admin,
   ]
 }
 public struct RBACCondition: Codable, Equatable, Sendable {

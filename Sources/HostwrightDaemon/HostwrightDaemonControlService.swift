@@ -3,6 +3,7 @@ import CryptoKit
 import Dispatch
 import Foundation
 import HostwrightCLI
+import HostwrightCluster
 import HostwrightControl
 import HostwrightCommandTransport
 import HostwrightControlPlane
@@ -17,15 +18,22 @@ import HostwrightRegistry
 import HostwrightRuntime
 import HostwrightScheduler
 import HostwrightState
+@preconcurrency import Security
 import Synchronization
 
 final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sendable {
   private let configuration: DaemonConfiguration
   private let commandEnvironment: CLIEnvironment
+  private let clusterKeychain: SecKeychain?
+  private let auditSigningKeyStore: (any AuditSigningKeyStoring)?
   private let lock = NSLock()
   private var listener: ControlUnixSocketListener?
   private var stopped = false
   private var connections = Set<Int32>()
+  private var clusterCapacityTimer: DispatchSourceTimer?
+  private var clusterLinkTask: Task<Void, Never>?
+  let clusterControlLinks = DaemonClusterControlLinks()
+  private let clusterCapacityQueue = DispatchQueue(label: "dev.hostwright.cluster.capacity")
   private let connectionGroup = DispatchGroup()
   private let acceptQueue = DispatchQueue(label: "dev.hostwright.control.accept")
   private let acceptQueueKey = DispatchSpecificKey<Void>()
@@ -36,77 +44,33 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
 
   private init(
     configuration: DaemonConfiguration,
-    commandEnvironment: CLIEnvironment
+    commandEnvironment: CLIEnvironment,
+    clusterKeychain: SecKeychain?,
+    auditSigningKeyStore: (any AuditSigningKeyStoring)?
   ) {
     self.configuration = configuration
     self.commandEnvironment = commandEnvironment
+    self.clusterKeychain = clusterKeychain
+    self.auditSigningKeyStore = auditSigningKeyStore
     acceptQueue.setSpecific(key: acceptQueueKey, value: ())
   }
 
   static func make(configuration: DaemonConfiguration) throws -> any DaemonControlServing {
-    HostwrightDaemonControlService(
-      configuration: configuration,
-      commandEnvironment: .live
-    )
+    try make(configuration: configuration, commandEnvironment: .live)
   }
 
   static func make(
     configuration: DaemonConfiguration,
-    commandEnvironment: CLIEnvironment
+    commandEnvironment: CLIEnvironment,
+    clusterKeychain: SecKeychain? = nil,
+    auditSigningKeyStore: (any AuditSigningKeyStoring)? = nil
   ) throws -> any DaemonControlServing {
     HostwrightDaemonControlService(
       configuration: configuration,
-      commandEnvironment: commandEnvironment
+      commandEnvironment: commandEnvironment,
+      clusterKeychain: clusterKeychain,
+      auditSigningKeyStore: auditSigningKeyStore
     )
-  }
-
-  static func unaryInputEnvironment(
-    for command: CLICommand, input: OwnedInputDescriptor?, deadline: ControlTransportDeadline,
-    environment: CLIEnvironment
-  ) throws -> CLIEnvironment {
-    guard CLIControlCommandExecutor.requiresUnaryInput(command) == (input != nil) else {
-      throw HostwrightDiagnostic(code: .controlAPIInvalid, message: "The CLI command requires its exact protected input channel.")
-    }
-    guard let input else { return environment }
-    let identity: String
-    switch command {
-    case .secret(let options):
-      switch options.action {
-      case .create(let reference): identity = "secret.create:" + reference.rawValue
-      case .update(let reference): identity = "secret.update:" + reference.rawValue
-      default: throw PersistentControlServerError.invalidRequest
-      }
-    case .registry(let options):
-      guard case .login(let server, let username) = options.action else { throw PersistentControlServerError.invalidRequest }
-      identity = "registry.login:" + server + "\n" + username
-    default: throw PersistentControlServerError.invalidRequest
-    }
-    try input.bindConsumer(identity)
-    var scoped = environment
-    let registry: Bool
-    if case .registry = command { registry = true } else { registry = false }
-    scoped.readSecretInput = {
-      do { return try input.read(maximumBytes: 65_536, deadline: deadline) }
-      catch ControlUnaryInputError.tooLarge {
-        throw HostwrightDiagnostic(code: registry ? .registryInvalid : .secretInvalid,
-          message: "Secret values must not exceed 64 KiB.")
-      } catch is CancellationError {
-        throw HostwrightDiagnostic(code: registry ? .registryCancelled : .secretCancelled,
-          message: "Secret input was cancelled.")
-      }
-    }
-    return scoped
-  }
-
-  static func lifecycleOperationIdentity(
-    subjectID: String, request: ControlRequestEnvelope
-  ) throws -> String {
-    let identity = try ControlPlaneCanonicalJSON.encode([
-      subjectID, request.operation,
-      request.idempotencyKey == nil ? "request-id" : "idempotency-key",
-      request.idempotencyKey ?? request.requestID
-    ])
-    return SHA256.hash(data: identity).map { String(format: "%02x", $0) }.joined()
   }
 
   static func recoverInterruptedUnaryRequests(
@@ -183,15 +147,15 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       }
       return resolution
     }
-    let commandEnvironment = mutableCommandEnvironment
-    let auditTrail = TamperEvidentAuditTrail(
-      store: store,
-      keyStore: try MacOSAuditSigningKeyStore(
-        service: MacOSAuditSigningKeyStore.serviceName(
-          stateDatabasePath: configuration.stateDatabasePath
-        )
-      )
+    let enrollmentAuthority = Self.configureClusterControl(
+      role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
+      environment: &mutableCommandEnvironment
     )
+    let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
+    let commandEnvironment = mutableCommandEnvironment
+    let auditService = MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: authoritativeStatePath)
+    let auditKeys = try auditSigningKeyStore ?? MacOSAuditSigningKeyStore(service: auditService)
+    let auditTrail = TamperEvidentAuditTrail(store: store, keyStore: auditKeys)
     _ = try auditTrail.recoverPendingKeyRotation()
     switch auditTrail.verify().health {
     case .healthy:
@@ -201,13 +165,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     case .degraded, .tampered:
       throw PersistentControlServerError.persistenceFailed
     }
-    let streamCursorCodec = try ControlStreamCursorCodec(
-      keyStore: try MacOSAuditSigningKeyStore(
-        service: ControlStreamCursorCodec.keychainServiceName(
-          stateDatabasePath: configuration.stateDatabasePath
-        )
-      )
-    )
+    let cursorService = ControlStreamCursorCodec.keychainServiceName(stateDatabasePath: authoritativeStatePath)
+    let streamCursorCodec = try ControlStreamCursorCodec(keyStore: MacOSAuditSigningKeyStore(service: cursorService))
     let streamSources = DaemonControlStreamSourceFactory(
       store: store,
       cursorCodec: streamCursorCodec,
@@ -231,7 +190,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       }
     }
     let schedulerPressureRefresher = Self.makeSchedulerPressureRefresher(
-      pressureCoordinator: schedulerPressureCoordinator,
+      store: store, pressureCoordinator: schedulerPressureCoordinator,
       runtimeMetadata: schedulerRuntimeMetadata,
       runtimeVersion: schedulerRuntimeVersion
     )
@@ -380,13 +339,17 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     let admissionEngine = AdmissionPolicyEngine(
       repository: store.admission,
       workloadProfileResolver: { try profileEngine.resolve(id: $0) })
+    let workerFence = configuration.role == .worker ? WorkerLocalControlFence(store: store) : nil
     let streamAuthorizationPipeline = DaemonControlStreamAuthorizationPipeline(
       store: store,
       rbacAuthorizer: rbacAuthorizer,
       admissionEngine: admissionEngine,
       requestRepository: requestRepository,
       auditRecorder: auditTrail,
-      validateStreamRequest: { try streamSources.validateRequest($0) }
+      validateStreamRequest: {
+        try streamSources.validateRequest($0)
+        try workerFence?.requireMutableTarget($0)
+      }
     )
     let admissionAdministration = AdmissionAdministrationService(
       repository: store.admission, authorizer: rbacAuthorizer)
@@ -467,37 +430,12 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       path: resolution.layout.controlSocket,
       recoverStaleSocket: true
     )
-    let mutatingOperations = Set([
-      "up", "down", "run", "start", "stop", "restart", "rm", "update",
-      "image", "registry", "volume",
-      "audit.export",
-      "rbac.role.create", "rbac.role.update", "rbac.role.delete",
-      "rbac.binding.create", "rbac.binding.delete",
-      "rbac.delegation.create", "rbac.delegation.revoke",
-      "admission.policy.create", "admission.policy.set-enabled",
-      "admission.policy.delete", "admission.exception.create",
-      "admission.exception.delete",
-    ]).union(WorkloadProfileControlOperations.mutatingOperations)
-      .union(PluginControlOperations.mutatingOperations)
-      .union(SchedulerControlOperations.mutatingOperations)
-    let mutationClassifier: PersistentControlConnectionServer.MutationClassifier = { request in
-      if SchedulerControlOperations.isReadOnly(operation: request.operation) {
-        return false
-      }
-      if try CLIControlRoute.validateStreamPreparation(request: request) != nil {
-        return false
-      }
-      if let route = try CLIControlRoute.validate(request: request) {
-        return route.mutating
-      }
-      return mutatingOperations.contains(request.operation)
-    }
     let server = try PersistentControlConnectionServer(
       authenticator: authenticator,
       requestRepository: requestRepository,
       daemonGeneration: UInt64.random(in: 1...UInt64(Int64.max)),
       socketIdentity: listener.identity,
-      mutatingOperations: mutatingOperations,
+      mutatingOperations: DaemonControlOperationClassification.mutatingOperations,
       requestInputPreparer: { peer, request, input, deadline in
         var peerEnvironment = commandEnvironment
         peerEnvironment.lifecycleOperationIdempotencyKeySHA256 = try Self.lifecycleOperationIdentity(
@@ -516,6 +454,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           return try PersistentControlPreparedRequest(
             request: prepared.request,
             execution: { _, _ in
+              if let refusal = try workerFence?.refusal(request: prepared.request, route: prepared.route) { return refusal }
               let preparation = try streamSources.prepare(
                 peer: peer,
                 route: prepared.route,
@@ -533,7 +472,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         if let route = try CLIControlRoute.validate(request: request) {
           let command = try CLICommand.parse(arguments: route.arguments)
           peerEnvironment = try Self.unaryInputEnvironment(
-            for: command, input: input, deadline: deadline, environment: peerEnvironment
+            for: command, input: input, deadline: deadline, environment: peerEnvironment,
+            peer: peer.binding.peer, enrollmentAuthority: enrollmentAuthority, workerEnrollment: workerEnrollment
           )
         } else if input != nil {
           throw PersistentControlServerError.invalidRequest
@@ -545,7 +485,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           return try PersistentControlPreparedRequest(
             request: prepared.request,
             execution: { _, _ in
-              try CLIControlCommandExecutor.execute(prepared: prepared)
+              if let refusal = try workerFence?.refusal(request: prepared.request, route: prepared.route) { return refusal }
+              return try CLIControlCommandExecutor.execute(prepared: prepared)
             }
           )
         }
@@ -556,14 +497,15 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         return try StateUpgradeService(store: store).withBoundedStateAccessWait(
           lockWaitMilliseconds: lockWaitMilliseconds
         ) {
-          guard try mutationClassifier(request) else { return try operation() }
+          guard request.operation != "node.join", request.operation != "node.reset",
+            try DaemonControlOperationClassification.isMutation(request) else { return try operation() }
           return try StateUpgradeService(store: store).withSerializedLifecycleMutation(
             lockWaitMilliseconds: lockWaitMilliseconds,
             operation
           )
         }
       },
-      mutationClassifier: mutationClassifier,
+      mutationClassifier: DaemonControlOperationClassification.isMutation,
       auditRecorder: auditTrail,
       authorizer: { peer, request, at in
         let scope = try CLIControlRoute.validateStreamPreparation(request: request)?
@@ -626,7 +568,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         )
       },
       handler: { peer, request, _ in
-        try Self.handle(
+        if let refusal = try workerFence?.refusal(request: request, route: nil) { return refusal }
+        return try Self.handle(
           peer: peer, request: request, localAPI: localAPI,
           commandEnvironment: commandEnvironment, streamSources: streamSources,
           auditTrail: auditTrail,
@@ -647,6 +590,22 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     lock.lock()
     self.listener = listener
     stopped = false
+    clusterLinkTask = Self.clusterHeartbeats(
+      store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks, environment: commandEnvironment, keychain: clusterKeychain
+    )
+    if configuration.role == .control {
+      let sampler = ClusterControlCapacitySampler(store: store)
+      let heartbeats = ClusterHeartbeatRepository(store: store)
+      let policy = configuration.clusterHeartbeatPolicy
+      let timer = DispatchSource.makeTimerSource(queue: clusterCapacityQueue)
+      timer.schedule(deadline: .now(), repeating: .seconds(5), leeway: .milliseconds(250))
+      timer.setEventHandler {
+        try? sampler.sample()
+        try? heartbeats.refreshConditions(policy: policy)
+      }
+      clusterCapacityTimer = timer
+      timer.activate()
+    }
     lock.unlock()
     let connectionStateStoreConfiguration = configuration.stateStoreConfiguration
     acceptQueue.async { [weak self] in
@@ -672,182 +631,6 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     guard let ownership, ownership.providerID == actualProviderID,
           ownership.providerID != .appleContainerization else {
       throw SchedulerControlOperationError.authorityUnavailable
-    }
-  }
-
-  static func makeSchedulerPressureRefresher(
-    pressureCoordinator: SchedulerPressureAuthorityCoordinator,
-    runtimeMetadata: RuntimeAdapterMetadata,
-    runtimeVersion: @escaping @Sendable () throws -> String
-  ) -> SchedulerControlOperations.PressureRefresher {
-    { input in
-      try Self.validateGenericSchedulerProvider(runtimeMetadata.providerID)
-      _ = try runtimeVersion()
-      return try pressureCoordinator.refresh(input: input)
-    }
-  }
-
-  static func makeSchedulerAuthorityProvider(
-    store: SQLiteStateStore,
-    repository: SchedulerAdmissionRepository,
-    configPath: String,
-    pressureCoordinator: SchedulerPressureAuthorityCoordinator,
-    runtimeMetadata: RuntimeAdapterMetadata,
-    runtimeVersion: @escaping @Sendable () throws -> String
-  ) -> SchedulerControlOperations.AuthorityProvider {
-    { projectIdentifier, decision, input in
-      try Self.validateGenericSchedulerProvider(runtimeMetadata.providerID)
-      let currentRuntimeVersion = try runtimeVersion()
-      let project: SchedulerProjectAuthoritySnapshot
-      if HostwrightResourceUUID.isValid(projectIdentifier) {
-        guard let resolved = try repository.projectAuthority(
-          forResourceUUID: projectIdentifier
-        ) else {
-          throw SchedulerControlOperationError.authorityUnavailable
-        }
-        project = resolved
-      } else {
-        guard let resolved = try repository.projectAuthority(
-          forProjectID: projectIdentifier
-        ) else {
-          throw SchedulerControlOperationError.authorityUnavailable
-        }
-        project = resolved
-      }
-      let configData = try Data(contentsOf: URL(fileURLWithPath: configPath))
-      let configDigest = SHA256.hash(data: configData)
-        .map { String(format: "%02x", $0) }.joined()
-      let profileDigest = SHA256.hash(
-        data: try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
-      ).map { String(format: "%02x", $0) }.joined()
-      let lifecyclePlanDigest = project.manifestDigest
-      let formatter = ISO8601DateFormatter()
-      let now = Date()
-      let createdAt = formatter.string(from: now)
-      let expiresAt = formatter.string(from: now.addingTimeInterval(300))
-
-      let bindings: [SchedulerDecisionWorkloadBinding]
-      if let input {
-        let workloads = Dictionary(uniqueKeysWithValues: input.pendingWorkloads.map {
-          ($0.workloadID, $0)
-        })
-        bindings = try decision.workloadDecisions
-          .filter { $0.outcome != .unschedulable }
-          .map { workloadDecision in
-            guard let workload = workloads[workloadDecision.workloadID],
-                  let nodeID = workloadDecision.chosenNodeID
-                    ?? workloadDecision.preemption?.nodeID else {
-              throw SchedulerControlOperationError.authorityUnavailable
-            }
-            guard let capacity = try repository.nodeCapacity(nodeID: nodeID) else {
-              throw SchedulerControlOperationError.authorityUnavailable
-            }
-            guard let pressure = try repository.hostPressure(nodeID: nodeID) else {
-              throw SchedulerControlOperationError.pressureUnavailable
-            }
-            guard ![.critical, .unknown, .unavailable]
-              .contains(pressure.posture.pressure) else {
-              throw SchedulerControlOperationError.pressureUnavailable
-            }
-            guard let ownership = try store.ownership.loadAll().first(where: {
-              $0.resourceType == "container" &&
-                $0.resourceUUID == workload.workloadID.uuidString.lowercased() &&
-                $0.projectResourceUUID == project.resourceUUID.lowercased() &&
-                $0.projectID == project.projectID &&
-                $0.projectGeneration == project.manifestVersion &&
-                RuntimeProviderBinding.stableID(for: $0.runtimeAdapter) ==
-                  runtimeMetadata.providerID &&
-                $0.serviceName != nil &&
-                RuntimeManagedResourceIdentity.isSupportedIdentifier($0.resourceIdentifier) &&
-                HostwrightResourceUUID.isValid($0.resourceUUID) &&
-                HostwrightResourceUUID.isValid($0.fencingToken)
-            }),
-              let serviceName = ownership.serviceName,
-              let ownershipProjectUUID = ownership.projectResourceUUID else {
-              throw SchedulerControlOperationError.authorityUnavailable
-            }
-            let runtimeOwnership = try SchedulerRuntimeOwnershipBinding(
-              resourceIdentifier: ownership.resourceIdentifier,
-              resourceType: ownership.resourceType,
-              resourceUUID: ownership.resourceUUID,
-              resourceGeneration: Int64(ownership.resourceGeneration),
-              projectUUID: ownershipProjectUUID,
-              projectName: project.projectName,
-              projectGeneration: Int64(ownership.projectGeneration),
-              serviceName: serviceName,
-              instanceName: nil,
-              identityVersion: ownership.identityVersion,
-              providerID: runtimeMetadata.providerID,
-              providerAPIVersion: runtimeMetadata.providerAPIVersion,
-              providerVersion: currentRuntimeVersion,
-              providerGeneration: Int64(ownership.providerGeneration),
-              fencingToken: ownership.fencingToken
-            )
-            return try SchedulerDecisionWorkloadBinding(
-              workloadID: workload.workloadID,
-              nodeID: nodeID,
-              resources: workloadDecision.capacityExplanation?.chargedCapacity
-                ?? workload.requirements.request,
-              capacityDigest: capacity.capacityDigest,
-              capacityGeneration: capacity.generation,
-              ownerSubjectID: workload.subjectID,
-              projectUUID: project.resourceUUID,
-              runtimeOwnership: runtimeOwnership
-            )
-          }
-      } else {
-        guard let artifact = try repository.decisionArtifact(id: decision.decisionID) else {
-          throw SchedulerControlOperationError.authorityUnavailable
-        }
-        bindings = artifact.workloadBindings
-        for binding in bindings {
-          try Self.validateGenericSchedulerRuntimeOwnership(
-            binding.runtimeOwnership, actualProviderID: runtimeMetadata.providerID
-          )
-        }
-      }
-
-      if input == nil {
-        _ = try pressureCoordinator.refresh(
-          nodeIDs: bindings.map(\.nodeID)
-        )
-      }
-
-      let authorities = try Dictionary(uniqueKeysWithValues: bindings.map { binding in
-        guard let pressure = try repository.hostPressure(nodeID: binding.nodeID) else {
-          throw SchedulerControlOperationError.pressureUnavailable
-        }
-        guard ![.critical, .unknown, .unavailable]
-          .contains(pressure.posture.pressure) else {
-          throw SchedulerControlOperationError.pressureUnavailable
-        }
-        guard let capacity = try repository.nodeCapacity(nodeID: binding.nodeID) else {
-          throw SchedulerControlOperationError.authorityUnavailable
-        }
-        let fence = try repository.fencingState(nodeID: binding.nodeID)
-        let authority = try SchedulerAdmissionCurrentAuthority(
-          nodeCapacityDigest: capacity.capacityDigest,
-          nodeCapacityGeneration: capacity.generation,
-          configDigest: configDigest,
-          profileDigest: profileDigest,
-          lifecyclePlanDigest: lifecyclePlanDigest,
-          expectedNodeEpoch: fence.nodeEpoch,
-          expectedPressureGeneration: pressure.generation,
-          expectedPressureEvidenceDigest: pressure.evidenceDigest,
-          expectedPressurePosture: pressure.posture.pressure,
-          leaseCreatedAt: createdAt,
-          leaseExpiresAt: expiresAt
-        )
-        return (binding.workloadID, authority)
-      })
-      return SchedulerControlAuthoritySnapshot(
-        projectUUID: project.resourceUUID.lowercased(),
-        configDigest: configDigest,
-        profileDigest: profileDigest,
-        lifecyclePlanDigest: lifecyclePlanDigest,
-        workloadBindings: bindings,
-        currentAuthorities: authorities
-      )
     }
   }
 
@@ -878,6 +661,12 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     else { throw PersistentControlServerError.persistenceFailed }
   }
 
+  func stopAndDrainClusterLink() async {
+    let linkTask = lock.withLock { clusterLinkTask }
+    stop()
+    await linkTask?.value
+  }
+
   func stop() {
     lock.lock()
     guard !stopped else {
@@ -887,7 +676,14 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     stopped = true
     let listener = self.listener
     self.listener = nil
+    let capacityTimer = clusterCapacityTimer
+    clusterCapacityTimer = nil
+    let linkTask = clusterLinkTask
+    clusterLinkTask = nil
     lock.unlock()
+    capacityTimer?.cancel()
+    linkTask?.cancel()
+    if capacityTimer != nil { clusterCapacityQueue.sync {} }
     listener?.closeAndRemoveOwnedSocket()
     if DispatchQueue.getSpecific(key: acceptQueueKey) == nil {
       acceptQueue.sync {}
@@ -1375,56 +1171,6 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     return evidence
   }
 
-  static func waitForSchedulerRuntime<T: Sendable>(
-    timeoutNanoseconds: UInt64 = schedulerRuntimeMaximumWaitNanoseconds,
-    pollNanoseconds: UInt64 = schedulerRuntimePollNanoseconds,
-    _ operation: @escaping @Sendable () async throws -> T
-  ) throws -> T {
-    guard timeoutNanoseconds > 0,
-          timeoutNanoseconds <= schedulerRuntimeMaximumWaitNanoseconds,
-          pollNanoseconds > 0,
-          pollNanoseconds <= timeoutNanoseconds else {
-      throw SchedulerRuntimeWaitError.invalidLimit
-    }
-    let semaphore = DispatchSemaphore(value: 0)
-    let box = SchedulerRuntimeResultBox<T>()
-    let child = Task {
-      do {
-        box.store(.success(try await operation()))
-      } catch {
-        box.store(.failure(error))
-      }
-      semaphore.signal()
-    }
-    let start = DispatchTime.now().uptimeNanoseconds
-    let (deadline, overflow) = start.addingReportingOverflow(timeoutNanoseconds)
-    guard !overflow else {
-      child.cancel()
-      throw SchedulerRuntimeWaitError.invalidLimit
-    }
-    while true {
-      if Task.isCancelled {
-        child.cancel()
-        throw SchedulerRuntimeWaitError.cancelled
-      }
-      let now = DispatchTime.now().uptimeNanoseconds
-      guard now < deadline else {
-        child.cancel()
-        throw SchedulerRuntimeWaitError.timedOut
-      }
-      let remaining = deadline - now
-      let waitNanoseconds = min(remaining, pollNanoseconds)
-      if semaphore.wait(
-        timeout: .now() + .nanoseconds(Int(waitNanoseconds))
-      ) == .success {
-        guard let result = box.load() else {
-          throw SchedulerRuntimeWaitError.missingResult
-        }
-        return try result.get()
-      }
-    }
-  }
-
   private static func failure(
     requestID: String,
     reason: ControlReasonCode,
@@ -1437,31 +1183,6 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       reasonCode: reason,
       error: SanitizedError(code: code, message: message)
     )
-  }
-}
-
-let schedulerRuntimeMaximumWaitNanoseconds: UInt64 = 30_000_000_000
-let schedulerRuntimePollNanoseconds: UInt64 = 5_000_000
-
-enum SchedulerRuntimeWaitError: Error, Equatable {
-  case cancelled
-  case timedOut
-  case invalidLimit
-  case missingResult
-  case runtimeUnavailable
-}
-
-private final class SchedulerRuntimeResultBox<T: Sendable>: Sendable {
-  private let result = Mutex<Result<T, Error>?>(nil)
-
-  func store(_ result: Result<T, Error>) {
-    self.result.withLock { value in
-      value = result
-    }
-  }
-
-  func load() -> Result<T, Error>? {
-    result.withLock { $0 }
   }
 }
 

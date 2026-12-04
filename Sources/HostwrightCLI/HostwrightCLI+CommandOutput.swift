@@ -16,6 +16,10 @@ extension HostwrightCLI {
 
 extension CLICommand {
     public static func outputFormatHint(arguments: [String]) -> CLIOutputFormat? {
+        if arguments.first == "node", ["label", "taint"].contains(arguments.dropFirst().first ?? "") {
+            if let options = try? ClusterNodeMetadataOptions.parse(arguments) { return options.output }
+            return arguments.last == "--json" ? .json : nil
+        }
         if arguments.contains("--json") {
             return .json
         }

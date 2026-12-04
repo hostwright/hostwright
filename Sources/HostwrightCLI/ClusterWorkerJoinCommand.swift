@@ -23,7 +23,23 @@ enum ClusterWorkerJoinCommand {
       hostwright node reset (--dry-run | --confirm-plan <sha256>) [--json]
       hostwright node list [--after <name>] [--json|--output text|json]
       hostwright node show <name|uuid> [--json|--output text|json]
+      hostwright node label <name|uuid> set <key> <value> [--json]
+      hostwright node label <name|uuid> remove <key> [--json]
+      hostwright node taint <name|uuid> set <key> <effect> [--value <value>] [--json]
+      hostwright node taint <name|uuid> remove <key> <effect> [--json]
     """
+
+    static func run(_ command: CLICommand, environment: CLIEnvironment) throws -> CLIRunResult {
+        switch command {
+        case .nodeAdd(let options): return try options.run(environment: environment)
+        case .nodeJoin(let rejoin, let output): return try run(rejoin: rejoin, output: output, environment: environment)
+        case .nodeMetadata(let options): return try options.run(environment: environment)
+        case .nodeStatus(let action, let output):
+            return try NodeStatusCommand.run(action, output: output, environment: environment)
+        default:
+            throw CLIUsageError("Expected a node command.")
+        }
+    }
 
     static func run(rejoin: Bool, output: CLIOutputFormat, environment: CLIEnvironment) throws -> CLIRunResult {
         guard let join = environment.joinClusterWorker else {
@@ -74,6 +90,7 @@ extension CLICommand {
         case "join": return try nodeJoinCommand(arguments: arguments)
         case "remove": return .nodeRemove(try ClusterNodeRemoveOptions.parse(arguments))
         case "reset": return .nodeReset(try ClusterWorkerResetOptions.parse(arguments))
+        case "label", "taint": return .nodeMetadata(try ClusterNodeMetadataOptions.parse(arguments))
         default: return try nodeStatusCommand(arguments: arguments)
         }
     }

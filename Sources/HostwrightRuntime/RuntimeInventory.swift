@@ -32,20 +32,6 @@ public enum RuntimeInventoryError: Error, Equatable, Sendable {
     case encodingFailed
 }
 
-/// Provenance for the container inventory snapshot. The ordinary builder is
-/// deliberately incomplete: only an adapter that has completed the runtime's
-/// documented list operation may promote a normalized snapshot to an
-/// authoritative source.
-public enum RuntimeInventoryAuthority: String, Codable, Equatable, Hashable, Sendable {
-    case incomplete
-    case appleContainerCLIRuntimeList = "apple-container-cli-runtime-list"
-    case appleContainerizationRuntimeList = "apple-containerization-runtime-list"
-
-    public var isAuthoritative: Bool {
-        self != .incomplete
-    }
-}
-
 public struct RuntimeInventoryLabel: Codable, Equatable, Hashable, Sendable {
     public let key: String
     public let value: String
@@ -575,6 +561,18 @@ public enum RuntimeInventoryBuilder {
             authority: .incomplete
         )
     }
+
+    #if HOSTWRIGHT_TEST_RUNTIME
+    package static func buildRecordingLedger(
+        machine: RuntimeInventoryMachine, containers: [RuntimeInventoryContainer]
+    ) throws -> RuntimeInventory {
+        try build(
+            machine: machine, containers: containers, images: [], networks: [], volumes: [],
+            redactionPolicy: .default, cancellationCheck: { try Task.checkCancellation() },
+            authority: .testRecordingRuntimeLedger
+        )
+    }
+    #endif
 
     /// Promotes a fully normalized snapshot after a production adapter has
     /// successfully executed and parsed its complete runtime list operation.

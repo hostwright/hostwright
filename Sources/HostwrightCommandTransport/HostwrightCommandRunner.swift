@@ -241,7 +241,7 @@ public enum HostwrightCommandRunner {
         let command = try CLICommand.parse(arguments: route.arguments)
         if case .scheduler(let options) = command {
             return ControlRequestEnvelope(
-                protocolRevision: .current,
+                protocolRevision: .scheduler,
                 requestID: requestID,
                 operation: route.operation,
                 timeoutMilliseconds: ControlPlaneContract.maximumUnaryDeadlineMilliseconds,
@@ -263,6 +263,7 @@ public enum HostwrightCommandRunner {
             )
         }
         return ControlRequestEnvelope(
+            protocolRevision: ControlProtocolCompatibility.requiredRevision(for: route.operation) ?? .previous,
             requestID: requestID,
             operation: route.operation,
             timeoutMilliseconds: ControlPlaneContract.maximumUnaryDeadlineMilliseconds,

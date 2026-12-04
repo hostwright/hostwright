@@ -609,10 +609,7 @@ public struct OwnershipRepository: Sendable {
             try connection.transaction {
                 let rows = try connection.query(
                     """
-                    SELECT id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
-                           created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
-                           resource_uuid, resource_generation, project_resource_uuid, project_generation,
-                           provider_generation, fencing_token
+                    SELECT \(ownershipRecordColumns)
                     FROM ownership_records
                     WHERE resource_identifier = ? AND runtime_adapter = ?
                     LIMIT 1
@@ -622,7 +619,8 @@ public struct OwnershipRepository: Sendable {
                         .text(redacted.runtimeAdapter)
                     ]
                 )
-                if let existing = try rows.first.map(ownershipRecord(from:)) {
+                let existing = try rows.first.map(ownershipRecord(from:))
+                if let existing {
                     try validateTransition(
                         from: existing,
                         to: redacted,
@@ -685,6 +683,9 @@ public struct OwnershipRepository: Sendable {
                         ]
                     )
                 }
+                if let placement = redacted.clusterPlacement, existing?.clusterPlacement == nil {
+                    try placement.bind(to: redacted, on: connection)
+                }
             }
         }
     }
@@ -710,6 +711,8 @@ public struct OwnershipRepository: Sendable {
               incoming.resourceUUID == existing.resourceUUID,
               incoming.projectResourceUUID == existing.projectResourceUUID,
               incoming.fencingToken == existing.fencingToken,
+              existing.clusterPlacement == nil || incoming.clusterPlacement == nil
+                || existing.clusterPlacement == incoming.clusterPlacement,
               incoming.resourceGeneration >= existing.resourceGeneration,
               incoming.projectGeneration >= existing.projectGeneration,
               incoming.providerGeneration >= existing.providerGeneration,
@@ -813,15 +816,18 @@ public struct OwnershipRepository: Sendable {
         try store.withValidatedConnection(readOnly: true) { connection in
             let rows = try connection.query(
                 """
-                SELECT id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
-                       created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
-                       resource_uuid, resource_generation, project_resource_uuid, project_generation,
-                       provider_generation, fencing_token
+                SELECT \(ownershipRecordColumns)
                 FROM ownership_records
                 ORDER BY resource_identifier ASC, runtime_adapter ASC
                 """
             )
             return try rows.map(ownershipRecord(from:))
+        }
+    }
+
+    package func clusterContainers(projectUUID: UUID, nodeUUID: UUID) throws -> [OwnershipRecord] {
+        try store.withValidatedConnection(readOnly: true) {
+            try ClusterOwnershipPlacement.containers(projectUUID: projectUUID, nodeUUID: nodeUUID, on: $0)
         }
     }
 
@@ -843,10 +849,7 @@ public struct OwnershipRepository: Sendable {
             try connection.transaction {
                 let currentRows = try connection.query(
                     """
-                    SELECT id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
-                           created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
-                           resource_uuid, resource_generation, project_resource_uuid, project_generation,
-                           provider_generation, fencing_token
+                    SELECT \(ownershipRecordColumns)
                     FROM ownership_records
                     WHERE resource_identifier = ? AND runtime_adapter = ?
                       AND resource_uuid = ? AND fencing_token = ?
@@ -886,7 +889,8 @@ public struct OwnershipRepository: Sendable {
                         projectResourceUUID: current.projectResourceUUID,
                         projectGeneration: current.projectGeneration,
                         providerGeneration: current.providerGeneration,
-                        fencingToken: newFencingToken.lowercased()
+                        fencingToken: newFencingToken.lowercased(),
+                        clusterPlacement: current.clusterPlacement
                     )
                     let rebound = OwnershipAuthorityRecord(
                         controllerID: authority.controllerID,
@@ -939,10 +943,7 @@ public struct OwnershipRepository: Sendable {
                 )
                 let rows = try connection.query(
                     """
-                    SELECT id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
-                           created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
-                           resource_uuid, resource_generation, project_resource_uuid, project_generation,
-                           provider_generation, fencing_token
+                    SELECT \(ownershipRecordColumns)
                     FROM ownership_records
                     WHERE resource_identifier = ? AND runtime_adapter = ? AND resource_uuid = ? AND fencing_token = ?
                     LIMIT 1
@@ -976,7 +977,7 @@ public struct OwnershipRepository: Sendable {
                   record.resourceGeneration > 0,
                   record.projectGeneration > 0,
                   record.providerGeneration > 0,
-                  let identity = runtimeHintIdentity(
+                  let identity = Self.runtimeHintIdentity(
                       for: record,
                       projectName: projectName,
                       serviceName: serviceName
@@ -1000,7 +1001,7 @@ public struct OwnershipRepository: Sendable {
         }.sorted { $0.resourceIdentifier < $1.resourceIdentifier }
     }
 
-    private func runtimeHintIdentity(
+    package static func runtimeHintIdentity(
         for record: OwnershipRecord,
         projectName: String,
         serviceName: String
@@ -1038,7 +1039,7 @@ public struct OwnershipRepository: Sendable {
             : nil
     }
 
-    private func lifecycleIdentityMetadata(
+    private static func lifecycleIdentityMetadata(
         from metadataJSONRedacted: String
     ) -> OwnershipLifecycleIdentityMetadata? {
         guard metadataJSONRedacted.utf8.count <= 1_048_576,
@@ -1130,7 +1131,8 @@ public struct OwnershipRepository: Sendable {
             projectResourceUUID: current.projectResourceUUID,
             projectGeneration: current.projectGeneration,
             providerGeneration: current.providerGeneration,
-            fencingToken: current.fencingToken
+            fencingToken: current.fencingToken,
+            clusterPlacement: current.clusterPlacement
         )
         try store.withValidatedConnection { connection in
             try connection.transaction {
@@ -1269,12 +1271,7 @@ public struct OwnershipRepository: Sendable {
                 }
                 let rows = try connection.query(
                     """
-                    SELECT id, resource_identifier, resource_type, project_id,
-                           service_name, runtime_adapter, created_at, observed_at,
-                           cleanup_eligible, metadata_json_redacted,
-                           identity_version, resource_uuid, resource_generation,
-                           project_resource_uuid, project_generation,
-                           provider_generation, fencing_token
+                    SELECT \(ownershipRecordColumns)
                     FROM ownership_records
                     WHERE resource_identifier = ? AND runtime_adapter = ?
                       AND resource_uuid = ? AND fencing_token = ?
@@ -1381,10 +1378,7 @@ public struct OwnershipRepository: Sendable {
             try connection.transaction {
                 let matches = try connection.query(
                     """
-                    SELECT id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
-                           created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
-                           resource_uuid, resource_generation, project_resource_uuid, project_generation,
-                           provider_generation, fencing_token
+                    SELECT \(ownershipRecordColumns)
                     FROM ownership_records
                     WHERE resource_identifier = ?
                       AND runtime_adapter = ?

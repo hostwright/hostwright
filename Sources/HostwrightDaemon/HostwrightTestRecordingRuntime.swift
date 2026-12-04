@@ -131,7 +131,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 services: []
             )
         }
-        return try RuntimeInventoryBuilder.build(
+        return try RuntimeInventoryBuilder.buildRecordingLedger(
             machine: RuntimeInventoryMachine(
                 state: .running,
                 operatingSystem: "macos",
@@ -139,10 +139,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 runtimeVersion: "1.1.0",
                 services: [RuntimeInventoryService(identifier: "recording-runtime", state: .running, required: true)]
             ),
-            containers: containers,
-            images: [],
-            networks: [],
-            volumes: []
+            containers: containers
         )
     }
 

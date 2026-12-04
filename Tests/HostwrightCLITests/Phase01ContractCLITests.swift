@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightControlPlane
 import XCTest
 @testable import HostwrightCLI
 @testable import HostwrightCore
@@ -23,8 +24,19 @@ final class Phase01ContractCLITests: XCTestCase {
         XCTAssertEqual(first.standardOutput, second.standardOutput)
         let report = try JSONDecoder().decode(HostwrightCapabilityReport.self, from: Data(first.standardOutput.utf8))
         XCTAssertEqual(report.productVersion, HostwrightIdentity.version)
-        XCTAssertEqual(report.releaseTarget, "v0.0.2")
-        XCTAssertFalse(report.capabilities.isEmpty)
+        XCTAssertEqual(report.releaseTarget, HostwrightIdentity.releaseTarget)
+        XCTAssertEqual(report.contracts.controlAPI, ControlPlaneContract.apiVersion)
+        XCTAssertEqual(report.contracts.controlAPIRevision, ControlProtocolCompatibility.currentRevision.rawValue)
+        XCTAssertEqual(report.contracts.clusterProtocol, HostwrightContractVersions.clusterProtocol)
+        XCTAssertEqual(report.contracts.stateSchema, HostwrightContractVersions.stateSchema)
+        XCTAssertEqual(report.capabilities.first { $0.identifier == "multi-host.cluster" }?.state, .experimental)
+    }
+
+    func testCapabilitiesTextShowsTheCurrentControlAndClusterRevisions() {
+        let report = HostwrightCLI.run(arguments: ["capabilities"])
+        XCTAssertEqual(report.exitCode, 0)
+        XCTAssertTrue(report.standardOutput.contains("control API v2.3, cluster protocol v1"))
+        XCTAssertTrue(report.standardOutput.contains("multi-host.cluster\texperimental"))
     }
 
     func testMigrationPreviewIsReadOnlyAndFailsClosedWithoutExplicitCapacity() throws {

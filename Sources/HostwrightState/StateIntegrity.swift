@@ -40,52 +40,6 @@ public struct StateIntegrityService: Sendable {
         }
     }
 
-    public func inspectNonMutating() throws -> StateIntegrityReport {
-        try store.configuration.validateExistingPath()
-        return try StateAccessCoordinator(configuration: store.configuration)
-            .withExistingSharedLockIfPresent {
-                let expectedIdentity = try store.configuration.validateSQLiteFileSet()
-                guard expectedIdentity != nil else {
-                    throw StateStoreError.openFailed(
-                        path: store.path,
-                        message: "the selected state database does not exist"
-                    )
-                }
-                let pathManager = SecureStatePathManager()
-                try pathManager.validateCheckpointedSQLiteFileSetForNonMutatingRead(store.path)
-                let connection = try SQLiteConnection(
-                    path: store.path,
-                    createIfNeeded: false,
-                    readOnly: true,
-                    profile: .nonMutatingInspection
-                )
-                defer { try? connection.close() }
-                let openedIdentity = try store.configuration.validateSQLiteFileSet()
-                guard expectedIdentity == openedIdentity else {
-                    throw StateStoreError.pathPolicyViolation(
-                        path: store.path,
-                        message: "the state database identity changed while doctor was opening it"
-                    )
-                }
-                let fingerprint = try StateMaintenanceFileSupport.fingerprint(connection.path)
-                let report = try inspect(
-                    connection: connection,
-                    fingerprint: fingerprint
-                )
-                try connection.close()
-                try pathManager.validateCheckpointedSQLiteFileSetForNonMutatingRead(store.path)
-                let finalIdentity = try store.configuration.validateSQLiteFileSet()
-                let finalFingerprint = try StateMaintenanceFileSupport.fingerprint(store.path)
-                guard expectedIdentity == finalIdentity, fingerprint == finalFingerprint else {
-                    throw StateStoreError.databaseLocked(
-                        path: store.path,
-                        message: "state changed during immutable doctor inspection; retry after active state operations finish"
-                    )
-                }
-                return report
-            }
-    }
-
     func inspect(
         connection: SQLiteConnection,
         fingerprint: StateFileFingerprint? = nil
@@ -855,7 +809,7 @@ public struct StateIntegrityService: Sendable {
                         OR julianday(updated_at) < julianday(created_at))
                 """
             )
-            let invalidFrozenRBACDefaults = try frozenRBACDefaultProblems(connection)
+            let invalidFrozenRBACDefaults = try frozenRBACDefaultProblems(connection, clusterEnabled: (stateSchemaVersion ?? 0) >= ClusterStateSchema.version)
             let invalidAdmissionContent = try admissionContentProblems(connection)
             let invalidWorkloadProfileContent = try workloadProfileContentProblems(connection)
             let invalidPluginContent = try PluginLifecycleRepository(store: store)
@@ -1987,12 +1941,12 @@ public struct StateIntegrityService: Sendable {
         return fractional.date(from: value) ?? whole.date(from: value)
     }
 
-    private func frozenRBACDefaultProblems(_ connection: SQLiteConnection) throws -> Int {
+    private func frozenRBACDefaultProblems(_ connection: SQLiteConnection, clusterEnabled: Bool) throws -> Int {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let expected = try Dictionary(
             uniqueKeysWithValues: RBACRepository.defaultRoles(
-                timestamp: "2001-01-01T00:00:00Z"
+                timestamp: "2001-01-01T00:00:00Z", clusterEnabled: clusterEnabled
             ).map { role in
                 (role.roleID, String(decoding: try encoder.encode(role.rules), as: UTF8.self))
             }
@@ -2211,7 +2165,7 @@ public struct StateIntegrityService: Sendable {
         "plugin_revocations",
         "plugin_quarantine",
         "plugin_rollback_state"
-    ]
+    ] + ClusterStateSchema.tables + ClusterRecoveryMigrations.tables
 
     private static let requiredIndexes = [
         "desired_services_project_idx",
@@ -2365,7 +2319,7 @@ public struct StateIntegrityService: Sendable {
         "service_tunnel_active_peer_idx",
         "service_tunnel_operation_idx",
         "service_tunnel_recovery_idx"
-    ]
+    ] + ClusterStateSchema.indexes + ClusterRecoveryMigrations.indexes
 
     private static let requiredTriggers = [
         "rbac_builtin_role_update",
@@ -2380,5 +2334,5 @@ public struct StateIntegrityService: Sendable {
         "plugin_grant_delete",
         "plugin_active_package_match_insert",
         "plugin_active_package_match_update"
-    ]
+    ] + (MigrationRunner.latestSchemaVersion >= ClusterStateSchema.version ? ClusterStateSchema.triggers : [])
 }

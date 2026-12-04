@@ -24,6 +24,7 @@ Overall readiness uses the strictest observed state: `unsupported`, `blocked`, `
 | `appleContainerCLI` | Secure executable resolution | A `container` executable is discoverable. | Missing CLI is `externally-constrained`. |
 | `appleContainerService` | `RuntimeAdapter.runtimeReadiness()` | Bounded version and `container system status --format json` probes report a running service. | Only normalized semantic versions and a bounded printable build token enter the report; duplicate JSON fields fail closed. Apple's documented status-1 JSON for not-running and unregistered services is parsed as a typed external constraint; unavailable, malformed, timed-out, or overflowing probes are also externally constrained, while permission denial is blocked. |
 | `manifestPresence` | Current working directory | `hostwright.yaml` exists. | Absence is degraded because explicit manifest paths remain valid. |
+| `workerSystemSleep` | Bounded `/usr/bin/pmset -g custom` after immutable inspection confirms worker enrollment | Every configured power profile has automatic system sleep disabled. | Enabled sleep, or settings that cannot be verified, are degraded. Workers use this check in place of `manifestPresence`. |
 | `statePathPolicy` | Secure local-path resolver and file policy | The selected existing or prospective path passes origin, ownership, mode, ACL, symlink, link-count, and identity checks. | Migration is degraded. Conflict or policy failure is blocked. |
 | `stateIntegrity` | Immutable SQLite inspection | An existing checkpointed database passes application identity, SQLite, foreign-key, migration, schema, authoritative-record, and projection checks. | No database is degraded. Repairable projections are degraded. Corruption, foreign ownership, active/nonempty WAL ambiguity, or failed inspection is blocked. |
 | `statePermissions` | The same descriptor-based path policy | Ownership, `0700` directory, `0600` sensitive-file, ACL, special-bit, and file-identity requirements pass. | Unverified facts are degraded; violations are blocked. |
@@ -38,11 +39,14 @@ Every non-ready check includes a remediation string. JSON check objects also inc
 
 ## Non-Mutation Contract
 
+Disable automatic system sleep in every power profile used by a cluster worker so the control node can continue reaching it. Run `hostwright doctor` against the worker’s state database to verify the timers.
+
 Doctor may execute only these external read boundaries:
 
 - the Apple CLI version and structured system-status commands through `RuntimeAdapter`;
 - `/usr/bin/codesign --verify` and `--display` for the running executable;
 - `/usr/sbin/spctl --assess` for Gatekeeper status;
+- `/usr/bin/pmset -g custom` for the automatic system sleep timer on workers;
 - public host interface, memory, thermal, OS, architecture, and executable-availability reads.
 
 It does not list or inspect containers, images, networks, volumes, logs, registries, or workload processes. It does not start Apple services, request Local Network authorization, create proof workloads, pull images, write state, migrate state, checkpoint an active external writer, repair data, create lock files, upload diagnostics, or alter signing trust.

@@ -14,9 +14,10 @@ spec.loader.exec_module(cask)
 
 COMMIT = 'a' * 40
 TEAM = 'TESTTEAM01'
+CURRENT_VERSION = cask.stage.RELEASE_LINE.target()[1:]
 
 
-def fixture(version='0.0.2'):
+def fixture(version=CURRENT_VERSION):
     return dict(schemaVersion=3, sourceDirty=False, sourceCommit=COMMIT,
                 packageVersion=version, releaseTag='v' + version, platform='macos',
                 architecture='arm64', minimumMacOSMajorVersion=26,
@@ -36,61 +37,68 @@ def verification(manifest):
 class HomebrewCaskTests(unittest.TestCase):
     def test_stable_and_explicit_rc_have_separate_submission_boundaries(self):
         manifest = fixture()
-        self.assertEqual(cask.validate_manifest(manifest, COMMIT, '0.0.2', TEAM), manifest['package'])
-        for version in ('0.0.2-rc.1', '0.0.2-rc.99'):
+        self.assertEqual(cask.validate_manifest(manifest, COMMIT, CURRENT_VERSION, TEAM), manifest['package'])
+        for version in (f'{CURRENT_VERSION}-rc.1', f'{CURRENT_VERSION}-rc.99'):
             with self.subTest(version=version):
                 with self.assertRaises(ValueError):
                     cask.validate_manifest(fixture(version), COMMIT, version, TEAM)
                 cask.validate_manifest(fixture(version), COMMIT, version, TEAM, True)
-        for version in ('0.0.2-dev.12', '0.0.2-rc.0', '0.0.2-rc.100', '0.0.3', '#{system("id")}'):
+        invalid_versions = (
+            f'{CURRENT_VERSION}-dev.12', f'{CURRENT_VERSION}-rc.0', f'{CURRENT_VERSION}-rc.100',
+            '0.0.03', '#{system("id")}',
+        )
+        for version in invalid_versions:
             with self.subTest(version=version), self.assertRaises(ValueError):
                 cask.validate_manifest(fixture(version), COMMIT, version, TEAM, True)
+        other_line = '0.0.3' if CURRENT_VERSION == '0.0.2' else '0.0.2'
+        with self.assertRaisesRegex(ValueError, 'not on the current release line'):
+            cask.validate_manifest(fixture(other_line), COMMIT, other_line, TEAM)
 
     def test_corrected_schema4_and_retained_schema3_are_supported(self):
         for schema in (3, 4):
             manifest = fixture()
             manifest['schemaVersion'] = schema
-            cask.validate_manifest(manifest, COMMIT, '0.0.2', TEAM)
+            cask.validate_manifest(manifest, COMMIT, CURRENT_VERSION, TEAM)
         for schema in (0, 1, 2, 5, True, '4', 4.0):
             manifest = fixture()
             manifest['schemaVersion'] = schema
             with self.assertRaises(ValueError):
-                cask.validate_manifest(manifest, COMMIT, '0.0.2', TEAM)
+                cask.validate_manifest(manifest, COMMIT, CURRENT_VERSION, TEAM)
 
     def test_rejects_wrong_source_signer_platform_or_dirty_payload(self):
         original = fixture()
-        changes = [('sourceCommit', 'c' * 40), ('releaseTag', 'v0.0.2-rc.6'),
+        changes = [('sourceCommit', 'c' * 40), ('releaseTag', f'v{CURRENT_VERSION}-rc.6'),
                    ('sourceDirty', True), ('schemaVersion', 1), ('platform', 'linux'),
                    ('architecture', 'x86_64'), ('minimumMacOSMajorVersion', 25),
                    ('applicationSigner', dict(teamIdentifier='OTHERTEAM1')),
                    ('installerSigner', dict(teamIdentifier='OTHERTEAM1'))]
         for key, value in changes:
             with self.subTest(field=key), self.assertRaises(ValueError):
-                cask.validate_manifest(dict(original, **{key: value}), COMMIT, '0.0.2', TEAM)
+                cask.validate_manifest(dict(original, **{key: value}), COMMIT, CURRENT_VERSION, TEAM)
         for commit in ('0' * 40, 'a' * 39, 'a' * 39 + '"'):
             with self.subTest(commit=commit), self.assertRaises(ValueError):
-                cask.validate_manifest(original, commit, '0.0.2', TEAM)
+                cask.validate_manifest(original, commit, CURRENT_VERSION, TEAM)
 
     def test_cli_only_archive_cannot_be_presented_as_native_app_cask(self):
         for path in cask.REQUIRED_PAYLOAD:
             manifest = fixture()
             manifest['payloadFiles'] = [item for item in manifest['payloadFiles'] if item['path'] != path]
             with self.subTest(path=path), self.assertRaises(ValueError):
-                cask.validate_manifest(manifest, COMMIT, '0.0.2', TEAM)
+                cask.validate_manifest(manifest, COMMIT, CURRENT_VERSION, TEAM)
         manifest = fixture()
         manifest['payloadFiles'].append(manifest['payloadFiles'][0])
         with self.assertRaises(ValueError):
-            cask.validate_manifest(manifest, COMMIT, '0.0.2', TEAM)
+            cask.validate_manifest(manifest, COMMIT, CURRENT_VERSION, TEAM)
 
     def test_rejects_filename_injection_unbound_digest_and_invalid_size(self):
         for key, value in [('fileName', '../hostwright.pkg'), ('fileName', '#{system("id")}.pkg'),
-                           ('fileName', 'hostwright-0.0.2-macos-arm64-cccccccccccc.pkg'),
+                           ('fileName', f'hostwright-{CURRENT_VERSION}-macos-arm64-cccccccccccc.pkg'),
                            ('sha256', '0' * 64), ('sha256', ':no_check'),
                            ('sizeBytes', 0), ('sizeBytes', True)]:
             manifest = fixture()
             manifest['package'][key] = value
             with self.subTest(field=key, value=value), self.assertRaises(ValueError):
-                cask.validate_manifest(manifest, COMMIT, '0.0.2', TEAM)
+                cask.validate_manifest(manifest, COMMIT, CURRENT_VERSION, TEAM)
 
     def test_verification_requires_exact_release_signer_and_successful_cleanup(self):
         manifest = fixture()
@@ -98,7 +106,7 @@ class HomebrewCaskTests(unittest.TestCase):
         cask.validate_verification(original, manifest, TEAM)
         for key, value in [('status', 'failed'), ('kind', 'developerDistribution'),
                            ('schemaVersion', 2), ('sourceCommit', 'c' * 40),
-                           ('packageVersion', '0.0.2-rc.6'), ('releaseTag', 'v0.0.2-rc.6'),
+                           ('packageVersion', f'{CURRENT_VERSION}-rc.6'), ('releaseTag', f'v{CURRENT_VERSION}-rc.6'),
                            ('signerTeamIdentifier', 'OTHERTEAM1'), ('verificationCommandCount', 0),
                            ('verificationCommandCount', True), ('cleanup', dict(status='failed')),
                            ('cleanup', dict(status='not-required')),
@@ -107,7 +115,7 @@ class HomebrewCaskTests(unittest.TestCase):
                 cask.validate_verification(dict(original, **{key: value}), manifest, TEAM)
 
     def test_generated_cask_is_valid_ruby(self):
-        for version in ('0.0.2', '0.0.2-rc.6'):
+        for version in (CURRENT_VERSION, f'{CURRENT_VERSION}-rc.6'):
             manifest = fixture(version)
             cask.validate_manifest(manifest, COMMIT, version, TEAM, True)
             with tempfile.TemporaryDirectory() as directory:
@@ -135,7 +143,7 @@ class HomebrewCaskTests(unittest.TestCase):
             existing.write_text('retain this recipe')
             for output in (existing, release / 'hostwright.rb'):
                 with self.subTest(output=output), self.assertRaises(ValueError):
-                    cask.generate(release, verifier, COMMIT, '0.0.2', TEAM, output)
+                    cask.generate(release, verifier, COMMIT, CURRENT_VERSION, TEAM, output)
             self.assertEqual(existing.read_text(), 'retain this recipe')
             self.assertEqual(list(release.iterdir()), [])
             links = root / 'links'
@@ -143,7 +151,7 @@ class HomebrewCaskTests(unittest.TestCase):
             linked_output = links / 'hostwright.rb'
             linked_output.symlink_to(root / 'missing.rb')
             with self.assertRaises(ValueError):
-                cask.generate(release, verifier, COMMIT, '0.0.2', TEAM, linked_output)
+                cask.generate(release, verifier, COMMIT, CURRENT_VERSION, TEAM, linked_output)
             self.assertTrue(linked_output.is_symlink())
             self.assertFalse((root / 'missing.rb').exists())
 
@@ -159,7 +167,7 @@ class HomebrewCaskTests(unittest.TestCase):
             for executable, error in (('/usr/bin/false', subprocess.CalledProcessError),
                                       ('/usr/bin/true', json.JSONDecodeError)):
                 with self.subTest(executable=executable), self.assertRaises(error):
-                    cask.generate(release, Path(executable).resolve(), COMMIT, '0.0.2', TEAM, output)
+                    cask.generate(release, Path(executable).resolve(), COMMIT, CURRENT_VERSION, TEAM, output)
                 self.assertFalse(output.exists())
                 self.assertEqual(manifest.read_bytes(), original)
 

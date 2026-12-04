@@ -58,8 +58,8 @@ class SourceBundleTests(unittest.TestCase):
   metadata['status']='qualified'
   with self.assertRaises(ValueError):bundle.validate_sdk_notice_inventory(metadata,records)
  def test_version_ranges(self):
-  for version in ['0.0.2','0.0.2-dev.1','0.0.2-dev.999','0.0.2-rc.1','0.0.2-rc.99']:self.assertTrue(bundle.valid_version(version))
-  for version in ['0.0.2-dev.0','0.0.2-dev.1000','0.0.2-rc.0','0.0.2-rc.100','0.0.2-rc.01','0.0.3']:self.assertFalse(bundle.valid_version(version))
+  for version in ['0.0.2','0.0.2-dev.1','0.0.3','0.0.3-dev.999','99.17.4-rc.1','99.17.4-rc.99']:self.assertTrue(bundle.valid_version(version))
+  for version in ['0.0.2-dev.0','0.0.3-dev.1000','0.0.3-rc.0','99.17.4-rc.100','99.17.4-rc.01','v0.0.3','00.0.3']:self.assertFalse(bundle.valid_version(version))
  def test_prepare_runtime_archive_carries_verified_new_runtime_bytes(self):
   with tempfile.TemporaryDirectory() as temporary:
    root=pathlib.Path(temporary);out_parent=root.parent/(root.name+'-out');out_parent.mkdir();incoming=root/'runtime.tar.gz'

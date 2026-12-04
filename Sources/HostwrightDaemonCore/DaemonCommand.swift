@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import HostwrightCluster
 import HostwrightCore
 import HostwrightRuntime
 import HostwrightState
@@ -22,6 +23,7 @@ public enum DaemonCommand: Equatable, Sendable {
         }
 
         var mode: DaemonMode?
+        var role: DaemonRole?
         var configPath: String?
         var stateDatabasePath: String?
         var lockFilePath: String?
@@ -30,6 +32,12 @@ public enum DaemonCommand: Equatable, Sendable {
         var maxBackoffSeconds = 300
         var maximumParallelism = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount))
         var maxIterations: Int?
+        var notReadyAfter: Int?
+        var unknownAfter: Int?
+        var clusterBindInterface: String?
+        var clusterBindAddress: String?
+        var clusterBindPort: UInt16?
+        var clusterAllowedPeers: [String] = []
         var index = 0
 
         while index < arguments.count {
@@ -51,6 +59,13 @@ public enum DaemonCommand: Equatable, Sendable {
                 }
                 mode = .managedService
                 index += 1
+            case "--role":
+                let rawRole = try value(after: argument, in: arguments, at: index)
+                guard role == nil, let parsedRole = DaemonRole(rawValue: rawRole) else {
+                    throw DaemonError.invalidConfiguration("--role accepts standalone, control, or worker once.")
+                }
+                role = parsedRole
+                index += 2
             case "--config":
                 configPath = try value(after: argument, in: arguments, at: index)
                 index += 2
@@ -75,6 +90,32 @@ public enum DaemonCommand: Equatable, Sendable {
             case "--max-iterations":
                 maxIterations = try positiveInteger(after: argument, in: arguments, at: index)
                 index += 2
+            case "--node-not-ready-after":
+                guard notReadyAfter == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                notReadyAfter = try positiveInteger(after: argument, in: arguments, at: index)
+                index += 2
+            case "--node-unknown-after":
+                guard unknownAfter == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                unknownAfter = try positiveInteger(after: argument, in: arguments, at: index)
+                index += 2
+            case "--cluster-bind-interface":
+                guard clusterBindInterface == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                clusterBindInterface = try value(after: argument, in: arguments, at: index)
+                index += 2
+            case "--cluster-bind-address":
+                guard clusterBindAddress == nil else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                clusterBindAddress = try value(after: argument, in: arguments, at: index)
+                index += 2
+            case "--cluster-bind-port":
+                guard clusterBindPort == nil,
+                      let port = UInt16(exactly: try positiveInteger(after: argument, in: arguments, at: index)) else {
+                    throw DaemonError.invalidConfiguration("Specify one --cluster-bind-port from 1 through 65535.")
+                }
+                clusterBindPort = port
+                index += 2
+            case "--cluster-allow-peer":
+                clusterAllowedPeers.append(try value(after: argument, in: arguments, at: index))
+                index += 2
             default:
                 throw DaemonError.invalidConfiguration("Unsupported argument '\(argument)'.")
             }
@@ -85,7 +126,35 @@ public enum DaemonCommand: Equatable, Sendable {
                 "Select exactly one of --foreground or --service."
             )
         }
+        let heartbeatPolicy: ClusterHeartbeatPolicy?
+        switch (notReadyAfter, unknownAfter) {
+        case (nil, nil):
+            heartbeatPolicy = nil
+        case let (notReady?, unknown?):
+            do {
+                heartbeatPolicy = try ClusterHeartbeatPolicy(notReadySeconds: notReady, unknownSeconds: unknown)
+            } catch {
+                throw DaemonError.invalidConfiguration("Node grace must satisfy 5 <= NotReady < Unknown <= 86400 seconds.")
+            }
+        default:
+            throw DaemonError.invalidConfiguration("Specify --node-not-ready-after and --node-unknown-after together.")
+        }
 
+        let clusterListener: ClusterNodeListenerPolicy?
+        switch (clusterBindInterface, clusterBindAddress, clusterBindPort, clusterAllowedPeers.isEmpty) {
+        case (nil, nil, nil, true):
+            clusterListener = nil
+        case let (interface?, address?, port?, false):
+            do {
+                clusterListener = try ClusterNodeListenerPolicy(
+                    interface: interface, address: address, port: port, allowedPeerCIDRs: clusterAllowedPeers
+                )
+            } catch {
+                throw DaemonError.invalidConfiguration("Configure an exact worker interface, numeric address, port and peer CIDRs.")
+            }
+        default:
+            throw DaemonError.invalidConfiguration("Worker cluster binding requires interface, address, port and a peer CIDR.")
+        }
         let resolution: HostwrightLocalPathResolution
         do {
             resolution = try HostwrightLocalPathResolver.resolve(
@@ -104,6 +173,7 @@ public enum DaemonCommand: Equatable, Sendable {
         }
         let configuration = DaemonConfiguration(
             mode: mode,
+            role: role ?? .standalone,
             configPath: configPath ?? "",
             stateStoreConfiguration: StateStoreConfiguration(localPathResolution: resolution),
             lockFilePath: resolvedLockPath,
@@ -111,7 +181,9 @@ public enum DaemonCommand: Equatable, Sendable {
             jitterSeconds: jitterSeconds,
             maxBackoffSeconds: maxBackoffSeconds,
             maximumParallelism: maximumParallelism,
-            maxIterations: maxIterations
+            maxIterations: maxIterations,
+            clusterHeartbeatPolicy: heartbeatPolicy,
+            clusterListenerPolicy: clusterListener
         )
         try configuration.validate()
         return .run(configuration)
@@ -197,15 +269,23 @@ public enum HostwrightDaemonMain {
 
     Usage:
       hostwrightd --foreground --config <hostwright.yaml> [--state-db <path>] [options]
+      hostwrightd --foreground --role control [--state-db <path>] [options]
       hostwrightd --service --config <absolute-hostwright.yaml> [--state-db <path>] [options]
 
     Required:
       --foreground              Run in foreground development mode.
       --service                 Run as the managed per-user LaunchAgent.
-      --config <path>           Explicit Hostwright manifest/config path.
+      --config <path>           Explicit manifest path for local reconciliation. Required for standalone.
 
     Options:
+      --role <role>             standalone (default), control, or worker.
+      --cluster-bind-interface <name>   Worker enrollment network interface.
+      --cluster-bind-address <address>  Exact numeric worker address.
+      --cluster-bind-port <port>        Worker enrollment UDP port.
+      --cluster-allow-peer <CIDR>       Control address range. Repeat to add ranges.
       --interval <seconds>      Base reconciliation cadence. Default: 5.
+      --node-not-ready-after <seconds>  Control role only. Default: \(ClusterHeartbeatPolicy.standard.notReadyMilliseconds / 1_000).
+      --node-unknown-after <seconds>    Control role only. Default: \(ClusterHeartbeatPolicy.standard.unknownMilliseconds / 1_000). Supply both grace options together.
       --jitter <seconds>        Deterministic jitter cap. Default: 0.
       --max-backoff <seconds>   Maximum retry backoff. Default: 300.
       --parallelism <count>     Lifecycle DAG parallelism from 1 through 32. Default: min(4, CPUs).

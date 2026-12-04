@@ -10,8 +10,8 @@ final class AcceleratorSchemaV23MigrationTests: XCTestCase {
 
             try store.migrate()
 
-            XCTAssertEqual(try store.schemaVersion(), 24)
-            XCTAssertEqual(MigrationRunner.latestSchemaVersion, 24)
+            XCTAssertEqual(try store.schemaVersion(), MigrationRunner.latestSchemaVersion)
+            XCTAssertGreaterThanOrEqual(MigrationRunner.latestSchemaVersion, 24)
             try store.withConnection(createIfNeeded: false, readOnly: true) { connection in
                 let tables = Set(
                     try connection.query(
@@ -207,16 +207,17 @@ final class AcceleratorSchemaV23MigrationTests: XCTestCase {
             }
 
             XCTAssertThrowsError(try store.validateSchema()) { error in
-                guard case .incompatibleSchema(_, let latest, let message) =
+                guard case .incompatibleSchema(let found, let latest, let message) =
                     error as? StateStoreError else {
                     return XCTFail("expected explicit pre-replay migration refusal, got \(error)")
                 }
-                XCTAssertEqual(latest, 24)
-                XCTAssertTrue(message.contains("replay table upgrade"))
+                XCTAssertEqual(found, 24)
+                XCTAssertEqual(latest, MigrationRunner.latestSchemaVersion)
+                XCTAssertTrue(message.contains("explicit migration"))
             }
 
             try store.migrate()
-            XCTAssertEqual(try store.schemaVersion(), 24)
+            XCTAssertEqual(try store.schemaVersion(), MigrationRunner.latestSchemaVersion)
             try store.withConnection(createIfNeeded: false, readOnly: true) { connection in
                 let preserved = try connection.query(
                     """
@@ -326,7 +327,9 @@ final class AcceleratorSchemaV23MigrationTests: XCTestCase {
     }
 
     func testUnknownSchemaVersionAndTamperedV23ChecksumFailClosed() throws {
-        try withTemporaryStore(throughVersion: 24) { store, _ in
+        let latestVersion = MigrationRunner.latestSchemaVersion
+        let futureVersion = latestVersion + 1
+        try withTemporaryStore(throughVersion: latestVersion) { store, _ in
             try store.withConnection { connection in
                 try connection.run(
                     """
@@ -334,7 +337,7 @@ final class AcceleratorSchemaV23MigrationTests: XCTestCase {
                     VALUES (?, 'future accelerator schema', 'future-checksum', ?)
                     """,
                     bindings: [
-                        .int(25),
+                        .int(futureVersion),
                         .text("2026-08-05T12:00:00Z")
                     ]
                 )
@@ -342,12 +345,13 @@ final class AcceleratorSchemaV23MigrationTests: XCTestCase {
 
             XCTAssertThrowsError(try store.validateSchema()) { error in
                 guard case .incompatibleSchema(
-                    let foundVersion, let latestSupported, _
+                    let foundVersion, let latestSupported, let message
                 ) = error as? StateStoreError else {
-                    return XCTFail("Expected future-schema refusal, got (error)")
+                    return XCTFail("Expected future-schema refusal, got \(error)")
                 }
-                XCTAssertEqual(foundVersion, 25)
-                XCTAssertEqual(latestSupported, 24)
+                XCTAssertEqual(foundVersion, futureVersion)
+                XCTAssertEqual(latestSupported, latestVersion)
+                XCTAssertTrue(message.contains("newer Hostwright release"))
             }
         }
 

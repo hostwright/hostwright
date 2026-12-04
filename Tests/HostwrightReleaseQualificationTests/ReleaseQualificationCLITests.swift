@@ -252,6 +252,41 @@ final class ReleaseQualificationCLITests: XCTestCase {
         }
     }
 
+    func testDocumentationLaneUsesTheCommittedContractForAChangedReleaseLine() throws {
+        let root = try makeDocumentationSnapshotRepository()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let identityPath = "Sources/HostwrightCore/HostwrightIdentity.swift"
+        let oldGolden = "contracts/\(HostwrightIdentity.releaseTarget)/versions.json"
+        let futureVersion = "99.17.4"
+        let futureTarget = "v\(futureVersion)"
+        let newGolden = "contracts/\(futureTarget)/versions.json"
+        let identityURL = root.appendingPathComponent(identityPath)
+        let identity = try String(contentsOf: identityURL, encoding: .utf8)
+            .replacingOccurrences(of: "version = \"\(HostwrightIdentity.version)\"", with: "version = \"\(futureVersion)\"")
+            .replacingOccurrences(of: "releaseTarget = \"\(HostwrightIdentity.releaseTarget)\"", with: "releaseTarget = \"\(futureTarget)\"")
+        try Data(identity.utf8).write(to: identityURL)
+        let goldenData = try Data(contentsOf: root.appendingPathComponent(oldGolden))
+        var golden = try XCTUnwrap(JSONSerialization.jsonObject(with: goldenData) as? [String: Any])
+        golden["productVersion"] = futureVersion
+        golden["releaseTarget"] = futureTarget
+        let goldenURL = root.appendingPathComponent(newGolden)
+        try FileManager.default.createDirectory(at: goldenURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONSerialization.data(withJSONObject: golden).write(to: goldenURL)
+        try runReleaseQualificationGit(["add", "--", identityPath, newGolden], in: root)
+        try runReleaseQualificationGit([
+            "-c", "user.name=Hostwright Tests", "-c", "user.email=tests@hostwright.invalid",
+            "commit", "--quiet", "--no-gpg-sign", "-m", "future release contract"
+        ], in: root)
+
+        let invocation = try ReleaseQualificationCLIInvocation(arguments: [
+            "verify", "--lane", "documentation-source-contracts", "--root", root.path,
+        ])
+        let output = try ReleaseQualificationCLIExecutor().execute(invocation, currentDirectory: root)
+        let evidence = try ReleaseQualificationJSON.decode(ReleaseQualificationEvidence.self, from: output)
+        XCTAssertEqual(evidence.status, .passed, String(data: output, encoding: .utf8) ?? "")
+        XCTAssertTrue(evidence.satisfiesRequiredGate)
+    }
+
     func testDocumentationLaneMarksEvidenceStaleWhenTrackedSourceChangesDuringExecution() throws {
         let root = try makeDocumentationSnapshotRepository()
         defer { try? FileManager.default.removeItem(at: root) }

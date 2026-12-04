@@ -1235,22 +1235,44 @@ final class TrustedReleaseTests: XCTestCase {
         let buildJob = try XCTUnwrap(
             workflow.components(separatedBy: "  build-sign-notarize:").dropFirst().first
         ).components(separatedBy: "  attest:")[0]
+        let workflowEnvironment = workflow.components(separatedBy: "\njobs:\n")[0]
         let inheritedEnvironment = buildJob.components(separatedBy: "    steps:")[0]
-        XCTAssertFalse(inheritedEnvironment.contains("GH_TOKEN:"))
-        XCTAssertFalse(inheritedEnvironment.contains("GITHUB_TOKEN:"))
+        for environment in [workflowEnvironment, inheritedEnvironment] {
+            XCTAssertFalse(environment.contains("GH_TOKEN:"))
+            XCTAssertFalse(environment.contains("GITHUB_TOKEN:"))
+        }
 
-        let buildCommands = buildJob.components(separatedBy: "\n").filter {
-            $0.contains("swift run ") || $0.contains("scripts/test.sh full")
+        let steps = buildJob.components(separatedBy: "      - name: ").dropFirst()
+        let tokenSteps = steps.filter { $0.contains("GH_TOKEN:") || $0.contains("GITHUB_TOKEN:") }
+        XCTAssertEqual(tokenSteps.map { $0.components(separatedBy: "\n")[0] }, [
+            "Select protected regression evidence for the exact release source",
+            "Download runtime provenance from the exact authenticated producer run",
+        ])
+        for step in tokenSteps {
+            XCTAssertEqual(step.components(separatedBy: "GH_TOKEN: ${{ github.token }}").count - 1, 1)
+            XCTAssertFalse(step.contains("GITHUB_TOKEN:"))
         }
-        XCTAssertEqual(buildCommands.count, 5)
-        for command in buildCommands {
-            XCTAssertTrue(command.contains("env -u GH_TOKEN -u GITHUB_TOKEN "))
+        XCTAssertEqual(buildJob.components(separatedBy: "GH_TOKEN:").count - 1, tokenSteps.count)
+        XCTAssertFalse(buildJob.contains("GITHUB_TOKEN:"))
+
+        let regression = try XCTUnwrap(steps.first {
+            $0.hasPrefix("Run uncovered repository regression and qualification gates\n")
+        })
+        let commands = workflowRunScriptBodies(regression).components(separatedBy: "\n")
+            .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+        XCTAssertEqual(Array(commands.prefix(2)), ["set -euo pipefail", "unset GH_TOKEN GITHUB_TOKEN"])
+        XCTAssertFalse(commands.dropFirst(2).contains { $0.contains("GH_TOKEN") || $0.contains("GITHUB_TOKEN") })
+        for command in ["scripts/test.sh full", "scripts/test.sh pr", "scripts/test.sh qualification all",
+                        "scripts/test.sh qualification homebrew", "scripts/check-docs.sh", "swift run --jobs 1 hostwright --version"] {
+            XCTAssertTrue(commands.dropFirst(2).contains { $0.contains(command) }, command)
         }
-        let downloadStep = try XCTUnwrap(
-            buildJob.components(separatedBy: "      - name: Download runtime provenance").dropFirst().first
-        ).components(separatedBy: "      - name:")[0]
-        XCTAssertTrue(downloadStep.contains("GH_TOKEN: ${{ github.token }}"))
-        XCTAssertEqual(buildJob.components(separatedBy: "GH_TOKEN: ${{ github.token }}").count - 1, 1)
+        for step in steps where step != regression {
+            for command in workflowRunScriptBodies(step).components(separatedBy: "\n") where
+                ["swift run ", "swift build ", "swift test ", "scripts/test.sh ", "scripts/check-docs.sh"].contains(where: { command.contains($0) }) {
+                XCTAssertFalse(tokenSteps.contains(step))
+                XCTAssertTrue(command.contains("env -u GH_TOKEN -u GITHUB_TOKEN "), command)
+            }
+        }
     }
 
     func testStructuredReleaseOutputsAndRetentionPolicyAreStable() throws {
@@ -1314,7 +1336,16 @@ final class TrustedReleaseTests: XCTestCase {
         XCTAssertTrue(promotion.contains("--signer-digest"))
         XCTAssertTrue(promotion.contains("staged-release.py receipt"))
         let workflow = stage + "\n" + promotion
-        XCTAssertEqual(workflow.components(separatedBy: "retention-days: 90").count - 1, 1)
+        let retainedArtifacts = stage.components(separatedBy: "      - name: ").dropFirst()
+            .filter { $0.contains("uses: actions/upload-artifact@") }
+        XCTAssertEqual(retainedArtifacts.map { $0.components(separatedBy: "\n")[0] }, [
+            "Retain source and qualification regression evidence",
+            "Retain the exact verified output",
+        ])
+        for artifact in retainedArtifacts {
+            XCTAssertEqual(artifact.components(separatedBy: "retention-days: 90\n").count - 1, 1)
+        }
+        XCTAssertEqual(workflow.components(separatedBy: "retention-days:").count - 1, retainedArtifacts.count)
         let runScripts = workflowRunScriptBodies(workflow)
         XCTAssertFalse(runScripts.contains("${{ inputs."))
         XCTAssertEqual(workflow.components(separatedBy: "RELEASE_COMMIT: ${{ inputs.commit }}").count - 1, 3)

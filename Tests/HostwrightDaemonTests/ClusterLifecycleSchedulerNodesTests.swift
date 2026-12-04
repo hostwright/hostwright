@@ -1,0 +1,281 @@
+import Foundation
+import HostwrightControlPlane
+import HostwrightCore
+import HostwrightRuntime
+import HostwrightScheduler
+import XCTest
+@testable import HostwrightDaemon
+@testable import HostwrightState
+
+final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
+    func testPlacementUsesTheRosterUUIDAndEachNodesOwnCapacityAndPressure() throws {
+        try withFixture { fixture in
+            let controlCapacity = try ClusterControlCapacitySampler(store: fixture.store)
+                .measure(nodeID: fixture.identity.nodeUUID, now: fixture.now).capacity.capacity
+            let cores = controlCapacity["cpu"] + 1
+            let worker = try fixture.report(cores: cores)
+            try fixture.record(worker)
+            let snapshot = try fixture.snapshot(cpu: cores)
+            XCTAssertEqual(Set(snapshot.input.nodes.map(\.nodeID)), [fixture.identity.nodeUUID, fixture.worker])
+            XCTAssertEqual(snapshot.reports[fixture.worker], worker)
+            for node in snapshot.input.nodes {
+                let report = try XCTUnwrap(snapshot.reports[node.nodeID])
+                XCTAssertEqual(node.capacity, report.capacity.capacity)
+                XCTAssertEqual(node.posture, report.pressure.posture)
+            }
+            XCTAssertEqual(
+                try SchedulerEngine().plan(snapshot.input).workloadDecisions.first?.chosenNodeID, fixture.worker
+            )
+        }
+    }
+
+    func testStaleAndUnavailableReportsAreExplainedAndNeverBecomeCandidates() throws {
+        try withFixture { fixture in
+            let missing = try fixture.snapshot()
+            XCTAssertEqual(missing.exclusions[fixture.worker], "capacity-unavailable")
+            XCTAssertNil(missing.input.nodes.first { $0.nodeID == fixture.worker })
+            try fixture.record(fixture.report())
+            let stale = try fixture.snapshot(offset: 31)
+            XCTAssertEqual(stale.exclusions[fixture.worker], "capacity-stale")
+            XCTAssertNil(stale.input.nodes.first { $0.nodeID == fixture.worker })
+            let data = try stale.encodeDecision(SchedulerEngine().plan(stale.input))
+            let result = try JSONDecoder().decode(ControlPlaneJSONValue.self, from: data)
+            guard case .object(let fields) = result else { return XCTFail("Expected decision object") }
+            XCTAssertEqual(fields["excludedNodes"], .object([fixture.worker.uuidString.lowercased(): .string("capacity-stale")]))
+        }
+    }
+
+    func testWorkerRevokedAfterItsReportIsExcluded() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            XCTAssertNotNil(try fixture.snapshot().reports[fixture.worker])
+            _ = try ClusterWorkerRemovalRepository(store: fixture.store).revokeWorker(
+                fixture.worker, authority: fixture.authority, operationUUID: UUID(), now: fixture.now
+            )
+            let revoked = try fixture.snapshot()
+            XCTAssertNil(revoked.reports[fixture.worker])
+            XCTAssertEqual(revoked.exclusions[fixture.worker], "revoked")
+        }
+    }
+
+    func testChangedCapacityGenerationRefusesApplyBeforeRuntimeAuthority() throws {
+        try withStore { store, root in
+            let fixture = try Fixture(store: store, enrolled: true, now: Date())
+            let config = root.appendingPathComponent("hostwright.yaml")
+            try Data("cluster".utf8).write(to: config)
+            let provider = RuntimeProviderID.appleContainerCLI
+            let timestamp = ISO8601DateFormatter().string(from: fixture.now)
+            try store.desiredStates.registerProjectForAdmission(StateProjectRecord(
+                id: "project-demo", name: "demo", manifestPath: config.path,
+                manifestHash: String(repeating: "e", count: 64), createdAt: timestamp, updatedAt: timestamp,
+                resourceUUID: fixture.project, manifestVersion: HostwrightContractVersions.manifest,
+                mutationProvider: provider.rawValue, providerGeneration: 1
+            ))
+            let repository = store.schedulerAdmissions
+            let coordinator = SchedulerPressureAuthorityCoordinator(
+                probe: SchedulerMacOSHostPressureProbe(), repository: repository, clock: { Date() }
+            )
+            let metadata = RuntimeAdapterMetadata(
+                providerID: provider, adapterName: "apple-container-cli", adapterVersion: "1",
+                runtimeName: "apple-container-cli", supportsMutation: true, capabilities: [.readOnlyObservation]
+            )
+            let authority = HostwrightDaemonControlService.makeSchedulerAuthorityProvider(
+                store: store, repository: repository, configPath: config.path,
+                pressureCoordinator: coordinator, runtimeMetadata: metadata, runtimeVersion: { "1.0.0" }
+            )
+            let refresh = HostwrightDaemonControlService.makeSchedulerPressureRefresher(
+                store: store, pressureCoordinator: coordinator, runtimeMetadata: metadata, runtimeVersion: { "1.0.0" }
+            )
+            let measured = try ClusterControlCapacitySampler(store: store)
+                .measure(nodeID: fixture.identity.nodeUUID, now: fixture.now)
+            let cores = measured.capacity.capacity["cpu"] + 1
+            try fixture.record(fixture.report(cores: cores))
+            let input = try fixture.input(cpu: cores)
+            let inputValue = try JSONDecoder().decode(
+                ControlPlaneJSONValue.self, from: ControlPlaneCanonicalJSON.encode(input)
+            )
+            let plan = try XCTUnwrap(SchedulerControlOperations.handle(
+                request: ControlRequestEnvelope(
+                    protocolRevision: .current, requestID: "cluster-plan", operation: "scheduler.plan",
+                    timeoutMilliseconds: 1_000, body: .object([
+                        "projectID": .string(fixture.project), "input": inputValue
+                    ])
+                ), repository: repository, now: { timestamp }, authorityProvider: authority, pressureRefresher: refresh
+            ))
+            XCTAssertEqual(plan.status, .completed, String(describing: plan.error))
+            let decision = try JSONDecoder().decode(SchedulerDecision.self, from: ControlPlaneCanonicalJSON.encode(
+                try XCTUnwrap(plan.result)
+            ))
+            XCTAssertEqual(decision.workloadDecisions.first?.chosenNodeID, fixture.worker)
+            let workload = try XCTUnwrap(input.pendingWorkloads.first)
+            let artifact = try XCTUnwrap(repository.decisionArtifact(id: decision.decisionID))
+            let binding = try XCTUnwrap(artifact.binding(for: workload.workloadID))
+            XCTAssertEqual(binding.capacityGeneration, 1)
+            XCTAssertNil(binding.runtimeOwnership)
+
+            let request = ControlRequestEnvelope(
+                protocolRevision: .current, requestID: "cluster-apply", operation: "scheduler.apply",
+                timeoutMilliseconds: 1_000, body: .object([
+                    "projectID": .string(fixture.project), "decisionID": .string(decision.decisionID.uuidString),
+                    "workloadID": .string(workload.workloadID.uuidString), "expectedInputDigest": .string(decision.inputDigest)
+                ])
+            )
+            func apply() throws -> ControlResponseEnvelope {
+                try XCTUnwrap(SchedulerControlOperations.handle(
+                    request: request, repository: repository, subjectID: "owner", now: { timestamp },
+                    authorityProvider: authority, runtimeMutation: { _, _ in
+                        XCTFail("A worker placement must never reach the local runtime.")
+                        return .null
+                    }
+                ))
+            }
+            XCTAssertEqual(try apply().error?.code, "schedulerRemotePlacementRequiresAssignment")
+
+            try fixture.record(fixture.report(generation: 2, cores: cores + 1))
+            let current = try authority(fixture.project, decision, nil)
+            XCTAssertThrowsError(try current.currentAuthority(for: binding)) {
+                XCTAssertEqual(($0 as? SchedulerAdmissionError)?.stableKey, "stale-input:apply-authority")
+            }
+            XCTAssertEqual(try apply().error?.code, "schedulerApplyRejected")
+        }
+    }
+
+    func testControlOnlyClusterUsesTheControlRosterUUID() throws {
+        try withFixture(enrolled: false) { fixture in
+            let snapshot = try fixture.snapshot()
+            XCTAssertEqual(snapshot.input.nodes.map(\.nodeID), [fixture.identity.nodeUUID])
+            XCTAssertTrue(snapshot.exclusions.isEmpty)
+            XCTAssertGreaterThan(try XCTUnwrap(snapshot.input.nodes.first).capacity["cpu"], 0)
+        }
+    }
+
+    func testReportFromAnUnauthenticatedRosterNodeIsRejected() throws {
+        try withFixture { fixture in
+            XCTAssertThrowsError(try fixture.record(fixture.report(), as: UUID())) {
+                XCTAssertEqual($0 as? ClusterNodeReportError, .unauthorizedNode)
+            }
+            XCTAssertNil(try fixture.snapshot().reports[fixture.worker])
+        }
+    }
+
+    func testStandaloneRetainsLegacyNodeAndPersistedCapacity() throws {
+        try withStore { store, root in
+            let config = root.appendingPathComponent("hostwright.yaml")
+            try Data("standalone".utf8).write(to: config)
+            let repository = store.schedulerAdmissions
+            let pressure = SchedulerPressureAuthorityCoordinator(
+                probe: SchedulerMacOSHostPressureProbe(), repository: repository, clock: { Date() }
+            )
+            let context = LocalLifecycleScheduler.context(
+                subjectID: "owner", store: store, configPath: config.path, pressure: pressure
+            )
+            let legacyID = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(
+                kind: "scheduler-node", identifier: "local-mac"
+            )))
+            let first = try context.refresh()
+            let second = try context.refresh()
+            XCTAssertEqual(first.capacity.nodeID, legacyID)
+            XCTAssertEqual(first.capacity.generation, 1)
+            XCTAssertEqual(second.capacity, first.capacity)
+            XCTAssertEqual(try repository.nodeCapacity(nodeID: legacyID), first.capacity)
+            XCTAssertEqual(try repository.hostPressure(nodeID: legacyID), second.pressure)
+            XCTAssertEqual(first.labels, ["hostwright.io/node": "local", "hostwright.io/architecture": "arm64"])
+        }
+    }
+
+    private func withFixture(enrolled: Bool = true, _ run: (Fixture) throws -> Void) throws {
+        try withStore { store, _ in try run(Fixture(store: store, enrolled: enrolled)) }
+    }
+
+    private func withStore(_ run: (SQLiteStateStore, URL) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("v331-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite").path)
+        try store.migrate()
+        try run(store, root)
+    }
+
+    private struct Fixture {
+        static let leaf = String(repeating: "a", count: 64)
+        let store: SQLiteStateStore
+        let identity: ClusterNodeRepository.ControlIdentity
+        let authority: ClusterWorkerRemovalAuthority
+        let now: Date
+        let worker = UUID()
+        let project = UUID().uuidString.lowercased()
+
+        init(store: SQLiteStateStore, enrolled: Bool, now: Date = Date(timeIntervalSince1970: 1_800_000_000)) throws {
+            self.store = store
+            self.now = now
+            _ = try ClusterControlIdentityRepository(store: store).initialize(
+                productVersion: HostwrightIdentity.version, hasPersistedCredentials: { false }, recover: { _, _ in nil },
+                create: { cluster, node in
+                    try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: Data([1, 2, 3]))
+                }
+            )
+            identity = try XCTUnwrap(ClusterNodeRepository(store: store).localControlIdentity())
+            authority = try XCTUnwrap(ClusterWorkerRemovalRepository(store: store).controlAuthority())
+            if enrolled {
+                try store.withValidatedConnection { connection in
+                    try connection.run("""
+                        INSERT INTO cluster_nodes (node_uuid, name, role, condition, versions_json, address,
+                            certificate_generation, leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256)
+                        VALUES (?, 'worker', 'worker', 'Unknown', '{}', '192.0.2.10:4431', 1, ?, ?, ?)
+                        """, bindings: [.text(worker.uuidString.lowercased()), .int64(Int64(now.timeIntervalSince1970 * 1_000) + 60_000),
+                                        .text(Self.leaf), .text(String(repeating: "b", count: 64))])
+                }
+            }
+        }
+
+        func input(cpu: Int64) throws -> SchedulerEngineInput {
+            let request = try ResourceVector(["cpu": cpu, "memory": 256 * 1_024 * 1_024])
+            let callerNode = try SchedulerNode(snapshot: NodePlacementSnapshot(
+                nodeID: UUID(), capacity: request, allocation: .zero, architecture: "arm64",
+                runtime: "1.0.0", provider: "apple-container-cli"
+            ))
+            return try SchedulerEngineInput(pendingWorkloads: [SchedulerWorkload(
+                requirements: WorkloadPlacementRequirements(workloadID: UUID(), request: request, limit: request),
+                priority: 0, subjectID: "owner", projectID: project
+            )], nodes: [callerNode])
+        }
+
+        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0) throws -> SchedulerPlanningSnapshot {
+            try ClusterLifecycleSchedulerNodes(store: store).snapshot(
+                input: input(cpu: cpu), identity: identity, provider: "apple-container-cli", runtime: "1.0.0",
+                now: now.addingTimeInterval(offset)
+            )
+        }
+
+        func record(_ report: ClusterNodeCapacityReport, as nodeID: UUID? = nil) throws {
+            try ClusterNodeRepository(store: store).recordWorkerReport(
+                report, authenticatedWorker: .init(
+                    clusterUUID: authority.clusterUUID, nodeUUID: nodeID ?? worker,
+                    certificateGeneration: authority.authorityGeneration, authoritySHA256: authority.authoritySHA256,
+                    presentedLeaf: .server(Self.leaf)
+                ), authority: authority, now: now
+            )
+        }
+
+        func report(generation: Int64 = 1, cores: Int64 = 8) throws -> ClusterNodeCapacityReport {
+            let timestamp = ISO8601DateFormatter().string(from: now)
+            return try ClusterNodeCapacityReport(
+                capacity: SchedulerNodeCapacitySnapshot(
+                    nodeID: worker, capacity: ResourceVector(["cpu": cores, "memory": 4_294_967_296]),
+                    generation: generation, observedAt: timestamp
+                ),
+                pressure: SchedulerHostPressureRecord(
+                    nodeID: worker, posture: SchedulerHostPosture(), generation: generation, observedAt: timestamp,
+                    evidenceDigest: String(repeating: "d", count: 64),
+                    policyState: SchedulerHostPressurePolicyState(
+                        version: SchedulerHostPressurePolicyState.currentVersion, reasonCodes: [.allowed],
+                        nextHysteresisState: SchedulerHostPressureHysteresisState(
+                            posture: .allowed, consecutiveClearObservations: 0,
+                            version: SchedulerHostPressurePolicyState.currentVersion
+                        )
+                    )
+                )
+            )
+        }
+    }
+}

@@ -1,0 +1,140 @@
+import Foundation
+@testable import HostwrightCLI
+@testable import HostwrightState
+import HostwrightStorage
+import XCTest
+
+extension StorageLifecycleCoordinatorTests {
+    func testClusterStorageReusesTheExactLegacyVolumeAfterControlBootstrap() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let providerRoot = root.appendingPathComponent("provider", isDirectory: true)
+        let provider = try LocalStorageProvider(rootURL: providerRoot, totalCapacityBytes: 16 * 1_024 * 1_024)
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite3").path)
+        try store.migrate()
+        let first = try fixture(capacity: "1MiB", command: .up, providerRoot: providerRoot)
+        let environment = testEnvironment(provider: provider, providerRoot: providerRoot)
+        let original = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
+            manifest: first.manifest, preparation: first.preparation, compiled: first.compiled,
+            planSHA256: first.compiled.plan.planSHA256, timeoutSeconds: 30, store: store, environment: environment
+        )
+        let originalVolume = try XCTUnwrap(original.volumesByName["data"])
+        XCTAssertEqual(originalVolume.topologyNodeID, ClusterVolumeTopologyRepository.legacyNodeID)
+
+        let control = try enrollStorageControl(store: store)
+        let ownership = ClusterVolumeTopologyRepository(store: store)
+        XCTAssertEqual(try ownership.owners(
+            projectUUID: XCTUnwrap(UUID(uuidString: first.preparation.projectResourceUUID)),
+            localProjectID: first.preparation.projectID, volumes: ["data"]
+        ), ["data": control])
+        let replay = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
+            manifest: first.manifest, preparation: first.preparation, compiled: first.compiled,
+            planSHA256: first.compiled.plan.planSHA256, timeoutSeconds: 30, store: store, environment: environment
+        )
+        XCTAssertEqual(replay.volumesByName["data"], originalVolume)
+        XCTAssertTrue(replay.newlyAttachedIDs.isEmpty)
+    }
+
+    func testClusterStorageCreatesAndAttachesUsingTheControlNodeUUID() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let providerRoot = root.appendingPathComponent("provider", isDirectory: true)
+        let provider = try LocalStorageProvider(rootURL: providerRoot, totalCapacityBytes: 16 * 1_024 * 1_024)
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite3").path)
+        let control = try enrollStorageControl(store: store)
+        let first = try fixture(capacity: "1MiB", command: .up, providerRoot: providerRoot)
+        let environment = testEnvironment(provider: provider, providerRoot: providerRoot)
+        let result = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
+            manifest: first.manifest, preparation: first.preparation, compiled: first.compiled,
+            planSHA256: first.compiled.plan.planSHA256, timeoutSeconds: 30, store: store, environment: environment
+        )
+        let volume = try XCTUnwrap(result.volumesByName["data"])
+        XCTAssertEqual(volume.topologyNodeID, control.uuidString.lowercased())
+        let attachment = try XCTUnwrap(StorageStateRepository(store: store).loadAttachments(volumeID: volume.id).first)
+        XCTAssertEqual(attachment.nodeID, control.uuidString.lowercased())
+        XCTAssertEqual(attachment.nodeUUID, attachment.nodeID)
+        let replayed = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
+            manifest: first.manifest, preparation: first.preparation, compiled: first.compiled,
+            planSHA256: first.compiled.plan.planSHA256, timeoutSeconds: 30, store: store, environment: environment
+        )
+        XCTAssertEqual(replayed.volumesByName["data"], volume)
+        XCTAssertTrue(replayed.newlyAttachedIDs.isEmpty)
+    }
+
+    func testClusterStorageRefusesWorkerOwnedVolumeBeforeLocalProviderEffects() async throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let providerRoot = root.appendingPathComponent("provider", isDirectory: true)
+        let provider = try LocalStorageProvider(rootURL: providerRoot, totalCapacityBytes: 16 * 1_024 * 1_024)
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite3").path)
+        let worker = UUID()
+        let control = try enrollStorageControl(store: store, worker: worker)
+        let first = try fixture(capacity: "1MiB", command: .up, providerRoot: providerRoot)
+        let project = try XCTUnwrap(UUID(uuidString: first.preparation.projectResourceUUID))
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try ClusterVolumeTopologyRepository.bind(
+                    ["data": worker], projectUUID: project, localProjectID: first.preparation.projectID, on: connection
+                )
+            }
+            XCTAssertThrowsError(try connection.transaction {
+                try ClusterVolumeTopologyRepository.bind(
+                    ["cache": control, "data": control], projectUUID: project,
+                    localProjectID: first.preparation.projectID, on: connection
+                )
+            })
+        }
+        XCTAssertEqual(try ClusterVolumeTopologyRepository(store: store).owners(
+            projectUUID: project, localProjectID: first.preparation.projectID, volumes: ["cache", "data"]
+        ), ["data": worker])
+
+        do {
+            _ = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
+                manifest: first.manifest, preparation: first.preparation, compiled: first.compiled,
+                planSHA256: first.compiled.plan.planSHA256, timeoutSeconds: 30, store: store,
+                environment: testEnvironment(provider: provider, providerRoot: providerRoot)
+            )
+            XCTFail("A worker-owned volume must remain on its original node")
+        } catch {
+            XCTAssertTrue(String(describing: error).contains("belongs to a worker"))
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: try XCTUnwrap(first.sources["data"])))
+        XCTAssertTrue(try StorageStateRepository(store: store).loadVolumes(projectID: first.preparation.projectID).isEmpty)
+    }
+
+    private func enrollStorageControl(store: SQLiteStateStore, worker: UUID? = nil) throws -> UUID {
+        let control = UUID()
+        try store.migrate()
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try connection.run(
+                    """
+                    INSERT INTO cluster_identity (
+                        singleton, cluster_uuid, control_node_uuid, membership_epoch,
+                        ca_certificate_der_base64, ca_certificate_sha256, certificate_generation
+                    ) VALUES (1, ?, ?, 1, 'Y2E=', ?, 1)
+                    """,
+                    bindings: [.text(UUID().uuidString.lowercased()), .text(control.uuidString.lowercased()),
+                               .text(String(repeating: "a", count: 64))]
+                )
+                try connection.run(
+                    """
+                    INSERT INTO cluster_nodes (node_uuid, name, role, condition, versions_json, certificate_generation)
+                    VALUES (?, 'control', 'control', 'Ready', '{}', 1)
+                    """,
+                    bindings: [.text(control.uuidString.lowercased())]
+                )
+                if let worker {
+                    try connection.run(
+                        """
+                        INSERT INTO cluster_nodes (node_uuid, name, address, condition, versions_json, certificate_generation)
+                        VALUES (?, 'worker', 'worker.local:8443', 'Ready', '{}', 1)
+                        """,
+                        bindings: [.text(worker.uuidString.lowercased())]
+                    )
+                }
+            }
+        }
+        return control
+    }
+}

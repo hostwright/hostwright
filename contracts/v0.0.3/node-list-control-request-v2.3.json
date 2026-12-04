@@ -1,0 +1,17 @@
+{
+  "apiVersion": 2,
+  "protocolRevision": "2.3",
+  "requestID": "node-list-golden-1",
+  "operation": "node.list",
+  "timeoutMilliseconds": 5000,
+  "body": {
+    "arguments": ["node", "list", "--json"],
+    "authorizationProjectID": null,
+    "authorizationResourceID": null,
+    "commandOperation": "node.list",
+    "commandSchemaVersion": 1,
+    "mutating": false,
+    "subcommand": "list",
+    "workingDirectory": null
+  }
+}

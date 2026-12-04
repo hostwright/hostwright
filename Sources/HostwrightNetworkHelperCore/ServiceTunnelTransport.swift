@@ -377,6 +377,7 @@ private enum HostwrightTunnelWireKind: UInt8 {
     case ping = 2
     case pong = 3
     case drain = 4
+    case finish = 5
 }
 
 private struct HostwrightTunnelWireMessage {
@@ -393,6 +394,8 @@ private enum HostwrightTunnelFrameCodec {
     static let maximumWireBytes =
         HostwrightTunnelFrame.maximumPayloadBytes + 128
     private static let fixedBodyBytes = 56
+    static let framingBytes = 4 + fixedBodyBytes
+    private static let wireVersion: UInt8 = 2
 
     static func encode(
         _ message: HostwrightTunnelWireMessage
@@ -415,7 +418,7 @@ private enum HostwrightTunnelFrameCodec {
 
         var body = Data()
         body.reserveCapacity(fixedBodyBytes + message.payload.count)
-        body.append(1)
+        body.append(wireVersion)
         body.append(message.kind.rawValue)
         appendUUID(route, to: &body)
         append(UInt64(bitPattern: message.generation), to: &body)
@@ -445,7 +448,7 @@ private enum HostwrightTunnelFrameCodec {
         guard buffer.count >= length + 4 else { return nil }
         let body = buffer.subdata(in: 4..<(length + 4))
         buffer.removeSubrange(0..<(length + 4))
-        guard body[0] == 1,
+        guard body[0] == wireVersion,
               let kind = HostwrightTunnelWireKind(rawValue: body[1]),
               let route = readUUID(body, at: 2),
               let fence = readUUID(body, at: 26) else {
@@ -568,6 +571,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
     let route: HostwrightTunnelRoute
     let transport: HostwrightTunnelTransport
     private let connection: NetworkHelperTLSConnection
+    private let onCancel: @Sendable () -> Void
     private let stateLock = NSLock()
     private let sendLock = NSLock()
     private let receiveLock = NSLock()
@@ -577,16 +581,21 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
     private var outstandingBytes = 0
     private var outstandingFrames = 0
     private var receiveBuffer = Data()
+    private var sentFinish = false
+    private var receivedFinish = false
+    private var pongPending = false
     private var keepaliveTimer: DispatchSourceTimer?
 
     init(
         route: HostwrightTunnelRoute,
         transport: HostwrightTunnelTransport,
-        connection: NetworkHelperTLSConnection
+        connection: NetworkHelperTLSConnection,
+        onCancel: @escaping @Sendable () -> Void = {}
     ) {
         self.route = route
         self.transport = transport
         self.connection = connection
+        self.onCancel = onCancel
     }
 
     deinit {
@@ -613,7 +622,12 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
         else {
             throw HostwrightTunnelSocketError.malformedFrame
         }
+        let reservedBytes = payload.count + HostwrightTunnelFrameCodec.framingBytes
+        try reserve(reservedBytes)
+        defer { release(reservedBytes) }
         return try sendLock.withLock {
+            guard !sentFinish else { throw HostwrightTunnelSocketError.drained }
+            try check(deadlineUnixMilliseconds: deadlineUnixMilliseconds, cancellation: cancellation)
             let sequence = (sendSequence[channel] ?? 0) + 1
             let frame = try HostwrightTunnelFrame(
                 routeUUID: route.routeUUID,
@@ -634,8 +648,6 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
                     payload: frame.payload
                 )
             )
-            try reserve(wire.count)
-            defer { release(wire.count) }
             let timeout = try remaining(
                 deadlineUnixMilliseconds,
                 cancellation: cancellation
@@ -653,10 +665,12 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
     }
 
     func receive(
-        deadlineUnixMilliseconds: Int64,
-        cancellation: HostwrightTunnelCancellation? = nil
+        deadlineUnixMilliseconds: Int64? = nil,
+        cancellation: HostwrightTunnelCancellation? = nil,
+        drainAsEnd: Bool = true
     ) throws -> HostwrightTunnelFrame? {
         try receiveLock.withLock {
+            guard !receivedFinish else { return nil }
             while true {
                 try check(
                     deadlineUnixMilliseconds:
@@ -676,15 +690,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
                     }
                     switch message.kind {
                     case .ping:
-                        // A peer may have sent its final drain immediately
-                        // after this ping. A failed pong must not discard the
-                        // already-authenticated drain frame buffered behind it.
-                        try? sendControl(
-                            .pong,
-                            deadlineUnixMilliseconds:
-                                deadlineUnixMilliseconds,
-                            cancellation: cancellation
-                        )
+                        enqueuePong()
                         continue
                     case .pong:
                         continue
@@ -694,6 +700,14 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
                                 state = .draining
                             }
                         }
+                        guard drainAsEnd else { throw HostwrightTunnelSocketError.drained }
+                        return nil
+                    case .finish:
+                        guard message.channel == 0, message.sequence == 0 else {
+                            cancel()
+                            throw HostwrightTunnelSocketError.malformedFrame
+                        }
+                        receivedFinish = true
                         return nil
                     case .data:
                         if let prior =
@@ -715,11 +729,10 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
                         return frame
                     }
                 }
-                let timeout = try remaining(
-                    deadlineUnixMilliseconds,
-                    cancellation: cancellation
-                )
-                guard let chunk = connection.receive(
+                let timeout = try deadlineUnixMilliseconds.map {
+                    try remaining($0, cancellation: cancellation)
+                }
+                guard case .data(let chunk) = connection.read(
                     maximumLength:
                         HostwrightTunnelFrameCodec.maximumWireBytes,
                     timeoutMilliseconds: timeout
@@ -737,6 +750,14 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
                 receiveBuffer.append(chunk)
             }
         }
+    }
+
+    func finishSending(deadlineUnixMilliseconds: Int64) throws {
+        try sendControl(
+            .finish,
+            deadlineUnixMilliseconds: deadlineUnixMilliseconds,
+            cancellation: nil
+        )
     }
 
     func startKeepalive(
@@ -806,16 +827,33 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
         }
     }
 
-    func cancel() {
-        let timer = stateLock.withLock { () -> DispatchSourceTimer? in
-            guard state != .closed else { return nil }
+    func cancel(gracefully: Bool = false) {
+        let close = stateLock.withLock { () -> (Bool, DispatchSourceTimer?) in
+            guard state != .closed else { return (false, nil) }
             state = .closed
             let timer = keepaliveTimer
             keepaliveTimer = nil
-            return timer
+            return (true, timer)
         }
-        timer?.cancel()
-        connection.cancel()
+        guard close.0 else { return }
+        close.1?.cancel()
+        connection.cancel(gracefully: gracefully)
+        onCancel()
+    }
+
+    private func enqueuePong() {
+        let reserved = stateLock.withLock {
+            guard state == .active, !pongPending else { return false }
+            pongPending = true
+            return true
+        }
+        guard reserved else { return }
+        // Keep receiving while the other direction is waiting for a write.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self else { return }
+            defer { stateLock.withLock { pongPending = false } }
+            try? sendControl(.pong, deadlineUnixMilliseconds: Self.nowMilliseconds() + 5_000, cancellation: nil)
+        }
     }
 
     private func sendControl(
@@ -824,7 +862,11 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
         cancellation: HostwrightTunnelCancellation?,
         allowDraining: Bool = false
     ) throws {
+        let reservedBytes = HostwrightTunnelFrameCodec.framingBytes
+        try reserve(reservedBytes)
+        defer { release(reservedBytes) }
         try sendLock.withLock {
+            if kind == .finish && sentFinish { return }
             try check(
                 deadlineUnixMilliseconds:
                     deadlineUnixMilliseconds,
@@ -842,8 +884,6 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
                     payload: Data()
                 )
             )
-            try reserve(wire.count)
-            defer { release(wire.count) }
             guard connection.send(
                 wire,
                 timeoutMilliseconds: try remaining(
@@ -853,10 +893,11 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
             ) else {
                 throw HostwrightTunnelSocketError.connectionFailed
             }
+            if kind == .finish { sentFinish = true }
         }
     }
 
-    private func reserve(_ bytes: Int) throws {
+    func reserve(_ bytes: Int) throws {
         try stateLock.withLock {
             guard outstandingFrames <
                     Self.maximumOutstandingFrames,
@@ -869,7 +910,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
         }
     }
 
-    private func release(_ bytes: Int) {
+    func release(_ bytes: Int) {
         stateLock.withLock {
             outstandingFrames -= 1
             outstandingBytes -= bytes
@@ -877,7 +918,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
     }
 
     private func check(
-        deadlineUnixMilliseconds: Int64,
+        deadlineUnixMilliseconds: Int64?,
         cancellation: HostwrightTunnelCancellation?,
         allowDraining: Bool = false
     ) throws {
@@ -885,8 +926,7 @@ final class HostwrightServiceTunnelConnection: @unchecked Sendable {
             cancel()
             throw HostwrightTunnelSocketError.cancelled
         }
-        guard Self.nowMilliseconds() <
-                deadlineUnixMilliseconds else {
+        if let deadlineUnixMilliseconds, Self.nowMilliseconds() >= deadlineUnixMilliseconds {
             throw HostwrightTunnelSocketError.deadlineExceeded
         }
         let usable = stateLock.withLock {
@@ -1044,7 +1084,7 @@ final class HostwrightServiceTunnelDialer: Sendable {
         guard remaining > 0,
               connection.start(
                 timeoutMilliseconds: remaining
-              ) else {
+              ), HostwrightTunnelTLS.usesCurrentProtocol(raw) else {
             connection.cancel()
             if cancellation?.isCancelled == true {
                 throw HostwrightTunnelSocketError.cancelled
@@ -1068,23 +1108,27 @@ final class HostwrightServiceTunnelListener: @unchecked Sendable {
     )
     private let lock = NSLock()
     private let accepted = DispatchSemaphore(value: 0)
-    private var pending:
-        [HostwrightServiceTunnelConnection] = []
+    private let maximumConnections: Int
+    private var pending: [HostwrightServiceTunnelConnection] = []
+    private var connections: [ObjectIdentifier: NetworkHelperTLSConnection] = [:]
     private var stopped = false
 
     init(
         route: HostwrightTunnelRoute,
         credentials: HostwrightTunnelTLSCredentials,
         host: String = "127.0.0.1",
-        port: Int = 0
+        port: Int = 0,
+        maximumConnections: Int = NetworkHelperTunnelExecution.defaultMaximumConnections
     ) throws {
-        guard (0...65_535).contains(port),
+        guard (1...NetworkHelperTunnelExecution.connectionLimit).contains(maximumConnections),
+              (0...65_535).contains(port),
               let endpointPort = NWEndpoint.Port(
                 rawValue: UInt16(port)
               ) else {
             throw HostwrightTunnelSocketError.connectionFailed
         }
         self.route = route
+        self.maximumConnections = maximumConnections
         listener = try NWListener(
             using: HostwrightTunnelTLS.parameters(
                 credentials: credentials,
@@ -1107,7 +1151,7 @@ final class HostwrightServiceTunnelListener: @unchecked Sendable {
         deadlineUnixMilliseconds: Int64
     ) throws {
         let completed = DispatchSemaphore(value: 0)
-        let result = HostwrightTunnelLockedValue<Bool?>(nil)
+        let result = NetworkHelperLockedValue<Bool?>(nil)
         listener.stateUpdateHandler = { state in
             let resolved: Bool?
             switch state {
@@ -1159,17 +1203,16 @@ final class HostwrightServiceTunnelListener: @unchecked Sendable {
     }
 
     func stop() {
-        let connections = lock.withLock {
-            guard !stopped else {
-                return [HostwrightServiceTunnelConnection]()
-            }
+        let snapshot = lock.withLock {
             stopped = true
-            let values = pending
+            let values = (Array(connections.values), pending)
+            connections.removeAll()
             pending.removeAll()
             return values
         }
         listener.cancel()
-        connections.forEach { $0.cancel() }
+        snapshot.0.forEach { $0.cancel() }
+        snapshot.1.forEach { $0.cancel() }
     }
 
     private func accept(_ raw: NWConnection) {
@@ -1177,23 +1220,34 @@ final class HostwrightServiceTunnelListener: @unchecked Sendable {
             connection: raw,
             label: "service-tunnel-server"
         )
-        DispatchQueue.global(qos: .userInitiated).async {
-            [weak self] in
-            guard let self,
-                  connection.start(timeoutMilliseconds: 5_000)
-            else {
+        let identifier = ObjectIdentifier(connection)
+        let reserved = lock.withLock {
+            guard !stopped, connections.count < maximumConnections else { return false }
+            connections[identifier] = connection
+            return true
+        }
+        guard reserved else {
+            connection.cancel()
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self else {
                 connection.cancel()
+                return
+            }
+            guard connection.start(timeoutMilliseconds: 5_000), HostwrightTunnelTLS.usesCurrentProtocol(raw) else {
+                connection.cancel()
+                release(identifier)
                 return
             }
             let wrapped = HostwrightServiceTunnelConnection(
                 route: route,
                 transport: .direct,
-                connection: connection
+                connection: connection,
+                onCancel: { [weak self] in self?.release(identifier) }
             )
             let enqueued = lock.withLock {
-                guard !stopped, pending.count < 8 else {
-                    return false
-                }
+                guard !stopped else { return false }
                 pending.append(wrapped)
                 return true
             }
@@ -1204,430 +1258,28 @@ final class HostwrightServiceTunnelListener: @unchecked Sendable {
             }
         }
     }
-}
 
-final class HostwrightTunnelServiceForwarder:
-    @unchecked Sendable
-{
-    private static let operationTimeoutMilliseconds:
-        Int64 = 5_000
-    private static let acceptPollMilliseconds:
-        Int64 = 250
-
-    private let listener: HostwrightServiceTunnelListener
-    private let target: HostwrightTunnelEndpoint
-    private let queue = DispatchQueue(
-        label: "dev.hostwright.service-tunnel.forwarder",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    private let lock = NSLock()
-    private var stopped = false
-    private var connections:
-        [HostwrightServiceTunnelConnection] = []
-
-    init(
-        listener: HostwrightServiceTunnelListener,
-        target: HostwrightTunnelEndpoint
-    ) {
-        self.listener = listener
-        self.target = target
-    }
-
-    func start() {
-        queue.async { [weak self] in
-            self?.acceptLoop()
-        }
-    }
-
-    func stop() {
-        let snapshot = lock.withLock {
-            stopped = true
-            let values = connections
-            connections.removeAll()
-            return values
-        }
-        listener.stop()
-        snapshot.forEach { $0.cancel() }
-    }
-
-    private func acceptLoop() {
-        while !lock.withLock({ stopped }) {
-            do {
-                let connection = try listener.next(
-                    deadlineUnixMilliseconds:
-                        HostwrightServiceTunnelConnection
-                            .nowMilliseconds()
-                        + Self.acceptPollMilliseconds
-                )
-                let admitted = lock.withLock {
-                    guard !stopped,
-                          connections.count < 8 else {
-                        return false
-                    }
-                    connections.append(connection)
-                    return true
-                }
-                guard admitted else {
-                    connection.cancel()
-                    continue
-                }
-                queue.async { [weak self] in
-                    self?.forward(connection)
-                }
-            } catch HostwrightTunnelSocketError
-                .deadlineExceeded {
-                continue
-            } catch {
-                if !lock.withLock({ stopped }) {
-                    Thread.sleep(forTimeInterval: 0.05)
-                }
-            }
-        }
-    }
-
-    private func forward(
-        _ tunnel: HostwrightServiceTunnelConnection
-    ) {
-        defer {
-            tunnel.cancel()
-            lock.withLock {
-                connections.removeAll { $0 === tunnel }
-            }
-        }
-        do {
-            let service = try connectService()
-            defer { service.cancel() }
-            while !lock.withLock({ stopped }) {
-                let deadline =
-                    HostwrightServiceTunnelConnection
-                        .nowMilliseconds()
-                    + Self.operationTimeoutMilliseconds
-                guard let frame = try tunnel.receive(
-                    deadlineUnixMilliseconds: deadline
-                ) else {
-                    continue
-                }
-                guard service.send(
-                    frame.payload,
-                    timeoutMilliseconds:
-                        Self.operationTimeoutMilliseconds
-                ), let response = service.receive(
-                    maximumLength:
-                        HostwrightTunnelFrame
-                            .maximumPayloadBytes,
-                    timeoutMilliseconds:
-                        Self.operationTimeoutMilliseconds
-                ), !response.isEmpty else {
-                    throw HostwrightTunnelSocketError
-                        .connectionFailed
-                }
-                _ = try tunnel.send(
-                    channel: frame.channel,
-                    payload: response,
-                    deadlineUnixMilliseconds:
-                        HostwrightServiceTunnelConnection
-                            .nowMilliseconds()
-                        + Self.operationTimeoutMilliseconds
-                )
-            }
-        } catch {
-            return
-        }
-    }
-
-    private func connectService()
-        throws -> NetworkHelperTLSConnection
-    {
-        guard let port = NWEndpoint.Port(
-            rawValue: UInt16(target.port)
-        ) else {
-            throw HostwrightTunnelSocketError.connectionFailed
-        }
-        let raw = NWConnection(
-            host: NWEndpoint.Host(target.host),
-            port: port,
-            using: .tcp
-        )
-        let connection = NetworkHelperTLSConnection(
-            connection: raw,
-            label: "service-tunnel-target"
-        )
-        guard connection.start(
-            timeoutMilliseconds:
-                Self.operationTimeoutMilliseconds
-        ) else {
-            connection.cancel()
-            throw HostwrightTunnelSocketError.connectionFailed
-        }
-        return connection
+    private func release(_ identifier: ObjectIdentifier) {
+        _ = lock.withLock { connections.removeValue(forKey: identifier) }
     }
 }
 
-final class HostwrightTunnelLocalForwarder:
-    @unchecked Sendable
-{
-    private static let operationTimeoutMilliseconds:
-        Int64 = 30_000
-    private static let chunkBytes = 64 * 1_024
-    private static let maximumConnections = 8
+enum HostwrightTunnelTLS {
+    private static let applicationProtocol = "hostwright-tunnel/2"
 
-    private let connect:
-        @Sendable () throws -> HostwrightServiceTunnelConnection
-    private let listener: NWListener
-    private let queue = DispatchQueue(
-        label: "dev.hostwright.service-tunnel.local-forwarder",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
-    private let lock = NSLock()
-    private var stopped = false
-    private var initialTunnel:
-        HostwrightServiceTunnelConnection?
-    private var pendingConnections = 0
-    private var active:
-        [ObjectIdentifier: (
-            local: NetworkHelperTLSConnection,
-            tunnel: HostwrightServiceTunnelConnection
-        )] = [:]
-
-    init(
-        initialTunnel: HostwrightServiceTunnelConnection,
-        endpoint: HostwrightTunnelEndpoint,
-        connect: @escaping @Sendable () throws ->
-            HostwrightServiceTunnelConnection
-    ) throws {
-        guard let port = NWEndpoint.Port(
-            rawValue: UInt16(endpoint.port)
-        ) else {
-            throw HostwrightTunnelSocketError.connectionFailed
+    static func usesCurrentProtocol(_ connection: NWConnection) -> Bool {
+        guard let metadata = connection.metadata(definition: NWProtocolTLS.definition) as? NWProtocolTLS.Metadata,
+              let name = sec_protocol_metadata_copy_negotiated_protocol(metadata.securityProtocolMetadata) else {
+            return false
         }
-        self.initialTunnel = initialTunnel
-        self.connect = connect
-        let parameters = NWParameters.tcp
-        parameters.requiredLocalEndpoint = .hostPort(
-            host: NWEndpoint.Host(endpoint.host),
-            port: port
-        )
-        listener = try NWListener(using: parameters)
-        listener.newConnectionHandler = { [weak self] raw in
-            self?.accept(raw)
-        }
+        defer { free(UnsafeMutableRawPointer(mutating: name)) }
+        return String(cString: name) == applicationProtocol
     }
 
-    func start(
-        deadlineUnixMilliseconds: Int64
-    ) throws {
-        let completed = DispatchSemaphore(value: 0)
-        let ready = HostwrightTunnelLockedValue<Bool?>(nil)
-        listener.stateUpdateHandler = { state in
-            let result: Bool?
-            switch state {
-            case .ready: result = true
-            case .failed, .cancelled: result = false
-            case .setup, .waiting: result = nil
-            @unknown default: result = false
-            }
-            guard let result else { return }
-            let first = ready.update {
-                guard $0 == nil else { return false }
-                $0 = result
-                return true
-            }
-            if first { completed.signal() }
-        }
-        listener.start(queue: queue)
-        let remaining = deadlineUnixMilliseconds
-            - HostwrightServiceTunnelConnection
-                .nowMilliseconds()
-        guard remaining > 0,
-              completed.wait(
-                timeout: .now()
-                    + .milliseconds(Int(remaining))
-              ) == .success,
-              ready.read() == true else {
-            stop()
-            throw HostwrightTunnelSocketError.connectionFailed
-        }
-    }
-
-    func stop() {
-        let snapshot = lock.withLock {
-            guard !stopped else {
-                return (
-                    HostwrightServiceTunnelConnection?.none,
-                    [(
-                        local: NetworkHelperTLSConnection,
-                        tunnel:
-                            HostwrightServiceTunnelConnection
-                    )]()
-                )
-            }
-            stopped = true
-            let initial = initialTunnel
-            initialTunnel = nil
-            let values = Array(active.values)
-            active.removeAll()
-            return (initial, values)
-            }
-        listener.cancel()
-        snapshot.0?.cancel()
-        snapshot.1.forEach {
-            $0.local.cancel()
-            $0.tunnel.cancel()
-        }
-    }
-
-    private func accept(_ raw: NWConnection) {
-        let local = NetworkHelperTLSConnection(
-            connection: raw,
-            label: "service-tunnel-local-client"
-        )
-        let reserved = lock.withLock {
-            guard !stopped,
-                  active.count + pendingConnections
-                    < Self.maximumConnections else {
-                return false
-            }
-            pendingConnections += 1
-            return true
-        }
-        guard reserved else {
-            local.cancel()
-            return
-        }
-        queue.async { [weak self] in
-            guard let self else {
-                local.cancel()
-                return
-            }
-            guard local.start(timeoutMilliseconds: 5_000)
-            else {
-                lock.withLock { pendingConnections -= 1 }
-                local.cancel()
-                return
-            }
-            let tunnel: HostwrightServiceTunnelConnection
-            do {
-                tunnel = try lock.withLock {
-                    if let initialTunnel {
-                        self.initialTunnel = nil
-                        return initialTunnel
-                    }
-                    return try connect()
-                }
-            } catch {
-                lock.withLock { pendingConnections -= 1 }
-                local.cancel()
-                return
-            }
-            let identifier = ObjectIdentifier(local)
-            let admitted = lock.withLock {
-                pendingConnections -= 1
-                guard !stopped else { return false }
-                active[identifier] = (local, tunnel)
-                return true
-            }
-            guard admitted else {
-                local.cancel()
-                tunnel.cancel()
-                return
-            }
-            let group = DispatchGroup()
-            group.enter()
-            queue.async { [weak self] in
-                defer {
-                    local.cancel()
-                    tunnel.cancel()
-                    group.leave()
-                }
-                self?.copyLocalToTunnel(
-                    local,
-                    tunnel: tunnel
-                )
-            }
-            group.enter()
-            queue.async { [weak self] in
-                defer {
-                    local.cancel()
-                    tunnel.cancel()
-                    group.leave()
-                }
-                self?.copyTunnelToLocal(
-                    tunnel,
-                    local: local
-                )
-            }
-            group.notify(queue: queue) { [weak self] in
-                _ = self?.lock.withLock {
-                    self?.active.removeValue(
-                        forKey: identifier
-                    )
-                }
-            }
-        }
-    }
-
-    private func copyLocalToTunnel(
-        _ local: NetworkHelperTLSConnection,
-        tunnel: HostwrightServiceTunnelConnection
-    ) {
-        while !lock.withLock({ stopped }) {
-            guard let data = local.receive(
-                maximumLength: Self.chunkBytes,
-                timeoutMilliseconds:
-                    Self.operationTimeoutMilliseconds
-            ), !data.isEmpty else {
-                return
-            }
-            do {
-                _ = try tunnel.send(
-                    channel: 1,
-                    payload: data,
-                    deadlineUnixMilliseconds:
-                        HostwrightServiceTunnelConnection
-                            .nowMilliseconds()
-                        + Self.operationTimeoutMilliseconds
-                )
-            } catch {
-                return
-            }
-        }
-    }
-
-    private func copyTunnelToLocal(
-        _ tunnel: HostwrightServiceTunnelConnection,
-        local: NetworkHelperTLSConnection
-    ) {
-        while !lock.withLock({ stopped }) {
-            do {
-                guard let frame = try tunnel.receive(
-                    deadlineUnixMilliseconds:
-                        HostwrightServiceTunnelConnection
-                            .nowMilliseconds()
-                        + Self.operationTimeoutMilliseconds
-                ) else {
-                    continue
-                }
-                guard frame.channel == 1,
-                      local.send(
-                        frame.payload,
-                        timeoutMilliseconds:
-                            Self.operationTimeoutMilliseconds
-                      ) else {
-                    return
-                }
-            } catch {
-                return
-            }
-        }
-    }
-}
-
-private enum HostwrightTunnelTLS {
     static func parameters(
         credentials: HostwrightTunnelTLSCredentials,
-        localEndpoint: NWEndpoint?
+        localEndpoint: NWEndpoint?,
+        applicationProtocol: String = HostwrightTunnelTLS.applicationProtocol
     ) throws -> NWParameters {
         let wireIdentity = try localIdentity(credentials)
         let options = NWProtocolTLS.Options()
@@ -1641,7 +1293,7 @@ private enum HostwrightTunnelTLS {
         )
         sec_protocol_options_add_tls_application_protocol(
             options.securityProtocolOptions,
-            "hostwright-tunnel/1"
+            applicationProtocol
         )
         sec_protocol_options_set_local_identity(
             options.securityProtocolOptions,
@@ -1782,26 +1434,5 @@ private enum HostwrightTunnelTLS {
             throw HostwrightTunnelSocketError.invalidCredentials
         }
         return wire
-    }
-}
-
-private final class HostwrightTunnelLockedValue<Value>:
-    @unchecked Sendable
-{
-    private let lock = NSLock()
-    private var value: Value
-
-    init(_ value: Value) {
-        self.value = value
-    }
-
-    func read() -> Value {
-        lock.withLock { value }
-    }
-
-    func update<Result>(
-        _ body: (inout Value) -> Result
-    ) -> Result {
-        lock.withLock { body(&value) }
     }
 }

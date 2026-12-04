@@ -12,129 +12,10 @@ public enum DaemonMode: String, Equatable, Sendable {
     case managedService = "managed-service"
 }
 
-public enum DaemonWakeReason: String, Equatable, Sendable {
-    case scheduled
-    case configurationChanged
-    case systemWake
-    case shutdownRequested
-}
 
 public protocol DaemonControlServing: Sendable {
     func start() throws
     func stop()
-}
-
-public struct DaemonConfiguration: Equatable, Sendable {
-    public let mode: DaemonMode
-    public let configPath: String
-    public let stateStoreConfiguration: StateStoreConfiguration
-    public var stateDatabasePath: String { stateStoreConfiguration.databasePath }
-    public let lockFilePath: String
-    public let cadenceSeconds: Int
-    public let jitterSeconds: Int
-    public let maxBackoffSeconds: Int
-    public let maximumParallelism: Int
-    public let maxIterations: Int?
-
-    public init(
-        mode: DaemonMode = .foregroundDev,
-        configPath: String,
-        stateDatabasePath: String,
-        lockFilePath: String? = nil,
-        cadenceSeconds: Int = 5,
-        jitterSeconds: Int = 0,
-        maxBackoffSeconds: Int = 300,
-        maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
-        maxIterations: Int? = nil
-    ) {
-        self.mode = mode
-        self.configPath = configPath
-        self.stateStoreConfiguration = StateStoreConfiguration(explicitDatabasePath: stateDatabasePath)
-        self.lockFilePath = lockFilePath ?? "\(stateDatabasePath).hostwrightd.lock"
-        self.cadenceSeconds = cadenceSeconds
-        self.jitterSeconds = jitterSeconds
-        self.maxBackoffSeconds = maxBackoffSeconds
-        self.maximumParallelism = maximumParallelism
-        self.maxIterations = maxIterations
-    }
-
-    public init(
-        mode: DaemonMode = .foregroundDev,
-        configPath: String,
-        stateStoreConfiguration: StateStoreConfiguration,
-        lockFilePath: String,
-        cadenceSeconds: Int = 5,
-        jitterSeconds: Int = 0,
-        maxBackoffSeconds: Int = 300,
-        maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
-        maxIterations: Int? = nil
-    ) {
-        self.mode = mode
-        self.configPath = configPath
-        self.stateStoreConfiguration = stateStoreConfiguration
-        self.lockFilePath = lockFilePath
-        self.cadenceSeconds = cadenceSeconds
-        self.jitterSeconds = jitterSeconds
-        self.maxBackoffSeconds = maxBackoffSeconds
-        self.maximumParallelism = maximumParallelism
-        self.maxIterations = maxIterations
-    }
-
-    public func validate() throws {
-        guard !configPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw DaemonError.invalidConfiguration("--config <path> is required.")
-        }
-        if mode == .managedService {
-            do {
-                guard try HostwrightLocalPathResolver.normalizedAbsolutePath(
-                    configPath,
-                    role: "managed daemon configuration"
-                ) == configPath else {
-                    throw DaemonError.invalidConfiguration(
-                        "managed service configuration must be an absolute normalized path."
-                    )
-                }
-            } catch let error as DaemonError {
-                throw error
-            } catch {
-                throw DaemonError.invalidConfiguration(String(describing: error))
-            }
-            guard maxIterations == nil else {
-                throw DaemonError.invalidConfiguration(
-                    "--max-iterations is available only in foreground development mode."
-                )
-            }
-        }
-        do {
-            try stateStoreConfiguration.validate()
-            _ = try HostwrightLocalPathResolver.normalizedAbsolutePath(
-                lockFilePath,
-                role: "daemon lock"
-            )
-        } catch {
-            throw DaemonError.invalidConfiguration(String(describing: error))
-        }
-        guard cadenceSeconds > 0 else {
-            throw DaemonError.invalidConfiguration("--interval must be a positive integer.")
-        }
-        guard jitterSeconds >= 0 else {
-            throw DaemonError.invalidConfiguration("--jitter must be zero or a positive integer.")
-        }
-        guard maxBackoffSeconds >= cadenceSeconds else {
-            throw DaemonError.invalidConfiguration("--max-backoff must be greater than or equal to --interval.")
-        }
-        guard (1...32).contains(maximumParallelism) else {
-            throw DaemonError.invalidConfiguration("--parallelism must be between 1 and 32.")
-        }
-        if cadenceSeconds + jitterSeconds > 5 {
-            throw DaemonError.invalidConfiguration(
-                "--interval plus --jitter must not exceed five seconds."
-            )
-        }
-        if let maxIterations, maxIterations <= 0 {
-            throw DaemonError.invalidConfiguration("--max-iterations must be a positive integer when provided.")
-        }
-    }
 }
 
 public enum DaemonError: Error, Equatable, CustomStringConvertible, Sendable {
@@ -152,11 +33,6 @@ public enum DaemonError: Error, Equatable, CustomStringConvertible, Sendable {
             return "Could not use daemon lock file \(path): \(message)"
         }
     }
-}
-
-public protocol DaemonClock: AnyObject {
-    func timestamp() -> String
-    func sleep(seconds: Int) async throws -> DaemonWakeReason
 }
 
 public protocol DaemonInstanceLock: AnyObject {
@@ -291,10 +167,12 @@ public struct DaemonLoopRunner {
                 try StateUpgradeService(store: store)
                     .migrateToLatestWithVerifiedBackup()
             }
+        try WorkerDaemonStartup.requireCompatibleAuthority(store: store, role: configuration.role)
         return try await runStatefulLoop(store: store)
     }
 
     private func runStatefulLoop(store: SQLiteStateStore) async throws -> DaemonRunSummary {
+        let workerHelper = try WorkerDaemonStartup.networkHelper(for: configuration)
         try controlService?.start()
         defer { controlService?.stop() }
         try recordLifecycleEvent(
@@ -318,7 +196,14 @@ public struct DaemonLoopRunner {
             iterations += 1
             let result: IterationResult
             do {
+                try await workerHelper?.refresh()
                 result = try await runIteration(iteration: iterations, store: store)
+            } catch is WorkerNetworkHelper.Unavailable {
+                _ = try recordLifecycleEventIfStateAvailable(
+                    store: store, type: "daemon.worker.helper-unavailable", severity: .warning,
+                    message: "The worker network helper is unavailable. The daemon will retry."
+                )
+                result = .failure
             } catch let error as StateStoreError where Self.isTransientStateContention(error) {
                 if deferredStateContentionFailures < 1_024 {
                     deferredStateContentionFailures += 1
@@ -407,6 +292,7 @@ public struct DaemonLoopRunner {
     }
 
     private func runIteration(iteration: Int, store: SQLiteStateStore) async throws -> IterationResult {
+        if configuration.role != .standalone && configuration.configPath.isEmpty { return .success }
         let traceID = HostwrightResourceUUID.legacy(
             kind: "daemon-trace",
             identifier: idGenerator("trace-daemon-\(iteration)")
@@ -488,7 +374,10 @@ public struct DaemonLoopRunner {
             let projectID = "project-\(projectName)"
             let authorizedMapping = try StateUpgradeService(store: store)
                 .withBoundedStateAccessWait(lockWaitMilliseconds: 30_000) {
-                    try schedulerAuthorizedRuntimeMapping(
+                    if configuration.role == .worker {
+                        try WorkerDaemonStartup.requireLocalMutation(store: store, projectID: projectID)
+                    }
+                    return try schedulerAuthorizedRuntimeMapping(
                         manifest: manifest,
                         manifestSHA256: manifestSnapshot.target.contentSHA256,
                         lifecycleManifestSHA256: lifecycleManifestSHA256,
@@ -611,7 +500,10 @@ public struct DaemonLoopRunner {
                     )
                     reconciliation = try await StateUpgradeService(store: store)
                         .withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
-                            try await reconciliationDriver.reconcileAuthorized(
+                            if configuration.role == .worker {
+                                try WorkerDaemonStartup.requireLocalMutation(store: store, projectID: projectID)
+                            }
+                            return try await reconciliationDriver.reconcileAuthorized(
                                 request: request,
                                 schedulerAuthorityBinding: authorizedMapping.schedulerAuthority
                             )
@@ -1725,46 +1617,6 @@ public struct DaemonLoopRunner {
     public static func deterministicJitter(iteration: Int, maximum: Int) -> Int {
         guard maximum > 0 else { return 0 }
         return Int(stableHash(String(iteration)).prefix(4), radix: 16).map { $0 % (maximum + 1) } ?? 0
-    }
-}
-
-public final class SystemDaemonClock: DaemonClock {
-    private let shutdownToken: DaemonShutdownToken
-    private let configurationMonitor: DaemonConfigurationChangeMonitor?
-    private let formatter = ISO8601DateFormatter()
-
-    public init(
-        shutdownToken: DaemonShutdownToken,
-        configurationMonitor: DaemonConfigurationChangeMonitor? = nil
-    ) {
-        self.shutdownToken = shutdownToken
-        self.configurationMonitor = configurationMonitor
-    }
-
-    public func timestamp() -> String {
-        formatter.string(from: Date())
-    }
-
-    public func sleep(seconds: Int) async throws -> DaemonWakeReason {
-        guard seconds > 0 else {
-            if configurationMonitor?.consumePendingChange() == true {
-                return .configurationChanged
-            }
-            return shutdownToken.isShutdownRequested ? .shutdownRequested : .scheduled
-        }
-
-        for _ in 0..<seconds {
-            for _ in 0..<10 {
-                if shutdownToken.isShutdownRequested {
-                    return .shutdownRequested
-                }
-                if configurationMonitor?.consumePendingChange() == true {
-                    return .configurationChanged
-                }
-                try await Task.sleep(nanoseconds: 100_000_000)
-            }
-        }
-        return shutdownToken.isShutdownRequested ? .shutdownRequested : .scheduled
     }
 }
 

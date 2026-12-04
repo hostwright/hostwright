@@ -27,13 +27,17 @@ def require(condition, message):
         raise ValueError(message)
 
 
+def official_channel(version, allow_prerelease):
+    return stage.channel(version) == 'stable' or (allow_prerelease and '-rc.' in version)
+
+
 def validate_manifest(manifest, commit, version, team, allow_prerelease=False):
     require(isinstance(manifest, dict), 'release manifest must be an object')
     require(isinstance(commit, str) and re.fullmatch('[a-f0-9]{40}', commit)
             and commit != '0' * 40, 'exact nonzero source commit required')
     stage.version(version)
-    require(version == '0.0.2' or (allow_prerelease and '-rc.' in version),
-            'official cask requires stable 0.0.2; --allow-prerelease permits RC qualification only')
+    require(official_channel(version, allow_prerelease),
+            'official cask requires a stable release; --allow-prerelease permits RC qualification only')
     require(re.fullmatch('[A-Z0-9]{10}', team), 'expected Developer ID team required')
     require(type(manifest.get('schemaVersion')) is int and manifest['schemaVersion'] in (3, 4) and manifest.get('sourceDirty') is False,
             'clean schema-3 or schema-4 trusted release required')
@@ -165,7 +169,7 @@ def generate(release, verifier, commit, version, team, output, allow_prerelease=
     return dict(kind='hostwright.homebrew-cask-preparation.v1', sourceCommit=commit, version=version,
                 output=str(output), caskSHA256=hashlib.sha256(text.encode()).hexdigest(),
                 manifestSHA256=manifest_sha, packageSHA256=package['sha256'], verifierSHA256=verifier_sha,
-                verification=verification, officialSubmissionEligibleVersion=version == '0.0.2',
+                verification=verification, officialSubmissionEligibleVersion=stage.channel(version) == 'stable',
                 homebrewAccepted=False, installQualified=False)
 
 

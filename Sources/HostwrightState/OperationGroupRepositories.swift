@@ -587,12 +587,7 @@ public struct OperationGroupRepository: Sendable {
                 }
                 let ownershipRows = try connection.query(
                     """
-                    SELECT id, resource_identifier, resource_type, project_id,
-                           service_name, runtime_adapter, created_at, observed_at,
-                           cleanup_eligible, metadata_json_redacted,
-                           identity_version, resource_uuid, resource_generation,
-                           project_resource_uuid, project_generation,
-                           provider_generation, fencing_token
+                    SELECT \(ownershipRecordColumns)
                     FROM ownership_records
                     ORDER BY resource_identifier ASC, runtime_adapter ASC
                     """
@@ -1188,12 +1183,7 @@ public struct OperationGroupRepository: Sendable {
         }
         let rows = try connection.query(
             """
-            SELECT id, resource_identifier, resource_type, project_id,
-                   service_name, runtime_adapter, created_at, observed_at,
-                   cleanup_eligible, metadata_json_redacted,
-                   identity_version, resource_uuid, resource_generation,
-                   project_resource_uuid, project_generation,
-                   provider_generation, fencing_token
+            SELECT \(ownershipRecordColumns)
             FROM ownership_records
             ORDER BY resource_identifier ASC, runtime_adapter ASC
             """

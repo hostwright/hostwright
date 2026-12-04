@@ -104,7 +104,12 @@ cleanup() {
 trap cleanup EXIT
 
 version="$("$hostwright_cli" --version)"
-golden_version="$(plutil -extract productVersion raw contracts/v0.0.2/versions.json)"
+release_target="$(sed -nE 's/^[[:space:]]*public static let releaseTarget = "(v[0-9]+\.[0-9]+\.[0-9]+)"$/\1/p' Sources/HostwrightCore/HostwrightIdentity.swift)"
+if ! [[ "$release_target" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+  echo "HostwrightIdentity must declare one canonical release target" >&2
+  exit 1
+fi
+golden_version="$(plutil -extract productVersion raw "contracts/$release_target/versions.json")"
 printf 'Integration version: binary=%s contract=%s\n' "$version" "$golden_version"
 [[ "$version" == "$golden_version" ]] || exit 1
 

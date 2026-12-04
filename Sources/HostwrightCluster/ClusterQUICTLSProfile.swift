@@ -1,0 +1,129 @@
+import Darwin
+import Foundation
+import HostwrightState
+@preconcurrency import Security
+
+struct QUICTLSProfile<Peer: Sendable>: Sendable {
+    let applicationProtocol: String
+    let configure: @Sendable (sec_protocol_options_t, DispatchQueue) throws -> Void
+    let authenticate: @Sendable (sec_protocol_metadata_t) throws -> Peer
+}
+
+func enrolledTLS(_ adapter: ClusterNodeAgentTransportSecurityAdapter) -> QUICTLSProfile<ClusterLinkTLSPeer> {
+    let tls = ClusterLinkTLSConfiguration(adapter: adapter)
+    return QUICTLSProfile(
+        applicationProtocol: ClusterLinkTLSConfiguration.applicationProtocol,
+        configure: { try tls.configure($0, verificationQueue: $1) },
+        authenticate: { try tls.authenticatedPeer(from: $0) }
+    )
+}
+
+struct EnrollmentTLSObservation: Sendable {
+    let peer: ClusterEnrollmentQUICLink.Peer
+    let channelBinding: Data
+}
+
+struct QUICEnrollmentTLS: Sendable {
+    enum LocalIdentity: Sendable {
+        case control(ClusterCertificateIdentityHandle)
+        case worker(ClusterEnrollmentTLSIdentity)
+    }
+
+    private static let exporterLabel = "EXPORTER-Hostwright-Enrollment-v1"
+    let invitation: ClusterEnrollmentInvitation
+    let identity: LocalIdentity
+
+    func profile() throws -> QUICTLSProfile<EnrollmentTLSObservation> {
+        switch identity {
+        case .control(let handle):
+            _ = try ClusterEnrollmentTLS.verifyControl(
+                chain: [handle.credential.certificateDER] + handle.certificateChain.map { SecCertificateCopyData($0) as Data },
+                invitation: invitation
+            )
+        case .worker(let handle):
+            var leaf: SecCertificate?
+            guard SecIdentityCopyCertificate(handle.securityIdentity, &leaf) == errSecSuccess, let leaf else {
+                throw ClusterEnrollmentTLSError.identityUnavailable
+            }
+            let peer = try ClusterEnrollmentTLS.verifyWorker(
+                chain: [SecCertificateCopyData(leaf) as Data], invitation: invitation
+            )
+            guard peer.certificateSHA256 == handle.certificateSHA256 else {
+                throw ClusterEnrollmentTLSError.identityUnavailable
+            }
+        }
+        return QUICTLSProfile(
+            applicationProtocol: ClusterEnrollmentTLS.applicationProtocol,
+            configure: { try configure($0, queue: $1) },
+            authenticate: { try authenticate($0) }
+        )
+    }
+
+    private func configure(_ options: sec_protocol_options_t, queue: DispatchQueue) throws {
+        let wireIdentity: sec_identity_t?
+        switch identity {
+        case .control(let handle):
+            wireIdentity = sec_identity_create_with_certificates(handle.identity, handle.certificateChain as CFArray)
+        case .worker(let handle):
+            wireIdentity = sec_identity_create(handle.securityIdentity)
+        }
+        guard let wireIdentity else { throw ClusterEnrollmentTLSError.identityUnavailable }
+        sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
+        sec_protocol_options_set_max_tls_protocol_version(options, .TLSv13)
+        sec_protocol_options_set_peer_authentication_required(options, true)
+        sec_protocol_options_set_tls_resumption_enabled(options, false)
+        sec_protocol_options_set_tls_tickets_enabled(options, false)
+        sec_protocol_options_set_local_identity(options, wireIdentity)
+        sec_protocol_options_set_verify_block(options, { _, wireTrust, complete in
+            let trust = sec_trust_copy_ref(wireTrust).takeRetainedValue()
+            guard SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
+                  let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate],
+                  (1...2).contains(chain.count) else {
+                complete(false)
+                return
+            }
+            complete((try? verify(chain.map { SecCertificateCopyData($0) as Data })) != nil)
+        }, queue)
+    }
+
+    private func authenticate(_ metadata: sec_protocol_metadata_t) throws -> EnrollmentTLSObservation {
+        guard sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata) == .TLSv13,
+              let protocolName = sec_protocol_metadata_copy_negotiated_protocol(metadata) else {
+            throw ClusterQUICLinkError.invalidNegotiation
+        }
+        defer { free(UnsafeMutableRawPointer(mutating: protocolName)) }
+        guard String(cString: protocolName) == ClusterEnrollmentTLS.applicationProtocol else {
+            throw ClusterQUICLinkError.invalidNegotiation
+        }
+        var chain: [Data] = []
+        var invalid = false
+        let observed = sec_protocol_metadata_access_peer_certificate_chain(metadata) { certificate in
+            guard !invalid, chain.count < 2 else { invalid = true; return }
+            let der = SecCertificateCopyData(sec_certificate_copy_ref(certificate).takeRetainedValue()) as Data
+            guard (1...ClusterCertificateContract.maximumCertificateBytes).contains(der.count) else {
+                invalid = true
+                return
+            }
+            chain.append(der)
+        }
+        guard observed, !invalid else { throw ClusterEnrollmentTLSError.unexpectedCertificateChain }
+        let peer = try verify(chain)
+        let label = Self.exporterLabel
+        guard let exporter = label.withCString({
+            sec_protocol_metadata_create_secret(metadata, label.utf8.count, $0, 32)
+        }) else { throw ClusterQUICLinkError.invalidNegotiation }
+        let channelBinding = Data(exporter as DispatchData)
+        guard channelBinding.count == 32 else { throw ClusterQUICLinkError.invalidNegotiation }
+        return EnrollmentTLSObservation(peer: peer, channelBinding: channelBinding)
+    }
+
+    private func verify(_ chain: [Data]) throws -> ClusterEnrollmentQUICLink.Peer {
+        switch identity {
+        case .control:
+            return .worker(try ClusterEnrollmentTLS.verifyWorker(chain: chain, invitation: invitation))
+        case .worker:
+            let peer = try ClusterEnrollmentTLS.verifyControl(chain: chain, invitation: invitation)
+            return .control(peer)
+        }
+    }
+}

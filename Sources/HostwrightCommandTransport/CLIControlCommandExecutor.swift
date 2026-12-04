@@ -13,6 +13,7 @@ public struct CLIControlPreparedCommand: @unchecked Sendable {
 public enum CLIControlCommandExecutor {
     public static func requiresUnaryInput(_ command: CLICommand) -> Bool {
         switch command {
+        case .nodeAdd, .nodeJoin: true
         case .secret(let options):
             switch options.action {
             case .create, .update: true
@@ -67,7 +68,13 @@ public enum CLIControlCommandExecutor {
             arguments: route.arguments,
             environment: snapshotEnvironment
         )
-        guard authoritativeScope == route.authorizationScope else {
+        let daemonResolvesWorker: Bool
+        if case .nodeRemove = command {
+            daemonResolvesWorker = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
+        } else {
+            daemonResolvesWorker = false
+        }
+        guard authoritativeScope == route.authorizationScope || daemonResolvesWorker else {
             throw HostwrightDiagnostic(
                 code: .controlAPIInvalid,
                 message: "The declared CLI authorization scope does not match the daemon-authoritative target."

@@ -128,13 +128,15 @@ package struct ClusterNodeRepository: Sendable {
         }
     }
 
+    static let localControlIdentityQuery = """
+        SELECT n.node_uuid, n.certificate_generation
+        FROM cluster_identity c JOIN cluster_nodes n ON n.node_uuid = c.control_node_uuid
+        WHERE c.singleton = 1 AND c.recovery_hold = 0 AND c.certificate_generation = n.certificate_generation
+          AND n.role = 'control' AND n.revoked_at_ms IS NULL
+        """
+
     static func localControlIdentity(_ connection: SQLiteConnection) throws -> ControlIdentity? {
-        let row = try connection.query("""
-            SELECT n.node_uuid, n.certificate_generation
-            FROM cluster_identity c JOIN cluster_nodes n ON n.node_uuid = c.control_node_uuid
-            WHERE c.singleton = 1 AND c.recovery_hold = 0 AND c.certificate_generation = n.certificate_generation
-              AND n.role = 'control' AND n.revoked_at_ms IS NULL
-            """).first
+        let row = try connection.query(localControlIdentityQuery).first
         guard let row else { return nil }
         guard let id = row[0].flatMap(UUID.init(uuidString:)), let generation = row[1].flatMap(Int64.init) else {
             throw ClusterNodeReportError.invalidReport

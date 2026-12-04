@@ -70,17 +70,15 @@ package struct ClusterNodeMetadataRepository: Sendable {
         let uuid = node.map(SQLiteValue.text) ?? .null
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
-                guard let control = try ClusterNodeRepository.localControlIdentity(connection) else { return nil }
                 let row = try connection.query("""
-                    SELECT CASE WHEN revoked_at_ms IS NULL AND requires_reauthorization = 0
-                        AND (role = 'worker' OR node_uuid = ?) AND certificate_generation = ?
-                        THEN node_uuid END
-                    FROM cluster_nodes
-                    WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1
-                    """, bindings: [
-                        .text(control.nodeUUID.uuidString.lowercased()), .int64(control.certificateGeneration),
-                        uuid, .text(identifier), uuid
-                    ]).first
+                    WITH control AS (\(ClusterNodeRepository.localControlIdentityQuery))
+                    SELECT CASE WHEN target.revoked_at_ms IS NULL AND target.requires_reauthorization = 0
+                        AND (target.role = 'worker' OR target.node_uuid = control.node_uuid)
+                        AND target.certificate_generation = control.certificate_generation
+                        THEN target.node_uuid END
+                    FROM cluster_nodes AS target CROSS JOIN control
+                    WHERE target.node_uuid = ? OR target.name = ? ORDER BY target.node_uuid = ? DESC LIMIT 1
+                    """, bindings: [uuid, .text(identifier), uuid]).first
                 return row?[0].flatMap(UUID.init(uuidString:))
             }
         }
@@ -89,15 +87,14 @@ package struct ClusterNodeMetadataRepository: Sendable {
     package func apply(_ change: ClusterNodeMetadataChange, to nodeUUID: UUID) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
-                guard let control = try ClusterNodeRepository.localControlIdentity(connection) else {
-                    throw ClusterNodeMetadataError.targetUnavailable
-                }
                 let node = SQLiteValue.text(nodeUUID.uuidString.lowercased())
                 guard let row = try connection.query("""
-                    SELECT labels_json, taints_json FROM cluster_nodes
-                    WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0
-                        AND (role = 'worker' OR node_uuid = ?) AND certificate_generation = ?
-                    """, bindings: [node, .text(control.nodeUUID.uuidString.lowercased()), .int64(control.certificateGeneration)]).first,
+                    WITH control AS (\(ClusterNodeRepository.localControlIdentityQuery))
+                    SELECT target.labels_json, target.taints_json FROM cluster_nodes AS target CROSS JOIN control
+                    WHERE target.node_uuid = ? AND target.revoked_at_ms IS NULL AND target.requires_reauthorization = 0
+                        AND (target.role = 'worker' OR target.node_uuid = control.node_uuid)
+                        AND target.certificate_generation = control.certificate_generation
+                    """, bindings: [node]).first,
                     let labels = row[0], let taints = row[1] else {
                     throw ClusterNodeMetadataError.targetUnavailable
                 }

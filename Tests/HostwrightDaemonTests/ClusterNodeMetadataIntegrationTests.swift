@@ -91,6 +91,27 @@ final class ClusterNodeMetadataIntegrationTests: XCTestCase {
         }
     }
 
+    func testMetadataRequiresCurrentCertificateGenerationAndActiveControl() throws {
+        try withFixture { fixture in
+            let metadata = fixture.roster.metadata
+            let change = ClusterNodeMetadataChange.label(key: "pool", value: "build")
+            XCTAssertEqual(try metadata.target(nameOrUUID: "build-worker"), fixture.worker)
+
+            try fixture.change("UPDATE cluster_nodes SET certificate_generation = 2 WHERE name = 'build-worker'")
+            XCTAssertNil(try metadata.target(nameOrUUID: "build-worker"))
+            XCTAssertThrowsError(try metadata.apply(change, to: fixture.worker)) {
+                XCTAssertEqual($0 as? ClusterNodeMetadataError, .targetUnavailable)
+            }
+
+            try fixture.change("UPDATE cluster_nodes SET certificate_generation = 1 WHERE name = 'build-worker'")
+            try fixture.change("UPDATE cluster_nodes SET revoked_at_ms = 1 WHERE role = 'control'")
+            XCTAssertNil(try metadata.target(nameOrUUID: "build-worker"))
+            XCTAssertThrowsError(try metadata.apply(change, to: fixture.worker)) {
+                XCTAssertEqual($0 as? ClusterNodeMetadataError, .targetUnavailable)
+            }
+        }
+    }
+
     func testInvalidNodeMetadataRespectsJSONOutput() throws {
         let invalid = HostwrightCLI.run(
             arguments: ["node", "taint", "build-worker", "set", "dedicated", "unknown-effect", "--json"],

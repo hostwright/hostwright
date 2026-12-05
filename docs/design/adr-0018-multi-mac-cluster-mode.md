@@ -30,6 +30,24 @@ runtime ownership and expose only authorized traffic and operations. Volumes
 stay on their owning node. Bind mounts, host access, and file-based secret
 references are pinned to the control Mac. Secret delivery is default-deny.
 
+### Node link transport
+
+Use Network.framework QUIC for the v0.0.3 development link. The spike verified
+independent streams initiated by either peer, TLS 1.3 mutual authentication
+with non-exportable Keychain identities, and a per-connection TLS exporter.
+Under four bulk streams, the release-build loopback comparison reported
+median p99 control RTT of 0.346 ms for QUIC and 4.066 ms for the TCP multiplexer.
+HTTP/2 lacked independent worker-initiated RPCs. On a constrained link,
+heartbeat and control progress under bulk load still require qualification.
+[V3-91 measurements](https://github.com/hostwright/hostwright/issues/473#issuecomment-7135198661)
+
+Signed TCP and QUIC probes on a bridged macOS 26.5 guest prompted for Local
+Network access on first use. The grants survived reboot and an in-place
+upgrade with the same Developer ID requirement. The first upgrade attempt
+briefly reported `localNetworkDenied`, then the probe reconnected without
+interaction. Keep retry bounded and surface sustained denial.
+[V3-14 signed VM result](https://github.com/hostwright/hostwright/issues/472#issuecomment-7285158080)
+
 ## Platform expansion gates
 
 | Required item | Decision or evidence |
@@ -64,7 +82,7 @@ The inventory covers all 136 public types in the 12 `HostwrightCluster` source f
 - The control Mac is the sole voter. Workers enter as learners, and v0.0.3 has no operator path for promotion or voter replacement. V3-21 creates the voter and V3-24 enrolls learners.
 - V3-52 adds an explicit learner-removal transition. It binds the existing learner by UUID, leaves the voter set unchanged, advances the membership epoch once, and records exact replays in the control store. Removal publishes revocation and fences the live session and streams. An unreachable worker still requires local reset as described in D8.
 - V3-24 replaces token expiry by membership epoch with a persisted 15-minute wall-clock deadline checked by the control Mac. Retain the issuance epoch for membership authority and the consumed token ID for single-use enforcement. The control ledger retains the token ID, digest, bound node name, and deadline while the secret stays in Keychain.
-- The network wire contract uses the distinct name `hostwright-cluster-link-v1`. The existing `hostwright-cluster-node-agent-v1` label and 45 KiB cap remain on the local `AF_UNIX` subprocess transport. The inner `hostwright-cluster-session-v1` and `hostwright-cluster-session-handoff-v1` labels remain distinct from outer link framing. V3-91 selects the transport and V3-22 implements the link.
+- The network wire contract uses the distinct name `hostwright-cluster-link-v1`. The existing `hostwright-cluster-node-agent-v1` label and 45 KiB cap remain on the local `AF_UNIX` subprocess transport. The inner `hostwright-cluster-session-v1` and `hostwright-cluster-session-handoff-v1` labels remain distinct from outer link framing. V3-91 selected Network.framework QUIC, and V3-22 implements the link.
 
 ### ClusterCertificateLifecycle
 

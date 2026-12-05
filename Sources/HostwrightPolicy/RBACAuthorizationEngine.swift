@@ -252,6 +252,17 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.clusterNode, .admin)
+    case "node.cordon", "node.uncordon":
+      guard commandOperation == request.operation,
+        subcommand == String(request.operation.dropFirst(5)), declaredMutation == true,
+        project == nil, resource == nil, fields["authorizationProjectID"] == .null,
+        case .string(let nodeID) = fields["authorizationResourceID"],
+        UUID(uuidString: nodeID) != nil else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      return RBACAuthorizationTarget(
+        resource: .clusterNode, verb: .cordon, projectIdentifier: nil,
+        resourceIdentifier: nodeID.lowercased(), profileHash: profileHash)
     case "node.reset", "node.reset.preview":
       guard commandOperation == request.operation, subcommand == request.operation,
         declaredMutation == (request.operation == "node.reset"), project == nil, resource == nil else {

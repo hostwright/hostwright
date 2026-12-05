@@ -1,10 +1,13 @@
 import Foundation
+import HostwrightCLI
+import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightRuntime
 import HostwrightScheduler
 import XCTest
 @testable import HostwrightDaemon
+@testable import HostwrightPolicy
 @testable import HostwrightState
 
 final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
@@ -55,6 +58,66 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             let revoked = try fixture.snapshot()
             XCTAssertNil(revoked.reports[fixture.worker])
             XCTAssertEqual(revoked.exclusions[fixture.worker], "revoked")
+        }
+    }
+
+    func testCordonBindsTheNodeAndChangesNewPlacementEligibility() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            let roster = ClusterNodeRepository(store: fixture.store)
+            var environment = CLIEnvironment.live
+            environment.clusterNodeRoster = roster
+            let targetID = fixture.worker.uuidString.lowercased()
+
+            func prepare(
+                _ action: String, _ identifier: String, declaredID: String? = nil
+            ) throws -> CLIControlPreparedCommand {
+                let route = try CLIControlRoute.classify(arguments: ["node", action, identifier, "--json"])
+                    .withAuthorizationScope(.init(projectIdentifier: nil, resourceIdentifier: declaredID))
+                XCTAssertTrue(route.mutating)
+                let prepared = try CLIControlCommandExecutor.prepare(
+                    request: ControlRequestEnvelope(
+                        protocolRevision: .current, requestID: UUID().uuidString, operation: route.operation,
+                        timeoutMilliseconds: 1_000, body: route.requestBody()
+                    ), environment: environment
+                )
+                return try XCTUnwrap(prepared)
+            }
+
+            let unbound = HostwrightCLI.run(arguments: ["node", "cordon", "worker"], environment: environment)
+            XCTAssertNotEqual(unbound.exitCode, 0)
+            XCTAssertThrowsError(try prepare("cordon", "worker", declaredID: UUID().uuidString.lowercased()))
+            XCTAssertThrowsError(try RBACAuthorizationEngine.target(for: prepare("cordon", "absent").request))
+
+            let cordon = try prepare("cordon", "worker")
+            let authorization = try RBACAuthorizationEngine.target(for: cordon.request)
+            XCTAssertEqual(authorization.resource, .clusterNode)
+            XCTAssertEqual(authorization.verb, .cordon)
+            XCTAssertEqual(authorization.resourceIdentifier, targetID)
+            XCTAssertTrue(try fixture.snapshot().input.nodes.contains { $0.nodeID == fixture.worker })
+            XCTAssertEqual(try CLIControlCommandExecutor.execute(prepared: cordon).status, .completed)
+            XCTAssertEqual(try roster.load(nameOrUUID: targetID, now: fixture.now)?.cordoned, true)
+            let cordoned = try fixture.snapshot()
+            XCTAssertEqual(cordoned.exclusions[fixture.worker], "cordoned")
+            XCTAssertFalse(cordoned.input.nodes.contains { $0.nodeID == fixture.worker })
+            XCTAssertEqual(try CLIControlCommandExecutor.execute(prepared: cordon).status, .completed)
+
+            let uncordon = try prepare("uncordon", targetID)
+            XCTAssertEqual(try RBACAuthorizationEngine.target(for: uncordon.request).resourceIdentifier, targetID)
+            XCTAssertEqual(try CLIControlCommandExecutor.execute(prepared: uncordon).status, .completed)
+            XCTAssertEqual(try roster.load(nameOrUUID: targetID, now: fixture.now)?.cordoned, false)
+            XCTAssertTrue(try fixture.snapshot().input.nodes.contains { $0.nodeID == fixture.worker })
+            let events = try fixture.store.events.loadAll().filter {
+                ["cluster.node.cordoned", "cluster.node.uncordoned"].contains($0.type)
+            }
+            XCTAssertEqual(events.map(\.type).sorted(), ["cluster.node.cordoned", "cluster.node.uncordoned"])
+
+            _ = try ClusterWorkerRemovalRepository(store: fixture.store).revokeWorker(
+                fixture.worker, authority: fixture.authority, operationUUID: UUID(), now: fixture.now
+            )
+            let revoked = try CLIControlCommandExecutor.execute(prepared: cordon)
+            XCTAssertNotEqual(try CLIControlResultContract.result(from: revoked).exitCode, 0)
+            XCTAssertEqual(try fixture.snapshot().exclusions[fixture.worker], "revoked")
         }
     }
 

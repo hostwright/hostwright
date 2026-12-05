@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightObservability
 
 package struct ClusterNodeCapacityReport: Codable, Equatable, Sendable {
     package static let maximumEncodedBytes = 65_536
@@ -37,6 +38,10 @@ package struct ClusterNodeStatusRecord: Encodable, Sendable {
     package let capacityReceivedAtMilliseconds: Int64?
     package let capacityStatus: CapacityStatus
     package let capacity: ClusterNodeCapacityReport?
+}
+
+package enum ClusterNodeCordonError: Error, Equatable, StateTransactionPreservedError {
+    case targetUnavailable
 }
 
 enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
@@ -112,6 +117,32 @@ package struct ClusterNodeRepository: Sendable {
 
     package func localControlIdentity() throws -> ControlIdentity? {
         try store.withValidatedConnection(readOnly: true, Self.localControlIdentity)
+    }
+
+    package func setCordoned(_ cordoned: Bool, node: UUID) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                guard let control = try Self.localControlIdentity(connection) else {
+                    throw ClusterNodeCordonError.targetUnavailable
+                }
+                let id = SQLiteValue.text(node.uuidString.lowercased())
+                guard let previous = try connection.query("""
+                    SELECT cordoned FROM cluster_nodes
+                    WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0
+                      AND certificate_generation = ? AND (role = 'worker' OR node_uuid = ?)
+                    """, bindings: [id, .int64(control.certificateGeneration), .text(control.nodeUUID.uuidString.lowercased())]).first?[0],
+                    ["0", "1"].contains(previous) else {
+                    throw ClusterNodeCordonError.targetUnavailable
+                }
+                guard (previous == "1") != cordoned else { return }
+                try connection.run("UPDATE cluster_nodes SET cordoned = ? WHERE node_uuid = ?",
+                                   bindings: [.int(cordoned ? 1 : 0), id])
+                let event = try EventLedger.clusterRecord(
+                    cordoned ? .nodeCordoned : .nodeUncordoned, operation: ClusterOperationContext(), nodeUUID: node
+                )
+                try EventLedger.insert(event.redacted(), on: connection)
+            }
+        }
     }
 
     package func requireStandaloneScheduling() throws {

@@ -23,6 +23,8 @@ enum ClusterWorkerJoinCommand {
       hostwright node reset (--dry-run | --confirm-plan <sha256>) [--json]
       hostwright node list [--after <name>] [--json|--output text|json]
       hostwright node show <name|uuid> [--json|--output text|json]
+      hostwright node cordon <name|uuid> [--json|--output text|json]
+      hostwright node uncordon <name|uuid> [--json|--output text|json]
     """
 
     static func run(rejoin: Bool, output: CLIOutputFormat, environment: CLIEnvironment) throws -> CLIRunResult {
@@ -72,6 +74,7 @@ extension CLICommand {
         switch arguments.dropFirst().first {
         case "add": return .nodeAdd(try ClusterNodeAddOptions.parse(arguments))
         case "join": return try nodeJoinCommand(arguments: arguments)
+        case "cordon", "uncordon": return .nodeCordon(try ClusterNodeCordonOptions.parse(arguments))
         case "remove": return .nodeRemove(try ClusterNodeRemoveOptions.parse(arguments))
         case "reset": return .nodeReset(try ClusterWorkerResetOptions.parse(arguments))
         default: return try nodeStatusCommand(arguments: arguments)

@@ -45,6 +45,28 @@ final class RBACAuthorizationEngineTests: XCTestCase {
     }
   }
 
+  func testCordonRequiresAnExactNodeAndOperatorPermission() throws {
+    try withSystem(subjects: ["viewer", "operator"]) { repository, engine in
+      try bind("viewer", role: "viewer", id: "viewer-role", repository: repository)
+      try bind("operator", role: "operator", id: "operator-role", repository: repository)
+      let nodeID = UUID().uuidString.lowercased()
+      for action in ["cordon", "uncordon"] {
+        let operation = "node.\(action)"
+        var fields: [String: ControlPlaneJSONValue] = [
+          "commandOperation": .string(operation), "subcommand": .string(action),
+          "mutating": .bool(true), "authorizationProjectID": .null, "authorizationResourceID": .string(nodeID),
+        ]
+        let bound = request(operation, body: .object(fields))
+        XCTAssertEqual(try engine.preview(subjectID: "operator", request: bound, at: evaluationDate).effect, .allow)
+        XCTAssertEqual(try engine.preview(subjectID: "viewer", request: bound, at: evaluationDate).effect, .deny)
+        fields["authorizationResourceID"] = .null
+        XCTAssertThrowsError(try engine.preview(
+          subjectID: "operator", request: request(operation, body: .object(fields)), at: evaluationDate
+        ))
+      }
+    }
+  }
+
   func testNoBindingDefaultsToDenyAndUnknownOperationsRequireOwnerAdmin() throws {
     try withSystem(subjects: ["unbound", "security"]) { repository, engine in
       try bind("security", role: "security-admin", id: "security-role", repository: repository)

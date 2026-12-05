@@ -69,6 +69,13 @@ press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
 worker's node UUID, readiness, capacity, and pressure.
 
+## Pause new placements on a node
+
+Run `hostwright node cordon build-worker` on the control daemon to exclude the
+node from new placements. Its running workloads continue. Run
+`hostwright node uncordon build-worker` to make it eligible again once its
+health and capacity checks pass. Both commands accept a node name or UUID.
+
 ## Revoke a worker
 
 On the control Mac, run `hostwright node remove build-worker --json` with the

@@ -241,6 +241,7 @@ public enum CLICommand: Equatable, Sendable {
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeRemove(ClusterNodeRemoveOptions)
+    case nodeCordon(ClusterNodeCordonOptions)
     case nodeReset(ClusterWorkerResetOptions)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
@@ -2623,16 +2624,6 @@ public enum CLICommand: Equatable, Sendable {
             throw CLIUsageError("cluster init accepts only --json or --output text|json.")
         }
         return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
-    }
-
-    static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {
-        guard index + 1 < arguments.count else {
-            throw CLIUsageError("\(commandName) requires a value after --output.")
-        }
-        guard let output = CLIOutputFormat(rawValue: arguments[index + 1]) else {
-            throw CLIUsageError("\(commandName) --output supports only 'text' or 'json'.")
-        }
-        return output
     }
 
     private static func cleanupCommand(arguments: [String]) throws -> CLICommand {

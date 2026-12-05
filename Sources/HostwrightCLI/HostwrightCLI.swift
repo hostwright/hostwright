@@ -420,6 +420,8 @@ public enum HostwrightCLI {
             return try ClusterInitCommand.run(output: output, environment: environment)
         case .nodeJoin(let rejoin, let output):
             return try ClusterWorkerJoinCommand.run(rejoin: rejoin, output: output, environment: environment)
+        case .nodeCordon(let options):
+            return try options.run(environment: environment)
         case .nodeRemove(let options):
             return try options.run(environment: environment)
         case .nodeReset(let options):
@@ -440,11 +442,11 @@ public enum HostwrightCLI {
                 environment: environment
             )
         case .validate(let path, let teamProfilePath):
-            let validated = try loadValidManifest(path: path, teamProfilePath: teamProfilePath, environment: environment)
+            let validated = try hostwrightLoadValidManifest(path: path, teamProfilePath: teamProfilePath, environment: environment)
             let standardOutput = "Valid hostwright manifest: \(path)\nProject: \(validated.manifest.project ?? "<missing>")\nServices: \(validated.manifest.services.count)\n" + hostwrightTeamProfileText(validated)
             return CLIRunResult(standardOutput: standardOutput)
         case .plan(let path, let output, let teamProfilePath):
-            let validated = try loadValidManifest(path: path, teamProfilePath: teamProfilePath, environment: environment)
+            let validated = try hostwrightLoadValidManifest(path: path, teamProfilePath: teamProfilePath, environment: environment)
             let plan = ReconciliationPlanner().plan(manifest: validated.manifest)
             let binding = validated.previewBinding(planHash: plan.planHash)
             let standardOutput = output == .json
@@ -1246,15 +1248,6 @@ public enum HostwrightCLI {
             return .runtimeUnavailable
         }
         return .success
-    }
-
-    private static func loadValidManifest(
-        path: String,
-        teamProfilePath: String?,
-        environment: CLIEnvironment
-    ) throws -> TeamValidatedManifest {
-        let text = try hostwrightReadManifestText(path: path, environment: environment)
-        return try hostwrightValidatedManifest(text: text, teamProfilePath: teamProfilePath, environment: environment)
     }
 
     private static func failure(issues: [ManifestIssue], output: CLIOutputFormat = .text) -> CLIRunResult {

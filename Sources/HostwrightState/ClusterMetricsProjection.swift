@@ -31,6 +31,13 @@ func clusterMetricSeries(
             dropped["invalid-record", default: 0] += 1
             return
         }
+        if kind == .linkHeartbeat || kind == .linkDisconnected {
+            if let bytes = payload.link?.bytesTransferred {
+                let next = (bytesTransferred ?? 0).addingReportingOverflow(bytes)
+                bytesTransferred = next.overflow ? UInt64.max : next.partialValue
+                if next.overflow { dropped["overflow", default: 0] += 1 }
+            }
+        }
         switch kind {
         case .linkHeartbeat:
             guard let sample = payload.link else { return }
@@ -39,11 +46,6 @@ func clusterMetricSeries(
             if let value = sample.openStreams {
                 measuredOpenStreams = true
                 openStreamsByNode[payload.nodeUUID] = (payload.clusterOperationUUID, value)
-            }
-            if let bytes = sample.bytesTransferred {
-                let next = (bytesTransferred ?? 0).addingReportingOverflow(bytes)
-                bytesTransferred = next.overflow ? UInt64.max : next.partialValue
-                if next.overflow { dropped["overflow", default: 0] += 1 }
             }
         case .linkDisconnected:
             if openStreamsByNode[payload.nodeUUID]?.linkID == payload.clusterOperationUUID {

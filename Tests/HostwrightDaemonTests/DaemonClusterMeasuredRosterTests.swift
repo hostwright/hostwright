@@ -188,15 +188,21 @@ private struct MeasuredWorkerLink: Sendable {
             let ongoing = try await session.openStream(priority: .bulk)
             defer { ongoing.cancel() }
             let middle = try await receive(at: 2)
-            report = try await receive(at: 60)
+            let latestSample = try await receive(at: 60)
             let liveMetrics = try StateMetricsService(store: controlStore).snapshot().series
             XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 1)
-            let expectedBytes = try [first, middle, report].map { UInt64(1 + (try ControlPlaneCanonicalJSON.encode($0)).count) }
+            let expectedBytes = try [first, middle, latestSample].map { UInt64(1 + (try ControlPlaneCanonicalJSON.encode($0)).count) }
             XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
+            report = try await receive(at: 61)
+            let remainingBytes = UInt64(1 + (try ControlPlaneCanonicalJSON.encode(report)).count)
+            link.cancel()
+            await link.waitForShutdown()
+            links.discard(entry)
             links.discard(entry)
             let disconnectedMetrics = try StateMetricsService(store: controlStore).snapshot().series
             XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 0)
-            XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
+            XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value,
+                           expectedBytes.reduce(remainingBytes, +))
             try await serving.value
             let controlEvents = try controlStore.events.loadAll()
             let workerEvents = try workerStore.events.loadAll()
@@ -212,7 +218,9 @@ private struct MeasuredWorkerLink: Sendable {
                 try XCTUnwrap(ClusterEventPayload.decode($0))
             }
             XCTAssertTrue(payloads.allSatisfy { $0.clusterOperationUUID == session.clusterOperationUUID && $0.nodeUUID == workerID })
-            let samples = payloads.compactMap(\.link)
+            let samples = payloads.prefix(heartbeats.count).compactMap(\.link)
+            let disconnection = try XCTUnwrap(controlLinkEvents.last.flatMap(ClusterEventPayload.decode))
+            XCTAssertEqual(disconnection.link, .init(bytesTransferred: remainingBytes))
             XCTAssertEqual(samples.count, 2)
             XCTAssertTrue(samples.allSatisfy { $0.roundTripMilliseconds != nil })
             XCTAssertNil(samples.first?.heartbeatAgeMilliseconds)

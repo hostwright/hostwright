@@ -24,7 +24,13 @@ final class StateMetricsTests: XCTestCase {
             let replacement = ClusterOperationContext()
             try store.events.appendClusterEvent(.linkHeartbeat, operation: replacement, nodeUUID: secondNode,
                                                link: ClusterLinkMeasurement(openStreams: 2))
-            try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: secondNode)
+            XCTAssertThrowsError(try store.events.appendClusterEvent(
+                .linkDisconnected, operation: operation, nodeUUID: secondNode,
+                link: ClusterLinkMeasurement(bytesTransferred: 42, openStreams: 1)
+            ))
+            try store.events.appendClusterEvent(
+                .linkDisconnected, operation: operation, nodeUUID: secondNode, link: ClusterLinkMeasurement(bytesTransferred: 42)
+            )
             try store.events.appendClusterEvent(
                 .assignmentCompleted, operation: operation, nodeUUID: secondNode, assignmentLatencyMilliseconds: 700
             )
@@ -36,7 +42,7 @@ final class StateMetricsTests: XCTestCase {
             XCTAssertEqual(series.count, 5)
             XCTAssertTrue(series.values.allSatisfy { $0.labels.isEmpty })
             XCTAssertEqual(series[ClusterMetric.openStreams]?.value, 2)
-            XCTAssertEqual(series[ClusterMetric.transferredBytes]?.value, 384)
+            XCTAssertEqual(series[ClusterMetric.transferredBytes]?.value, 426)
             XCTAssertEqual(series[ClusterMetric.roundTrip]?.summary?.count, 2)
             XCTAssertEqual(try XCTUnwrap(series[ClusterMetric.roundTrip]?.summary?.mean), 0.03, accuracy: 0.00001)
             XCTAssertEqual(series[ClusterMetric.heartbeatAge]?.summary?.maximum, 0.3)

@@ -36,7 +36,11 @@ extension EventLedger {
         assignmentRefusal: ClusterAssignmentRefusalReason? = nil,
         timestamp: Date = Date()
     ) throws -> EventRecord {
-        guard link == nil || kind == .linkHeartbeat,
+        let validLinkMeasurement = link.map { sample in
+            kind == .linkHeartbeat || (kind == .linkDisconnected && sample.bytesTransferred != nil &&
+                sample.roundTripMilliseconds == nil && sample.openStreams == nil && sample.heartbeatAgeMilliseconds == nil)
+        } ?? true
+        guard validLinkMeasurement,
               assignmentLatencyMilliseconds == nil || kind == .assignmentCompleted,
               nodeCondition == nil || kind == .nodeConditionChanged,
               assignmentRefusal == nil || kind == .assignmentRefused else {

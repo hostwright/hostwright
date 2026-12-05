@@ -67,6 +67,14 @@ final class QUICActiveStreams: Sendable {
         }
     }
 
+    func endMeasurements() -> UInt64? {
+        state.withLock {
+            let bytes = $0.payloadBytes
+            $0.payloadBytes = nil
+            return bytes
+        }
+    }
+
     func cancelCurrent() { cancelAll(closing: false) }
 
     func close() { cancelAll(closing: true) }

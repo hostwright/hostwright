@@ -89,8 +89,11 @@ final class DaemonClusterControlLinks: Sendable {
     }
 
     private func record(_ kind: ClusterEventKind, for link: Link) {
-        try? link.events?.appendClusterEvent(
-            kind, operation: .init(clusterOperationUUID: link.session.clusterOperationUUID), nodeUUID: link.target.nodeUUID
+        guard let events = link.events else { return }
+        let bytes = kind == .linkDisconnected ? link.session.takeRemainingPayloadBytes() : nil
+        try? events.appendClusterEvent(
+            kind, operation: .init(clusterOperationUUID: link.session.clusterOperationUUID), nodeUUID: link.target.nodeUUID,
+            link: bytes.map { ClusterLinkMeasurement(bytesTransferred: $0) }
         )
     }
 }

@@ -52,5 +52,6 @@ revocation events carry the secret name only.
 
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
-The metrics omit node and operation labels. Cross-node fetching and production
-event producers belong to the daemon link and lifecycle changes.
+An authenticated heartbeat samples application payload bytes and open streams.
+When the controller retires a link, its disconnect record includes any payload
+bytes exchanged since the last sample. The metrics omit node and operation labels.

@@ -101,6 +101,14 @@ package enum ClusterEnrolledHeartbeat {
             admission.state.withLock { $0.publishedPayloadBytes = max($0.publishedPayloadBytes, bytes) }
         }
 
+        package func takeRemainingPayloadBytes() -> UInt64? {
+            admission.state.withLock { state in
+                guard state.fenced, let bytes = link.endApplicationMeasurements(),
+                      bytes > state.publishedPayloadBytes else { return nil }
+                return bytes - state.publishedPayloadBytes
+            }
+        }
+
         private func milliseconds(_ duration: Duration) -> UInt64? {
             UInt64(exactly: (duration / .milliseconds(1)).rounded(.down))
         }

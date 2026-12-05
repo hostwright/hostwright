@@ -59,6 +59,7 @@ public final class ClusterQUICLink: Sendable {
 
     func beginApplicationMeasurements() { connection.activeStreams.beginMeasurements() }
     func applicationMeasurement() -> QUICActiveStreams.Measurement? { connection.activeStreams.measurement() }
+    func endApplicationMeasurements() -> UInt64? { connection.activeStreams.endMeasurements() }
     package func cancelCurrentStreams() { connection.cancelCurrentStreams() }
 
     package func waitForShutdown() async { await connection.waitForShutdown() }

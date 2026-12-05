@@ -166,6 +166,27 @@ extension HostwrightStateTests {
             )) { XCTAssertEqual($0 as? Closed, .handoff) }
             XCTAssertEqual(try reopened.accept(next.binding, inputs: next.inputs, operationUUID: operation, authority: authority), .replayed)
             XCTAssertEqual(try store.events.loadAll(), committedEvents)
+
+            let newProject = UUID()
+            let uncommitted = try member.assignment(project: newProject, generation: 1)
+            let newOperation = UUID()
+            XCTAssertThrowsError(try reopened.accept(
+                uncommitted.binding, inputs: uncommitted.inputs, operationUUID: newOperation, authority: authority,
+                requireLiveSession: {
+                    XCTAssertEqual(try journal.currentProjects(), [project])
+                    throw Closed.handoff
+                }
+            )) { XCTAssertEqual($0 as? Closed, .handoff) }
+            XCTAssertEqual(try journal.currentProjects(), [project])
+            XCTAssertNil(try journal.current(project: newProject))
+            XCTAssertEqual(try store.events.loadAll(), committedEvents)
+
+            XCTAssertEqual(try reopened.accept(
+                uncommitted.binding, inputs: uncommitted.inputs, operationUUID: newOperation, authority: authority
+            ), .accepted)
+            XCTAssertEqual(Set(try journal.currentProjects()), [project, newProject])
+            XCTAssertEqual(try journal.current(project: newProject)?.clusterOperationUUID, newOperation)
+            XCTAssertEqual(try store.events.loadAll().count, committedEvents.count + 1)
         }
     }
 

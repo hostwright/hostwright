@@ -11,6 +11,11 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
         input: SchedulerEngineInput, identity: ClusterNodeRepository.ControlIdentity,
         provider: String, runtime: String, now: Date
     ) throws -> SchedulerPlanningSnapshot {
+        guard input.pendingWorkloads.allSatisfy({ workload in
+            workload.requirements.controlHostNodeID.map { $0 == identity.nodeUUID } ?? true
+        }) else {
+            throw SchedulerAdmissionError.staleInput(field: "cluster-control-identity")
+        }
         let roster = ClusterNodeRepository(store: store)
         let control = try ClusterControlCapacitySampler(store: store).measure(nodeID: identity.nodeUUID, now: now)
         try roster.recordLocalControlReport(control, identity: identity, now: now)

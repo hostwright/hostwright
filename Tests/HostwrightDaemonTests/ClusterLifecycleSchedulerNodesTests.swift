@@ -45,6 +45,19 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         }
     }
 
+    func testLivePlacementRequiresTheRosterIdentityForControlHostPins() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            XCTAssertThrowsError(try fixture.snapshot(controlHostNodeID: fixture.worker)) {
+                XCTAssertEqual($0 as? SchedulerAdmissionError, .staleInput(field: "cluster-control-identity"))
+            }
+
+            let valid = try fixture.snapshot(controlHostNodeID: fixture.identity.nodeUUID)
+            let decision = try XCTUnwrap(SchedulerEngine().plan(valid.input).workloadDecisions.first)
+            XCTAssertEqual(decision.chosenNodeID, fixture.identity.nodeUUID)
+        }
+    }
+
     func testWorkerRevokedAfterItsReportIsExcluded() throws {
         try withFixture { fixture in
             try fixture.record(fixture.report())
@@ -228,21 +241,26 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             }
         }
 
-        func input(cpu: Int64) throws -> SchedulerEngineInput {
+        func input(cpu: Int64, controlHostNodeID: UUID? = nil) throws -> SchedulerEngineInput {
             let request = try ResourceVector(["cpu": cpu, "memory": 256 * 1_024 * 1_024])
             let callerNode = try SchedulerNode(snapshot: NodePlacementSnapshot(
                 nodeID: UUID(), capacity: request, allocation: .zero, architecture: "arm64",
                 runtime: "1.0.0", provider: "apple-container-cli"
             ))
             return try SchedulerEngineInput(pendingWorkloads: [SchedulerWorkload(
-                requirements: WorkloadPlacementRequirements(workloadID: UUID(), request: request, limit: request),
+                requirements: WorkloadPlacementRequirements(
+                    workloadID: UUID(), request: request, limit: request,
+                    requiredCapabilities: controlHostNodeID == nil ? [] : SchedulerControlHostFeature.allCases.map(\.rawValue),
+                    controlHostNodeID: controlHostNodeID
+                ),
                 priority: 0, subjectID: "owner", projectID: project
             )], nodes: [callerNode])
         }
 
-        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0) throws -> SchedulerPlanningSnapshot {
+        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0, controlHostNodeID: UUID? = nil) throws -> SchedulerPlanningSnapshot {
             try ClusterLifecycleSchedulerNodes(store: store).snapshot(
-                input: input(cpu: cpu), identity: identity, provider: "apple-container-cli", runtime: "1.0.0",
+                input: input(cpu: cpu, controlHostNodeID: controlHostNodeID), identity: identity,
+                provider: "apple-container-cli", runtime: "1.0.0",
                 now: now.addingTimeInterval(offset)
             )
         }

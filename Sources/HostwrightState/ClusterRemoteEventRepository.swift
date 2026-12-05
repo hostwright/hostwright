@@ -107,8 +107,10 @@ package struct ClusterRemoteEventRepository: Sendable {
                 let prior = try position(node, on: connection)
                 if prior?.digest == digest { return prior?.cursor }
                 guard prior?.cursor == page.requestedCursor else { throw ClusterRemoteEventError.cursorConflict }
+                let anchor = page.retentionGap ? nil : page.requestedCursor
+                var sequence = try retainedSequence(node: node, cursor: anchor, on: connection)
                 for (event, record) in zip(page.events, records) {
-                    try mirror(event, id: record.id, node: node, on: connection)
+                    sequence = try mirror(event, id: record.id, node: node, after: sequence, on: connection)
                 }
                 if page.retentionGap, let requested = page.requestedCursor {
                     try notice(.eventRetentionGap, node: node, cursor: requested, on: connection)
@@ -137,19 +139,41 @@ package struct ClusterRemoteEventRepository: Sendable {
         }
     }
 
-    private func mirror(_ event: ClusterRemoteEvent, id: String, node: UUID, on connection: SQLiteConnection) throws {
+    private func retainedSequence(node: UUID, cursor: String?, on connection: SQLiteConnection) throws -> Int64 {
+        guard let cursor else { return 0 }
+        let anchor = try HostwrightEventCursor(token: cursor)
+        let rows = try connection.query("""
+            SELECT received_sequence FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ? AND cursor = ?
+            """, bindings: [Self.key(node), .text(anchor.eventID), .text(cursor)])
+        guard let raw = rows.first?.first ?? nil, let sequence = Int64(raw), sequence > 0 else {
+            throw ClusterRemoteEventError.eventDigestMismatch
+        }
+        return sequence
+    }
+
+    private func mirror(
+        _ event: ClusterRemoteEvent, id: String, node: UUID, after previous: Int64, on connection: SQLiteConnection
+    ) throws -> Int64 {
         let anchor = try HostwrightEventCursor(token: event.cursor)
         let payload = String(decoding: try ControlPlaneCanonicalJSON.encode(event), as: UTF8.self)
         if let prior = try connection.query("""
-            SELECT event_sha256, cursor, payload_json_redacted FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ?
+            SELECT received_sequence, event_sha256, cursor, payload_json_redacted
+            FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ?
             """, bindings: [Self.key(node), .text(id)]).first {
-            guard prior == [anchor.eventSHA256, event.cursor, payload] else { throw ClusterRemoteEventError.eventConflict }
-            return
+            guard let raw = prior[0], let sequence = Int64(raw), sequence > previous,
+                  Array(prior.dropFirst()) == [anchor.eventSHA256, event.cursor, payload] else {
+                throw ClusterRemoteEventError.eventConflict
+            }
+            return sequence
         }
-        try connection.run("""
+        let inserted = try connection.query("""
             INSERT INTO cluster_remote_events (node_uuid, event_id, event_sha256, cursor, payload_json_redacted)
-            VALUES (?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?) RETURNING received_sequence
             """, bindings: [Self.key(node), .text(id), .text(anchor.eventSHA256), .text(event.cursor), .text(payload)])
+        guard let raw = inserted.first?.first ?? nil, let sequence = Int64(raw), sequence > previous else {
+            throw ClusterRemoteEventError.eventConflict
+        }
+        return sequence
     }
 
     private func notice(_ kind: ClusterEventKind, node: UUID, cursor: String, on connection: SQLiteConnection) throws {

@@ -111,6 +111,63 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
         }
     }
 
+    func testRemoteEventPageCannotRewindCursorOrPartiallyInsertWhenAnEventOverlaps() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            try worker.append()
+            try worker.append()
+            let first = try worker.read()
+            let old = try XCTUnwrap(first.events.first)
+            let anchor = try XCTUnwrap(fixture.receive(first, from: worker))
+            try worker.append()
+            let next = try worker.read(after: anchor)
+            let fresh = try XCTUnwrap(next.events.first)
+            let overlap = ClusterRemoteEventPage(
+                nodeUUID: worker.node, requestedCursor: anchor, nextCursor: old.cursor,
+                retentionGap: false, moreAvailable: false, events: [fresh, old]
+            )
+
+            XCTAssertThrowsError(try fixture.receive(overlap, from: worker)) {
+                XCTAssertEqual($0 as? ClusterRemoteEventError, .eventConflict)
+            }
+            let reopened = ClusterRemoteEventRepository(store: SQLiteStateStore(configuration: fixture.store.configuration))
+            XCTAssertEqual(try reopened.cursor(node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), anchor)
+            XCTAssertEqual(try reopened.retainedPage(node: worker.node, after: nil, pageSize: 8).events.map(\.cursor), first.events.map(\.cursor))
+
+            XCTAssertEqual(try reopened.receive(next, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), fresh.cursor)
+            XCTAssertEqual(try reopened.receive(next, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), fresh.cursor)
+            XCTAssertEqual(try reopened.retainedPage(node: worker.node, after: nil, pageSize: 8).events.map(\.cursor),
+                           first.events.map(\.cursor) + [fresh.cursor])
+        }
+    }
+
+    func testRemoteRetentionGapAllowsForwardOverlapAcrossPagesAndCopiesNewEventsOnce() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            try worker.append()
+            try worker.append()
+            let pruned = UUID().uuidString.lowercased()
+            try worker.append(id: pruned)
+            let first = try worker.read()
+            let anchor = try XCTUnwrap(fixture.receive(first, from: worker))
+            try worker.change("DELETE FROM event_ledger WHERE id = ?", [.text(pruned)])
+            try worker.append()
+            let gap = try worker.read(after: anchor, size: 1)
+            XCTAssertTrue(gap.retentionGap)
+            XCTAssertTrue(gap.moreAvailable)
+            XCTAssertEqual(gap.events.first, first.events.first)
+            let resumed = try XCTUnwrap(fixture.receive(gap, from: worker))
+            XCTAssertEqual(try fixture.receive(gap, from: worker), resumed)
+            let next = try worker.read(after: resumed)
+            XCTAssertFalse(next.retentionGap)
+            XCTAssertEqual(next.events.first, first.events[1])
+            XCTAssertEqual(try fixture.receive(next, from: worker), next.nextCursor)
+            XCTAssertEqual(try fixture.receive(next, from: worker), next.nextCursor)
+            XCTAssertEqual(try fixture.query("SELECT count(*) FROM cluster_remote_events"), [["4"]])
+            XCTAssertEqual(try fixture.query("SELECT type FROM event_ledger"), [["cluster.link.event-retention-gap"]])
+        }
+    }
+
     func testRemoteRetentionGapAndDigestMismatchProduceOnlyControllerNotices() throws {
         try withFixture { fixture in
             let worker = try fixture.worker()

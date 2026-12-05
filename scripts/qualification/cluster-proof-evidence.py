@@ -104,6 +104,7 @@ S9_RECEIPTS = {S9_BEFORE, S9_PREVIEW, S9_COMPLETION, S9_AFTER, S9_QUEUE_BEFORE, 
                S9_QUEUE_AFTER, S9_UNCORDON, S9_SCHEDULING}
 S10_STAGES = {"before": "Ready", "not-ready": "NotReady", "unknown": "Unknown", "recovered": "Ready"}
 S10_TRAFFIC = "source-traffic.json"
+S10_WORKER_CLOCK_TOLERANCE_MS = 1_000
 S10_RECEIPTS = {f"partition-{stage}.json" for stage in S10_STAGES} | {S10_TRAFFIC}
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
@@ -792,7 +793,8 @@ def validate_partition(receipt, documents, config):
     recovered = documents["partition-recovered.json"]
     after_operation, after = exact_running_status(recovered.get("status"), project, nodes, "S10")
     require(after.keys() == before.keys(), "S10 recovered project must contain the same two logical replicas")
-    during = documents["partition-unknown.json"].get("status")
+    isolated = documents["partition-unknown.json"]
+    during = isolated.get("status")
     require(isinstance(during, dict) and isinstance(during.get("replicas"), list) and len(during["replicas"]) == 2
             and all(isinstance(row, dict) for row in during["replicas"]),
             "S10 needs the full two-replica project status while partitioned")
@@ -819,8 +821,14 @@ def validate_partition(receipt, documents, config):
             and after[web]["observedAt"] > replacement[web]["observedAt"]
             and after[queue]["observedAt"] > before[queue]["observedAt"],
             "S10 recovery needs a fresh observation of the same destination generation and the next source generation")
+    for phase, replicas in ((first, before), (isolated, replacement), (recovered, after)):
+        for replica in replicas.values():
+            tolerance = 0 if replica["node"] == config["controlNodeUUID"] else S10_WORKER_CLOCK_TOLERANCE_MS
+            require(phase["startedAtMilliseconds"] - tolerance <= replica["observedAt"]
+                    <= phase["finishedAtMilliseconds"] + tolerance,
+                    f"S10 {phase['stage']} replica observation is outside the capture window")
     validate_s10_traffic(documents[S10_TRAFFIC], config, project, source, before[web]["instance"],
-                         documents["partition-unknown.json"]["finishedAtMilliseconds"], recovered["startedAtMilliseconds"])
+                         isolated["finishedAtMilliseconds"], recovered["startedAtMilliseconds"])
     stop = recovered.get("sourceStop")
     require(isinstance(stop, dict) and stop.get("kind") == "node.replacement.status"
             and reported_uuid(stop.get("projectUUID")) == project

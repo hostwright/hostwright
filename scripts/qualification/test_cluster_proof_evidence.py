@@ -1119,7 +1119,7 @@ class PartitionEvidenceTests(unittest.TestCase):
             serving = threading.Thread(target=server.serve_forever)
             serving.start()
             try:
-                with patch.object(PROOF.time, "time_ns", side_effect=[35_000_000, 36_000_000]):
+                with patch.object(PROOF.time, "time_ns", side_effect=[35_000_000_000, 36_000_000_000]):
                     report = PROOF.observe_s10_traffic(project, WORKER, instance, "127.0.0.1", port, challenge, config)
                 with self.assertRaisesRegex(PROOF.Rejected, "fresh nonce"):
                     PROOF.observe_s10_traffic(project, WORKER, instance, "127.0.0.1", port, challenge, config)
@@ -1145,7 +1145,7 @@ class PartitionEvidenceTests(unittest.TestCase):
         unknown_node = str(uuid.UUID(int=31))
 
 
-        def replica(service, node, placement, instance, generation, observed_at=100):
+        def replica(service, node, placement, instance, generation, observed_at=10_500):
             return {"service": service, "index": 0, "nodeUUID": node, "placementID": placement,
                     "assignmentGeneration": generation, "assignmentOutcome": "executed", "observationStatus": "observed",
                     "observation": {"lifecycle": "running", "resourceUUID": placement, "runtimeInstanceUUID": instance,
@@ -1157,14 +1157,14 @@ class PartitionEvidenceTests(unittest.TestCase):
         stateful = replica("queue", WORKER, queue, queue_instance, 4)
         source = replica("web", WORKER, web, web_instance, 4)
         # A destination's first assignment starts at one even when the source had several generations.
-        target = replica("web", destination, moved, moved_instance, 1, 300)
+        target = replica("web", destination, moved, moved_instance, 1, 30_500)
         isolated_queue = {key: value for key, value in stateful.items() if key != "observation"}
         isolated_queue.update(assignmentOutcome="unreachable", observationStatus="unavailable")
         snapshots = {
             "before": status(original, source, stateful),
             "unknown": status(successor, target, isolated_queue),
-            "recovered": status(successor, replica("web", destination, moved, moved_instance, 1, 400),
-                                replica("queue", WORKER, queue, queue_instance, 5, 450)),
+            "recovered": status(successor, replica("web", destination, moved, moved_instance, 1, 40_500),
+                                replica("queue", WORKER, queue, queue_instance, 5, 40_750)),
         }
         source_stop = {
             "kind": "node.replacement.status", "projectUUID": project, "sourceNodeUUID": WORKER,
@@ -1182,7 +1182,7 @@ class PartitionEvidenceTests(unittest.TestCase):
             with (patch.object(PROOF, "read_roster", return_value=sampled),
                   patch.object(PROOF, "read_project_status", return_value=snapshots.get(stage)) as read_status,
                   patch.object(PROOF, "command_output", return_value=PROOF.encoded(source_stop)) as read_stop,
-                  patch.object(PROOF.time, "time_ns", side_effect=[sequence * 10_000_000, sequence * 10_000_000 + 1_000_000])):
+                  patch.object(PROOF.time, "time_ns", side_effect=[sequence * 10_000_000_000, sequence * 10_000_000_000 + 1_000_000_000])):
                 documents[f"partition-{stage}.json"] = PROOF.observe_s10("hostwright", project, WORKER, stage, config)
                 self.assertEqual(read_status.call_count, int(stage != "not-ready"))
                 if stage == "recovered":
@@ -1209,6 +1209,15 @@ class PartitionEvidenceTests(unittest.TestCase):
             return PROOF.collect_scenario(config, "S10", set(files), lambda member: io.BytesIO(files[member[4:]]), ())
 
         self.assertEqual(collect(documents)[0], "passed")
+        skewed = PROOF.decode(PROOF.encoded(documents))
+        skewed["partition-before.json"]["status"]["replicas"][0]["observation"]["observedAtMilliseconds"] = 9_000
+        skewed["partition-recovered.json"]["status"]["replicas"][1]["observation"]["observedAtMilliseconds"] = 42_000
+        self.assertEqual(collect(skewed)[0], "passed")
+        if replacement_on_control:
+            skewed["partition-unknown.json"]["status"]["replicas"][0]["observation"]["observedAtMilliseconds"] = 29_999
+            with self.assertRaisesRegex(PROOF.Rejected, "unknown replica observation is outside"):
+                collect(skewed)
+
         delayed = {**documents, "partition-unknown.json": {**documents["partition-unknown.json"], "status": snapshots["before"]}}
         with self.assertRaisesRegex(PROOF.Rejected, "sole source placement"):
             collect(delayed)
@@ -1222,7 +1231,10 @@ class PartitionEvidenceTests(unittest.TestCase):
             ("partition-recovered.json", ("status", "replicas", 1, "observation", "runtimeInstanceUUID"), web_instance, "original queue instance"),
             ("partition-recovered.json", ("status", "replicas", 1, "assignmentGeneration"), 4, "next source generation"),
             ("partition-recovered.json", ("status", "replicas", 0, "assignmentGeneration"), 2, "same destination generation"),
-            ("partition-recovered.json", ("status", "replicas", 0, "observation", "observedAtMilliseconds"), 300, "fresh observation"),
+            ("partition-recovered.json", ("status", "replicas", 0, "observation", "observedAtMilliseconds"), 30_500, "fresh observation"),
+            ("partition-before.json", ("status", "replicas", 0, "observation", "observedAtMilliseconds"), 8_999, "before replica observation is outside"),
+            ("partition-unknown.json", ("status", "replicas", 0, "observation", "observedAtMilliseconds"), 28_999, "unknown replica observation is outside"),
+            ("partition-recovered.json", ("status", "replicas", 1, "observation", "observedAtMilliseconds"), 42_001, "recovered replica observation is outside"),
             ("partition-recovered.json", ("sourceStop",), None, "verified source stop receipt"),
             ("partition-recovered.json", ("sourceStop", "operationUUID"), original, "exact replacement operation"),
             ("partition-recovered.json", ("sourceStop", "sourceNodeUUID"), destination, "exact replacement operation"),
@@ -1231,8 +1243,8 @@ class PartitionEvidenceTests(unittest.TestCase):
             ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "fenceGeneration"), 6, "successor fence"),
             ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "planSHA256"), "", "stop plan"),
             (PROOF.S10_TRAFFIC, ("runtimeInstanceUUID",), moved_instance, "original source instance"),
-            (PROOF.S10_TRAFFIC, ("startedAtMilliseconds",), 31, "after the Unknown observation"),
-            (PROOF.S10_TRAFFIC, ("finishedAtMilliseconds",), 40, "before recovery"),
+            (PROOF.S10_TRAFFIC, ("startedAtMilliseconds",), 31_000, "after the Unknown observation"),
+            (PROOF.S10_TRAFFIC, ("finishedAtMilliseconds",), 40_000, "before recovery"),
             (PROOF.S10_TRAFFIC, ("address",), "203.0.113.7", "private or loopback"),
             (PROOF.S10_TRAFFIC, ("responseSHA256",), "0" * 64, "exact challenge and nonce"),
         ):

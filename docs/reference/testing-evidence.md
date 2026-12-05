@@ -275,7 +275,9 @@ link is still blocked, run `observe-s10-traffic` on the source worker after the
 topology arguments, `--project`, `--partition-worker`, the web instance UUID
 from the baseline as `--source-instance`, and that instance's local private
 IPv4 address and direct service port as `--source-address` and `--source-port`.
-Use synchronized host clocks. The web fixture's `GET /proof-http?nonce=<value>`
+Synchronize the participating clocks to within one second. Replica observation
+timestamps must fall within the respective capture window. The verifier allows
+one second of clock skew for remote worker observations. The web fixture's `GET /proof-http?nonce=<value>`
 must return its nonsecret per-run challenge, a newline, and the nonce as an
 exact HTTP 200 body. Supply that challenge as `--source-challenge`. Save the
 result as `S10/source-traffic.json` and reference it from `worker-serving`.

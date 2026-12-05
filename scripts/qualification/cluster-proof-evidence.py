@@ -101,6 +101,8 @@ S9_UNCORDON = "uncordon.json"
 S9_SCHEDULING = "uncordoned-up-preview.json"
 S9_RECEIPTS = {S9_BEFORE, S9_PREVIEW, S9_COMPLETION, S9_AFTER, S9_QUEUE_BEFORE, S9_QUEUE_REFUSAL,
                S9_QUEUE_AFTER, S9_UNCORDON, S9_SCHEDULING}
+S10_STAGES = {"before": "Ready", "not-ready": "NotReady", "unknown": "Unknown", "recovered": "Ready"}
+S10_RECEIPTS = {f"partition-{stage}.json" for stage in S10_STAGES}
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
 S11_RECOVERED = "restart-recovered.json"
@@ -305,10 +307,13 @@ def readiness_report(roster, cli_version, config):
 
 def observe_s1(hostwright, config):
     version = command_output([hostwright, "--version"], timeout=15, label="hostwright --version")
-    roster = decode(command_output(
+    return readiness_report(read_roster(hostwright), version.decode().strip(), config)
+
+
+def read_roster(hostwright):
+    return decode(command_output(
         [hostwright, "status", "--cluster", "--json"], timeout=30, label="hostwright status --cluster",
     ))
-    return readiness_report(roster, version.decode().strip(), config)
 
 
 def placement_dry_run(preview, config, command="up"):
@@ -655,6 +660,92 @@ def validate_ingress_observation(report, config):
         require(report.get(protocol) == {"status": status, "responseSHA256": expected_digest},
                 f"S4 {protocol} response does not prove the worker challenge")
     return original["node"]
+
+
+def require_partition_roster(roster, source, condition, config):
+    expected = {config["controlNodeUUID"]: "control", **dict.fromkeys(config["workerNodeUUIDs"], "worker")}
+    require(isinstance(roster, dict) and roster.get("nextNodeName") is None
+            and isinstance(roster.get("nodes"), list) and len(roster["nodes"]) == len(expected),
+            "S10 needs the complete enrolled roster")
+    observed = set()
+    for row in roster["nodes"]:
+        require(isinstance(row, dict), "S10 roster entry is malformed")
+        node = reported_uuid(row.get("nodeUUID"))
+        require(node in expected and node not in observed and row.get("role") == expected[node]
+                and row.get("requiresReauthorization") is False and row.get("revokedAtMilliseconds") is None
+                and isinstance(row.get("versions"), dict)
+                and row["versions"].get("product") == config["verifiedRelease"]["packageVersion"]
+                and row.get("condition") == (condition if node == source else "Ready"),
+                f"S10 needs the source worker {condition} with all other nodes Ready")
+        observed.add(node)
+
+
+def observe_s10(hostwright, project, source, stage, config):
+    project, source = reported_uuid(project), reported_uuid(source)
+    require(project and source in config["workerNodeUUIDs"], "S10 needs a project and an enrolled source worker")
+    condition = S10_STAGES[stage]
+    started = time.time_ns() // 1_000_000
+    first = read_roster(hostwright)
+    require_partition_roster(first, source, condition, config)
+    status = None if stage == "not-ready" else read_project_status(hostwright, project, 0)
+    last = read_roster(hostwright)
+    require_partition_roster(last, source, condition, config)
+    return {"receiptBinding": {"scenarioID": "S10", **config}, "stage": stage, "projectUUID": project,
+            "sourceWorkerUUID": source, "startedAtMilliseconds": started, "finishedAtMilliseconds": time.time_ns() // 1_000_000,
+            "rosterBefore": first, "status": status, "rosterAfter": last}
+
+
+def validate_partition(receipt, documents, config):
+    require(S10_RECEIPTS <= documents.keys(), "S10 needs all four partition observations")
+    checks = receipt["checks"]
+    require(checks["not-ready-then-unknown"] == checks["stateless-replaced"] == "partition-unknown.json",
+            "S10 replacement needs the observation captured while the source was Unknown")
+    manual = [checks[key] for key in ("worker-serving", "superseded-stopped", "stateful-singleton")]
+    require(len(set(manual)) == len(manual) and not (set(manual) & S10_RECEIPTS),
+            "S10 needs separate local traffic, superseded-stop and stateful singleton evidence")
+    first = documents["partition-before.json"]
+    project, source = reported_uuid(first.get("projectUUID")), reported_uuid(first.get("sourceWorkerUUID"))
+    require(project and source in config["workerNodeUUIDs"], "S10 needs a project and an enrolled source worker")
+    prior_end = 0
+    for stage, condition in S10_STAGES.items():
+        phase = documents[f"partition-{stage}.json"]
+        start, end = phase.get("startedAtMilliseconds"), phase.get("finishedAtMilliseconds")
+        require(phase.get("receiptBinding") == {"scenarioID": "S10", **config} and phase.get("stage") == stage
+                and reported_uuid(phase.get("projectUUID")) == project and reported_uuid(phase.get("sourceWorkerUUID")) == source
+                and type(start) is int and type(end) is int and prior_end < start <= end,
+                "S10 phases must be ordered and bound to the same release, project and source")
+        prior_end = end
+        for key in ("rosterBefore", "rosterAfter"):
+            require_partition_roster(phase.get(key), source, condition, config)
+
+    web, queue = ("web", 0), ("queue", 0)
+    nodes = {config["controlNodeUUID"], *config["workerNodeUUIDs"]}
+    before_operation, before = exact_running_status(first.get("status"), project, {source}, "S10")
+    require(before.keys() == {web, queue}, "S10 needs exactly one web and one queue on the source before isolation")
+    recovered = documents["partition-recovered.json"]
+    after_operation, after = exact_running_status(recovered.get("status"), project, nodes, "S10")
+    require(after.keys() == before.keys(), "S10 recovered project must contain the same two logical replicas")
+    during = documents["partition-unknown.json"].get("status")
+    require(isinstance(during, dict) and isinstance(during.get("replicas"), list) and len(during["replicas"]) == 2
+            and all(isinstance(row, dict) for row in during["replicas"]),
+            "S10 needs the full two-replica project status while partitioned")
+    queue_rows = [row for row in during["replicas"] if (row.get("service"), row.get("index")) == queue]
+    require(len(queue_rows) == 1 and reported_uuid(queue_rows[0].get("nodeUUID")) == source
+            and reported_uuid(queue_rows[0].get("placementID")) == before[queue]["placement"]
+            and queue_rows[0].get("assignmentOutcome") == "executed",
+            "S10 queue must retain its sole source placement throughout isolation")
+    available_rows = [row for row in during["replicas"] if row is not queue_rows[0]]
+    during_operation, replacement = exact_running_status({**during, "replicas": available_rows}, project, nodes - {source}, "S10")
+    require(replacement.keys() == {web} and before_operation != during_operation == after_operation
+            and replacement[web]["placement"] != before[web]["placement"]
+            and replacement[web]["instance"] != before[web]["instance"]
+            and replacement[web]["generation"] > before[web]["generation"],
+            "S10 needs a higher-generation web replacement running before the source reconnects")
+    for key in ("node", "placement", "instance"):
+        require(after[web][key] == replacement[web][key] and after[queue][key] == before[queue][key],
+                "S10 recovery must retain the replacement and the original queue instance")
+    require({config["controlNodeUUID"], source, replacement[web]["node"]} <= receipt["nodeEvidence"].keys(),
+            "S10 needs evidence from the control, source and replacement nodes")
 
 
 def validate_secret_scale_down(receipt, documents, config, project, worker):
@@ -1491,6 +1582,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
                 or (scenario == "S5" and name in S5_RECEIPTS)
                 or (scenario == "S7" and name in S7_RECEIPTS)
                 or (scenario == "S9" and name in S9_RECEIPTS)
+                or (scenario == "S10" and name in S10_RECEIPTS)
                 or (scenario == "S15" and name in S15_RECEIPTS)
                 or (scenario == "S8" and name == S8_ROLLOUT) or (scenario == "S12" and name in S12_RECEIPTS))
         limit = VIDEO_LIMIT if is_video else TEXT_LIMIT
@@ -1528,6 +1620,8 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         validate_rolling_update(receipt, documents.get(S8_ROLLOUT), config)
     if scenario == "S9" and outcome == "passed":
         validate_drain(receipt, documents, config)
+    if scenario == "S10" and outcome == "passed":
+        validate_partition(receipt, documents, config)
     if scenario == "S11" and outcome == "passed":
         validate_restart(receipt, documents, config)
     if scenario == "S12" and outcome == "passed":
@@ -1729,7 +1823,8 @@ def main():
         epilog="Save observe-s1 output to S1/node-readiness.json and reference it from "
                "the nodes-ready and same-release checks. Attach installation evidence separately.",
     )
-    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s4", "observe-s11", "assemble-s8", "scan-s5",
+    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s4", "observe-s10",
+                                           "observe-s11", "assemble-s8", "scan-s5",
                                            "deploy", "teardown", "seal", "verify"),
                         help="deploy and teardown preview or confirm the exact proof project")
     parser.add_argument("--tier", choices=TIER_MODES, required=True)
@@ -1753,6 +1848,8 @@ def main():
     parser.add_argument("--ingress-host", help="Host header for the S4 loopback ingress listener")
     parser.add_argument("--ingress-port", type=int, help="local ingress listener port for S4")
     parser.add_argument("--ingress-challenge", help="nonsecret 64-digit hex challenge served by the S4 workload")
+    parser.add_argument("--partition-stage", choices=S10_STAGES, help="S10 observation phase")
+    parser.add_argument("--partition-worker", help="UUID of the S10 source worker")
     parser.add_argument("--surface-dir", type=Path, help="local private snapshot directory for scan-s5")
     parser.add_argument("--scan-node", help="UUID of the node whose surfaces scan-s5 checks")
     parser.add_argument("--scan-project", help="UUID of the project under test in scan-s5")
@@ -1770,6 +1867,11 @@ def main():
             parser.error("observe-s4 requires --project, --ingress-host, --ingress-port, and --ingress-challenge")
     elif any(value is not None for value in ingress_args):
         parser.error("provide ingress arguments only for observe-s4")
+    if args.action == "observe-s10":
+        if not all((args.project, args.partition_stage, args.partition_worker)):
+            parser.error("observe-s10 requires --project, --partition-stage, and --partition-worker")
+    elif args.partition_stage or args.partition_worker:
+        parser.error("provide partition arguments only for observe-s10")
 
     local_report = args.action in ("preflight", "rehearse")
     capture_actions = {"seal", "observe-s2", "observe-s11", "assemble-s8"}
@@ -1790,8 +1892,9 @@ def main():
                 parser.error("observe-s2 requires --manifest")
         elif args.manifest and (args.action != "rehearse" or not args.probe):
             parser.error("provide --manifest for deploy, teardown, observe-s2, or when rehearsing with --probe")
-        if args.operation or args.confirm_plan or (args.project and args.action != "observe-s4"):
-            parser.error("provide --operation and --confirm-plan only for deploy or teardown, and --project also for observe-s4")
+        if args.operation or args.confirm_plan or (args.project and args.action not in {"observe-s4", "observe-s10"}):
+            parser.error("provide --operation and --confirm-plan only for deploy or teardown. "
+                         "Use --project for deploy, teardown, observe-s4 or observe-s10")
     if args.action == "assemble-s8":
         if any(getattr(args, field) for field in RELEASE_ARGUMENTS):
             parser.error("assemble-s8 reads the release binding from the captured deployment preview")
@@ -1822,6 +1925,10 @@ def main():
             return 0
         if args.action == "observe-s4":
             report = observe_s4(args.hostwright, args.project, args.ingress_host, args.ingress_port, args.ingress_challenge, config)
+            sys.stdout.buffer.write(encoded(report))
+            return 0
+        if args.action == "observe-s10":
+            report = observe_s10(args.hostwright, args.project, args.partition_worker, args.partition_stage, config)
             sys.stdout.buffer.write(encoded(report))
             return 0
         if args.action == "observe-s11":

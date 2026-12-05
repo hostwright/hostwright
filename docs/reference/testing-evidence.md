@@ -243,6 +243,26 @@ preview assigns one replica to each node before confirming it. Record an
 observed failure if the release cannot provide the required health evidence.
 The verifier also accepts a placement across two distinct enrolled workers.
 
+For S10, start with one `web` replica and one stateful `queue` replica on the
+worker under test. From the control Mac, run `observe-s10 --project <project-uuid>
+--partition-worker <worker-uuid> --partition-stage <stage>` with the same
+release and topology arguments as preflight. Collect the four stages in order:
+
+- `before` while the source is Ready, in `S10/partition-before.json`.
+- `not-ready` after link isolation, in `S10/partition-not-ready.json`.
+- `unknown` while isolation is still in effect and the replacement is running,
+  in `S10/partition-unknown.json`.
+- `recovered` after the source reconnects, in `S10/partition-recovered.json`.
+
+Reference `partition-unknown.json` for both `not-ready-then-unknown` and
+`stateless-replaced`. The control roster must report the expected source
+condition around each status read. The destination must already be running the
+higher-generation replacement while the source is Unknown. Capture the worker's
+local traffic response during isolation, the exact superseded instance's stop
+after reconnect, and native queue observations across the transition in three
+separate attachments. Reference them from the other three checks and include
+the control, source and destination nodes in `nodeEvidence`.
+
 For S11, save the original deploy preview as `S11/restart-preview.json`.
 Interrupt the confirmed operation while at least one node has already completed
 it. Save the incomplete deploy result as `S11/restart-interrupted.json`. Run

@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightControlPlane
 import HostwrightCore
 import HostwrightObservability
 @testable import HostwrightState
@@ -138,6 +139,49 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
             XCTAssertEqual(try reopened.receive(next, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), fresh.cursor)
             XCTAssertEqual(try reopened.retainedPage(node: worker.node, after: nil, pageSize: 8).events.map(\.cursor),
                            first.events.map(\.cursor) + [fresh.cursor])
+        }
+    }
+
+    func testRemoteEventIntakeCannotAdvancePastACorruptSavedAnchor() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            try worker.append()
+            let first = try worker.read()
+            let anchor = try XCTUnwrap(fixture.receive(first, from: worker))
+            let saved = try XCTUnwrap(first.events.first)
+            try worker.append()
+            let next = try worker.read(after: anchor)
+            let nextCursor = try XCTUnwrap(next.nextCursor)
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("""
+                    UPDATE cluster_remote_events SET payload_json_redacted = '{}' WHERE node_uuid = ? AND cursor = ?
+                    """, bindings: [.text(worker.node.uuidString.lowercased()), .text(anchor)])
+            }
+            let reopened = ClusterRemoteEventRepository(store: SQLiteStateStore(configuration: fixture.store.configuration))
+            XCTAssertThrowsError(try reopened.receive(next, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf)) {
+                XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
+            }
+            XCTAssertEqual(try reopened.cursor(node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), anchor)
+            XCTAssertEqual(try fixture.query("SELECT count(*) FROM cluster_remote_events"), [["1"]])
+
+            let oldEvent = try HostwrightEventCursor(token: anchor).eventID
+            try worker.change("DELETE FROM event_ledger WHERE id = ?", [.text(oldEvent)])
+            let gap = try worker.read(after: anchor)
+            XCTAssertTrue(gap.retentionGap)
+            XCTAssertThrowsError(try reopened.receive(gap, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf)) {
+                XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
+            }
+            XCTAssertEqual(try reopened.cursor(node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), anchor)
+            XCTAssertEqual(try fixture.query("SELECT count(*) FROM cluster_remote_events"), [["1"]])
+
+            let payload = String(decoding: try ControlPlaneCanonicalJSON.encode(saved), as: UTF8.self)
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("""
+                    UPDATE cluster_remote_events SET payload_json_redacted = ? WHERE node_uuid = ? AND cursor = ?
+                    """, bindings: [.text(payload), .text(worker.node.uuidString.lowercased()), .text(anchor)])
+            }
+            XCTAssertEqual(try reopened.receive(gap, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf), nextCursor)
+            XCTAssertEqual(try reopened.retainedPage(node: worker.node, after: nil, pageSize: 8).events.map(\.cursor), [anchor, nextCursor])
         }
     }
 

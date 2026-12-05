@@ -5,6 +5,10 @@ import HostwrightCore
 import HostwrightObservability
 
 package struct ClusterRemoteEventRepository: Sendable {
+    private static let retainedColumns = """
+        received_sequence, event_id, event_sha256, cursor,
+        CASE WHEN length(CAST(payload_json_redacted AS BLOB)) <= 16384 THEN payload_json_redacted END
+        """
     private let store: SQLiteStateStore
 
     package init(store: SQLiteStateStore) { self.store = store }
@@ -15,10 +19,6 @@ package struct ClusterRemoteEventRepository: Sendable {
         }
         let requested = try token.map(HostwrightEventCursor.init(token:))
         let key = Self.key(node)
-        let columns = """
-            received_sequence, event_id, event_sha256, cursor,
-            CASE WHEN length(CAST(payload_json_redacted AS BLOB)) <= 16384 THEN payload_json_redacted END
-            """
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
                 guard try connection.query("""
@@ -34,7 +34,7 @@ package struct ClusterRemoteEventRepository: Sendable {
                 var gap = false
                 if let requested {
                     if let row = try connection.query("""
-                        SELECT \(columns) FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ?
+                        SELECT \(Self.retainedColumns) FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ?
                         """, bindings: [key, .text(requested.eventID)]).first {
                         let anchor = try retainedRecord(row, node: node)
                         guard anchor.cursor == requested.token else { throw ClusterRemoteEventError.eventDigestMismatch }
@@ -44,14 +44,14 @@ package struct ClusterRemoteEventRepository: Sendable {
                     }
                 }
                 let rows = try connection.query("""
-                    SELECT \(columns) FROM cluster_remote_events WHERE node_uuid = ? AND received_sequence > ?
+                    SELECT \(Self.retainedColumns) FROM cluster_remote_events WHERE node_uuid = ? AND received_sequence > ?
                     ORDER BY received_sequence ASC LIMIT ?
                     """, bindings: [key, .int64(sequence), .int(pageSize + 1)])
                 let events = try rows.prefix(pageSize).map { try retainedRecord($0, node: node) }
                 var retentionGap: HostwrightEventRetentionGap?
                 if gap, let requested {
                     let last = try connection.query("""
-                        SELECT \(columns) FROM cluster_remote_events WHERE node_uuid = ?
+                        SELECT \(Self.retainedColumns) FROM cluster_remote_events WHERE node_uuid = ?
                         ORDER BY received_sequence DESC LIMIT 1
                         """, bindings: [key]).first.map { try retainedRecord($0, node: node) }
                     retentionGap = HostwrightEventRetentionGap(
@@ -107,8 +107,8 @@ package struct ClusterRemoteEventRepository: Sendable {
                 let prior = try position(node, on: connection)
                 if prior?.digest == digest { return prior?.cursor }
                 guard prior?.cursor == page.requestedCursor else { throw ClusterRemoteEventError.cursorConflict }
-                let anchor = page.retentionGap ? nil : page.requestedCursor
-                var sequence = try retainedSequence(node: node, cursor: anchor, on: connection)
+                let retained = try retainedSequence(node: node, cursor: page.requestedCursor, on: connection)
+                var sequence = page.retentionGap ? 0 : retained
                 for (event, record) in zip(page.events, records) {
                     sequence = try mirror(event, id: record.id, node: node, after: sequence, on: connection)
                 }
@@ -143,12 +143,10 @@ package struct ClusterRemoteEventRepository: Sendable {
         guard let cursor else { return 0 }
         let anchor = try HostwrightEventCursor(token: cursor)
         let rows = try connection.query("""
-            SELECT received_sequence FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ? AND cursor = ?
+            SELECT \(Self.retainedColumns) FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ? AND cursor = ?
             """, bindings: [Self.key(node), .text(anchor.eventID), .text(cursor)])
-        guard let raw = rows.first?.first ?? nil, let sequence = Int64(raw), sequence > 0 else {
-            throw ClusterRemoteEventError.eventDigestMismatch
-        }
-        return sequence
+        guard let row = rows.first else { throw ClusterRemoteEventError.eventDigestMismatch }
+        return Int64(try retainedRecord(row, node: node).position)
     }
 
     private func mirror(

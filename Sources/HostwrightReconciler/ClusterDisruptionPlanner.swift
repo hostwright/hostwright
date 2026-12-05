@@ -32,7 +32,8 @@ public struct ClusterDisruptionPlanner: Sendable {
         self.mode = mode
         self.replicas = Set(placements.replicas)
         drainHoldServices = Set(manifest.services.lazy.filter { service in
-            !service.clusterControlHostFeatures.isEmpty || service.mounts.contains { $0.kind == .volume }
+            !service.secretEnv.isEmpty || !service.clusterControlHostFeatures.isEmpty ||
+                service.mounts.contains { $0.kind == .volume }
         }.map(\.name))
         self.minimumByService = Dictionary(uniqueKeysWithValues: manifest.services.map { service in
             let budget = service.scheduling?.disruption

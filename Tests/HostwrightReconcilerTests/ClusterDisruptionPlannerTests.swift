@@ -113,6 +113,26 @@ final class ClusterDisruptionPlannerTests: XCTestCase {
         }
     }
 
+    func testDrainRefusesServiceWithWorkerSecretAndAdmitsStatelessService() throws {
+        var definition = try manifest(names: ["api", "web"], budget: "minAvailable: 0", updateMaxUnavailable: 1)
+        let api = try XCTUnwrap(definition.services.firstIndex { $0.name == "api" })
+        definition.services[api].secretEnv["API_TOKEN"] = try .init(service: "hostwright.api", account: "api-token")
+        let protected = placements(for: "api")[1]
+        let stateless = placements(for: "web")[1]
+        let drain = try planner(replicas: placements(for: "api") + placements(for: "web"),
+                                mode: .drain(nodeUUID: worker), manifest: definition)
+        XCTAssertThrowsError(try drain.nextWave(
+            orderedCandidates: [stateless, protected], freshAvailable: [], disruptionsInFlight: [], promotedReplacements: []
+        )) {
+            XCTAssertEqual($0 as? ClusterDisruptionPlanningError, .statefulDrainBlocked(["api"]))
+        }
+        let wave = try drain.nextWave(
+            orderedCandidates: [stateless], freshAvailable: [], disruptionsInFlight: [], promotedReplacements: []
+        )
+        XCTAssertEqual(wave.admitted, [stateless])
+        XCTAssertTrue(wave.held.isEmpty)
+    }
+
     private func placements(for service: String) -> [ClusterReplicaPlacement] {
         [control, worker, worker].enumerated().map { replica in
             ClusterReplicaPlacement(serviceName: service, replicaIndex: replica.offset, nodeUUID: replica.element, epoch: 2)

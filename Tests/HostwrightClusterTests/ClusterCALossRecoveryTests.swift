@@ -8,6 +8,124 @@ import XCTest
 @testable import HostwrightState
 
 final class ClusterCALossRecoveryTests: XCTestCase {
+    func testOlderControlBackupHoldsWorkersAndClearsTheWithdrawnSecretGrant() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-restore-hold-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let control = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let worker = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try control.migrate()
+        try worker.migrate()
+        let now = Date()
+        let ca = try initializeControl(control, now: now)
+        let enrollment = ClusterEnrollmentRepository(store: control)
+        let offline = try enroll("offline", on: enrollment, ca: ca, now: now)
+        let ahead = try enroll("ahead", on: enrollment, ca: ca, now: now)
+        let membership = ClusterWorkerMembershipRepository(store: worker)
+        try membership.prepare(ahead.invitation) { XCTAssertTrue($0) }
+        try membership.install(
+            ahead.invitation, membershipEpoch: ahead.epoch, serverSHA256: ahead.server, clientSHA256: ahead.client,
+            expiresAtMilliseconds: ahead.expiry, authorityDER: ca.authority.certificateDER, activateCredentials: {}
+        )
+        let workerAuthority = try assignmentAuthority(for: membership.workerCredential(), now: now)
+        let journal = ClusterWorkerAssignmentJournal(store: worker)
+        let removal = ClusterWorkerRemovalRepository(store: control)
+        let authority = try XCTUnwrap(removal.controlAuthority())
+        let project = UUID()
+        let manifest = "version: 3\nproject: demo\n"
+        let placement = """
+            {"projectUUID":"\(project.uuidString)","replicas":[{"epoch":1,"nodeUUID":"\(ahead.id.uuidString)","replicaIndex":0,"serviceName":"api"}]}
+            """
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest, canonicalPlacementMapJSON: placement)
+        func recordAssignment(_ generation: Int64) throws -> (UUID, ClusterAssignmentBinding) {
+            let operation = UUID()
+            let binding = try ClusterAssignmentBinding(
+                assignmentUUID: UUID(), projectUUID: project, generation: generation, fencingToken: UUID(),
+                manifestSHA256: inputs.manifestSHA256, placementMapSHA256: inputs.placementMapSHA256,
+                nodePlanSHA256: String(repeating: "a", count: 64)
+            )
+            try control.withValidatedConnection { connection in
+                try connection.transaction {
+                    try connection.run("""
+                        INSERT INTO cluster_operation_groups (cluster_operation_uuid, project_uuid, cluster_plan_sha256,
+                            direction, canonical_manifest, placement_map_json, node_outcomes_json)
+                        VALUES (?, ?, ?, 'start', ?, ?, json_object(?, json_object('status', 'pending')))
+                        """, bindings: [.text(uuidKey(operation)), .text(uuidKey(project)), .text(binding.nodePlanSHA256),
+                                         .text(manifest), .text(placement), .text(uuidKey(ahead.id))])
+                    try connection.run("""
+                        INSERT INTO cluster_assignments (assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid,
+                            generation, fencing_token, slice_sha256, manifest_sha256, node_plan_sha256, state)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                        """, bindings: [.text(uuidKey(binding.assignmentUUID)), .text(uuidKey(operation)),
+                                         .text(uuidKey(project)), .text(uuidKey(ahead.id)), .int64(generation),
+                                         .text(uuidKey(binding.fencingToken)), .text(inputs.placementMapSHA256),
+                                         .text(inputs.manifestSHA256), .text(binding.nodePlanSHA256)])
+                }
+            }
+            XCTAssertEqual(try journal.accept(binding, inputs: inputs, operationUUID: operation, authority: workerAuthority), .accepted)
+            return (operation, binding)
+        }
+
+        for member in [ahead, offline] {
+            try removal.requireActiveWorker(member.id, authority: authority, presentedLeaf: .server(member.server), now: now)
+        }
+        try control.withValidatedConnection {
+            try $0.run("INSERT INTO cluster_secret_policy VALUES (?, ?, ?, 1)",
+                       bindings: [.text(uuidKey(ahead.id)), .text(uuidKey(project)), .int64(authority.membershipEpoch)])
+        }
+        let (originalOperation, _) = try recordAssignment(1)
+        let maintenance = try StateMaintenanceService(store: control)
+        let backup = try maintenance.createBackup()
+        try control.withValidatedConnection { connection in
+            try connection.transaction {
+                try connection.run("UPDATE cluster_assignments SET state = 'executed' WHERE cluster_operation_uuid = ?",
+                                   bindings: [.text(uuidKey(originalOperation))])
+                try connection.run("""
+                    UPDATE cluster_operation_groups SET node_outcomes_json = json_object(?, json_object('status', 'executed'))
+                    WHERE cluster_operation_uuid = ?
+                    """, bindings: [.text(uuidKey(ahead.id)), .text(uuidKey(originalOperation))])
+            }
+        }
+        let (newerOperation, newerBinding) = try recordAssignment(2)
+        try control.withValidatedConnection {
+            try $0.run("UPDATE cluster_secret_policy SET allowed = 0 WHERE node_uuid = ?",
+                       bindings: [.text(uuidKey(ahead.id))])
+            XCTAssertEqual(try $0.query("SELECT allowed FROM cluster_secret_policy"), [["0"]])
+        }
+        let revoked = try removal.revokeWorker(offline.id, authority: authority, operationUUID: UUID(), now: now)
+        let newerAuthority = try XCTUnwrap(removal.controlAuthority())
+        XCTAssertEqual(newerAuthority.membershipEpoch, revoked.revokedEpoch)
+        XCTAssertThrowsError(try removal.requireActiveWorker(
+            offline.id, authority: newerAuthority, presentedLeaf: .server(offline.server), now: now
+        )) { XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied) }
+
+        let plan = try maintenance.restorePlan(backupID: backup.backupID)
+        _ = try maintenance.restore(backupID: backup.backupID, confirmationToken: plan.confirmationToken)
+        let reopened = SQLiteStateStore(configuration: control.configuration)
+        let restored = ClusterWorkerRemovalRepository(store: reopened)
+        XCTAssertNil(try restored.controlAuthority())
+        for member in [ahead, offline] {
+            for leaf in [ClusterWorkerRemovalRepository.PresentedLeaf.server(member.server), .client(member.client)] {
+                XCTAssertThrowsError(try restored.requireActiveWorker(member.id, authority: authority, presentedLeaf: leaf, now: now)) {
+                    XCTAssertEqual($0 as? ClusterWorkerRemovalError, .controlUnavailable)
+                }
+            }
+        }
+        try reopened.withValidatedConnection(readOnly: true) {
+            XCTAssertEqual(try $0.query("SELECT membership_epoch, recovery_hold FROM cluster_identity"),
+                           [[String(authority.membershipEpoch), "1"]])
+            XCTAssertEqual(try $0.query("SELECT name, requires_reauthorization FROM cluster_nodes WHERE role = 'worker' ORDER BY name"),
+                           [["ahead", "1"], ["offline", "1"]])
+            XCTAssertTrue(try $0.query("SELECT 1 FROM cluster_secret_policy").isEmpty)
+            XCTAssertEqual(try $0.query("SELECT cluster_operation_uuid, generation, state FROM cluster_assignments"),
+                           [[uuidKey(originalOperation), "1", "unreachable"]])
+        }
+        let resumedWorker = ClusterWorkerAssignmentJournal(store: SQLiteStateStore(configuration: worker.configuration))
+        let current = try XCTUnwrap(resumedWorker.current(project: project))
+        XCTAssertEqual(current.binding, newerBinding)
+        XCTAssertEqual(current.clusterOperationUUID, newerOperation)
+    }
+
     func testReplacementCARequiresResetAndFencesRetainedAssignmentsForTheSameProject() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-control-ca-loss-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

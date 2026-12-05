@@ -535,7 +535,8 @@ final class LifecycleUpdatePlannerTests: XCTestCase {
                 operatingSystem: "linux",
                 architecture: "amd64",
                 providerID: .appleContainerCLI,
-                capabilitySHA256: String(repeating: "a", count: 64)
+                capabilitySHA256: String(repeating: "a", count: 64),
+                nodeUUID: try XCTUnwrap(UUID(uuidString: "d42a15a6-68e5-4e6c-b11d-3ff95d03a184"))
             ),
             platformOperatingSystem: "linux",
             platformArchitecture: "amd64",

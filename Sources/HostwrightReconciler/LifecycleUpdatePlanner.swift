@@ -340,7 +340,7 @@ public enum LifecycleRevisionCodec {
                 service.workingDirectory.map { $0 as Any } ?? NSNull()
         ]
         if let lock = service.imageLock {
-            object["imageLock"] = [
+            var encodedLock: [String: Any] = [
                 "architecture": lock.architecture,
                 "capabilitySHA256": lock.capabilitySHA256,
                 "descriptorDigest": lock.descriptorDigest,
@@ -351,6 +351,8 @@ public enum LifecycleRevisionCodec {
                 "schemaVersion": lock.schemaVersion,
                 "variantDigest": lock.variantDigest
             ]
+            if let node = lock.nodeUUID { encodedLock["nodeUUID"] = node.uuidString.lowercased() }
+            object["imageLock"] = encodedLock
         }
         guard JSONSerialization.isValidJSONObject(object),
               let data = try? JSONSerialization.data(
@@ -741,6 +743,7 @@ public enum LifecycleRevisionCodec {
         let architecture: String
         let capabilitySHA256: String
         let descriptorDigest: String
+        let nodeUUID: UUID?
         let operatingSystem: String
         let providerID: String
         let requestedReference: String
@@ -759,16 +762,12 @@ public enum LifecycleRevisionCodec {
                     "operatingSystem", "providerID", "requestedReference",
                     "resolvedReference", "schemaVersion", "variantDigest"
                 ],
+                optional: ["nodeUUID"],
                 path: "imageLock"
             )
-            architecture = try container.decode(
-                String.self,
-                forKey: "architecture"
-            )
-            capabilitySHA256 = try container.decode(
-                String.self,
-                forKey: "capabilitySHA256"
-            )
+            architecture = try container.decode(String.self, forKey: "architecture")
+            capabilitySHA256 = try container.decode(String.self, forKey: "capabilitySHA256")
+            nodeUUID = try container.decodeIfPresent(UUID.self, forKey: "nodeUUID")
             descriptorDigest = try container.decode(
                 String.self,
                 forKey: "descriptorDigest"
@@ -808,7 +807,8 @@ public enum LifecycleRevisionCodec {
                         operatingSystem: operatingSystem,
                         architecture: architecture,
                         providerID: RuntimeProviderID(rawValue: providerID),
-                        capabilitySHA256: capabilitySHA256
+                        capabilitySHA256: capabilitySHA256,
+                        nodeUUID: nodeUUID
                     )
                 } catch {
                     throw LifecycleRevisionCodecError.invalidField("imageLock")

@@ -45,9 +45,9 @@ public struct ImageDigestLockRepository: Sendable {
                         resolved_reference, descriptor_digest, variant_digest,
                         operating_system, architecture, runtime_provider,
                         provider_generation, capability_sha256, plan_hash,
-                        operation_group_id, observation_sha256, created_at, updated_at
+                        operation_group_id, observation_sha256, created_at, updated_at, node_uuid
                     )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     bindings: bindings(for: record)
                 )
@@ -66,7 +66,7 @@ public struct ImageDigestLockRepository: Sendable {
                            resolved_reference, descriptor_digest, variant_digest,
                            operating_system, architecture, runtime_provider,
                            provider_generation, capability_sha256, plan_hash,
-                           operation_group_id, observation_sha256, created_at, updated_at
+                           operation_group_id, observation_sha256, created_at, updated_at, node_uuid
                     FROM image_digest_locks
                     WHERE project_id = ?
                     ORDER BY service_name, replica_index, plan_hash, state_kind
@@ -79,7 +79,7 @@ public struct ImageDigestLockRepository: Sendable {
                            resolved_reference, descriptor_digest, variant_digest,
                            operating_system, architecture, runtime_provider,
                            provider_generation, capability_sha256, plan_hash,
-                           operation_group_id, observation_sha256, created_at, updated_at
+                           operation_group_id, observation_sha256, created_at, updated_at, node_uuid
                     FROM image_digest_locks
                     ORDER BY project_id, service_name, replica_index, plan_hash, state_kind
                     """
@@ -102,7 +102,7 @@ public struct ImageDigestLockRepository: Sendable {
                        resolved_reference, descriptor_digest, variant_digest,
                        operating_system, architecture, runtime_provider,
                        provider_generation, capability_sha256, plan_hash,
-                       operation_group_id, observation_sha256, created_at, updated_at
+                       operation_group_id, observation_sha256, created_at, updated_at, node_uuid
                 FROM image_digest_locks
                 WHERE plan_hash = ? AND resource_uuid = ? AND state_kind = ?
                 LIMIT 1
@@ -135,7 +135,7 @@ public struct ImageDigestLockRepository: Sendable {
                        resolved_reference, descriptor_digest, variant_digest,
                        operating_system, architecture, runtime_provider,
                        provider_generation, capability_sha256, plan_hash,
-                       operation_group_id, observation_sha256, created_at, updated_at
+                       operation_group_id, observation_sha256, created_at, updated_at, node_uuid
                 FROM image_digest_locks
                 WHERE rowid IN (
                     SELECT MAX(rowid)
@@ -184,7 +184,7 @@ public struct ImageDigestLockRepository: Sendable {
                        lock.capability_sha256, lock.plan_hash,
                        lock.operation_group_id,
                        lock.observation_sha256,
-                       lock.created_at, lock.updated_at
+                       lock.created_at, lock.updated_at, lock.node_uuid
                 FROM image_digest_locks AS lock
                 JOIN desired_services AS desired
                   ON desired.project_id = lock.project_id
@@ -224,7 +224,7 @@ public struct ImageDigestLockRepository: Sendable {
                    resolved_reference, descriptor_digest, variant_digest,
                    operating_system, architecture, runtime_provider,
                    provider_generation, capability_sha256, plan_hash,
-                   operation_group_id, observation_sha256, created_at, updated_at
+                   operation_group_id, observation_sha256, created_at, updated_at, node_uuid
             FROM image_digest_locks
             WHERE id = ?
             LIMIT 1
@@ -301,12 +301,13 @@ public struct ImageDigestLockRepository: Sendable {
             .text(record.operationGroupID),
             optionalText(record.observationSHA256),
             .text(record.createdAt),
-            .text(record.updatedAt)
+            .text(record.updatedAt),
+            optionalText(record.lock.nodeUUID?.uuidString.lowercased())
         ]
     }
 
     private func record(from row: [String?]) throws -> ImageDigestLockRecord {
-        guard row.count == 21,
+        guard row.count == 22,
               let id = row[0],
               let projectID = row[1],
               let resourceUUID = row[2],
@@ -335,6 +336,12 @@ public struct ImageDigestLockRepository: Sendable {
                 "Could not decode image digest lock row."
             )
         }
+        let nodeUUID = try row[21].map { value in
+            guard let node = UUID(uuidString: value) else {
+                throw StateStoreError.invalidRecord("Could not decode image digest lock node UUID.")
+            }
+            return node
+        }
         let providerID = RuntimeProviderID(rawValue: providerText)
         let lock: RuntimeImageDigestLock
         do {
@@ -347,7 +354,8 @@ public struct ImageDigestLockRepository: Sendable {
                 operatingSystem: operatingSystem,
                 architecture: architecture,
                 providerID: providerID,
-                capabilitySHA256: capabilitySHA256
+                capabilitySHA256: capabilitySHA256,
+                nodeUUID: nodeUUID
             )
         } catch {
             throw StateStoreError.invalidRecord(

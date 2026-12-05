@@ -9,6 +9,7 @@ public struct PlacementExplainOptions: Equatable, Sendable {
     let serviceName: String
     public let manifestPath: String
     let firstReplica: Int
+    let inputDigest: String?
     let output: CLIOutputFormat
 
     static func parse(_ arguments: [String]) throws -> Self {
@@ -17,6 +18,7 @@ public struct PlacementExplainOptions: Equatable, Sendable {
         }
         var manifestPath: String?
         var firstReplica: Int?
+        var inputDigest: String?
         var output: CLIOutputFormat?
         var index = 3
         while index < arguments.count {
@@ -35,6 +37,13 @@ public struct PlacementExplainOptions: Equatable, Sendable {
                 }
                 firstReplica = replica
                 index += 2
+            case "--input-digest":
+                guard inputDigest == nil, arguments.indices.contains(index + 1),
+                      arguments[index + 1].wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+                    throw CLIUsageError("explain placement accepts one 64-character lowercase SHA-256 input digest.")
+                }
+                inputDigest = arguments[index + 1]
+                index += 2
             case "--json":
                 guard output == nil else { throw CLIUsageError("Select one output format.") }
                 output = .json
@@ -44,11 +53,11 @@ public struct PlacementExplainOptions: Equatable, Sendable {
                 output = try CLICommand.parseOutputValue(arguments: arguments, index: index, commandName: "explain placement")
                 index += 2
             default:
-                throw CLIUsageError("explain placement accepts --config, --from-replica, and --output text|json.")
+                throw CLIUsageError("explain placement accepts --config, --from-replica, --input-digest, and --output text|json.")
             }
         }
         return Self(serviceName: arguments[2], manifestPath: manifestPath ?? HostwrightIdentity.manifestFileName,
-                    firstReplica: firstReplica ?? 0, output: output ?? .text)
+                    firstReplica: firstReplica ?? 0, inputDigest: inputDigest, output: output ?? .text)
     }
 }
 
@@ -79,6 +88,11 @@ enum PlacementExplainCommand {
             throw CLIUsageError("Choose a service and replica index present in the manifest.")
         }
         let explanation = try explain(manifest, scheduler.subjectID)
+        if let expected = options.inputDigest, expected != explanation.decision.inputDigest {
+            throw HostwrightDiagnostic(
+                code: .confirmationMismatch, message: "Placement inputs changed. Restart the explanation at replica zero."
+            )
+        }
         let decisions = Dictionary(uniqueKeysWithValues: explanation.decision.workloadDecisions.map { ($0.workloadID, $0) })
         let requested = explanation.admissions.filter {
             $0.serviceName == options.serviceName && $0.replicaIndex >= options.firstReplica
@@ -138,7 +152,7 @@ enum PlacementExplainCommand {
             for (node, reason) in excludedNodes.sorted(by: { $0.key < $1.key }) {
                 lines.append("  Excluded \(node)  \(reason)")
             }
-            if let nextReplica { lines.append("Continue with --from-replica \(nextReplica).") }
+            if let nextReplica { lines.append("Continue with --from-replica \(nextReplica) --input-digest \(inputDigest)") }
             return lines.joined(separator: "\n") + "\n"
         }
     }

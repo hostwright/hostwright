@@ -671,7 +671,7 @@ public enum HostwrightCLI {
     \(ClusterWorkerJoinCommand.nodeHelpText)
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
-      hostwright explain placement <service> [--config <manifest>] [--from-replica <index>] [--output text|json]
+      hostwright explain placement <service> [--config <manifest>] [--from-replica <index>] [--input-digest <sha256>] [--output text|json]
       hostwright plan-stack-update <current> <desired> [--output text|json]
       hostwright validate [path] [--team-profile <path>]
       hostwright plan [path] [--output text|json] [--team-profile <path>]

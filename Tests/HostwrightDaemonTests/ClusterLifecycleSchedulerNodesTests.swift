@@ -36,6 +36,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 services:
                   web:
                     image: example.invalid/web:latest
+                    replicas: 9
                     resources:
                       requests: {cpus: 1, memory: 512MiB}
                       limits: {cpus: 1, memory: 512MiB}
@@ -56,22 +57,38 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                                                                  provider: .appleContainerCLI, runtime: "1.0.0", now: now)
             }
             let arguments = ["explain", "placement", "web", "--config", "/test/hostwright.yaml", "--json"]
-            let route = try CLIControlRoute.classify(arguments: arguments).withAuthorizationScope(
-                CLIControlAuthorizationScope(projectIdentifier: HostwrightResourceUUID.legacy(
-                    kind: "project", identifier: "project-demo"
-                ), resourceIdentifier: nil)
-            )
-            let response = try XCTUnwrap(CLIControlCommandExecutor.execute(
-                request: ControlRequestEnvelope(requestID: "explain", operation: route.operation, body: route.requestBody()),
-                environment: environment
-            ))
-            XCTAssertEqual(response.status, .completed, String(describing: response.error))
-            let result = try CLIControlResultContract.result(from: response)
+            func explain(_ flags: [String]) throws -> CLIRunResult {
+                let route = try CLIControlRoute.classify(arguments: arguments + flags).withAuthorizationScope(
+                    CLIControlAuthorizationScope(projectIdentifier: HostwrightResourceUUID.legacy(
+                        kind: "project", identifier: "project-demo"
+                    ), resourceIdentifier: nil)
+                )
+                let response = try XCTUnwrap(CLIControlCommandExecutor.execute(
+                    request: ControlRequestEnvelope(requestID: "explain", operation: route.operation, body: route.requestBody()),
+                    environment: environment
+                ))
+                return try CLIControlResultContract.result(from: response)
+            }
+            let result = try explain([])
+            XCTAssertEqual(result.exitCode, 0, result.standardError)
             let page = try JSONDecoder().decode(ExplanationPage.self, from: Data(result.standardOutput.utf8))
             let row = try XCTUnwrap(page.replicas.first)
             XCTAssertEqual(row.index, 0)
             XCTAssertEqual(Set([try XCTUnwrap(row.decision.chosenNodeID)]
                                + row.decision.feasibleAlternatives.map(\.nodeID)), [fixture.worker, fixture.identity.nodeUUID])
+            XCTAssertEqual(page.replicas.map(\.index), Array(0..<8))
+            let nextReplica = try XCTUnwrap(page.nextReplica)
+            let continuation = ["--from-replica", String(nextReplica), "--input-digest", page.inputDigest]
+            let second = try explain(continuation)
+            XCTAssertEqual(second.exitCode, 0, second.standardError)
+            let remaining = try JSONDecoder().decode(ExplanationPage.self, from: Data(second.standardOutput.utf8))
+            XCTAssertEqual(remaining.replicas.map(\.index), [8])
+            XCTAssertEqual(remaining.decisionID, page.decisionID)
+            XCTAssertNil(remaining.nextReplica)
+            try fixture.record(fixture.report(generation: 2, cores: workerCPU))
+            let changed = try explain(continuation)
+            XCTAssertNotEqual(changed.exitCode, 0)
+            XCTAssertTrue(changed.standardError.contains("Placement inputs changed."), changed.standardError)
 
             let later = fixture.now.addingTimeInterval(31)
             let stale = try advisor.explain(manifest: manifest, subjectID: "owner",
@@ -90,6 +107,9 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             let decision: SchedulerWorkloadDecision
         }
         let replicas: [Replica]
+        let inputDigest: String
+        let decisionID: UUID
+        let nextReplica: Int?
     }
 
     func testPlacementUsesTheRosterUUIDAndEachNodesOwnCapacityAndPressure() throws {

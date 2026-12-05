@@ -543,11 +543,12 @@ Nodes with stale or unavailable reports are shown as excluded.
 
 ```sh
 hostwright explain placement web --config hostwright.yaml
-hostwright explain placement web --config hostwright.yaml --from-replica 8 --json
+hostwright explain placement web --config hostwright.yaml --from-replica 8 --input-digest <sha256> --json
 ```
 
-In JSON output, follow `nextReplica` to continue a paginated result. The
-command does not reserve resources or confirm a deployment.
+In JSON output, pass `nextReplica` to `--from-replica` and `inputDigest` to
+`--input-digest`. If the inputs changed, start again at replica zero.
+The command does not reserve resources or confirm a deployment.
 
 ## `hostwright scheduler status|plan|simulate|explain|apply|release`
 

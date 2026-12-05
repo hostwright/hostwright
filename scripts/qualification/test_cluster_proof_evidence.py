@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise cluster proof validation without producing qualification evidence."""
 import copy
+import hashlib
 import importlib.util
 import io
 from pathlib import Path
@@ -935,6 +936,90 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
                 subject[keys[-1]] = value
                 with self.assertRaisesRegex(PROOF.Rejected, message):
                     self.collect(documents)
+
+
+class StarRelayEvidenceTests(unittest.TestCase):
+    destination = "01234567-abcd-1234-abcd-0123456789ef"
+    config = {**CONFIG, "workerNodeUUIDs": [WORKER, destination]}
+    response = b"challenge echoed by destination\n"
+
+    def captures(self):
+        binding = {"scenarioID": "S15", **self.config}
+        operation = "11111111-2222-3333-4444-555555555556"
+        request = "11111111-2222-3333-4444-555555555557"
+        heads = {CONTROL: "c" * 64, WORKER: "d" * 64, self.destination: "e" * 64}
+        receipt = fixture_receipt("S15", "passed", {"worker-to-worker-via-control": PROOF.S15_OBSERVATION}, {
+            node: {"eventCursor": 1, "auditHeadSHA256": head, "stateSHA256": "a" * 64} for node, head in heads.items()
+        })
+        receipt["receiptBinding"] = binding
+
+        def audit_export(node, side, subject, phases):
+            anchor = {"segmentDigest": f"sha256:{heads[node]}"}
+            return {
+                "schemaVersion": 1,
+                "verification": {"health": "healthy", "databaseHead": anchor, "externalHead": anchor, "recordCount": 2},
+                "records": [{"record": {
+                    "action": "operation", "reasonCode": f"cluster.service-open.{side}.{phase}", "outcome": phase,
+                    "requestID": request, "operationRef": operation, "subjectID": subject,
+                    "target": f"cluster.node.{self.destination}.service",
+                    "payloadDigest": "sha256:" + "a" * 64, "planRef": "sha256:" + "b" * 64,
+                }} for phase in phases],
+            }
+
+        return {
+            "scenario.json": receipt,
+            PROOF.S15_OBSERVATION: {
+                "schemaVersion": 1, "kind": "hostwright-cluster-star-relay-observation", "receiptBinding": binding,
+                "sourceWorkerUUID": WORKER, "destinationWorkerUUID": self.destination,
+                "operationUUID": operation, "requestUUID": request,
+                "responseSHA256": hashlib.sha256(self.response).hexdigest(),
+            },
+            PROOF.S15_CONTROL_AUDIT: audit_export(CONTROL, "control", WORKER, ("issued", "verified")),
+            PROOF.S15_WORKER_AUDIT: audit_export(self.destination, "worker", CONTROL, ("accepted", "prepared")),
+        }
+
+    def collect(self, documents, response=None):
+        captures = {name: PROOF.encoded(value) for name, value in documents.items()}
+        captures.update({"transcript.txt": b"worker relay invocation", "screen.mov": b"reviewed capture",
+                         PROOF.S15_RESPONSE: self.response if response is None else response})
+        return PROOF.collect_scenario(
+            self.config, "S15", set(captures), lambda member: io.BytesIO(captures[member.split("/")[1]]), (),
+        )
+
+    def test_s15_requires_the_exact_worker_to_worker_open(self):
+        outcome, members = self.collect(self.captures())
+        self.assertEqual(outcome, "passed")
+        self.assertIn(f"S15/{PROOF.S15_RESPONSE}", members)
+
+    def test_s15_refuses_changed_scope_or_phases(self):
+        changes = [
+            (PROOF.S15_OBSERVATION, ("destinationWorkerUUID",), WORKER, "distinct enrolled workers"),
+            (PROOF.S15_OBSERVATION, ("sourceWorkerUUID",), CONTROL, "distinct enrolled workers"),
+            (PROOF.S15_OBSERVATION, ("requestUUID",), self.destination, "audit phases"),
+            (PROOF.S15_WORKER_AUDIT, ("records", 1, "record", "operationRef"), WORKER, "record differs"),
+            (PROOF.S15_CONTROL_AUDIT, ("records", 0, "record", "subjectID"), CONTROL, "record differs"),
+            (PROOF.S15_WORKER_AUDIT, ("records", 0, "record", "target"), f"cluster.node.{WORKER}.service", "record differs"),
+            (PROOF.S15_WORKER_AUDIT, ("records", 1, "record", "outcome"), "failed", "audit phases"),
+            (PROOF.S15_WORKER_AUDIT, ("records", 1, "record", "payloadDigest"), "sha256:" + "c" * 64, "digests differ"),
+            (PROOF.S15_WORKER_AUDIT, ("verification", "databaseHead", "segmentDigest"), "sha256:" + "c" * 64, "audit head"),
+        ]
+        for filename, keys, value, message in changes:
+            with self.subTest(filename=filename, keys=keys):
+                documents = self.captures()
+                subject = documents[filename]
+                for key in keys[:-1]:
+                    subject = subject[key]
+                subject[keys[-1]] = value
+                with self.assertRaisesRegex(PROOF.Rejected, message):
+                    self.collect(documents)
+
+    def test_s15_refuses_swapped_response_or_missing_destination_audit(self):
+        with self.assertRaisesRegex(PROOF.Rejected, "response digest differs"):
+            self.collect(self.captures(), response=b"unrelated response")
+        documents = self.captures()
+        del documents[PROOF.S15_WORKER_AUDIT]
+        with self.assertRaisesRegex(PROOF.Rejected, "both audit exports"):
+            self.collect(documents)
 
 
 class BundleTests(unittest.TestCase):

@@ -71,6 +71,11 @@ S7_EVENTS = "worker-events.json"
 S7_CONTROL_AUDIT = "control-audit.json"
 S7_WORKER_AUDIT = "worker-audit.json"
 S7_RECEIPTS = {S7_LOGS, S7_EVENTS, S7_CONTROL_AUDIT, S7_WORKER_AUDIT}
+S15_OBSERVATION = "relay-observation.json"
+S15_RESPONSE = "relay-response.txt"
+S15_CONTROL_AUDIT = "control-audit.json"
+S15_WORKER_AUDIT = "worker-audit.json"
+S15_RECEIPTS = {S15_OBSERVATION, S15_CONTROL_AUDIT, S15_WORKER_AUDIT}
 S8_ROLLOUT = "rollout-observation.json"
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
@@ -980,21 +985,23 @@ def assemble_s8(capture, tier):
     return output
 
 
-def s7_audit_records(document, head_sha256, request, target, phases):
-    require(isinstance(document, dict) and document.get("schemaVersion") == 1, "S7 needs a versioned audit export")
+def audit_export_records(document, head_sha256, scenario):
+    require(isinstance(document, dict) and document.get("schemaVersion") == 1, f"{scenario} needs a versioned audit export")
     verification = document.get("verification")
-    require(isinstance(verification, dict) and verification.get("health") == "healthy", "S7 needs a healthy audit export")
+    require(isinstance(verification, dict) and verification.get("health") == "healthy", f"{scenario} needs a healthy audit export")
     head = verification.get("databaseHead")
     require(isinstance(head, dict) and head == verification.get("externalHead")
-            and head.get("segmentDigest") == f"sha256:{head_sha256}", "S7 audit head differs from the receipt")
+            and head.get("segmentDigest") == f"sha256:{head_sha256}", f"{scenario} audit head differs from the receipt")
     exports = document.get("records")
-    require(isinstance(exports, list) and verification.get("recordCount") == len(exports), "S7 audit record count differs")
-    records = []
-    for export in exports:
-        require(isinstance(export, dict) and isinstance(export.get("record"), dict), "S7 audit record is malformed")
-        record = export["record"]
-        if record.get("operationRef") == request:
-            records.append(record)
+    require(isinstance(exports, list) and verification.get("recordCount") == len(exports), f"{scenario} audit record count differs")
+    require(all(isinstance(export, dict) and isinstance(export.get("record"), dict) for export in exports),
+            f"{scenario} audit record is malformed")
+    return [export["record"] for export in exports]
+
+
+def s7_audit_records(document, head_sha256, request, target, phases):
+    records = [record for record in audit_export_records(document, head_sha256, "S7")
+               if record.get("operationRef") == request]
     require([record.get("outcome") for record in records] == list(phases), "S7 audit phases do not match the log request")
     require(all(record.get("action") == "operation" and record.get("reasonCode") == f"cluster.logs.{phase}"
                 and record.get("requestID") == request and record.get("target") == target
@@ -1049,6 +1056,56 @@ def validate_operator_observability(receipt, documents, config):
     require(len(control_records) == 1 and control_records == worker_records, "S7 audit payload or plan digests differ")
 
 
+def validate_star_relay(receipt, documents, members, config):
+    response = members.get(f"S15/{S15_RESPONSE}")
+    require(receipt["checks"]["worker-to-worker-via-control"] == S15_OBSERVATION
+            and S15_RECEIPTS <= documents.keys() and response,
+            "S15 needs a relay observation, response, and both audit exports")
+    observation = documents[S15_OBSERVATION]
+    fields = {"schemaVersion", "kind", "receiptBinding", "sourceWorkerUUID", "destinationWorkerUUID",
+              "operationUUID", "requestUUID", "responseSHA256"}
+    require(isinstance(observation, dict) and observation.keys() == fields
+            and observation["schemaVersion"] == 1 and observation["kind"] == "hostwright-cluster-star-relay-observation"
+            and observation["receiptBinding"] == receipt["receiptBinding"],
+            "S15 relay observation does not match the verified release, tier, and topology")
+    source = reported_uuid(observation["sourceWorkerUUID"])
+    destination = reported_uuid(observation["destinationWorkerUUID"])
+    operation = reported_uuid(observation["operationUUID"])
+    request = reported_uuid(observation["requestUUID"])
+    workers = config["workerNodeUUIDs"]
+    require(source in workers and destination in workers and source != destination,
+            "S15 needs two distinct enrolled workers")
+    require(operation and request and operation != request, "S15 needs the assignment operation and service-open request")
+    require(observation["responseSHA256"] == response["sha256"], "S15 relay response digest differs")
+    nodes = receipt["nodeEvidence"]
+    control = config["controlNodeUUID"]
+    control_head = nodes[control]["auditHeadSHA256"]
+    destination_head = nodes[destination]["auditHeadSHA256"]
+    require(control_head != destination_head, "S15 needs distinct control and destination audit heads")
+
+    target = f"cluster.node.{destination}.service"
+    digests = set()
+    for filename, head, side, subject, phases in (
+        (S15_CONTROL_AUDIT, control_head, "control", source, ("issued", "verified")),
+        (S15_WORKER_AUDIT, destination_head, "worker", control, ("accepted", "prepared")),
+    ):
+        records = [record for record in audit_export_records(documents[filename], head, "S15")
+                   if reported_uuid(record.get("requestID")) == request]
+        require([record.get("outcome") for record in records] == list(phases),
+                f"S15 {side} audit phases do not match a successful service open")
+        for record, phase in zip(records, phases):
+            require(record.get("action") == "operation"
+                    and record.get("reasonCode") == f"cluster.service-open.{side}.{phase}"
+                    and reported_uuid(record.get("operationRef")) == operation
+                    and reported_uuid(record.get("subjectID")) == subject and record.get("target") == target,
+                    f"S15 {side} audit record differs from the observed relay")
+            payload_digest, plan_ref = record.get("payloadDigest"), record.get("planRef")
+            require(all(isinstance(value, str) and value.startswith("sha256:") and digest(value[7:])
+                        for value in (payload_digest, plan_ref)), "S15 requires canonical payload and plan digests")
+            digests.add((payload_digest, plan_ref))
+    require(len(digests) == 1, "S15 audit payload or plan digests differ")
+
+
 def validate_measurement(report, config):
     require(report.get("schemaVersion") == 1 and report.get("kind") == "hostwright-cluster-network-measurement"
             and report.get("tier") == config["tier"] and report.get("artifactSHA256") == config["artifactSHA256"]
@@ -1088,6 +1145,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         read = (name == "scenario.json" or (scenario, name) in (("S1", S1_READINESS), ("S14", "measurement.json"))
                 or (scenario == "S2" and name in S2_RECEIPTS) or (scenario == "S11" and name in S11_RECEIPTS)
                 or (scenario == "S7" and name in S7_RECEIPTS)
+                or (scenario == "S15" and name in S15_RECEIPTS)
                 or (scenario == "S8" and name == S8_ROLLOUT) or (scenario == "S12" and name in S12_RECEIPTS))
         limit = VIDEO_LIMIT if is_video else TEXT_LIMIT
         with open_member(member) as source:
@@ -1123,6 +1181,8 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         measurement = documents.get(receipt["checks"]["direct-and-relayed-measurements"])
         require(measurement is not None, "S14 needs the measurement harness JSON")
         validate_measurement(measurement, config)
+    if scenario == "S15" and outcome == "passed":
+        validate_star_relay(receipt, documents, members, config)
     return outcome, members
 
 

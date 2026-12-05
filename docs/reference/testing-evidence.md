@@ -214,7 +214,21 @@ replica already running before the restart must report the same native
 instance afterward with a newer observation timestamp.
 
 S14 uses the direct and relayed measurement report as `S14/measurement.json`.
-With one worker, S15 is recorded as unproved.
+With one worker, S15 is recorded as unproved. With two enrolled workers,
+use `S15/relay-observation.json` for `worker-to-worker-via-control`. Its
+`schemaVersion` is 1, its `kind` is
+`hostwright-cluster-star-relay-observation`, and its `receiptBinding` matches
+`S15/scenario.json`. Record `sourceWorkerUUID`, `destinationWorkerUUID`,
+`operationUUID` (assignment), `requestUUID` (service open), and the SHA-256
+of `S15/relay-response.txt` in `responseSHA256`. Use a nonsecret challenge
+and retain the returned bytes in that response file.
+
+Collect the verified audit exports as `S15/control-audit.json` and
+`S15/worker-audit.json` from the controller and destination worker. Sealing
+checks the exported heads and correlates the controller's issued and verified
+records with the destination worker's accepted and prepared records for the
+same request, operation, request digest, and plan digest. Use the transcript
+and screen recording to review the source invocation and challenge response.
 
 For S2, `rehearse --probe --manifest <path>` runs the control CLI's plain
 `hostwright up <path> --dry-run --json`. It records the returned

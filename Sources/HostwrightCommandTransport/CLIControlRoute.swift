@@ -35,8 +35,15 @@ public struct CLIControlRoute: Equatable, Sendable {
         try validateArguments(arguments)
         let command = try CLICommand.parse(arguments: arguments)
         let output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
-        let operation = normalizedOperation(arguments)
-        let subcommand = semanticSubcommand(arguments)
+        let operation: String
+        let subcommand: String
+        if case .events(_, _, _, let stream, _) = command, stream.workerNodeUUID != nil {
+            operation = "cluster.events.worker"
+            subcommand = "worker"
+        } else {
+            operation = normalizedOperation(arguments)
+            subcommand = semanticSubcommand(arguments)
+        }
         let transport: CLIControlTransportKind
         let execution: CLIControlExecutionKind
 

@@ -9,6 +9,76 @@ package struct ClusterRemoteEventRepository: Sendable {
 
     package init(store: SQLiteStateStore) { self.store = store }
 
+    package func retainedPage(node: UUID, after token: String?, pageSize: Int) throws -> HostwrightEventStreamPage {
+        guard (1...ClusterRemoteEventPage.maximumEvents).contains(pageSize) else {
+            throw HostwrightEventStreamError.invalidFilter("Worker event page size must be between 1 and \(ClusterRemoteEventPage.maximumEvents).")
+        }
+        let requested = try token.map(HostwrightEventCursor.init(token:))
+        let key = Self.key(node)
+        let columns = """
+            received_sequence, event_id, event_sha256, cursor,
+            CASE WHEN length(CAST(payload_json_redacted AS BLOB)) <= 16384 THEN payload_json_redacted END
+            """
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                guard try connection.query("""
+                    SELECT 1 FROM cluster_identity AS identity
+                    JOIN cluster_nodes AS control ON control.node_uuid = identity.control_node_uuid
+                        AND control.role = 'control' AND control.revoked_at_ms IS NULL
+                        AND control.certificate_generation = identity.certificate_generation
+                    JOIN cluster_nodes AS worker ON worker.node_uuid = ? AND worker.role = 'worker'
+                    WHERE identity.singleton = 1
+                    """, bindings: [key]) == [["1"]] else { throw ClusterRemoteEventError.unauthorizedNode }
+
+                var sequence: Int64 = 0
+                var gap = false
+                if let requested {
+                    if let row = try connection.query("""
+                        SELECT \(columns) FROM cluster_remote_events WHERE node_uuid = ? AND event_id = ?
+                        """, bindings: [key, .text(requested.eventID)]).first {
+                        let anchor = try retainedRecord(row, node: node)
+                        guard anchor.cursor == requested.token else { throw ClusterRemoteEventError.eventDigestMismatch }
+                        sequence = Int64(anchor.position)
+                    } else {
+                        gap = true
+                    }
+                }
+                let rows = try connection.query("""
+                    SELECT \(columns) FROM cluster_remote_events WHERE node_uuid = ? AND received_sequence > ?
+                    ORDER BY received_sequence ASC LIMIT ?
+                    """, bindings: [key, .int64(sequence), .int(pageSize + 1)])
+                let events = try rows.prefix(pageSize).map { try retainedRecord($0, node: node) }
+                var retentionGap: HostwrightEventRetentionGap?
+                if gap, let requested {
+                    let last = try connection.query("""
+                        SELECT \(columns) FROM cluster_remote_events WHERE node_uuid = ?
+                        ORDER BY received_sequence DESC LIMIT 1
+                        """, bindings: [key]).first.map { try retainedRecord($0, node: node) }
+                    retentionGap = HostwrightEventRetentionGap(
+                        requestedCursor: requested.token, earliestAvailableCursor: events.first?.cursor, latestAvailableCursor: last?.cursor
+                    )
+                }
+                return HostwrightEventStreamPage(
+                    status: gap ? .retentionGap : .ready, events: events,
+                    nextCursor: events.last?.cursor ?? (gap ? nil : requested?.token),
+                    moreAvailable: rows.count > pageSize, retentionGap: retentionGap
+                )
+            }
+        }
+    }
+
+    private func retainedRecord(_ row: [String?], node: UUID) throws -> HostwrightEventStreamRecord {
+        guard let position = row[0].flatMap(Int64.init), position > 0,
+              let cursor = row[3], let payload = row[4],
+              let event = try? JSONDecoder().decode(ClusterRemoteEvent.self, from: Data(payload.utf8)),
+              event.cursor == cursor, (try? ControlPlaneCanonicalJSON.encode(event)) == Data(payload.utf8),
+              let anchor = try? HostwrightEventCursor(token: cursor), anchor.eventID == row[1],
+              anchor.eventSHA256 == row[2], let record = try? event.verifiedRecord(node: node) else {
+            throw ClusterRemoteEventError.eventDigestMismatch
+        }
+        return try HostwrightEventStreamRecord(position: UInt64(position), event: record)
+    }
+
     package func cursor(node: UUID, authority: ClusterWorkerRemovalAuthority, serverSHA256: String, now: Date? = nil) throws -> String? {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {

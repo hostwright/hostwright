@@ -4,7 +4,59 @@ import HostwrightCore
 import HostwrightRuntime
 import HostwrightState
 
+public enum EventSortOrder: String, Equatable, Sendable {
+    case ascending = "asc"
+    case descending = "desc"
+}
+
+public struct EventFilters: Equatable, Sendable {
+    public let type: String?
+    public let serviceName: String?
+    public let severity: StateEventSeverity?
+    public let limit: Int?
+    public let sort: EventSortOrder
+
+    public init(type: String? = nil, serviceName: String? = nil, severity: StateEventSeverity? = nil, limit: Int? = nil, sort: EventSortOrder = .ascending) {
+        self.type = type
+        self.serviceName = serviceName
+        self.severity = severity
+        self.limit = limit
+        self.sort = sort
+    }
+}
+
+public struct EventStreamCLIOptions: Equatable, Sendable {
+    public static let defaultTimeoutSeconds = 30
+    public static let maximumTimeoutSeconds = 300
+
+    public let cursor: String?
+    public let watch: Bool
+    public let timeoutSeconds: Int
+    public let clusterOnly: Bool
+    package let workerNodeUUID: UUID?
+
+    public init(
+        cursor: String? = nil,
+        watch: Bool = false,
+        timeoutSeconds: Int = EventStreamCLIOptions.defaultTimeoutSeconds,
+        clusterOnly: Bool = false,
+        workerNodeUUID: UUID? = nil
+    ) {
+        self.cursor = cursor
+        self.watch = watch
+        self.timeoutSeconds = timeoutSeconds
+        self.clusterOnly = clusterOnly
+        self.workerNodeUUID = workerNodeUUID
+    }
+}
+
 struct EventsCommandRunner {
+    static let helpText = """
+      hostwright events [--state-db <path>] [--project <name>] [--type <event>] [--service <name>] [--severity info|warning|error] [--limit <1...1000>] [--sort asc|desc] [--cursor beginning|<token>] [--watch] [--timeout <1...300>] [--output text|json]
+      hostwright cluster events [--state-db <path>] [--type <event>] [--limit <1...1000>] [--cursor beginning|<token>] [--output text|json]
+      hostwright cluster events --node <worker-uuid> [--limit <1...64>] [--cursor beginning|<token>] [--output text|json]
+    """
+
     private static let pollingIntervalSeconds: TimeInterval = 0.1
 
     let stateStoreConfiguration: StateStoreConfiguration
@@ -48,7 +100,7 @@ struct EventsCommandRunner {
             }
             return try runSnapshot(store: store)
         } catch let error as HostwrightEventStreamError {
-            return eventFailure(error)
+            return Self.eventFailure(error, output: output)
         } catch {
             let exitCode = CLIExitCode.stateUnavailable
             let message = RuntimeRedactionPolicy.default.redact(String(describing: error))
@@ -158,21 +210,35 @@ struct EventsCommandRunner {
         return renderStream(page.timedOut(), pageSize: pageSize)
     }
 
-    func renderStream(
+    func renderStream(_ page: HostwrightEventStreamPage, pageSize: Int) -> CLIRunResult {
+        Self.renderStream(
+            page, pageSize: pageSize, stateDatabasePath: stateStoreConfiguration.databasePath,
+            projectName: projectName, filters: filters, stream: stream, output: output
+        )
+    }
+
+    fileprivate static func renderStream(
         _ page: HostwrightEventStreamPage,
-        pageSize: Int
+        pageSize: Int,
+        stateDatabasePath: String? = nil,
+        projectName: String? = nil,
+        filters: EventFilters,
+        stream: EventStreamCLIOptions,
+        output: CLIOutputFormat,
+        workerNode: UUID? = nil
     ) -> CLIRunResult {
         if output == .json {
             return CLIRunResult(
                 standardOutput: CLIJSON.eventStream(
-                    stateDatabasePath: stateStoreConfiguration.databasePath,
+                    stateDatabasePath: stateDatabasePath,
                     projectName: projectName,
                     filters: filters,
                     pageSize: pageSize,
                     watch: stream.watch,
                     timeoutSeconds: stream.watch ? stream.timeoutSeconds : nil,
                     page: page,
-                    clusterOnly: stream.clusterOnly
+                    clusterOnly: stream.clusterOnly,
+                    workerNode: workerNode
                 )
             )
         }
@@ -180,11 +246,12 @@ struct EventsCommandRunner {
         var lines = [
             stream.clusterOnly ? "Hostwright cluster events" : "Hostwright event stream",
             "Schema: v\(HostwrightEventStreamPage.schemaVersion)",
-            "State DB: \(stateStoreConfiguration.databasePath)",
             "Status: \(page.status.rawValue)",
             "Page size: \(pageSize)",
             "More available: \(page.moreAvailable)"
         ]
+        if let workerNode { lines.insert("Worker: \(workerNode.uuidString.lowercased())", at: 2) }
+        if let stateDatabasePath { lines.insert("State DB: \(stateDatabasePath)", at: 2) }
         if let projectName { lines.append("Project: \(projectName)") }
         if let gap = page.retentionGap {
             lines.append("Retention gap: requested cursor is no longer retained")
@@ -253,7 +320,7 @@ struct EventsCommandRunner {
         return object["projectID"] as? String == projectID
     }
 
-    private func eventFailure(_ error: HostwrightEventStreamError) -> CLIRunResult {
+    fileprivate static func eventFailure(_ error: HostwrightEventStreamError, output: CLIOutputFormat) -> CLIRunResult {
         let exitCode: CLIExitCode
         switch error {
         case .invalidCursor, .invalidFilter:
@@ -290,19 +357,35 @@ extension HostwrightCLI {
         stateDatabasePath: String?, projectName: String?, filters: EventFilters,
         stream: EventStreamCLIOptions, output: CLIOutputFormat, environment: CLIEnvironment
     ) throws -> CLIRunResult {
-        return EventsCommandRunner(
-            stateStoreConfiguration: try hostwrightStateStoreConfiguration(
-                explicitPath: stateDatabasePath,
-                environment: environment
-            ),
-            projectName: projectName,
-            filters: filters,
-            stream: stream,
-            output: output,
-            monotonicNow: environment.eventWatchMonotonicNow,
-            sleep: environment.eventWatchSleep,
-            isCancelled: environment.eventWatchCancelled
-        ).run()
+        guard let worker = stream.workerNodeUUID else {
+            return EventsCommandRunner(
+                stateStoreConfiguration: try hostwrightStateStoreConfiguration(
+                    explicitPath: stateDatabasePath, environment: environment
+                ),
+                projectName: projectName, filters: filters, stream: stream, output: output,
+                monotonicNow: environment.eventWatchMonotonicNow,
+                sleep: environment.eventWatchSleep, isCancelled: environment.eventWatchCancelled
+            ).run()
+        }
+        guard environment.authorizedClusterEventWorker == worker, let repository = environment.clusterRemoteEvents else {
+            throw HostwrightDiagnostic(code: .daemonDenied, message: "Worker events require the authenticated control daemon.")
+        }
+        let pageSize = filters.limit ?? ClusterRemoteEventPage.maximumEvents
+        let cursor = stream.cursor == HostwrightEventCursor.beginning ? nil : stream.cursor
+        do {
+            return try EventsCommandRunner.renderStream(
+                repository.retainedPage(node: worker, after: cursor, pageSize: pageSize),
+                pageSize: pageSize, filters: filters, stream: stream, output: output, workerNode: worker
+            )
+        } catch let error as HostwrightEventStreamError {
+            return EventsCommandRunner.eventFailure(error, output: output)
+        } catch ClusterRemoteEventError.eventDigestMismatch {
+            return EventsCommandRunner.eventFailure(.cursorIntegrityMismatch, output: output)
+        } catch ClusterRemoteEventError.unauthorizedNode {
+            throw HostwrightDiagnostic(code: .daemonDenied, message: "No retained cluster worker matched that UUID.")
+        } catch {
+            throw HostwrightDiagnostic(code: .stateStoreUnavailable, message: "The daemon could not read retained worker events.")
+        }
     }
 }
 
@@ -316,6 +399,7 @@ extension CLICommand {
         var limit: Int?
         var sort: EventSortOrder = .ascending
         var cursor: String?
+        var workerNode: UUID?
         var watch = false
         var timeoutSeconds = EventStreamCLIOptions.defaultTimeoutSeconds
         var timeoutSelected = false
@@ -324,6 +408,13 @@ extension CLICommand {
 
         while index < arguments.count {
             switch arguments[index] {
+            case "--node" where clusterOnly:
+                guard workerNode == nil, index + 1 < arguments.count,
+                      let parsed = UUID(uuidString: arguments[index + 1]) else {
+                    throw CLIUsageError("cluster events --node requires one worker UUID.")
+                }
+                workerNode = parsed
+                index += 2
             case "--state-db":
                 guard index + 1 < arguments.count else {
                     throw CLIUsageError("events requires a value after --state-db.")
@@ -409,6 +500,14 @@ extension CLICommand {
         if clusterOnly, watch || sort != .ascending {
             throw CLIUsageError("cluster events supports forward cursor pages.")
         }
+        if workerNode != nil {
+            guard stateDatabasePath == nil, projectName == nil, serviceName == nil, eventType == nil, severity == nil else {
+                throw CLIUsageError("cluster events --node reads one retained worker ledger and supports only --limit, --cursor, and --output.")
+            }
+            guard limit.map({ $0 <= ClusterRemoteEventPage.maximumEvents }) ?? true else {
+                throw CLIUsageError("Worker event pages are limited to \(ClusterRemoteEventPage.maximumEvents) events.")
+            }
+        }
         guard (cursor == nil && !watch) || sort == .ascending else {
             throw CLIUsageError("events cursor and watch modes require --sort asc.")
         }
@@ -421,7 +520,8 @@ extension CLICommand {
                 cursor: cursor,
                 watch: watch,
                 timeoutSeconds: timeoutSeconds,
-                clusterOnly: clusterOnly
+                clusterOnly: clusterOnly,
+                workerNodeUUID: workerNode
             ),
             output: output
         )
@@ -439,14 +539,15 @@ extension CLICommand {
 
 extension CLIJSON {
     static func eventStream(
-        stateDatabasePath: String,
+        stateDatabasePath: String?,
         projectName: String?,
         filters: EventFilters,
         pageSize: Int,
         watch: Bool,
         timeoutSeconds: Int?,
         page: HostwrightEventStreamPage,
-        clusterOnly: Bool = false
+        clusterOnly: Bool = false,
+        workerNode: UUID? = nil
     ) -> String {
         render([
             "kind": clusterOnly ? "cluster.events" : "events",
@@ -454,7 +555,8 @@ extension CLIJSON {
             "cursorSchemaVersion": HostwrightEventCursor.schemaVersion,
             "mode": watch ? "watch" : "cursor-page",
             "status": page.status.rawValue,
-            "stateDatabasePath": stateDatabasePath,
+            "stateDatabasePath": stateDatabasePath as Any,
+            "nodeUUID": workerNode?.uuidString.lowercased() as Any,
             "project": projectName as Any,
             "pageSize": pageSize,
             "timeoutSeconds": timeoutSeconds as Any,

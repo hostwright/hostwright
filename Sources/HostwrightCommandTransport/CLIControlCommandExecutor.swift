@@ -152,6 +152,9 @@ public enum CLIControlCommandExecutor {
             executionEnvironment = prepared.environment
         }
         executionEnvironment.interactiveOutputByteLimit = CLIControlResultContract.maximumCombinedOutputBytes
+        if case .events(_, _, _, let stream, _) = command, stream.workerNodeUUID != nil {
+            executionEnvironment.authorizedClusterEventWorker = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
+        }
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(
             command: command,
             arguments: route.arguments,

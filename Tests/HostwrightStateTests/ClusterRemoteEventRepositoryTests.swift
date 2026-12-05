@@ -5,6 +5,70 @@ import HostwrightObservability
 import XCTest
 
 final class ClusterRemoteEventRepositoryTests: XCTestCase {
+    func testRetainedWorkerViewPagesOnlyThatWorkersVerifiedRecordsAfterRemoval() throws {
+        try withFixture { fixture in
+            let first = try fixture.worker(), second = try fixture.worker()
+            let sharedID = UUID().uuidString.lowercased()
+            try first.append(id: sharedID)
+            let firstBatch = try first.read()
+            let firstCursor = try XCTUnwrap(fixture.receive(firstBatch, from: first))
+            try second.append(id: sharedID)
+            let secondCursor = try XCTUnwrap(fixture.receive(second.read(), from: second))
+            try first.append()
+            let lastCursor = try XCTUnwrap(fixture.receive(first.read(after: firstCursor), from: first))
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("UPDATE cluster_nodes SET revoked_at_ms = 42, condition = 'Revoked' WHERE node_uuid = ?",
+                                   bindings: [.text(first.node.uuidString.lowercased())])
+            }
+
+            let freshReader = ClusterRemoteEventRepository(store: SQLiteStateStore(path: fixture.store.configuration.databasePath))
+            let firstPage = try freshReader.retainedPage(node: first.node, after: nil, pageSize: 1)
+            XCTAssertEqual(firstPage.events.map(\.cursor), [firstCursor])
+            XCTAssertNotNil(firstPage.events.first?.clusterOperationUUID)
+            XCTAssertTrue(firstPage.moreAvailable)
+            let next = try freshReader.retainedPage(node: first.node, after: firstPage.nextCursor, pageSize: 1)
+            XCTAssertEqual(next.events.map(\.cursor), [lastCursor])
+            XCTAssertFalse(next.moreAvailable)
+            let empty = try freshReader.retainedPage(node: first.node, after: next.nextCursor, pageSize: 1)
+            XCTAssertTrue(empty.events.isEmpty)
+            XCTAssertEqual(empty.nextCursor, lastCursor)
+            XCTAssertThrowsError(try freshReader.retainedPage(node: first.node, after: secondCursor, pageSize: 1)) {
+                XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
+            }
+            for unknown in [UUID(), fixture.authority.controlNodeUUID] {
+                XCTAssertThrowsError(try freshReader.retainedPage(node: unknown, after: nil, pageSize: 1)) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .unauthorizedNode)
+                }
+            }
+            XCTAssertEqual(try fixture.query("SELECT count(*) FROM event_ledger"), [["0"]])
+        }
+    }
+
+    func testRetainedWorkerViewDistinguishesMissingCursorFromCorruptMirror() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            try worker.append()
+            let copied = try XCTUnwrap(fixture.receive(worker.read(), from: worker))
+            let absent = try HostwrightEventCursor(eventID: UUID().uuidString.lowercased(), eventSHA256: worker.leaf).token
+            let gap = try fixture.repository.retainedPage(node: worker.node, after: absent, pageSize: 1)
+            XCTAssertEqual(gap.status, .retentionGap)
+            XCTAssertEqual(gap.retentionGap?.earliestAvailableCursor, copied)
+            XCTAssertEqual(gap.retentionGap?.latestAvailableCursor, copied)
+            XCTAssertEqual(gap.nextCursor, copied)
+
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("UPDATE cluster_remote_events SET payload_json_redacted = '{}'")
+            }
+            for cursor in [nil, copied] {
+                XCTAssertThrowsError(try fixture.repository.retainedPage(node: worker.node, after: cursor, pageSize: 1)) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
+                }
+            }
+            XCTAssertEqual(try fixture.cursor(worker), copied)
+            XCTAssertEqual(try fixture.query("SELECT count(*) FROM event_ledger"), [["0"]])
+        }
+    }
+
     func testRemoteEventsPageAndMirrorIndependentWorkerCursors() throws {
         try withFixture { fixture in
             let first = try fixture.worker()

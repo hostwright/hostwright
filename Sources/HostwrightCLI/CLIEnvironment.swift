@@ -21,6 +21,8 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var clusterWorkerReset: ClusterWorkerReset?
     package var clusterWorkerResetRuntimeMode: ClusterWorkerReset.RuntimeMode = .production
     package var clusterNodeRoster: ClusterNodeRepository?
+    package var clusterRemoteEvents: ClusterRemoteEventRepository?
+    package var authorizedClusterEventWorker: UUID?
     package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?
     public var interactiveOutputByteLimit: Int? = nil

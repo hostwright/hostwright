@@ -2878,49 +2878,6 @@ public enum CLICommand: Equatable, Sendable {
     }
 }
 
-public enum EventSortOrder: String, Equatable, Sendable {
-    case ascending = "asc"
-    case descending = "desc"
-}
-
-public struct EventFilters: Equatable, Sendable {
-    public let type: String?
-    public let serviceName: String?
-    public let severity: StateEventSeverity?
-    public let limit: Int?
-    public let sort: EventSortOrder
-
-    public init(type: String? = nil, serviceName: String? = nil, severity: StateEventSeverity? = nil, limit: Int? = nil, sort: EventSortOrder = .ascending) {
-        self.type = type
-        self.serviceName = serviceName
-        self.severity = severity
-        self.limit = limit
-        self.sort = sort
-    }
-}
-
-public struct EventStreamCLIOptions: Equatable, Sendable {
-    public static let defaultTimeoutSeconds = 30
-    public static let maximumTimeoutSeconds = 300
-
-    public let cursor: String?
-    public let watch: Bool
-    public let timeoutSeconds: Int
-    public let clusterOnly: Bool
-
-    public init(
-        cursor: String? = nil,
-        watch: Bool = false,
-        timeoutSeconds: Int = EventStreamCLIOptions.defaultTimeoutSeconds,
-        clusterOnly: Bool = false
-    ) {
-        self.cursor = cursor
-        self.watch = watch
-        self.timeoutSeconds = timeoutSeconds
-        self.clusterOnly = clusterOnly
-    }
-}
-
 public enum CleanupConfirmation: Equatable, Sendable {
     case dryRun
     case confirmed(token: String)

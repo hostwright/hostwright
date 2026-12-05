@@ -56,3 +56,10 @@ The metrics omit node and operation labels. The controller also copies typed,
 redacted worker events over authenticated cluster links and keeps a separate
 cursor per worker. A retention gap or a cursor integrity failure is recorded in
 the controller's local event ledger.
+
+From the control Mac, read one worker's retained events with
+`hostwright cluster events --node <worker-uuid> --output json`. Use the returned
+`nextCursor` with `--cursor` to continue, or set `--limit` from 1 to 64. The
+authenticated control daemon serves its saved pages even if that worker is
+offline. Reading a worker's events requires cluster read permission for that
+worker.

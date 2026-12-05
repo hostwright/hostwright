@@ -11,6 +11,42 @@ final class RBACAuthorizationEngineTests: XCTestCase {
   private let expiryDate = "2026-08-02T21:00:00Z"
   private let profileHash = String(repeating: "a", count: 64)
 
+  func testWorkerEventsRequireClusterGetAndAnExactWorkerScope() throws {
+    try withSystem(subjects: ["worker-events-reader", "event-reader"]) { repository, engine in
+      let worker = UUID().uuidString.lowercased()
+      let other = UUID().uuidString.lowercased()
+      let scope = RBACScope(kind: .resource, identifier: worker)
+      try createRole("worker-events-cluster-read", rules: [
+        rule("get-worker-events", resources: [.cluster], verbs: [.get], scope: scope)
+      ], repository: repository)
+      try bind("worker-events-reader", role: "worker-events-cluster-read", id: "worker-event-scope", scope: scope, repository: repository)
+      try createRole("events-list", rules: [
+        rule("list-events", resources: [.observability], verbs: [.list])
+      ], repository: repository)
+      try bind("event-reader", role: "events-list", id: "ordinary-event-scope", repository: repository)
+      let operation = "cluster.events.worker"
+      func events(_ target: String) -> ControlRequestEnvelope {
+        request(operation, body: .object([
+          "authorizationProjectID": .null, "authorizationResourceID": .string(target),
+          "commandOperation": .string(operation), "subcommand": .string("worker"), "mutating": .bool(false)
+        ]))
+      }
+      XCTAssertEqual(try engine.authorize(
+        subject: subject("worker-events-reader"), request: events(worker), authoritativeResourceIdentifier: worker, at: evaluationDate
+      ).effect, .allow)
+      XCTAssertEqual(try engine.authorize(
+        subject: subject("worker-events-reader"), request: events(other), authoritativeResourceIdentifier: other, at: evaluationDate
+      ).effect, .deny)
+      XCTAssertEqual(try engine.authorize(
+        subject: subject("event-reader"), request: events(worker), authoritativeResourceIdentifier: worker, at: evaluationDate
+      ).effect, .deny)
+      XCTAssertThrowsError(try engine.authorize(subject: subject("worker-events-reader"), request: events(worker), at: evaluationDate))
+      XCTAssertThrowsError(try engine.authorize(
+        subject: subject("worker-events-reader"), request: events(other), authoritativeResourceIdentifier: worker, at: evaluationDate
+      ))
+    }
+  }
+
   func testFrozenDefaultMatrixAndInheritedRolesAuthorizeOnlyTheirExactCapabilities() throws {
     try withSystem(subjects: ["viewer", "operator", "maintainer", "security"]) {
       repository, engine in

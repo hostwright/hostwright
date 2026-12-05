@@ -13,10 +13,10 @@ package enum ClusterEnrollmentQUICExchange {
         invitation: ClusterEnrollmentInvitation, authority: ClusterEnrollmentAuthority,
         handshakeTimeout: Duration = .seconds(10)
     ) async throws {
-        try authority.requireDialInvitation(invitation)
+        let receiptOnly = try authority.receiptOnlyDial(invitation)
         let identity = try authority.controlClientIdentity()
         let link = try await ClusterEnrollmentQUICLink.connect(
-            invitation: invitation, controlIdentity: identity, handshakeTimeout: handshakeTimeout
+            invitation: invitation, controlIdentity: identity, handshakeTimeout: handshakeTimeout, receiptOnly: receiptOnly
         )
         defer { link.cancel() }
         try await withQUICTimeout(exchangeTimeout) {
@@ -26,25 +26,25 @@ package enum ClusterEnrollmentQUICExchange {
 
     package static func join(
         using token: ClusterEnrollmentToken, policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation,
-        requestDeadline: ContinuousClock.Instant? = nil
+        requestDeadline: ContinuousClock.Instant? = nil, receiptOnly: Bool = false
     ) async throws -> ClusterWorkerEnrollmentReceipt {
-        _ = try workerBudget(for: token, requestDeadline: requestDeadline)
-        if let receipt = try installation.installedReceipt(for: token) {
-            _ = try workerBudget(for: token, requestDeadline: requestDeadline)
+        _ = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
+        if let receipt = try installation.installedReceipt(for: token, receiptOnly: receiptOnly) {
+            _ = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
             return receipt
         }
         let endpoint = try ClusterEnrollmentAddress(token.invitation.nodeAddress)
         guard endpoint.port == policy.port else { throw ClusterQUICLinkError.invalidEndpoint }
         _ = try policy.resolvedBindInterface()
-        _ = try workerBudget(for: token, requestDeadline: requestDeadline)
-        let requests = try installation.prepare(for: token)
-        let listenerBudget = try workerBudget(for: token, requestDeadline: requestDeadline)
+        _ = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
+        let requests = try installation.prepare(for: token, receiptOnly: receiptOnly)
+        let listenerBudget = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
         let listener = try await withQUICTimeout(listenerBudget) {
-            try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: token.invitation)
+            try await ClusterEnrollmentQUICListener.listen(policy: policy, invitation: token.invitation, receiptOnly: receiptOnly)
         }
         let receipt: ClusterWorkerEnrollmentReceipt
         do {
-            let budget = try workerBudget(for: token, requestDeadline: requestDeadline)
+            let budget = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
             receipt = try await withQUICTimeout(budget) {
                 var links = listener.links.makeAsyncIterator()
                 while let link = await links.next() {
@@ -57,8 +57,8 @@ package enum ClusterEnrollmentQUICExchange {
                         try Task.checkCancellation()
                         guard canRetryWorkerExchange(error) else { throw error }
                         // A validated receipt is committed by control before it can be installed locally.
-                        if let receipt = try installation.installedReceipt(for: token) {
-                            _ = try workerBudget(for: token, requestDeadline: requestDeadline)
+                        if let receipt = try installation.installedReceipt(for: token, receiptOnly: receiptOnly) {
+                            _ = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
                             return receipt
                         }
                     }
@@ -74,12 +74,15 @@ package enum ClusterEnrollmentQUICExchange {
     }
 
     private static func workerBudget(
-        for token: ClusterEnrollmentToken, requestDeadline: ContinuousClock.Instant?
+        for token: ClusterEnrollmentToken, receiptOnly: Bool, requestDeadline: ContinuousClock.Instant?
     ) throws -> Duration {
         try Task.checkCancellation()
-        let now = try ClusterEnrollmentToken.milliseconds(Date())
-        guard token.invitation.isCurrent(at: now) else { throw ClusterEnrollmentError.expired }
-        let tokenLifetime = Duration.milliseconds(token.invitation.expiresAtMilliseconds - now)
+        let now = Date()
+        try token.validate(at: now, receiptOnly: receiptOnly)
+        let timestamp = try ClusterEnrollmentToken.milliseconds(now)
+        let expires = receiptOnly ? token.invitation.dialRetryExpiresAtMilliseconds : token.invitation.expiresAtMilliseconds
+        let remaining = Duration.milliseconds(expires - timestamp)
+        let tokenLifetime = receiptOnly ? min(remaining, .seconds(60)) : remaining
         let budget = requestDeadline.map { min(tokenLifetime, ContinuousClock.now.duration(to: $0)) } ?? tokenLifetime
         guard budget > .zero else { throw ClusterQUICLinkError.timedOut }
         return budget
@@ -110,11 +113,15 @@ package enum ClusterEnrollmentQUICExchange {
         _ = try offer.requests.validatedPublicKeys(for: invitation)
         let nonce = try authority.makeChallenge()
         let context = try offer.requests.proofContext(channelBinding: link.channelBinding, challenge: nonce)
+        var issueProof: Data?
+        if !link.receiptOnly {
+            do { issueProof = try authority.pendingEnrollmentProof(for: invitation, context: context) }
+            catch ClusterEnrollmentStateError.unavailableInvitation {}
+        }
         let challenge: Challenge
-        do {
-            let proof = try authority.pendingEnrollmentProof(for: invitation, context: context)
-            challenge = Challenge(tokenID: invitation.tokenID, nonce: nonce, mode: .issue, controlProof: proof)
-        } catch ClusterEnrollmentStateError.unavailableInvitation {
+        if let issueProof {
+            challenge = Challenge(tokenID: invitation.tokenID, nonce: nonce, mode: .issue, controlProof: issueProof)
+        } else {
             // Only an exact, current receipt lets a used invitation enter recovery.
             try authority.requireRecoverableReceipt(for: invitation)
             challenge = Challenge(tokenID: invitation.tokenID, nonce: nonce, mode: .recover, controlProof: nil)
@@ -161,19 +168,23 @@ package enum ClusterEnrollmentQUICExchange {
         let proof: Proof
         switch challenge.mode {
         case .issue:
-            guard let controlProof = challenge.controlProof else { throw ClusterEnrollmentWireError.invalidMessage }
+            guard !link.receiptOnly, let controlProof = challenge.controlProof else {
+                throw ClusterEnrollmentWireError.invalidMessage
+            }
             try token.verify(proof: controlProof, by: .control, context: context)
             let mac = try token.proof(by: .worker, context: context)
             proof = Proof(tokenID: invitation.tokenID, mode: .issue, tokenMAC: mac, keyProof: nil)
         case .recover:
-            let keyProof = try installation.receiptRecoveryProof(for: token, context: context)
+            let keyProof = try installation.receiptRecoveryProof(for: token, context: context, receiptOnly: link.receiptOnly)
             proof = Proof(tokenID: invitation.tokenID, mode: .recover, tokenMAC: nil, keyProof: keyProof)
         }
         try await proof.send(to: stream)
         let receipt = try await Receipt.receive(from: stream)
         guard receipt.tokenID == invitation.tokenID else { throw ClusterEnrollmentWireError.wrongInvitation }
         try Task.checkCancellation()
-        try installation.install(receipt.value, for: token, matching: requests, authenticatedControl: control)
+        try installation.install(
+            receipt.value, for: token, matching: requests, authenticatedControl: control, receiptOnly: link.receiptOnly
+        )
         try await stream.sendFrame(acknowledgement, maximumPayloadBytes: 1)
         try await stream.finishSending()
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {

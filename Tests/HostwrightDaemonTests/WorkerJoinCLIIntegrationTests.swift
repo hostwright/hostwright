@@ -4,10 +4,13 @@ import Security
 import XCTest
 @testable import HostwrightCLI
 @testable import HostwrightCluster
+@testable import HostwrightDaemon
+import HostwrightCommandTransport
+import HostwrightControlPlane
 import HostwrightState
 
 final class WorkerJoinCLIIntegrationTests: XCTestCase {
-    func testRefusedLocalAndRejoinCommandsDoNotReadInput() {
+    func testJoinWithoutAuthenticatedWorkerLeavesInputUnread() {
         var environment = CLIEnvironment.live
         environment.readSecretInput = {
             XCTFail("A refused join must leave the invitation unread.")
@@ -17,13 +20,94 @@ final class WorkerJoinCLIIntegrationTests: XCTestCase {
         XCTAssertNotEqual(local.exitCode, 0)
         XCTAssertTrue(local.standardError.contains("authenticated local API"))
 
-        environment.joinClusterWorker = { _ in
-            XCTFail("An unsupported rejoin must not invoke enrollment.")
-            throw CancellationError()
-        }
         let rejoin = HostwrightCLI.run(arguments: ["node", "join", "--rejoin"], environment: environment)
         XCTAssertNotEqual(rejoin.exitCode, 0)
-        XCTAssertTrue(rejoin.standardError.contains("re-enrollment is unavailable"))
+        XCTAssertTrue(rejoin.standardError.contains("authenticated local API"))
+    }
+
+    func testRejoinRequestsAreExplicitAndUseOnlyProtectedInput() throws {
+        var environment = CLIEnvironment.live
+        let cluster = UUID()
+        let worker = UUID()
+        let data = Data([1, 2, 3])
+        environment.readSecretInput = { data }
+        environment.joinClusterWorker = { received, rejoin in
+            XCTAssertEqual(received, data)
+            XCTAssertTrue(rejoin)
+            return ClusterWorkerJoinResult(clusterUUID: cluster, nodeUUID: worker, nodeName: "fixture", membershipEpoch: 3)
+        }
+        let joined = HostwrightCLI.run(arguments: ["node", "join", "--rejoin", "--json"], environment: environment)
+        XCTAssertEqual(joined.exitCode, 0, joined.standardError)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(joined.standardOutput.utf8)) as? [String: Any])
+        XCTAssertEqual(payload["nodeUUID"] as? String, worker.uuidString.lowercased())
+        XCTAssertEqual(payload["rejoined"] as? Bool, true)
+
+        environment.authorizedRejoinWorkerUUID = worker
+        environment.issueClusterInvitation = { name, address, rejoin, authorizedWorker in
+            XCTAssertEqual(name, "fixture")
+            XCTAssertNil(address)
+            XCTAssertTrue(rejoin)
+            XCTAssertEqual(authorizedWorker, worker)
+        }
+        let issued = HostwrightCLI.run(arguments: ["node", "add", "Fixture", "--rejoin"], environment: environment)
+        XCTAssertEqual(issued.exitCode, 0, issued.standardError)
+        XCTAssertTrue(issued.standardOutput.contains("15 minutes"))
+    }
+
+    func testRejoinAuthorizationUsesExactDaemonWorkerScope() throws {
+        let workerID = UUID().uuidString.lowercased()
+        let name = UUID().uuidString.lowercased()
+        var environment = CLIEnvironment.live
+        environment.rejoinWorkerUUID = { requestedName in
+            XCTAssertEqual(requestedName, name)
+            return UUID(uuidString: workerID)
+        }
+        let route = try CLIControlRoute.classify(arguments: ["node", "add", name, "--rejoin"])
+        func request(for route: CLIControlRoute) throws -> ControlRequestEnvelope {
+            ControlRequestEnvelope(
+                protocolRevision: .current, requestID: UUID().uuidString,
+                operation: route.operation, timeoutMilliseconds: 5_000, body: try route.requestBody()
+            )
+        }
+        let prepared = try CLIControlCommandExecutor.prepare(request: request(for: route), environment: environment)
+        XCTAssertEqual(prepared?.route.authorizationScope.resourceIdentifier, workerID)
+        let wrongWorker = route.withAuthorizationScope(
+            CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: name)
+        )
+        XCTAssertThrowsError(try CLIControlCommandExecutor.prepare(request: request(for: wrongWorker), environment: environment))
+    }
+
+    func testExpiredRejoinWaitsForServingPortToDrain() async throws {
+        let handoff = DaemonClusterEnrollment.ListenerHandoff()
+        let ready = AsyncStream.makeStream(of: Void.self)
+        let cancelled = AsyncStream.makeStream(of: Void.self)
+        let drained = AsyncStream.makeStream(of: Void.self)
+        defer { drained.continuation.finish() }
+
+        let serving = Task {
+            await handoff.withServing { reservation in
+                await reservation.cancelWhenRejoinStarts {
+                    cancelled.continuation.yield()
+                    cancelled.continuation.finish()
+                }
+                ready.continuation.finish()
+                for await _ in drained.stream {}
+            }
+        }
+        for await _ in ready.stream {}
+        let rejoin = Task {
+            try await handoff.withRejoinPort(until: ContinuousClock.now + .seconds(3)) { true }
+        }
+        try await withQUICTimeout(.seconds(2)) {
+            var events = cancelled.stream.makeAsyncIterator()
+            guard await events.next() != nil else { throw ClusterQUICLinkError.closed }
+        }
+        let acquiredBeforeDrain = await handoff.withPort { true }
+        XCTAssertNil(acquiredBeforeDrain)
+        drained.continuation.finish()
+        await serving.value
+        let acquiredAfterDrain = try await rejoin.value
+        XCTAssertEqual(acquiredAfterDrain, true)
     }
 
     @MainActor
@@ -71,7 +155,8 @@ final class WorkerJoinCLIIntegrationTests: XCTestCase {
         environment.readSecretInput = {
             try HostwrightSecretInputReader.readBytes(fileDescriptor: descriptor, stopAtNewline: true)
         }
-        environment.joinClusterWorker = { bytes in
+        environment.joinClusterWorker = { bytes, rejoin in
+            XCTAssertFalse(rejoin)
             let token = try ClusterEnrollmentToken(standardInput: bytes)
             let receipt = try await ClusterEnrollmentQUICExchange.join(using: token, policy: policy, installation: installation)
             return ClusterWorkerJoinResult(

@@ -93,6 +93,12 @@ public enum CLIControlAuthorizationScopeResolver {
             let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())
         }
+        if case .nodeAdd(let options) = command, options.rejoin, let resolve = environment.rejoinWorkerUUID {
+            guard let worker = try resolve(options.name) else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "The named worker is unavailable for re-enrollment.")
+            }
+            return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker.uuidString.lowercased())
+        }
         let explicitProject = option("--project", in: arguments)
         let explicitServices = options("--service", in: arguments)
         let manifestPath = manifestPath(for: command)

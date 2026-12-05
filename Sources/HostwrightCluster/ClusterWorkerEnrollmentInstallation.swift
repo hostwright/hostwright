@@ -17,10 +17,12 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
     }
 
     package func prepare(
-        for token: ClusterEnrollmentToken, now: Date = Date()
+        for token: ClusterEnrollmentToken, now: Date = Date(), receiptOnly: Bool = false
     ) throws -> ClusterWorkerCertificateRequests {
-        try token.validateCurrent(at: now)
-        return try repository.prepare(token.invitation) { createIfMissing in
+        try token.validate(at: now, receiptOnly: receiptOnly)
+        return try repository.prepare(
+            token.invitation, nowMilliseconds: ClusterEnrollmentToken.milliseconds(now), receiptOnly: receiptOnly
+        ) { createIfMissing in
             try keychain().prepareWorkerCertificateRequests(for: token, createIfMissing: createIfMissing)
         }
     }
@@ -29,11 +31,12 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
     package func install(
         _ receipt: ClusterWorkerEnrollmentReceipt, for token: ClusterEnrollmentToken,
         matching requests: ClusterWorkerCertificateRequests, authenticatedControl: ClusterCertificatePeer,
-        now: Date = Date()
+        now: Date = Date(), receiptOnly: Bool = false
     ) throws {
-        try token.validateCurrent(at: now)
+        try token.validate(at: now, receiptOnly: receiptOnly)
         let invitation = token.invitation
-        let observedAt = UInt64(try ClusterEnrollmentToken.milliseconds(now))
+        let timestamp = try ClusterEnrollmentToken.milliseconds(now)
+        let observedAt = UInt64(timestamp)
         guard authenticatedControl.identity == (try token.certificateIdentity(
             node: invitation.controlNodeUUID, role: .nodeAgentClient
         )), authenticatedControl.authorityCertificateSHA256 == invitation.authoritySHA256,
@@ -47,30 +50,35 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
             invitation, membershipEpoch: receipt.membershipEpoch,
             serverSHA256: ClusterEnrollmentToken.digest(certificates.nodeAgentServerDER),
             clientSHA256: ClusterEnrollmentToken.digest(certificates.nodeAgentClientDER),
-            expiresAtMilliseconds: certificates.leafExpiresAtMilliseconds(), authorityDER: certificates.authorityDER
+            expiresAtMilliseconds: certificates.leafExpiresAtMilliseconds(), authorityDER: certificates.authorityDER,
+            nowMilliseconds: timestamp, receiptOnly: receiptOnly,
+            retireCredentialOwner: { owner in
+                try keychain().removeWorkerCredentialPair(
+                    clusterID: ClusterID(uuid: invitation.clusterUUID), nodeID: ClusterNodeID(uuid: invitation.workerNodeUUID),
+                    generation: ClusterCertificateGeneration(UInt64(invitation.authorityGeneration)), owner: owner
+                )
+            }
         ) {
             _ = try keychain().installWorkerCertificates(certificates, for: token)
         }
     }
 
+    package func requireRejoinInvitation(
+        _ token: ClusterEnrollmentToken, now: Date = Date(), receiptOnly: Bool = false
+    ) throws {
+        try token.validate(at: now, receiptOnly: receiptOnly)
+        guard token.invitation.isRejoin, try repository.installedEnrollmentCredential(
+            for: token.invitation, nowMilliseconds: ClusterEnrollmentToken.milliseconds(now), receiptOnly: receiptOnly
+        ) == nil else { throw ClusterWorkerCredentialError.invalidAuthority }
+    }
+
     package func installedReceipt(
-        for token: ClusterEnrollmentToken, now: Date = Date()
+        for token: ClusterEnrollmentToken, now: Date = Date(), receiptOnly: Bool = false
     ) throws -> ClusterWorkerEnrollmentReceipt? {
-        try token.validateCurrent(at: now)
-        let credential: ClusterWorkerMembershipRepository.Credential
-        do {
-            credential = try repository.workerCredential()
-        } catch ClusterWorkerCredentialError.unavailable {
-            return nil
-        }
-        let invitation = token.invitation
-        guard credential.owner == invitation.tokenID,
-              credential.clusterUUID == invitation.clusterUUID, credential.nodeUUID == invitation.workerNodeUUID,
-              credential.controlNodeUUID == invitation.controlNodeUUID,
-              credential.authoritySHA256 == invitation.authoritySHA256,
-              credential.generation == invitation.authorityGeneration else {
-            throw ClusterWorkerCredentialError.invalidAuthority
-        }
+        try token.validate(at: now, receiptOnly: receiptOnly)
+        guard let credential = try repository.installedEnrollmentCredential(
+            for: token.invitation, nowMilliseconds: ClusterEnrollmentToken.milliseconds(now), receiptOnly: receiptOnly
+        ) else { return nil }
         let server = try activeIdentity(role: .nodeAgentServer, credential: credential, now: now)
         let client = try activeIdentity(role: .nodeAgentClient, credential: credential, now: now)
         guard try repository.workerCredential() == credential else { throw ClusterWorkerCredentialError.conflictingReplay }
@@ -148,10 +156,16 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
     }
 
     func receiptRecoveryProof(
-        for token: ClusterEnrollmentToken, context: ClusterEnrollmentProofContext, now: Date = Date()
+        for token: ClusterEnrollmentToken, context: ClusterEnrollmentProofContext,
+        now: Date = Date(), receiptOnly: Bool = false
     ) throws -> ClusterEnrollmentRecoveryProof {
-        try token.validateCurrent(at: now)
+        try token.validate(at: now, receiptOnly: receiptOnly)
         let invitation = token.invitation
+        if receiptOnly {
+            _ = try repository.installedEnrollmentCredential(
+                for: invitation, nowMilliseconds: ClusterEnrollmentToken.milliseconds(now), receiptOnly: true
+            )
+        }
         return try keychain().proveEnrollmentKeyOwnership(
             for: invitation, message: ClusterEnrollmentRecoveryProof.input(invitation: invitation, context: context)
         )

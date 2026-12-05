@@ -242,9 +242,10 @@ enum DaemonClusterHeartbeats {
                 try await removal.resumePending()
                 let credential = try membership.workerCredential()
                 try? rotation.cleanupRetiredCredentials()
-                _ = try await enrollment.withListenerPort {
+                try await enrollment.withServingListener { reservation in
                     let transport = try WorkerTransport(credential, installation: enrollment.installation, rotation: rotation)
                     let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: transport.adapter)
+                    if transport.proofRotation != nil { await reservation.cancelWhenRejoinStarts { listener.cancel() } }
                     await supervise(listener, membership: membership, transport: transport,
                                     sampler: sampler, removal: removal, rotation: rotation)
                 }

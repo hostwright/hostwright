@@ -16,8 +16,10 @@ import HostwrightStorage
 
 public struct CLIEnvironment: @unchecked Sendable {
     package var initializeCluster: (@Sendable () throws -> ClusterControlIdentity)?
-    package var issueClusterInvitation: (@Sendable (String, String) throws -> Void)?
-    package var joinClusterWorker: (@Sendable (Data) async throws -> ClusterWorkerJoinResult)?
+    package var issueClusterInvitation: (@Sendable (String, String?, Bool, UUID?) throws -> Void)?
+    package var authorizedRejoinWorkerUUID: UUID?
+    package var joinClusterWorker: (@Sendable (Data, Bool) async throws -> ClusterWorkerJoinResult)?
+    package var rejoinWorkerUUID: (@Sendable (String) throws -> UUID?)?
     package var clusterWorkerReset: ClusterWorkerReset?
     package var clusterWorkerResetRuntimeMode: ClusterWorkerReset.RuntimeMode = .production
     package var clusterNodeRoster: ClusterNodeRepository?

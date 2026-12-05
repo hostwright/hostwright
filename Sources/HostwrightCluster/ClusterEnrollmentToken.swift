@@ -60,7 +60,7 @@ public struct ClusterEnrollmentToken: CustomStringConvertible, CustomDebugString
               invitation.nodeName.wholeMatch(of: /[a-z0-9][a-z0-9._-]{0,252}/) != nil,
               invitation.nodeName != "control",
               invitation.authoritySHA256.wholeMatch(of: /[a-f0-9]{64}/) != nil,
-              invitation.authorityGeneration > 0,
+              invitation.authorityGeneration > 0, invitation.rejoin != false,
               invitation.controlNodeUUID != invitation.workerNodeUUID,
               invitation.isCurrent(at: invitation.issuedAtMilliseconds),
               invitation.nodeAddress == address.value else {
@@ -71,6 +71,10 @@ public struct ClusterEnrollmentToken: CustomStringConvertible, CustomDebugString
     }
 
     public init(standardInput: Data, now: Date = Date()) throws {
+        try self.init(standardInput: standardInput, now: now, recoverExpiredRejoin: false)
+    }
+
+    package init(standardInput: Data, now: Date, recoverExpiredRejoin: Bool) throws {
         guard standardInput.count <= Self.maximumEncodedBytes,
               let text = String(data: standardInput, encoding: .utf8) else {
             throw ClusterEnrollmentError.invalidToken
@@ -88,7 +92,8 @@ public struct ClusterEnrollmentToken: CustomStringConvertible, CustomDebugString
         }
         try self.init(invitation: payload.invitation, secret: payload.secret)
         guard try exportForOperator() == encoded else { throw ClusterEnrollmentError.invalidToken }
-        try validateCurrent(at: now)
+        let timestamp = try Self.milliseconds(now)
+        try validate(at: now, receiptOnly: recoverExpiredRejoin && timestamp >= invitation.expiresAtMilliseconds)
     }
 
     public func exportForOperator() throws -> String {
@@ -151,7 +156,13 @@ public struct ClusterEnrollmentToken: CustomStringConvertible, CustomDebugString
     }
 
     func validateCurrent(at date: Date) throws {
-        guard invitation.isCurrent(at: try Self.milliseconds(date)) else { throw ClusterEnrollmentError.expired }
+        try validate(at: date, receiptOnly: false)
+    }
+
+    func validate(at date: Date, receiptOnly: Bool) throws {
+        let timestamp = try Self.milliseconds(date)
+        let valid = receiptOnly ? invitation.allowsRejoinReceipt(at: timestamp) : invitation.isCurrent(at: timestamp)
+        guard valid else { throw ClusterEnrollmentError.expired }
     }
 
     package static func milliseconds(_ date: Date) throws -> Int64 {

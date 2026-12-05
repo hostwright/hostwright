@@ -21,6 +21,7 @@ func enrolledTLS(_ adapter: ClusterNodeAgentTransportSecurityAdapter) -> QUICTLS
 struct EnrollmentTLSObservation: Sendable {
     let peer: ClusterEnrollmentQUICLink.Peer
     let channelBinding: Data
+    let receiptOnly: Bool
 }
 
 struct QUICEnrollmentTLS: Sendable {
@@ -30,15 +31,28 @@ struct QUICEnrollmentTLS: Sendable {
     }
 
     private static let exporterLabel = "EXPORTER-Hostwright-Enrollment-v1"
+    private static let receiptExporterLabel = "EXPORTER-Hostwright-Enrollment-Receipt-v1"
+    private static let receiptApplicationProtocol = "hostwright-cluster-enrollment-receipt/1"
     let invitation: ClusterEnrollmentInvitation
     let identity: LocalIdentity
+    let receiptOnly: Bool
 
-    func profile() throws -> QUICTLSProfile<EnrollmentTLSObservation> {
+    init(invitation: ClusterEnrollmentInvitation, identity: LocalIdentity, receiptOnly: Bool = false) {
+        self.invitation = invitation
+        self.identity = identity
+        self.receiptOnly = receiptOnly
+    }
+
+    private var applicationProtocol: String {
+        receiptOnly ? Self.receiptApplicationProtocol : ClusterEnrollmentTLS.applicationProtocol
+    }
+
+    func profile(at now: Date = Date()) throws -> QUICTLSProfile<EnrollmentTLSObservation> {
         switch identity {
         case .control(let handle):
             _ = try ClusterEnrollmentTLS.verifyControl(
                 chain: [handle.credential.certificateDER] + handle.certificateChain.map { SecCertificateCopyData($0) as Data },
-                invitation: invitation
+                invitation: invitation, receiptOnly: receiptOnly, now: now
             )
         case .worker(let handle):
             var leaf: SecCertificate?
@@ -46,14 +60,14 @@ struct QUICEnrollmentTLS: Sendable {
                 throw ClusterEnrollmentTLSError.identityUnavailable
             }
             let peer = try ClusterEnrollmentTLS.verifyWorker(
-                chain: [SecCertificateCopyData(leaf) as Data], invitation: invitation
+                chain: [SecCertificateCopyData(leaf) as Data], invitation: invitation, receiptOnly: receiptOnly, now: now
             )
             guard peer.certificateSHA256 == handle.certificateSHA256 else {
                 throw ClusterEnrollmentTLSError.identityUnavailable
             }
         }
         return QUICTLSProfile(
-            applicationProtocol: ClusterEnrollmentTLS.applicationProtocol,
+            applicationProtocol: applicationProtocol,
             configure: { try configure($0, queue: $1) },
             authenticate: { try authenticate($0) }
         )
@@ -92,7 +106,7 @@ struct QUICEnrollmentTLS: Sendable {
             throw ClusterQUICLinkError.invalidNegotiation
         }
         defer { free(UnsafeMutableRawPointer(mutating: protocolName)) }
-        guard String(cString: protocolName) == ClusterEnrollmentTLS.applicationProtocol else {
+        guard String(cString: protocolName) == applicationProtocol else {
             throw ClusterQUICLinkError.invalidNegotiation
         }
         var chain: [Data] = []
@@ -108,21 +122,21 @@ struct QUICEnrollmentTLS: Sendable {
         }
         guard observed, !invalid else { throw ClusterEnrollmentTLSError.unexpectedCertificateChain }
         let peer = try verify(chain)
-        let label = Self.exporterLabel
+        let label = receiptOnly ? Self.receiptExporterLabel : Self.exporterLabel
         guard let exporter = label.withCString({
             sec_protocol_metadata_create_secret(metadata, label.utf8.count, $0, 32)
         }) else { throw ClusterQUICLinkError.invalidNegotiation }
         let channelBinding = Data(exporter as DispatchData)
         guard channelBinding.count == 32 else { throw ClusterQUICLinkError.invalidNegotiation }
-        return EnrollmentTLSObservation(peer: peer, channelBinding: channelBinding)
+        return EnrollmentTLSObservation(peer: peer, channelBinding: channelBinding, receiptOnly: receiptOnly)
     }
 
     private func verify(_ chain: [Data]) throws -> ClusterEnrollmentQUICLink.Peer {
         switch identity {
         case .control:
-            return .worker(try ClusterEnrollmentTLS.verifyWorker(chain: chain, invitation: invitation))
+            return .worker(try ClusterEnrollmentTLS.verifyWorker(chain: chain, invitation: invitation, receiptOnly: receiptOnly))
         case .worker:
-            let peer = try ClusterEnrollmentTLS.verifyControl(chain: chain, invitation: invitation)
+            let peer = try ClusterEnrollmentTLS.verifyControl(chain: chain, invitation: invitation, receiptOnly: receiptOnly)
             return .control(peer)
         }
     }

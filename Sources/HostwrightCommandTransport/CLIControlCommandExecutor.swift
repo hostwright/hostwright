@@ -69,12 +69,14 @@ public enum CLIControlCommandExecutor {
             environment: snapshotEnvironment
         )
         let daemonResolvesWorker: Bool
-        if case .nodeRemove = command {
-            daemonResolvesWorker = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
-        } else {
-            daemonResolvesWorker = false
+        switch command {
+        case .nodeRemove: daemonResolvesWorker = true
+        case .nodeAdd(let options): daemonResolvesWorker = options.rejoin
+        default: daemonResolvesWorker = false
         }
-        guard authoritativeScope == route.authorizationScope || daemonResolvesWorker else {
+        let undeclaredWorker = daemonResolvesWorker
+            && route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
+        guard authoritativeScope == route.authorizationScope || undeclaredWorker else {
             throw HostwrightDiagnostic(
                 code: .controlAPIInvalid,
                 message: "The declared CLI authorization scope does not match the daemon-authoritative target."
@@ -152,6 +154,9 @@ public enum CLIControlCommandExecutor {
             executionEnvironment = prepared.environment
         }
         executionEnvironment.interactiveOutputByteLimit = CLIControlResultContract.maximumCombinedOutputBytes
+        if case .nodeAdd(let options) = command, options.rejoin {
+            executionEnvironment.authorizedRejoinWorkerUUID = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
+        }
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(
             command: command,
             arguments: route.arguments,

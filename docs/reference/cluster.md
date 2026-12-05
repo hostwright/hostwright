@@ -69,6 +69,24 @@ press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
 worker's node UUID, readiness, capacity, and pressure.
 
+## Re-enroll after certificate expiry
+
+On the control Mac, run `hostwright node add build-worker --rejoin` after the
+worker certificate expires. The command uses the recorded listener address
+unless you supply `--address <host:port>`. On the same worker, run
+`hostwright node join --rejoin --json` and paste the invitation when prompted.
+Re-enrollment keeps the worker UUID, local workload ledger, and accepted
+assignments. On the control Mac, run `hostwright events --type cluster.node.rejoined --output json`
+to confirm that control recorded the replacement certificates for that node.
+Check with `hostwright node show build-worker --json` for `Ready` after the
+worker reconnects.
+
+This flow requires the original cluster CA and a worker that is still admitted.
+If the connection breaks after control issues the replacement certificates,
+retry on the same worker with the original invitation. The worker can recover
+those certificates after the invitation expires if it still has both prepared
+keys and the replacement certificates are still valid.
+
 ## Revoke a worker
 
 On the control Mac, run `hostwright node remove build-worker --json` with the

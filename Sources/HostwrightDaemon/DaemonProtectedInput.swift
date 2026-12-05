@@ -22,9 +22,10 @@ extension HostwrightDaemonControlService {
       try input.bindConsumer("node.add")
       var scoped = environment
       if let enrollmentAuthority {
-        scoped.issueClusterInvitation = { name, address in
+        scoped.issueClusterInvitation = { name, address, rejoin, worker in
           try DaemonClusterInvitationDelivery.deliver(
-            nodeName: name, address: address, authority: enrollmentAuthority, input: input, peer: peer, deadline: deadline
+            nodeName: name, address: address, rejoin: rejoin, expectedWorkerUUID: worker,
+            authority: enrollmentAuthority, input: input, peer: peer, deadline: deadline
           )
         }
       } else {
@@ -43,8 +44,8 @@ extension HostwrightDaemonControlService {
             throw HostwrightDiagnostic(code: .secretInvalid, message: "The worker invitation exceeds 4 KiB.")
           }
         }
-        scoped.joinClusterWorker = { invitation in
-          try await workerEnrollment.join(invitation: invitation, deadline: deadline)
+        scoped.joinClusterWorker = { invitation, rejoin in
+          try await workerEnrollment.join(invitation: invitation, rejoin: rejoin, deadline: deadline)
         }
       }
       return scoped

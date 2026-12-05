@@ -797,6 +797,80 @@ class WorkerRemovalEvidenceTests(unittest.TestCase):
             self.collect()
 
 
+class OperatorObservabilityEvidenceTests(unittest.TestCase):
+    def captures(self):
+        project = "11111111-2222-3333-4444-555555555555"
+        assignment = "11111111-2222-3333-4444-555555555556"
+        placement = "11111111-2222-3333-4444-555555555557"
+        request = "11111111-2222-3333-4444-555555555558"
+        target = f"cluster.node.{WORKER}.placement.{placement}"
+        control_head, worker_head = "c" * 64, "d" * 64
+
+        def audit_export(head, phases):
+            anchor = {"segmentDigest": f"sha256:{head}"}
+            return {
+                "schemaVersion": 1,
+                "verification": {"health": "healthy", "databaseHead": anchor, "externalHead": anchor, "recordCount": 2},
+                "records": [{"record": {
+                    "action": "operation", "reasonCode": f"cluster.logs.{phase}", "outcome": phase,
+                    "operationRef": request, "requestID": request, "target": target,
+                    "payloadDigest": "sha256:" + "e" * 64, "planRef": "sha256:" + "f" * 64,
+                }} for phase in phases],
+            }
+
+        receipt = fixture_receipt("S7", "passed", {
+            "worker-logs": PROOF.S7_LOGS, "worker-events": PROOF.S7_EVENTS,
+            "correlated-audit-chains": PROOF.S7_CONTROL_AUDIT, "worker-exec": "exec.txt",
+        }, {node: {"eventCursor": 1, "auditHeadSHA256": head, "stateSHA256": "a" * 64}
+            for node, head in [(CONTROL, control_head), (WORKER, worker_head)]})
+        return {
+            "scenario.json": receipt,
+            PROOF.S7_LOGS: {
+                "nodeUUID": WORKER.upper(), "placementID": placement.upper(), "requestUUID": request.upper(),
+                "operationUUID": assignment.upper(), "projectUUID": project.upper(), "text": "worker started\n", "lineLimit": 1,
+            },
+            PROOF.S7_EVENTS: {
+                "kind": "cluster.events", "schemaVersion": 1, "mode": "cursor-page", "status": "ready",
+                "nodeUUID": WORKER, "nextCursor": "event-cursor", "events": [
+                    {"type": "cluster.assignment.accepted", "clusterOperationUUID": assignment, "cursor": "event-cursor"},
+                ],
+            },
+            PROOF.S7_CONTROL_AUDIT: audit_export(control_head, ("issued", "succeeded")),
+            PROOF.S7_WORKER_AUDIT: audit_export(worker_head, ("accepted", "succeeded")),
+        }
+
+    def collect(self, documents):
+        captures = {name: PROOF.encoded(value) for name, value in documents.items()}
+        captures.update({"transcript.txt": b"reviewed scenario", "exec.txt": b"reviewed remote exec", "screen.mov": b"reviewed capture"})
+        return PROOF.collect_scenario(
+            CONFIG, "S7", set(captures), lambda member: io.BytesIO(captures[member.split("/")[1]]), (),
+        )
+
+    def test_s7_binds_log_request_and_assignment_to_both_nodes(self):
+        outcome, members = self.collect(self.captures())
+        self.assertEqual(outcome, "passed")
+        self.assertTrue({f"S7/{name}" for name in PROOF.S7_RECEIPTS} <= members.keys())
+
+    def test_s7_refuses_changed_audit_operation_identity_or_event_source(self):
+        changes = [
+            (PROOF.S7_LOGS, ("requestUUID",), WORKER, "audit phases"),
+            (PROOF.S7_EVENTS, ("nodeUUID",), CONTROL, "same worker"),
+            (PROOF.S7_EVENTS, ("events", 0, "clusterOperationUUID"), WORKER, "page's assignment"),
+            (PROOF.S7_WORKER_AUDIT, ("verification", "externalHead", "segmentDigest"), "sha256:" + "b" * 64, "audit head"),
+            (PROOF.S7_WORKER_AUDIT, ("records", 1, "record", "payloadDigest"), "sha256:" + "b" * 64, "digests differ"),
+            (PROOF.S7_CONTROL_AUDIT, ("records", 0, "record", "target"), "cluster.node.other", "record differs"),
+        ]
+        for filename, keys, value, message in changes:
+            with self.subTest(filename=filename, keys=keys):
+                documents = self.captures()
+                subject = documents[filename]
+                for key in keys[:-1]:
+                    subject = subject[key]
+                subject[keys[-1]] = value
+                with self.assertRaisesRegex(PROOF.Rejected, message):
+                    self.collect(documents)
+
+
 class BundleTests(unittest.TestCase):
     def test_release_report_must_have_the_artifact_and_canonical_tag(self):
         release = CONFIG["verifiedRelease"]

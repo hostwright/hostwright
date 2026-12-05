@@ -139,6 +139,18 @@ and `node-reset-completion.json`. Capture the control and worker ledger
 evidence, stream closure, reconnect refusal, and scoped cleanup observations
 separately from those CLI receipts.
 
+For S7, save `hostwright logs <service> --cluster --project <project-uuid>
+--replica <index> --tail <count> --json` as `replica-logs.json`. Save the
+control daemon's retained `hostwright cluster events --node <worker-uuid>
+--json` page containing that assignment's acceptance event as
+`worker-events.json`. Keep the verified audit exports as `control-audit.json`
+and `worker-audit.json`. Set the logs, events, and correlated audit check
+references to `replica-logs.json`, `worker-events.json`, and `control-audit.json`,
+respectively. Attach the remote exec observation separately. The bundle
+cross-checks the log request UUID across both audit exports and its assignment
+UUID against the worker event page. Verify audit signatures with Hostwright
+before capture.
+
 For S8, use a fresh project with two `web` replicas on distinct nodes.
 Configure an exec readiness probe that tests the workload inside each
 container and set the rollout to allow at most one unavailable replica.

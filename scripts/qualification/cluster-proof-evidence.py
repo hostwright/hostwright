@@ -64,6 +64,11 @@ S2_DEPLOYMENT = "deployment.json"
 S2_OBSERVATION = "deployment-observation.json"
 S2_RECEIPTS = {S2_DEPLOYMENT_PREVIEW, S2_DEPLOYMENT, S2_OBSERVATION}
 S2_REPLICAS = {("api", 0), ("db", 0), ("queue", 0), ("web", 0), ("web", 1)}
+S7_LOGS = "replica-logs.json"
+S7_EVENTS = "worker-events.json"
+S7_CONTROL_AUDIT = "control-audit.json"
+S7_WORKER_AUDIT = "worker-audit.json"
+S7_RECEIPTS = {S7_LOGS, S7_EVENTS, S7_CONTROL_AUDIT, S7_WORKER_AUDIT}
 S8_ROLLOUT = "rollout-observation.json"
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
@@ -949,6 +954,75 @@ def assemble_s8(capture, tier):
     return output
 
 
+def s7_audit_records(document, head_sha256, request, target, phases):
+    require(isinstance(document, dict) and document.get("schemaVersion") == 1, "S7 needs a versioned audit export")
+    verification = document.get("verification")
+    require(isinstance(verification, dict) and verification.get("health") == "healthy", "S7 needs a healthy audit export")
+    head = verification.get("databaseHead")
+    require(isinstance(head, dict) and head == verification.get("externalHead")
+            and head.get("segmentDigest") == f"sha256:{head_sha256}", "S7 audit head differs from the receipt")
+    exports = document.get("records")
+    require(isinstance(exports, list) and verification.get("recordCount") == len(exports), "S7 audit record count differs")
+    records = []
+    for export in exports:
+        require(isinstance(export, dict) and isinstance(export.get("record"), dict), "S7 audit record is malformed")
+        record = export["record"]
+        if record.get("operationRef") == request:
+            records.append(record)
+    require([record.get("outcome") for record in records] == list(phases), "S7 audit phases do not match the log request")
+    require(all(record.get("action") == "operation" and record.get("reasonCode") == f"cluster.logs.{phase}"
+                and record.get("requestID") == request and record.get("target") == target
+                and isinstance(record.get("payloadDigest"), str) and record["payloadDigest"].startswith("sha256:")
+                and digest(record["payloadDigest"][7:])
+                and isinstance(record.get("planRef"), str) and record["planRef"].startswith("sha256:")
+                and digest(record["planRef"][7:])
+                for record, phase in zip(records, phases)), "S7 audit record differs from the log request")
+    return {(record["payloadDigest"], record["planRef"]) for record in records}
+
+
+def validate_operator_observability(receipt, documents, config):
+    checks = receipt["checks"]
+    require(checks["worker-logs"] == S7_LOGS and checks["worker-events"] == S7_EVENTS
+            and checks["correlated-audit-chains"] == S7_CONTROL_AUDIT
+            and checks["worker-exec"] not in S7_RECEIPTS and S7_RECEIPTS <= documents.keys(),
+            "S7 needs distinct logs, worker events, control and worker audit exports, and exec evidence")
+    logs = documents[S7_LOGS]
+    require(isinstance(logs, dict), "S7 log receipt is malformed")
+    worker = reported_uuid(logs.get("nodeUUID"))
+    placement = reported_uuid(logs.get("placementID"))
+    request = reported_uuid(logs.get("requestUUID"))
+    assignment = reported_uuid(logs.get("operationUUID"))
+    project = reported_uuid(logs.get("projectUUID"))
+    require(worker in config["workerNodeUUIDs"] and placement and request and assignment and project and request != assignment,
+            "S7 log receipt must name the enrolled worker, placement, and exact request")
+    require(isinstance(logs.get("text"), str) and 0 < len(logs["text"].encode()) <= 32768
+            and type(logs.get("lineLimit")) is int and 1 <= logs["lineLimit"] <= 1000
+            and logs["text"].count("\n") + int(not logs["text"].endswith("\n")) <= logs["lineLimit"], "S7 log receipt must contain a bounded tail")
+    events = documents[S7_EVENTS]
+    require(isinstance(events, dict) and events.get("kind") == "cluster.events" and events.get("schemaVersion") == 1
+            and events.get("mode") == "cursor-page" and events.get("status") == "ready"
+            and reported_uuid(events.get("nodeUUID")) == worker, "S7 event page must come from the same worker")
+    entries = events.get("events")
+    require(isinstance(entries, list) and 1 <= len(entries) <= 64 and isinstance(events.get("nextCursor"), str)
+            and all(isinstance(entry, dict) for entry in entries)
+            and entries[-1].get("cursor") == events["nextCursor"] and any(
+                entry.get("type") == "cluster.assignment.accepted"
+                and reported_uuid(entry.get("clusterOperationUUID")) == assignment for entry in entries
+            ), "S7 worker events do not include the log page's assignment")
+    nodes = receipt["nodeEvidence"]
+    control = config["controlNodeUUID"]
+    require(control in nodes and worker in nodes and nodes[control]["auditHeadSHA256"] != nodes[worker]["auditHeadSHA256"],
+            "S7 needs distinct audit heads for the control and observed worker")
+    target = f"cluster.node.{worker}.placement.{placement}"
+    control_records = s7_audit_records(
+        documents[S7_CONTROL_AUDIT], nodes[control]["auditHeadSHA256"], request, target, ("issued", "succeeded"),
+    )
+    worker_records = s7_audit_records(
+        documents[S7_WORKER_AUDIT], nodes[worker]["auditHeadSHA256"], request, target, ("accepted", "succeeded"),
+    )
+    require(len(control_records) == 1 and control_records == worker_records, "S7 audit payload or plan digests differ")
+
+
 def validate_measurement(report, config):
     require(report.get("schemaVersion") == 1 and report.get("kind") == "hostwright-cluster-network-measurement"
             and report.get("tier") == config["tier"] and report.get("artifactSHA256") == config["artifactSHA256"]
@@ -987,6 +1061,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         is_video = SCREEN.fullmatch(name) is not None
         read = (name == "scenario.json" or (scenario, name) in (("S1", S1_READINESS), ("S14", "measurement.json"))
                 or (scenario == "S2" and name in S2_RECEIPTS) or (scenario == "S11" and name in S11_RECEIPTS)
+                or (scenario == "S7" and name in S7_RECEIPTS)
                 or (scenario == "S8" and name == S8_ROLLOUT) or (scenario == "S12" and name in S12_RECEIPTS))
         limit = VIDEO_LIMIT if is_video else TEXT_LIMIT
         with open_member(member) as source:
@@ -1010,6 +1085,8 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         validate_readiness(documents[S1_READINESS], config)
     if scenario == "S2" and outcome == "passed":
         validate_deployment(receipt, documents, config)
+    if scenario == "S7" and outcome == "passed":
+        validate_operator_observability(receipt, documents, config)
     if scenario == "S8" and outcome == "passed":
         validate_rolling_update(receipt, documents.get(S8_ROLLOUT), config)
     if scenario == "S11" and outcome == "passed":

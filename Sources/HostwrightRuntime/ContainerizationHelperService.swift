@@ -84,6 +84,26 @@ public struct ContainerizationHelperImageEvidence: Codable, Equatable, Sendable 
             operatingSystem: evidence.operatingSystem
         )
     }
+
+    public static func verifiedLocalImage(
+        reference: String, storedDescriptorDigest: String, variantDigest: String, architecture: String, operatingSystem: String
+    ) throws -> Self {
+        let reference = try RuntimeImageLifecycleContract.validatedReference(reference)
+        let stored = try RuntimeImageLifecycleContract.validatedDigest(storedDescriptorDigest)
+        let variant = try RuntimeImageLifecycleContract.validatedDigest(variantDigest)
+        let parts = reference.split(separator: "@", omittingEmptySubsequences: false)
+        let descriptor: String
+        if parts.count == 2 {
+            let pinned = try RuntimeImageLifecycleContract.validatedDigest(String(parts[1]))
+            // The SDK wraps a single image manifest in a local index.
+            guard pinned == stored || pinned == variant else { throw RuntimeImageDigestLockError.evidenceMismatch }
+            descriptor = pinned
+        } else {
+            descriptor = stored
+        }
+        return Self(reference: reference, descriptorDigest: descriptor, variantDigest: variant,
+                    architecture: architecture, operatingSystem: operatingSystem)
+    }
 }
 
 public struct ContainerizationHelperResourceRequest: Codable, Equatable, Sendable {

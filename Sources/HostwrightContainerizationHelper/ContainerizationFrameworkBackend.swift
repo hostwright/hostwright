@@ -1792,10 +1792,14 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
 
     func localImageEvidence(reference: String) async throws -> ContainerizationHelperImageEvidence {
         let image = try await imageStore.get(reference: reference, pull: false)
+        return try await localImageEvidence(for: image)
+    }
+
+    private func localImageEvidence(for image: Containerization.Image) async throws -> ContainerizationHelperImageEvidence {
         let variant = try await image.descriptor(for: .current)
-        return ContainerizationHelperImageEvidence(
+        return try ContainerizationHelperImageEvidence.verifiedLocalImage(
             reference: image.reference,
-            descriptorDigest: image.descriptor.digest,
+            storedDescriptorDigest: image.descriptor.digest,
             variantDigest: variant.digest,
             architecture: Platform.current.architecture,
             operatingSystem: Platform.current.os
@@ -1807,21 +1811,14 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         var byDigest: [String: ContainerizationHelperImageRecord] = [:]
         for image in images.sorted(by: { $0.reference < $1.reference }) {
             try Task.checkCancellation()
-            guard let variant = try? await image.descriptor(for: .current) else { continue }
-            let evidence = ContainerizationHelperImageEvidence(
-                reference: image.reference,
-                descriptorDigest: image.descriptor.digest,
-                variantDigest: variant.digest,
-                architecture: Platform.current.architecture,
-                operatingSystem: Platform.current.os
-            )
-            if let current = byDigest[image.descriptor.digest] {
-                byDigest[image.descriptor.digest] = ContainerizationHelperImageRecord(
+            guard let evidence = try? await localImageEvidence(for: image) else { continue }
+            if let current = byDigest[evidence.descriptorDigest] {
+                byDigest[evidence.descriptorDigest] = ContainerizationHelperImageRecord(
                     evidence: current.evidence,
                     references: (current.references + [image.reference]).sorted()
                 )
             } else {
-                byDigest[image.descriptor.digest] = ContainerizationHelperImageRecord(
+                byDigest[evidence.descriptorDigest] = ContainerizationHelperImageRecord(
                     evidence: evidence,
                     references: [image.reference]
                 )

@@ -60,6 +60,17 @@ final class ClusterDisruptionPlannerTests: XCTestCase {
         XCTAssertEqual(wave.held.map(\.availableAfterDisruption), [1, 1])
     }
 
+    func testPromotionCannotExemptAReplicaSelectedForDisruption() throws {
+        let replicas = placements(for: "web")
+        let planner = try planner(replicas: replicas, mode: .rollout, manifest: manifest(budget: "minAvailable: 2", updateMaxUnavailable: 2))
+        XCTAssertThrowsError(try planner.nextWave(
+            orderedCandidates: Array(replicas.prefix(2)), freshAvailable: Set(replicas),
+            disruptionsInFlight: [], promotedReplacements: [replicas[0]]
+        )) {
+            XCTAssertEqual($0 as? ClusterDisruptionPlanningError, .invalidAvailability)
+        }
+    }
+
     func testDrainAppliesDeclaredMaxUnavailableToOnlySourceReplicas() throws {
         let replicas = placements(for: "web")
         let remote = replicas[0]

@@ -12,11 +12,16 @@ package enum ClusterNodeMetadataError: Error, StateTransactionPreservedError {
     case reservedKey, targetUnavailable, metadataTooLarge
 }
 
-struct ClusterNodeMetadata: Equatable {
+struct ClusterNodeMetadata: Equatable, Encodable {
     private static let maximumEncodedBytes = 65_536
 
     var labels: [String: String]
     var taints: [NodeTaint]
+
+    init(labels: [String: String], taints: [NodeTaint]) {
+        self.labels = labels
+        self.taints = taints
+    }
 
     init(labelsJSON: String, taintsJSON: String) throws {
         let decoder = JSONDecoder()
@@ -63,6 +68,18 @@ package struct ClusterNodeMetadataRepository: Sendable {
 
     package init(store: SQLiteStateStore) {
         self.store = store
+    }
+
+    static func requirePlacementMetadata(_ binding: SchedulerDecisionWorkloadBinding, on connection: SQLiteConnection) throws {
+        guard let digest = binding.nodeMetadataDigest else { return }
+        let row = try connection.query(
+            "SELECT labels_json, taints_json FROM cluster_nodes WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0",
+            bindings: [.text(binding.nodeID.uuidString.lowercased())]
+        ).first
+        guard let labels = row?[0], let taints = row?[1],
+              try SchedulerAdmissionCanonicalJSON.digest(ClusterNodeMetadata(labelsJSON: labels, taintsJSON: taints)) == digest else {
+            throw SchedulerAdmissionError.staleInput(field: "node-placement-metadata")
+        }
     }
 
     package func target(nameOrUUID identifier: String) throws -> UUID? {

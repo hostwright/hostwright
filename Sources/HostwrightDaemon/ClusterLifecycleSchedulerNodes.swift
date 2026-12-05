@@ -9,20 +9,29 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
 
     func snapshot(
         input: SchedulerEngineInput, identity: ClusterNodeRepository.ControlIdentity,
-        provider: String, runtime: String, now: Date, refreshControl: Bool = true
+        provider: String, runtime: String, now: Date, refreshControl: Bool = true,
+        pressure: SchedulerPressureAuthorityCoordinator? = nil
     ) throws -> SchedulerPlanningSnapshot {
+        guard input.pendingWorkloads.allSatisfy({ workload in
+            workload.requirements.controlHostNodeID.map { $0 == identity.nodeUUID } ?? true
+        }) else {
+            throw SchedulerAdmissionError.staleInput(field: "cluster-control-identity")
+        }
         let roster = ClusterNodeRepository(store: store)
         if refreshControl {
-            let control = try ClusterControlCapacitySampler(store: store).measure(nodeID: identity.nodeUUID, now: now)
+            let control = try ClusterControlCapacitySampler(store: store).measure(
+                nodeID: identity.nodeUUID, now: now, pressure: pressure
+            )
             try roster.recordLocalControlReport(control, identity: identity, now: now)
         }
 
         var reports: [UUID: ClusterNodeCapacityReport] = [:]
+        var metadataDigests: [UUID: String] = [:]
         var exclusions: [UUID: String] = [:]
         var nodes: [SchedulerNode] = []
         var cursor: String?
         repeat {
-            let page = try roster.list(after: cursor, now: now)
+            let page = try roster.list(after: cursor, now: now, includeMetadata: true)
             cursor = page.nextName
             for entry in page.nodes {
                 if let reason = Self.exclusionReason(entry) {
@@ -31,6 +40,9 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                 }
                 guard let report = entry.capacity else {
                     throw SchedulerAdmissionError.staleInput(field: "cluster-capacity")
+                }
+                guard let metadataDigest = try entry.placementMetadataDigest() else {
+                    throw SchedulerAdmissionError.staleInput(field: "node-placement-metadata")
                 }
                 let admissions = store.schedulerAdmissions
                 let allocation = try admissions.nodeCapacity(nodeID: entry.nodeUUID) == nil
@@ -44,10 +56,11 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                     nodeID: entry.nodeUUID, capacity: report.capacity.capacity, allocation: allocation,
                     architecture: "arm64", runtime: isControl ? runtime : "unreported",
                     provider: isControl ? provider : "unreported",
-                    labels: ["hostwright.io/node": entry.name, "hostwright.io/architecture": "arm64"]
+                    labels: entry.schedulerLabels, taints: entry.taints ?? []
                 )
-                nodes.append(try SchedulerNode(snapshot: placement, posture: report.pressure.posture))
+                nodes.append(try SchedulerNode(snapshot: placement, topologyDomains: placement.labels, posture: report.pressure.posture))
                 reports[entry.nodeUUID] = report
+                metadataDigests[entry.nodeUUID] = metadataDigest
             }
         } while cursor != nil
         guard try roster.localControlIdentity() == identity else {
@@ -59,7 +72,8 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
             )),
             controlNodeID: identity.nodeUUID,
             reports: reports,
-            exclusions: exclusions
+            exclusions: exclusions,
+            metadataDigests: metadataDigests
         )
     }
 
@@ -84,11 +98,21 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
     }
 }
 
+extension ClusterNodeStatusRecord {
+    var schedulerLabels: [String: String] {
+        var placementLabels = labels ?? [:]
+        placementLabels["hostwright.io/node"] = name
+        placementLabels["hostwright.io/architecture"] = "arm64"
+        return placementLabels
+    }
+}
+
 struct SchedulerPlanningSnapshot: Sendable {
     let input: SchedulerEngineInput
     var controlNodeID: UUID? = nil
     var reports: [UUID: ClusterNodeCapacityReport] = [:]
     var exclusions: [UUID: String] = [:]
+    var metadataDigests: [UUID: String] = [:]
 
     func encodeDecision(_ decision: SchedulerDecision) throws -> Data {
         let data = try ControlPlaneCanonicalJSON.encode(decision)

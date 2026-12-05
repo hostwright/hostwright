@@ -313,6 +313,7 @@ public struct SchedulerAdmissionRepository: Sendable {
                               artifact.lifecyclePlanDigest == authority.lifecyclePlanDigest else {
                             throw SchedulerAdmissionError.staleInput(field: "atomic-retained-reservation")
                         }
+                        try ClusterNodeMetadataRepository.requirePlacementMetadata(binding, on: connection)
                         let state = try requiredFenceState(current.nodeID, on: connection)
                         try requireExpectedNodeEpoch(authority.expectedNodeEpoch, current: state.nodeEpoch, nodeID: current.nodeID)
                         try requireAllocatedReservationToken(current.fencingToken, state: state, nodeID: current.nodeID)
@@ -364,15 +365,14 @@ public struct SchedulerAdmissionRepository: Sendable {
                 field: "apply-workload-project-scope"
             )
         }
+        try ClusterNodeMetadataRepository.requirePlacementMetadata(workloadBinding, on: connection)
         guard artifact.configDigest == currentAuthority.configDigest,
               artifact.profileDigest == currentAuthority.profileDigest,
               artifact.lifecyclePlanDigest == currentAuthority.lifecyclePlanDigest,
               workloadBinding.capacityDigest == currentAuthority.nodeCapacityDigest,
               workloadBinding.capacityGeneration
                 == currentAuthority.nodeCapacityGeneration else {
-            throw SchedulerAdmissionError.staleInput(
-                field: "apply-authority"
-            )
+            throw SchedulerAdmissionError.staleInput(field: "apply-authority")
         }
         let authority = try SchedulerAdmissionAuthority(
             nodeCapacityDigest: currentAuthority.nodeCapacityDigest,
@@ -576,15 +576,14 @@ public struct SchedulerAdmissionRepository: Sendable {
                         field: "preemption-decision-binding"
                     )
                 }
+                try ClusterNodeMetadataRepository.requirePlacementMetadata(workloadBinding, on: connection)
                 guard artifact.configDigest == currentAuthority.configDigest,
                       artifact.profileDigest == currentAuthority.profileDigest,
                       artifact.lifecyclePlanDigest == currentAuthority.lifecyclePlanDigest,
                       workloadBinding.capacityDigest == currentAuthority.nodeCapacityDigest,
                       workloadBinding.capacityGeneration
                           == currentAuthority.nodeCapacityGeneration else {
-                    throw SchedulerAdmissionError.staleInput(
-                        field: "apply-authority"
-                    )
+                    throw SchedulerAdmissionError.staleInput(field: "apply-authority")
                 }
                 try validateCurrentPressure(
                     nodeID: workloadBinding.nodeID,

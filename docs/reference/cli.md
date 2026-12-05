@@ -547,7 +547,8 @@ hostwright explain placement web --config hostwright.yaml --from-replica 8 --inp
 ```
 
 In JSON output, pass `nextReplica` to `--from-replica` and `inputDigest` to
-`--input-digest`. If the inputs changed, start again at replica zero.
+`--input-digest`. If the inputs changed, start again at replica zero. Changes
+to saved node labels, taints, or capacity reports can invalidate a continuation.
 The command does not reserve resources or confirm a deployment.
 
 ## `hostwright scheduler status|plan|simulate|explain|apply|release`

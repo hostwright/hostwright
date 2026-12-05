@@ -52,12 +52,18 @@ enum LocalLifecycleScheduler {
                 Set(workload.request.resourceNames).isSubset(of: ["cpu", "memory"]) &&
                     workload.requirements.acceleratorRequirements == .zero &&
                     workload.preemptionEligibility == .nonPreempting &&
-                    workload.topology.spreadKey == nil &&
+                    supportsSpreadPreference(workload) &&
                     workload.topology.preferredDomainValues.isEmpty &&
                     workload.topology.affinityWorkloadIDs.isEmpty && workload.topology.antiAffinityWorkloadIDs.isEmpty &&
-                    workload.topology.preferredAffinity.isEmpty && workload.topology.preferredAntiAffinity.isEmpty &&
                     workload.locality == .none && workload.disruption == .default
             }
+    }
+
+    private static func supportsSpreadPreference(_ workload: SchedulerWorkload) -> Bool {
+        guard let key = workload.topology.spreadKey else { return true }
+        return workload.requirements.affinity.topologySpreads.contains {
+            $0.whenUnsatisfiable == .scheduleAnyway && $0.topologyKey == key && $0.groupID == workload.topology.groupID
+        }
     }
 
     static func configure(
@@ -84,17 +90,26 @@ enum LocalLifecycleScheduler {
             let roster = ClusterNodeRepository(store: store)
             let now = Date()
             let report: ClusterNodeCapacityReport
-            let nodeLabel: String
+            let labels: [String: String]
+            let taints: [NodeTaint]
+            let nodeMetadataDigest: String?
             if let control = try roster.localControlIdentity() {
                 report = try ClusterControlCapacitySampler(store: store).measure(nodeID: control.nodeUUID, now: now)
                 try roster.recordLocalControlReport(report, identity: control, now: now)
-                nodeLabel = try roster.load(nameOrUUID: control.nodeUUID.uuidString, now: now)?.name ?? "control"
+                guard let node = try roster.load(nameOrUUID: control.nodeUUID.uuidString, now: now) else {
+                    throw SchedulerAdmissionError.staleInput(field: "cluster-control-identity")
+                }
+                labels = node.schedulerLabels
+                taints = node.taints ?? []
+                nodeMetadataDigest = try node.placementMetadataDigest()
             } else {
                 try roster.requireStandaloneScheduling()
                 report = try ClusterControlCapacitySampler(store: store).measure(
                     nodeID: ClusterControlCapacitySampler.standaloneNodeID, now: now, pressure: pressure
                 )
-                nodeLabel = "local"
+                labels = ["hostwright.io/node": "local", "hostwright.io/architecture": "arm64"]
+                taints = []
+                nodeMetadataDigest = nil
             }
             let config = try Data(contentsOf: URL(fileURLWithPath: configPath))
             let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
@@ -102,7 +117,7 @@ enum LocalLifecycleScheduler {
                 capacity: report.capacity, pressure: report.pressure,
                 configDigest: SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined(),
                 profileDigest: SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined(),
-                labels: ["hostwright.io/node": nodeLabel, "hostwright.io/architecture": "arm64"],
+                labels: labels, taints: taints, nodeMetadataDigest: nodeMetadataDigest,
                 observedAt: Date()
             )
         }

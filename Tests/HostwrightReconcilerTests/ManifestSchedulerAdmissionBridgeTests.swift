@@ -12,18 +12,9 @@ final class ManifestSchedulerAdmissionBridgeTests: XCTestCase {
     )
 
     func testDeferredPoliciesRemainMappableButCannotAuthorizeLocalRuntime() throws {
-        let preference = HostwrightSchedulingPreference(
-            weight: 5,
-            match: HostwrightSchedulingSelector(key: "zone", operator: .in, values: ["east"])
-        )
         let policies: [(HostwrightSchedulingPolicy, String)] = [
             (.init(preemption: .lowerPriority), "scheduling.preemption"),
-            (.init(disruption: .init(maxUnavailable: 1)), "scheduling.disruption"),
-            (.init(preferredAffinity: [preference]), "scheduling.preferredAffinity"),
-            (.init(preferredAntiAffinity: [preference]), "scheduling.preferredAntiAffinity"),
-            (.init(topologySpread: [.init(
-                topologyKey: "zone", maxSkew: 1, whenUnsatisfiable: .scheduleAnyway
-            )]), "scheduling.topologySpread.scheduleAnyway")
+            (.init(disruption: .init(maxUnavailable: 1)), "scheduling.disruption")
         ]
         for (policy, field) in policies {
             let manifest = HostwrightManifest(version: 3, project: "demo", services: [
@@ -373,7 +364,7 @@ final class ManifestSchedulerAdmissionBridgeTests: XCTestCase {
             )
         )
         let admission = try XCTUnwrap(
-            try ManifestSchedulerAdmissionBridge.map(
+            try ManifestSchedulerAdmissionBridge.admit(
                 manifest: HostwrightManifest(
                     version: 3,
                     project: "demo",
@@ -642,7 +633,7 @@ final class ManifestSchedulerAdmissionBridgeTests: XCTestCase {
             )
         )
         let soft = try XCTUnwrap(
-            try ManifestSchedulerAdmissionBridge.map(
+            try ManifestSchedulerAdmissionBridge.admit(
                 manifest: HostwrightManifest(version: 3, project: "demo", services: [softService]),
                 subjectID: "owner"
             ).first

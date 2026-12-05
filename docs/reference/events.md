@@ -54,4 +54,6 @@ The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
 An authenticated heartbeat samples application payload bytes and open streams.
 When the controller retires a link, its disconnect record includes any payload
-bytes exchanged since the last sample. The metrics omit node and operation labels.
+bytes exchanged since the last sample. A new connection clears the previous
+link's open-stream sample, even if the previous link has no disconnect record.
+The metrics omit node and operation labels.

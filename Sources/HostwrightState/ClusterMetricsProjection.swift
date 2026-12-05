@@ -16,11 +16,12 @@ func clusterMetricSeries(
         """
         SELECT type, substr(payload_json_redacted, 1, 2049)
         FROM event_ledger
-        WHERE source = ? AND type IN (?, ?, ?)
+        WHERE source = ? AND type IN (?, ?, ?, ?)
         ORDER BY rowid
         """,
         bindings: [
             .text(ClusterEventPayload.source),
+            .text(ClusterEventKind.linkConnected.rawValue),
             .text(ClusterEventKind.linkHeartbeat.rawValue),
             .text(ClusterEventKind.linkDisconnected.rawValue),
             .text(ClusterEventKind.assignmentCompleted.rawValue)
@@ -39,6 +40,10 @@ func clusterMetricSeries(
             }
         }
         switch kind {
+        case .linkConnected:
+            if let previous = openStreamsByNode[payload.nodeUUID], previous.linkID != payload.clusterOperationUUID {
+                openStreamsByNode.removeValue(forKey: payload.nodeUUID)
+            }
         case .linkHeartbeat:
             guard let sample = payload.link else { return }
             roundTrip.record(sample.roundTripMilliseconds)

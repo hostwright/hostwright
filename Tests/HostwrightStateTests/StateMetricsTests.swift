@@ -22,6 +22,11 @@ final class StateMetricsTests: XCTestCase {
             )
             try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: firstNode)
             let replacement = ClusterOperationContext()
+            try store.events.appendClusterEvent(.linkConnected, operation: replacement, nodeUUID: secondNode)
+            let reopened = SQLiteStateStore(path: store.path)
+            let reconnected = try StateMetricsService(store: reopened).snapshot()
+            XCTAssertEqual(reconnected.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+            XCTAssertEqual(reconnected.series.first { $0.name == ClusterMetric.transferredBytes }?.value, 384)
             try store.events.appendClusterEvent(.linkHeartbeat, operation: replacement, nodeUUID: secondNode,
                                                link: ClusterLinkMeasurement(openStreams: 2))
             XCTAssertThrowsError(try store.events.appendClusterEvent(

@@ -5,6 +5,48 @@ import XCTest
 @testable import HostwrightState
 
 extension HostwrightStateTests {
+    func testClusterDependencyFactsSequenceLocalObservationsAcrossReopen() throws {
+        try withTemporaryStore { store, database in
+            let fixture = try DependencyFactsFixture()
+            try fixture.prepare(store)
+            let assignment = fixture.assignment
+            let authority = try fixture.sessionAuthority()
+            let target = try DependencyFactsFixture.makeTarget(
+                project: assignment.binding.projectUUID, node: fixture.worker, service: "app", epoch: 2,
+                generation: assignment.binding.generation
+            )
+            let facts = ClusterDependencyFactRepository(store: store)
+            let initial = try facts.recordLocal(
+                target: target, state: .ready, resourceUUID: fixture.resource,
+                assignment: assignment, observedAt: fixture.time(), now: fixture.time(), authority: authority
+            )
+            XCTAssertEqual(initial.sequence, 1)
+            XCTAssertEqual(initial.clusterOperationUUID, assignment.clusterOperationUUID)
+
+            let reopened = ClusterDependencyFactRepository(store: SQLiteStateStore(path: database.path))
+            XCTAssertThrowsError(try reopened.recordLocal(
+                target: target, state: .ready, resourceUUID: fixture.resource,
+                assignment: assignment, observedAt: fixture.time(-1_000), now: fixture.time(), authority: authority
+            )) { XCTAssertEqual($0 as? ClusterDependencyFactError, .staleObservation) }
+            XCTAssertThrowsError(try reopened.recordLocal(
+                target: fixture.target, state: .ready, resourceUUID: fixture.resource,
+                assignment: assignment, observedAt: fixture.time(), now: fixture.time(), authority: authority
+            )) { XCTAssertEqual($0 as? ClusterDependencyFactError, .unauthorizedSource) }
+            let unavailable = try reopened.recordLocal(
+                target: target, state: .unavailable, resourceUUID: nil,
+                assignment: assignment, observedAt: fixture.time(1_000), now: fixture.time(1_000), authority: authority
+            )
+            XCTAssertEqual(unavailable.sequence, initial.sequence + 1)
+            XCTAssertEqual(unavailable.state, .unavailable)
+
+            try fixture.persist(fixture.successor(), store: store)
+            XCTAssertThrowsError(try reopened.recordLocal(
+                target: target, state: .ready, resourceUUID: fixture.resource,
+                assignment: assignment, observedAt: fixture.time(2_000), now: fixture.time(2_000), authority: authority
+            )) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment) }
+        }
+    }
+
     func testClusterDependencyFactsKeepNewerUnavailabilityAfterReopen() throws {
         try withTemporaryStore { store, database in
             let fixture = try DependencyFactsFixture()
@@ -246,14 +288,17 @@ struct DependencyFactsFixture {
         )
     }
 
-    func persist(_ accepted: ClusterAcceptedAssignment, store: SQLiteStateStore) throws {
-        let session = try ClusterWorkerAssignmentAuthority(
+    func sessionAuthority() throws -> ClusterWorkerAssignmentAuthority {
+        try ClusterWorkerAssignmentAuthority(
             clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control, caSHA256: authority,
             certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
             expiresAt: Date().addingTimeInterval(120)
         )
+    }
+
+    func persist(_ accepted: ClusterAcceptedAssignment, store: SQLiteStateStore) throws {
         let admission = try ClusterWorkerAssignmentJournal(store: store).accept(
-            accepted.binding, inputs: accepted.inputs, operationUUID: accepted.clusterOperationUUID, authority: session
+            accepted.binding, inputs: accepted.inputs, operationUUID: accepted.clusterOperationUUID, authority: sessionAuthority()
         )
         XCTAssertEqual(admission, .accepted)
     }
@@ -273,12 +318,14 @@ struct DependencyFactsFixture {
         }
     }
 
-    private static func makeTarget(project: UUID, node: UUID, service: String, epoch: Int64) throws -> ClusterDependencyTarget {
+    fileprivate static func makeTarget(
+        project: UUID, node: UUID, service: String, epoch: Int64, generation: Int64 = 6
+    ) throws -> ClusterDependencyTarget {
         let placement = try XCTUnwrap(UUID(uuidString: ClusterOwnershipPlacement.identifier(
             projectUUID: project, service: service, replicaIndex: 0, nodeUUID: node, epoch: epoch
         )))
         return try ClusterDependencyTarget(
-            projectUUID: project, nodeUUID: node, placementID: placement, placementEpoch: epoch, assignmentGeneration: 6
+            projectUUID: project, nodeUUID: node, placementID: placement, placementEpoch: epoch, assignmentGeneration: generation
         )
     }
 }

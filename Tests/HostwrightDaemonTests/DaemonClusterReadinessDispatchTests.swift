@@ -1,0 +1,172 @@
+import Foundation
+import HostwrightCluster
+import HostwrightControlPlane
+@testable import HostwrightDaemon
+import HostwrightManifest
+import HostwrightReconciler
+import HostwrightState
+import Synchronization
+import XCTest
+
+final class DaemonClusterReadinessDispatchTests: XCTestCase {
+    func testConfirmedDependencyChainRevisitsWorkersAndRestoresExactWait() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-gate-chain-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let firstStore = SQLiteStateStore(path: root.appendingPathComponent("first.sqlite").path)
+        let secondStore = SQLiteStateStore(path: root.appendingPathComponent("second.sqlite").path)
+        try store.migrate()
+        try firstStore.migrate()
+        try secondStore.migrate()
+        let workers = try MeasuredWorkerLink.makeWorkers(controlStore: store, count: 2)
+        let first = workers[0]
+        let second = workers[1]
+        let links = DaemonClusterControlLinks()
+        let repository = ClusterWorkerRemovalRepository(store: store)
+        let dispatch = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+        let project = UUID()
+        let operation = UUID()
+        let firstDigest = String(repeating: "a", count: 64)
+        let secondDigest = String(repeating: "b", count: 64)
+        let manifest = try ManifestValidator.validated("""
+            version: 3
+            project: chain
+            services:
+              db:
+                image: local/db:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+              api:
+                image: local/api:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                dependsOn: {db: completed}
+                probes:
+                  readiness:
+                    exec: ["/bin/check-ready"]
+              web:
+                image: local/web:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                dependsOn: {api: ready}
+            """)
+        let db = ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: first.workerID, epoch: 1)
+        let api = ClusterReplicaPlacement(serviceName: "api", replicaIndex: 0, nodeUUID: second.workerID, epoch: 1)
+        let web = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: first.workerID, epoch: 1)
+        let dbID = try XCTUnwrap(UUID(uuidString: db.placementID(projectUUID: project)))
+        let apiID = try XCTUnwrap(UUID(uuidString: api.placementID(projectUUID: project)))
+        let webID = try XCTUnwrap(UUID(uuidString: web.placementID(projectUUID: project)))
+        let placement = ClusterPlacementMap(projectUUID: project, replicas: [db, api, web])
+        let inputs = try ClusterAssignmentRecoveryInputs(
+            canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+            canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self)
+        )
+        let offers = try Dictionary(uniqueKeysWithValues: workers.map { worker in
+            (worker.workerID, try ClusterAssignmentOffer(
+                assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(), inputs: inputs
+            ))
+        })
+        let state = Mutex(ExchangeState())
+
+        @Sendable func facts(_ request: ClusterWorkerReadinessCollection, placementID: UUID) -> [ClusterDependencyFact] {
+            XCTAssertEqual(request.operationUUID, operation)
+            XCTAssertEqual(request.targets.map(\.placementID), [placementID])
+            XCTAssertEqual(request.binding.assignmentUUID, offers[request.targetNodeUUID]?.assignmentUUID)
+            return state.withLock { state in
+                state.sequence += 1
+                let ready = placementID == dbID ? state.actions.contains("db") : state.apiReady && state.actions.contains("api")
+                return request.targets.map { target in
+                    ClusterDependencyFact(
+                        clusterOperationUUID: operation, target: target, sequence: state.sequence,
+                        state: ready ? (placementID == dbID ? .completed : .ready) : .unavailable,
+                        observedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1_000),
+                        resourceUUID: ready ? target.placementID : nil, restartVerified: nil
+                    )
+                }
+            }
+        }
+
+        func register(_ worker: MeasuredWorkerLink, _ session: ClusterEnrolledHeartbeat.ControlSession) throws {
+            try links.register(.init(
+                target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431", serverSHA256: session.worker.certificateSHA256),
+                authority: worker.authority, session: session
+            ), repository: repository)
+        }
+
+        try await first.withSession(workerStore: firstStore, planSlice: { _, _ in firstDigest }, executeSlice: { request, hash, _ in
+            XCTAssertEqual(request.operationUUID, operation)
+            XCTAssertEqual(hash, firstDigest)
+            return state.withLock { state in
+                if !state.actions.contains("db") { state.actions.append("db") }
+                guard state.received[apiID] == .ready else {
+                    return .init(status: .interrupted, operationUUID: operation, nodePlanSHA256: hash, waitingPlacementID: webID)
+                }
+                state.actions.append("web")
+                return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: hash)
+            }
+        }, deliverReadiness: { request, _ in
+            XCTAssertEqual(request.facts.map(\.target.placementID), [apiID])
+            state.withLock { $0.received[apiID] = request.facts.first?.state }
+        }, collectReadiness: { request, _ in facts(request, placementID: dbID) }) { firstSession, _ in
+            try register(first, firstSession)
+            try await second.withSession(workerStore: secondStore, planSlice: { _, _ in secondDigest }, executeSlice: { request, hash, _ in
+                XCTAssertEqual(request.operationUUID, operation)
+                XCTAssertEqual(hash, secondDigest)
+                return state.withLock { state in
+                    guard state.received[dbID] == .completed else {
+                        return .init(status: .interrupted, operationUUID: operation, nodePlanSHA256: hash, waitingPlacementID: apiID)
+                    }
+                    state.actions.append("api")
+                    return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: hash)
+                }
+            }, deliverReadiness: { request, _ in
+                XCTAssertEqual(request.facts.map(\.target.placementID), [dbID])
+                state.withLock { $0.received[dbID] = request.facts.first?.state }
+            }, collectReadiness: { request, _ in facts(request, placementID: apiID) }) { secondSession, _ in
+                try register(second, secondSession)
+                let preview = try await dispatch.preview(offers: offers, operationUUID: operation, command: .up,
+                                                         timeoutSeconds: 30, parallelism: 2)
+                XCTAssertEqual(preview.commitment.crossNodeDependencyEdges.count, 2)
+                let digest = preview.commitment.clusterPlanSHA256
+                let waiting = try await dispatch.execute(preview, confirmation: digest)
+                XCTAssertEqual(state.withLock { $0.actions }, ["db", "api"])
+                XCTAssertEqual(state.withLock { $0.received[apiID] }, .unavailable)
+                XCTAssertEqual(waiting.first { $0.nodeUUID == first.workerID }?.result?.waitingPlacementID, webID)
+                XCTAssertEqual(waiting.first { $0.nodeUUID == second.workerID }?.result?.status, .succeeded)
+
+                let reopened = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+                let authority = first.authority
+                func restore(_ commitment: ClusterPlanCommitment) throws -> DaemonClusterWorkerLifecycleDispatch.Preview {
+                    try reopened.restore(
+                        offers: offers, operationUUID: operation, timeoutSeconds: 30, parallelism: 2,
+                        commitment: commitment, expectedClusterSHA256: commitment.clusterPlanSHA256, clusterUUID: authority.clusterUUID,
+                        membershipEpoch: authority.membershipEpoch, authoritySHA256: authority.authoritySHA256,
+                        authorityGeneration: authority.authorityGeneration
+                    )
+                }
+                XCTAssertThrowsError(try restore(ClusterPlanCommitment(nodePlans: preview.commitment.nodePlans))) {
+                    XCTAssertEqual($0 as? ClusterPlanCommitmentError, .confirmationMismatch)
+                }
+                state.withLock { $0.apiReady = true }
+                let restored = try restore(preview.commitment)
+                let finished = try await reopened.execute(
+                    restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID]
+                )
+                XCTAssertEqual(state.withLock { $0.actions }, ["db", "api", "web"])
+                XCTAssertEqual(finished.first { $0.nodeUUID == first.workerID }?.result?.status, .succeeded)
+                XCTAssertEqual(finished.first { $0.nodeUUID == second.workerID }?.result?.status, .alreadySucceeded)
+            }
+        }
+    }
+
+    private struct ExchangeState {
+        var actions: [String] = []
+        var received: [UUID: ClusterDependencyState] = [:]
+        var sequence: Int64 = 0
+        var apiReady = false
+    }
+}

@@ -77,6 +77,17 @@ S15_CONTROL_AUDIT = "control-audit.json"
 S15_WORKER_AUDIT = "worker-audit.json"
 S15_RECEIPTS = {S15_OBSERVATION, S15_CONTROL_AUDIT, S15_WORKER_AUDIT}
 S8_ROLLOUT = "rollout-observation.json"
+S9_BEFORE = "drain-before.json"
+S9_PREVIEW = "drain-preview.json"
+S9_COMPLETION = "drain-completed.json"
+S9_AFTER = "drain-after.json"
+S9_QUEUE_BEFORE = "queue-before.json"
+S9_QUEUE_REFUSAL = "queue-refusal.json"
+S9_QUEUE_AFTER = "queue-after.json"
+S9_UNCORDON = "uncordon.json"
+S9_SCHEDULING = "uncordoned-up-preview.json"
+S9_RECEIPTS = {S9_BEFORE, S9_PREVIEW, S9_COMPLETION, S9_AFTER, S9_QUEUE_BEFORE, S9_QUEUE_REFUSAL,
+               S9_QUEUE_AFTER, S9_UNCORDON, S9_SCHEDULING}
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
 S11_RECOVERED = "restart-recovered.json"
@@ -755,6 +766,96 @@ def validate_restart(receipt, documents, config):
         require(recovered[1] == old[1], "S11 replaced a replica that had already started before restart")
 
 
+def drain_status(page, project, service=None):
+    require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
+            and reported_uuid(page.get("projectUUID")) == project and reported_uuid(page.get("operationUUID"))
+            and page.get("nextReplicaOffset") is None
+            and isinstance(page.get("replicas"), list) and len(page["replicas"]) == 1,
+            "S9 needs a complete project status page for a single replica")
+    replica = page["replicas"][0]
+    require(isinstance(replica, dict) and isinstance(replica.get("service"), str)
+            and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", replica["service"])
+            and (service is None or replica["service"] == service)
+            and type(replica.get("index")) is int and replica["index"] == 0
+            and reported_uuid(replica.get("nodeUUID")) and reported_uuid(replica.get("placementID"))
+            and type(replica.get("assignmentGeneration")) is int and 0 < replica["assignmentGeneration"] < 2**63
+            and replica.get("assignmentOutcome") == "executed" and replica.get("observationStatus") == "observed",
+            "S9 needs a current executed assignment for the expected replica")
+    observation = replica.get("observation")
+    require(isinstance(observation, dict) and observation.get("lifecycle") == "running"
+            and reported_uuid(observation.get("resourceUUID")) == reported_uuid(replica["placementID"])
+            and type(observation.get("observedAtMilliseconds")) is int and 0 < observation["observedAtMilliseconds"] < 2**64,
+            "S9 needs a running observation of the exact placement")
+    return replica
+
+
+def validate_drain(receipt, documents, config):
+    require(S9_RECEIPTS <= documents.keys() and receipt["checks"] == {
+        "stateless-moved": S9_COMPLETION, "stateful-refusal": S9_QUEUE_REFUSAL, "uncordon": S9_UNCORDON,
+    }, "S9 needs the exact drain, queue refusal, and uncordon attachments")
+    preview = documents[S9_PREVIEW]
+    identity = ("projectUUID", "sourceNodeUUID", "operationUUID", "confirmationSHA256")
+    require(isinstance(preview, dict) and preview.keys() == {"kind", "moves", *identity}
+            and preview["kind"] == "node.drain.project-preview"
+            and isinstance(preview["moves"], list) and len(preview["moves"]) == 1 and digest(preview["confirmationSHA256"]),
+            "S9 needs a single-move fenced drain preview")
+    project, source, operation = (reported_uuid(preview[key]) for key in identity[:3])
+    require(project and operation and source in config["workerNodeUUIDs"] and source in receipt["nodeEvidence"],
+            "S9 requires the exact project, operation, and enrolled source worker")
+    before = drain_status(documents[S9_BEFORE], project)
+    after = drain_status(documents[S9_AFTER], project, before["service"])
+    move = preview["moves"][0]
+    require(isinstance(move, dict) and move.keys() == {"serviceName", "replicaIndex", "nodeUUID", "epoch"}
+            and before["service"] == move["serviceName"] and type(move["replicaIndex"]) is int and move["replicaIndex"] == 0
+            and type(move["epoch"]) is int and 1 < move["epoch"] < 2**63,
+            "S9 drain preview does not move the original replica")
+    destination = reported_uuid(move["nodeUUID"])
+    require(destination in {config["controlNodeUUID"], *config["workerNodeUUIDs"]} and destination != source
+            and {config["controlNodeUUID"], destination} <= receipt["nodeEvidence"].keys()
+            and reported_uuid(before["nodeUUID"]) == source and reported_uuid(after["nodeUUID"]) == destination
+            and reported_uuid(before["placementID"]) == s2_placement_id(project, before["service"], 0, source, move["epoch"] - 1)
+            and reported_uuid(after["placementID"]) == s2_placement_id(project, after["service"], 0, destination, move["epoch"])
+            and reported_uuid(documents[S9_BEFORE]["operationUUID"]) != operation
+            and reported_uuid(documents[S9_AFTER]["operationUUID"]) == operation,
+            "S9 running placement did not move from the source to the previewed destination")
+    completion = documents[S9_COMPLETION]
+    require(isinstance(completion, dict) and completion.keys() == {"kind", "nodeOutcomes", *identity}
+            and completion["kind"] == "node.drain.project"
+            and all(reported_uuid(completion[key]) == reported_uuid(preview[key]) for key in identity[:3])
+            and completion["confirmationSHA256"] == preview["confirmationSHA256"],
+            "S9 confirmed drain does not match the preview")
+    outcomes = completion["nodeOutcomes"]
+    require(isinstance(outcomes, dict) and outcomes.keys() == {destination}
+            and isinstance(outcomes[destination], dict) and outcomes[destination].get("status") == "executed",
+            "S9 confirmed drain did not execute the destination assignment")
+
+    queue_before = documents[S9_QUEUE_BEFORE]
+    queue_after = documents[S9_QUEUE_AFTER]
+    queue_project = reported_uuid(queue_before.get("projectUUID")) if isinstance(queue_before, dict) else None
+    require(queue_project and queue_project != project, "S9 needs a separate stateful queue project")
+    old = drain_status(queue_before, queue_project, "queue")
+    current = drain_status(queue_after, queue_project, "queue")
+    require(reported_uuid(queue_before["operationUUID"]) == reported_uuid(queue_after["operationUUID"])
+            and reported_uuid(old["nodeUUID"]) == reported_uuid(current["nodeUUID"]) == source
+            and reported_uuid(old["placementID"]) == reported_uuid(current["placementID"])
+            and old["assignmentGeneration"] == current["assignmentGeneration"]
+            and old["observation"].get("runtimeInstanceUUID") == current["observation"].get("runtimeInstanceUUID")
+            and old["observation"]["observedAtMilliseconds"] < current["observation"]["observedAtMilliseconds"],
+            "S9 stateful queue did not retain its original running assignment")
+    require(documents[S9_QUEUE_REFUSAL] == {
+        "kind": "error", "code": "HW-SECURITY-001", "exitCode": 71,
+        "message": "Drain is held for stateful or secret-using service 'queue'.",
+    }, "S9 needs the queue-specific stateful drain refusal")
+    uncordon = documents[S9_UNCORDON]
+    require(isinstance(uncordon, dict) and uncordon.keys() == {"kind", "nodeUUID", "cordoned"}
+            and uncordon["kind"] == "node.uncordon" and uncordon["nodeUUID"] == source and uncordon["cordoned"] is False,
+            "S9 needs successful uncordon of the same worker")
+    scheduling = placement_dry_run(documents[S9_SCHEDULING], config)
+    require(scheduling["projectUUID"] not in {project, queue_project}
+            and any(replica["nodeUUID"] == source for replica in scheduling["replicas"]),
+            "S9 needs a fresh scheduling preview using the uncordoned worker")
+
+
 def validate_removal_and_reset(receipt, documents, config):
     require(S12_RECEIPTS <= documents.keys(), "S12 requires node remove, reset preview and reset completion JSON")
     checks = receipt["checks"]
@@ -1145,6 +1246,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         read = (name == "scenario.json" or (scenario, name) in (("S1", S1_READINESS), ("S14", "measurement.json"))
                 or (scenario == "S2" and name in S2_RECEIPTS) or (scenario == "S11" and name in S11_RECEIPTS)
                 or (scenario == "S7" and name in S7_RECEIPTS)
+                or (scenario == "S9" and name in S9_RECEIPTS)
                 or (scenario == "S15" and name in S15_RECEIPTS)
                 or (scenario == "S8" and name == S8_ROLLOUT) or (scenario == "S12" and name in S12_RECEIPTS))
         limit = VIDEO_LIMIT if is_video else TEXT_LIMIT
@@ -1173,6 +1275,8 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         validate_operator_observability(receipt, documents, config)
     if scenario == "S8" and outcome == "passed":
         validate_rolling_update(receipt, documents.get(S8_ROLLOUT), config)
+    if scenario == "S9" and outcome == "passed":
+        validate_drain(receipt, documents, config)
     if scenario == "S11" and outcome == "passed":
         validate_restart(receipt, documents, config)
     if scenario == "S12" and outcome == "passed":

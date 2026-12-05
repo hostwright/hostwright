@@ -214,6 +214,29 @@ live `runtimeInstanceUUID` from cluster status for every running replica. Each
 replica already running before the restart must report the same native
 instance afterward with a newer observation timestamp.
 
+For S9 use two existing projects on the same enrolled worker. Place one
+portable replica with an explicit disruption budget allowing its move in one
+project. Place a single `queue` replica backed by a worker-owned named volume
+in the other. Keep the worker cordoned for both drain attempts.
+
+| Capture under `S9/` | Operator command or result |
+| --- | --- |
+| `drain-before.json` | `hostwright status --cluster --project <portable-project> --json` before the drain |
+| `drain-preview.json` | `hostwright node drain <worker> --project <portable-project> --dry-run --json` |
+| `drain-completed.json` | Repeat the drain with `--confirm-plan <confirmationSHA256> --json` |
+| `drain-after.json` | Portable project status after its replica is observed running at the new placement |
+| `queue-before.json` | `hostwright status --cluster --project <queue-project> --json` before attempting the queue drain |
+| `queue-refusal.json` | JSON stderr from `hostwright node drain <worker> --project <queue-project> --dry-run --json` |
+| `queue-after.json` | Queue project status after a fresh observation on the source worker |
+| `uncordon.json` | `hostwright node uncordon <worker> --json` |
+| `uncordoned-up-preview.json` | `hostwright up <manifest> --dry-run --json` for a new portable project whose placement includes the worker |
+
+Use `drain-completed.json`, `queue-refusal.json`, and `uncordon.json` as the
+attachments for `stateless-moved`, `stateful-refusal`, and `uncordon`,
+respectively. Sealing checks the confirmation digest, the old and new
+placement identities, an unchanged running queue assignment, and a new
+scheduling preview on the uncordoned worker.
+
 S14 uses the direct and relayed measurement report as `S14/measurement.json`.
 With one worker, S15 is recorded as unproved. With two enrolled workers,
 use `S15/relay-observation.json` for `worker-to-worker-via-control`. Its

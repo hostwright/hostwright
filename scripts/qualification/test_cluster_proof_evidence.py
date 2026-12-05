@@ -765,6 +765,99 @@ class WorkloadOperationTests(unittest.TestCase):
             self.run_operation([self.preview, pending], confirmation=self.plan, operation=self.operation)
 
 
+class DrainEvidenceTests(unittest.TestCase):
+    def captures(self):
+        project, stateful, scheduled = ("11111111-2222-3333-4444-55555555555" + value for value in "123")
+        before, drained, queue_op, preview_op = ("11111111-2222-3333-4444-55555555555" + value for value in "4567")
+        confirmation = "a" * 64
+        receipt = fixture_receipt("S9", "passed", {
+            "stateless-moved": PROOF.S9_COMPLETION, "stateful-refusal": PROOF.S9_QUEUE_REFUSAL, "uncordon": PROOF.S9_UNCORDON,
+        }, {node: {"stateSHA256": "b" * 64, "auditHeadSHA256": "c" * 64, "eventCursor": 1} for node in (CONTROL, WORKER)})
+        drain = {"projectUUID": project.upper(), "sourceNodeUUID": WORKER.upper(),
+                 "operationUUID": drained.upper(), "confirmationSHA256": confirmation}
+
+        def status(proj, operation, service, node, epoch, moment):
+            placement = PROOF.s2_placement_id(proj, service, 0, node, epoch)
+            return {
+                "kind": "status.cluster.project", "projectUUID": proj.upper(), "operationUUID": operation.upper(),
+                "replicas": [{
+                    "service": service, "index": 0, "nodeUUID": node.upper(), "placementID": placement.upper(),
+                    "assignmentGeneration": 2, "assignmentOutcome": "executed", "observationStatus": "observed",
+                    "observation": {
+                        "lifecycle": "running", "resourceUUID": placement.upper(), "observedAtMilliseconds": moment,
+                        "runtimeInstanceUUID": "11111111-2222-3333-4444-555555555558",
+                    },
+                }],
+            }
+
+        return {
+            "scenario.json": receipt,
+            PROOF.S9_BEFORE: status(project, before, "api", WORKER, 1, 100),
+            PROOF.S9_PREVIEW: {"kind": "node.drain.project-preview", **drain, "moves": [
+                {"serviceName": "api", "replicaIndex": 0, "nodeUUID": CONTROL.upper(), "epoch": 2},
+            ]},
+            PROOF.S9_COMPLETION: {"kind": "node.drain.project", **drain, "nodeOutcomes": {CONTROL: {"status": "executed"}}},
+            PROOF.S9_AFTER: status(project, drained, "api", CONTROL, 2, 200),
+            PROOF.S9_QUEUE_BEFORE: status(stateful, queue_op, "queue", WORKER, 1, 200),
+            PROOF.S9_QUEUE_REFUSAL: {
+                "kind": "error", "code": "HW-SECURITY-001", "exitCode": 71,
+                "message": "Drain is held for stateful or secret-using service 'queue'.",
+            },
+            PROOF.S9_QUEUE_AFTER: status(stateful, queue_op, "queue", WORKER, 1, 300),
+            PROOF.S9_UNCORDON: {"kind": "node.uncordon", "nodeUUID": WORKER, "cordoned": False},
+            PROOF.S9_SCHEDULING: {
+                "operationUUID": preview_op.upper(), "clusterPlanSHA256": "d" * 64,
+                "placement": {"projectUUID": scheduled.upper(), "replicas": [
+                    {"serviceName": "api", "replicaIndex": 0, "nodeUUID": WORKER.upper(), "epoch": 1},
+                ]},
+                "nodePlans": [{"nodeUUID": WORKER.upper(), "assignmentGeneration": 1, "nodePlanSHA256": "e" * 64}],
+            },
+        }
+
+    def collect(self, documents):
+        captures = {name: PROOF.encoded(document) for name, document in documents.items()}
+        captures.update({"transcript.txt": b"recorded S9 commands", "screen.mov": b"reviewed capture"})
+        return PROOF.collect_scenario(
+            CONFIG, "S9", set(captures), lambda member: io.BytesIO(captures[member.split("/")[1]]), (),
+        )
+
+    def test_s9_binds_movement_queue_refusal_and_uncordon(self):
+        result, members = self.collect(self.captures())
+        self.assertEqual(result, "passed")
+        self.assertTrue({f"S9/{name}" for name in PROOF.S9_RECEIPTS} <= members.keys())
+
+    def test_s9_refuses_partial_or_unrelated_captures(self):
+        changes = [
+            (PROOF.S9_COMPLETION, ("confirmationSHA256",), "d" * 64, "does not match the preview"),
+            (PROOF.S9_COMPLETION, ("nodeOutcomes", CONTROL, "status"), "pending", "did not execute"),
+            (PROOF.S9_PREVIEW, ("moves", 0, "epoch"), 3, "did not move"),
+            (PROOF.S9_AFTER, ("operationUUID",), WORKER, "did not move"),
+            (PROOF.S9_AFTER, ("replicas", 0, "observationStatus"), "last-known", "current executed assignment"),
+            (PROOF.S9_QUEUE_AFTER, ("replicas", 0, "assignmentGeneration"), 3, "retain its original"),
+            (PROOF.S9_QUEUE_AFTER, ("replicas", 0, "observation", "runtimeInstanceUUID"), WORKER, "retain its original"),
+            (PROOF.S9_QUEUE_REFUSAL, ("message",), "Cordon the selected worker before draining the project.", "queue-specific"),
+            (PROOF.S9_UNCORDON, ("nodeUUID",), CONTROL, "same worker"),
+            (PROOF.S9_UNCORDON, ("cordoned",), 0, "same worker"),
+        ]
+        for filename, keys, value, message in changes:
+            with self.subTest(filename=filename, keys=keys):
+                documents = self.captures()
+                subject = documents[filename]
+                for key in keys[:-1]:
+                    subject = subject[key]
+                subject[keys[-1]] = value
+                with self.assertRaisesRegex(PROOF.Rejected, message):
+                    self.collect(documents)
+
+    def test_s9_requires_new_placement_on_the_uncordoned_worker(self):
+        documents = self.captures()
+        scheduling = documents[PROOF.S9_SCHEDULING]
+        scheduling["placement"]["replicas"][0]["nodeUUID"] = CONTROL
+        scheduling["nodePlans"][0]["nodeUUID"] = CONTROL
+        with self.assertRaisesRegex(PROOF.Rejected, "using the uncordoned worker"):
+            self.collect(documents)
+
+
 class WorkerRemovalEvidenceTests(unittest.TestCase):
     def setUp(self):
         # Public CLI envelopes in ClusterNodeRemoveCommand and ClusterWorkerResetCommand.

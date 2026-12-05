@@ -54,8 +54,10 @@ The JSON records round-trip latency, upload and download throughput,
 acknowledged short connections per second, and the change in median latency
 through the relay. Every connection must reach the same probe instance, and
 transfers check bytes at their expected block positions. The report omits
-endpoint addresses and credentials. Use `--tier loopback` for a
-disposable local smoke test. v0.0.3 records results without a pass threshold.
+endpoint addresses and credentials. It appears at the output path only after
+both paths finish and the report is written in full. An existing report is
+preserved. Use `--tier loopback` for a disposable local smoke test. v0.0.3
+records results without a pass threshold.
 
 ## Passing Rules
 

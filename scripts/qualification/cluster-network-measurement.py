@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -13,6 +14,7 @@ import socket
 import statistics
 import struct
 import sys
+import tempfile
 import time
 
 
@@ -214,9 +216,14 @@ def run(args):
               "transferBytes": args.bytes, "direct": direct, "relayed": relayed,
               "relayMedianLatencyDeltaMilliseconds": relayed["roundTripMilliseconds"]["median"]
               - direct["roundTripMilliseconds"]["median"]}
-    with args.output.open("x", encoding="utf-8") as file:
-        json.dump(report, file, sort_keys=True, indent=2, allow_nan=False)
-        file.write("\n")
+    with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".hostwright-measurement-") as directory:
+        recorded = Path(directory) / "report.json"
+        with recorded.open("x", encoding="utf-8") as file:
+            json.dump(report, file, sort_keys=True, indent=2, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(recorded, args.output)
 
 
 def main():

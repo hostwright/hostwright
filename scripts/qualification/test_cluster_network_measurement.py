@@ -115,6 +115,29 @@ class NetworkMeasurementTests(unittest.TestCase):
         self.assertEqual(report["relayMedianLatencyDeltaMilliseconds"],
                          report["relayed"]["roundTripMilliseconds"]["median"] - report["direct"]["roundTripMilliseconds"]["median"])
 
+    def test_write_failure_does_not_publish_partial_report(self):
+        def interrupt_write(_, file, **kwargs):
+            file.write('{"schemaVersion":')
+            raise OSError("simulated report write failure")
+
+        with tempfile.TemporaryDirectory() as directory, listening(Probe, probe_id=b"p" * 16) as direct:
+            with listening(Relay, target=direct) as relay:
+                path = Path(directory) / "measurement.json"
+                with patch.object(MEASURE.json, "dump", side_effect=interrupt_write):
+                    with self.assertRaisesRegex(OSError, "report write failure"):
+                        MEASURE.run(options(direct, relay, path))
+                self.assertEqual(list(Path(directory).iterdir()), [])
+
+    def test_completed_report_does_not_replace_existing_evidence(self):
+        with tempfile.TemporaryDirectory() as directory, listening(Probe, probe_id=b"p" * 16) as direct:
+            with listening(Relay, target=direct) as relay:
+                path = Path(directory) / "measurement.json"
+                path.write_text("existing evidence")
+                with self.assertRaises(FileExistsError):
+                    MEASURE.run(options(direct, relay, path))
+                self.assertEqual(path.read_text(), "existing evidence")
+                self.assertEqual(list(Path(directory).iterdir()), [path])
+
     def test_mismatched_probe_produces_no_report(self):
         with tempfile.TemporaryDirectory() as directory, listening(Probe, probe_id=b"a" * 16) as direct:
             with listening(Probe, probe_id=b"b" * 16) as other:

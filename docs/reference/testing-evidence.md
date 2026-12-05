@@ -268,10 +268,19 @@ at the same placement and native instance under the next source generation.
 The web replacement must keep its own generation across those two reads.
 Reference `partition-recovered.json` from `superseded-stopped`. The stop receipt
 must name the same project, source and replacement operation, and record the
-original generation, verified successor fence and stop plan digest. Capture the
-worker's local traffic response during isolation and the native queue observations
-across the transition in separate attachments. Include the control, source and
-destination nodes in `nodeEvidence`.
+original generation, verified successor fence and stop plan digest. While the
+link is still blocked, run `observe-s10-traffic` on the source worker after the
+`unknown` capture and before starting recovery. Supply the same release and
+topology arguments, `--project`, `--partition-worker`, the web instance UUID
+from the baseline as `--source-instance`, and that instance's local private
+IPv4 address and direct service port as `--source-address` and `--source-port`.
+Use synchronized host clocks. The web fixture's `GET /proof-http?nonce=<value>`
+must return its nonsecret per-run challenge, a newline, and the nonce as an
+exact HTTP 200 body. Supply that challenge as `--source-challenge`. Save the
+result as `S10/source-traffic.json` and reference it from `worker-serving`.
+Show the original instance and its endpoint in the screen evidence. Capture
+native queue observations across the transition separately and include the
+control, source and destination nodes in `nodeEvidence`.
 
 For S11, save the original deploy preview as `S11/restart-preview.json`.
 Interrupt the confirmed operation while at least one node has already completed

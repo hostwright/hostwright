@@ -1096,6 +1096,40 @@ class DrainEvidenceTests(unittest.TestCase):
 
 
 class PartitionEvidenceTests(unittest.TestCase):
+    def capture_source_traffic(self, config, project, instance):
+        challenge = "d" * 64
+        routes = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                routes.append(self.path)
+                nonce = self.path.removeprefix("/proof-http?nonce=")
+                echoed = nonce if len(routes) == 1 else "0" * 64
+                body = f"{challenge}\n{echoed}".encode("ascii")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            port = server.server_address[1]
+            serving = threading.Thread(target=server.serve_forever)
+            serving.start()
+            try:
+                with patch.object(PROOF.time, "time_ns", side_effect=[35_000_000, 36_000_000]):
+                    report = PROOF.observe_s10_traffic(project, WORKER, instance, "127.0.0.1", port, challenge, config)
+                with self.assertRaisesRegex(PROOF.Rejected, "fresh nonce"):
+                    PROOF.observe_s10_traffic(project, WORKER, instance, "127.0.0.1", port, challenge, config)
+                self.assertEqual(routes[0], f"/proof-http?nonce={report['nonce']}")
+                self.assertNotEqual(routes[0], routes[1])
+                return report
+            finally:
+                server.shutdown()
+                serving.join()
+
     def test_requires_running_replacement_while_source_is_unknown_and_keeps_exact_queue(self):
         project, original, successor, web, web_instance, queue, queue_instance, moved, moved_instance, destination = (
             str(uuid.UUID(int=i)) for i in range(21, 31)
@@ -1150,7 +1184,8 @@ class PartitionEvidenceTests(unittest.TestCase):
                 else:
                     read_stop.assert_not_called()
 
-        checks = {"worker-serving": "source-traffic.txt", "not-ready-then-unknown": "partition-unknown.json",
+        documents[PROOF.S10_TRAFFIC] = self.capture_source_traffic(config, project, web_instance)
+        checks = {"worker-serving": PROOF.S10_TRAFFIC, "not-ready-then-unknown": "partition-unknown.json",
                   "stateless-replaced": "partition-unknown.json", "superseded-stopped": "partition-recovered.json",
                   "stateful-singleton": "native-queue.txt"}
         evidence = {node: {"stateSHA256": "a" * 64, "auditHeadSHA256": "b" * 64, "eventCursor": 1}
@@ -1160,7 +1195,7 @@ class PartitionEvidenceTests(unittest.TestCase):
 
         def collect(observations, scenario_receipt=receipt):
             files = {name: PROOF.encoded(value) for name, value in observations.items()}
-            files.update({name: b"fixture evidence" for name in ("transcript.txt", "source-traffic.txt", "native-queue.txt", "screen.mp4")})
+            files.update({name: b"fixture evidence" for name in ("transcript.txt", "native-queue.txt", "screen.mp4")})
             files["scenario.json"] = PROOF.encoded(scenario_receipt)
             return PROOF.collect_scenario(config, "S10", set(files), lambda member: io.BytesIO(files[member[4:]]), ())
 
@@ -1186,6 +1221,11 @@ class PartitionEvidenceTests(unittest.TestCase):
             ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "previousGeneration"), 3, "exact former generation"),
             ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "fenceGeneration"), 6, "successor fence"),
             ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "planSHA256"), "", "stop plan"),
+            (PROOF.S10_TRAFFIC, ("runtimeInstanceUUID",), moved_instance, "original source instance"),
+            (PROOF.S10_TRAFFIC, ("startedAtMilliseconds",), 31, "after the Unknown observation"),
+            (PROOF.S10_TRAFFIC, ("finishedAtMilliseconds",), 40, "before recovery"),
+            (PROOF.S10_TRAFFIC, ("address",), "203.0.113.7", "private or loopback"),
+            (PROOF.S10_TRAFFIC, ("responseSHA256",), "0" * 64, "exact challenge and nonce"),
         ):
             with self.subTest(path=path):
                 tampered = PROOF.decode(PROOF.encoded(documents))
@@ -1196,7 +1236,7 @@ class PartitionEvidenceTests(unittest.TestCase):
                 with self.assertRaisesRegex(PROOF.Rejected, reason):
                     collect(tampered)
         collapsed = {**receipt, "checks": {**checks, "worker-serving": "native-queue.txt"}}
-        with self.assertRaisesRegex(PROOF.Rejected, "separate local traffic"):
+        with self.assertRaisesRegex(PROOF.Rejected, "local traffic observation"):
             collect(documents, collapsed)
         manual_stop = {**receipt, "checks": {**checks, "superseded-stopped": "transcript.txt"}}
         with self.assertRaisesRegex(PROOF.Rejected, "receipt captured after the source reconnects"):

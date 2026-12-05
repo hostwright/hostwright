@@ -7,6 +7,7 @@ import getpass
 import hashlib
 import http.client
 import io
+import ipaddress
 import json
 import math
 import os
@@ -102,7 +103,8 @@ S9_SCHEDULING = "uncordoned-up-preview.json"
 S9_RECEIPTS = {S9_BEFORE, S9_PREVIEW, S9_COMPLETION, S9_AFTER, S9_QUEUE_BEFORE, S9_QUEUE_REFUSAL,
                S9_QUEUE_AFTER, S9_UNCORDON, S9_SCHEDULING}
 S10_STAGES = {"before": "Ready", "not-ready": "NotReady", "unknown": "Unknown", "recovered": "Ready"}
-S10_RECEIPTS = {f"partition-{stage}.json" for stage in S10_STAGES}
+S10_TRAFFIC = "source-traffic.json"
+S10_RECEIPTS = {f"partition-{stage}.json" for stage in S10_STAGES} | {S10_TRAFFIC}
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
 S11_RECOVERED = "restart-recovered.json"
@@ -704,6 +706,60 @@ def observe_s10(hostwright, project, source, stage, config):
             "rosterBefore": first, "status": status, "sourceStop": source_stop, "rosterAfter": last}
 
 
+def partition_traffic_target(address, port):
+    local_networks = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "127.0.0.0/8")
+    require(isinstance(address, str), "S10 needs a private or loopback source address")
+    try:
+        target = ipaddress.IPv4Address(address)
+    except (ValueError, TypeError) as error:
+        raise Rejected("S10 needs a private or loopback source address") from error
+    require(type(port) is int and 1 <= port <= 65535
+            and any(target in ipaddress.IPv4Network(network) for network in local_networks),
+            "S10 needs a private or loopback source address and a valid port")
+    return str(target)
+
+
+def observe_s10_traffic(project, source, instance, address, port, challenge, config):
+    project, source, instance = map(reported_uuid, (project, source, instance))
+    require(project and source in config["workerNodeUUIDs"] and instance and digest(challenge),
+            "S10 traffic needs the source worker, original native instance and a nonsecret fixture challenge")
+    target = partition_traffic_target(address, port)
+    nonce = os.urandom(32).hex()
+    expected = f"{challenge}\n{nonce}".encode("ascii")
+    started = time.time_ns() // 1_000_000
+    connection = http.client.HTTPConnection(target, port, timeout=5)
+    try:
+        connection.request("GET", f"/proof-http?nonce={nonce}", headers={"Cache-Control": "no-store", "Connection": "close"})
+        response = connection.getresponse()
+        require(response.status == 200 and response.read(len(expected) + 1) == expected,
+                "S10 local web response must echo the fixture challenge and fresh nonce")
+    finally:
+        connection.close()
+    return {
+        "kind": "hostwright-s10-source-traffic", "receiptBinding": {"scenarioID": "S10", **config},
+        "projectUUID": project, "sourceWorkerUUID": source, "runtimeInstanceUUID": instance,
+        "address": target, "port": port, "challenge": challenge, "nonce": nonce, "status": 200,
+        "responseSHA256": hashlib.sha256(expected).hexdigest(),
+        "startedAtMilliseconds": started, "finishedAtMilliseconds": time.time_ns() // 1_000_000,
+    }
+
+
+def validate_s10_traffic(report, config, project, source, instance, isolated_at, recovered_at):
+    require(isinstance(report, dict) and report.get("kind") == "hostwright-s10-source-traffic"
+            and report.get("receiptBinding") == {"scenarioID": "S10", **config}
+            and reported_uuid(report.get("projectUUID")) == project and reported_uuid(report.get("sourceWorkerUUID")) == source
+            and reported_uuid(report.get("runtimeInstanceUUID")) == instance,
+            "S10 local traffic must reference the original source instance and release binding")
+    partition_traffic_target(report.get("address"), report.get("port"))
+    start, end = report.get("startedAtMilliseconds"), report.get("finishedAtMilliseconds")
+    require(type(start) is int and type(end) is int and isolated_at < start <= end < recovered_at,
+            "S10 local traffic must be captured after the Unknown observation and before recovery")
+    challenge, nonce = report.get("challenge"), report.get("nonce")
+    require(digest(challenge) and digest(nonce) and report.get("status") == 200
+            and report.get("responseSHA256") == hashlib.sha256(f"{challenge}\n{nonce}".encode("ascii")).hexdigest(),
+            "S10 local traffic must prove the exact challenge and nonce response")
+
+
 def validate_partition(receipt, documents, config):
     require(S10_RECEIPTS <= documents.keys(), "S10 needs all four partition observations")
     checks = receipt["checks"]
@@ -711,9 +767,8 @@ def validate_partition(receipt, documents, config):
             "S10 replacement needs the observation captured while the source was Unknown")
     require(checks["superseded-stopped"] == "partition-recovered.json",
             "S10 superseded stop needs the receipt captured after the source reconnects")
-    manual = [checks[key] for key in ("worker-serving", "stateful-singleton")]
-    require(len(set(manual)) == len(manual) and not (set(manual) & S10_RECEIPTS),
-            "S10 needs separate local traffic and stateful singleton evidence")
+    require(checks["worker-serving"] == S10_TRAFFIC and checks["stateful-singleton"] not in S10_RECEIPTS,
+            "S10 needs the local traffic observation and separate stateful singleton evidence")
     first = documents["partition-before.json"]
     project, source = reported_uuid(first.get("projectUUID")), reported_uuid(first.get("sourceWorkerUUID"))
     require(project and source in config["workerNodeUUIDs"], "S10 needs a project and an enrolled source worker")
@@ -765,6 +820,8 @@ def validate_partition(receipt, documents, config):
             and after[web]["observedAt"] > replacement[web]["observedAt"]
             and after[queue]["observedAt"] > before[queue]["observedAt"],
             "S10 recovery needs a fresh observation of the same destination generation and the next source generation")
+    validate_s10_traffic(documents[S10_TRAFFIC], config, project, source, before[web]["instance"],
+                         documents["partition-unknown.json"]["finishedAtMilliseconds"], recovered["startedAtMilliseconds"])
     stop = recovered.get("sourceStop")
     require(isinstance(stop, dict) and stop.get("kind") == "node.replacement.status"
             and reported_uuid(stop.get("projectUUID")) == project
@@ -1864,7 +1921,7 @@ def main():
         epilog="Save observe-s1 output to S1/node-readiness.json and reference it from "
                "the nodes-ready and same-release checks. Attach installation evidence separately.",
     )
-    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s4", "observe-s10",
+    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s4", "observe-s10", "observe-s10-traffic",
                                            "observe-s11", "assemble-s8", "scan-s5",
                                            "deploy", "teardown", "seal", "verify"),
                         help="deploy and teardown preview or confirm the exact proof project")
@@ -1891,6 +1948,10 @@ def main():
     parser.add_argument("--ingress-challenge", help="nonsecret 64-digit hex challenge served by the S4 workload")
     parser.add_argument("--partition-stage", choices=S10_STAGES, help="S10 observation phase")
     parser.add_argument("--partition-worker", help="UUID of the S10 source worker")
+    parser.add_argument("--source-instance", help="original native web instance UUID for the S10 traffic probe")
+    parser.add_argument("--source-address", help="private IPv4 address of the original S10 web instance")
+    parser.add_argument("--source-port", type=int, help="local S10 web probe port")
+    parser.add_argument("--source-challenge", help="nonsecret 64-digit hex challenge served by the S10 web workload")
     parser.add_argument("--surface-dir", type=Path, help="local private snapshot directory for scan-s5")
     parser.add_argument("--scan-node", help="UUID of the node whose surfaces scan-s5 checks")
     parser.add_argument("--scan-project", help="UUID of the project under test in scan-s5")
@@ -1908,11 +1969,17 @@ def main():
             parser.error("observe-s4 requires --project, --ingress-host, --ingress-port, and --ingress-challenge")
     elif any(value is not None for value in ingress_args):
         parser.error("provide ingress arguments only for observe-s4")
+    traffic_args = (args.source_instance, args.source_address, args.source_port, args.source_challenge)
+    if args.action == "observe-s10-traffic":
+        if not args.project or not args.partition_worker or any(value is None for value in traffic_args):
+            parser.error("observe-s10-traffic requires --project, --partition-worker, and all four --source-* arguments")
+    elif any(value is not None for value in traffic_args):
+        parser.error("provide source traffic arguments only for observe-s10-traffic")
     if args.action == "observe-s10":
         if not all((args.project, args.partition_stage, args.partition_worker)):
             parser.error("observe-s10 requires --project, --partition-stage, and --partition-worker")
-    elif args.partition_stage or args.partition_worker:
-        parser.error("provide partition arguments only for observe-s10")
+    elif args.partition_stage or (args.partition_worker and args.action != "observe-s10-traffic"):
+        parser.error("provide --partition-stage only for observe-s10 and --partition-worker only for either S10 observation")
 
     local_report = args.action in ("preflight", "rehearse")
     capture_actions = {"seal", "observe-s2", "observe-s11", "assemble-s8"}
@@ -1933,9 +2000,9 @@ def main():
                 parser.error("observe-s2 requires --manifest")
         elif args.manifest and (args.action != "rehearse" or not args.probe):
             parser.error("provide --manifest for deploy, teardown, observe-s2, or when rehearsing with --probe")
-        if args.operation or args.confirm_plan or (args.project and args.action not in {"observe-s4", "observe-s10"}):
+        if args.operation or args.confirm_plan or (args.project and args.action not in {"observe-s4", "observe-s10", "observe-s10-traffic"}):
             parser.error("provide --operation and --confirm-plan only for deploy or teardown. "
-                         "Use --project for deploy, teardown, observe-s4 or observe-s10")
+                         "Use --project for deploy, teardown, or an S4 or S10 observation")
     if args.action == "assemble-s8":
         if any(getattr(args, field) for field in RELEASE_ARGUMENTS):
             parser.error("assemble-s8 reads the release binding from the captured deployment preview")
@@ -1970,6 +2037,11 @@ def main():
             return 0
         if args.action == "observe-s10":
             report = observe_s10(args.hostwright, args.project, args.partition_worker, args.partition_stage, config)
+            sys.stdout.buffer.write(encoded(report))
+            return 0
+        if args.action == "observe-s10-traffic":
+            report = observe_s10_traffic(args.project, args.partition_worker, args.source_instance, args.source_address,
+                                         args.source_port, args.source_challenge, config)
             sys.stdout.buffer.write(encoded(report))
             return 0
         if args.action == "observe-s11":

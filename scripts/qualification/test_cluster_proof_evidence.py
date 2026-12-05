@@ -1124,6 +1124,13 @@ class PartitionEvidenceTests(unittest.TestCase):
             "recovered": status(successor, replica("web", destination, moved, moved_instance, 1, 400),
                                 replica("queue", WORKER, queue, queue_instance, 5, 450)),
         }
+        source_stop = {
+            "kind": "node.replacement.status", "projectUUID": project, "sourceNodeUUID": WORKER,
+            "baseOperationUUID": original, "operationUUID": successor,
+            "sourceStopStatus": "verified", "status": "completed", "nodeOutcomes": {destination: "executed"},
+            "automaticReplacementConfigured": False,
+            "isolatedSourceStop": {"previousGeneration": 4, "fenceGeneration": 5, "planSHA256": "c" * 64},
+        }
         documents = {}
         for sequence, (stage, condition) in enumerate(PROOF.S10_STAGES.items(), start=1):
             sampled = roster()
@@ -1131,12 +1138,20 @@ class PartitionEvidenceTests(unittest.TestCase):
             sampled["nodes"][0]["condition"] = condition
             with (patch.object(PROOF, "read_roster", return_value=sampled),
                   patch.object(PROOF, "read_project_status", return_value=snapshots.get(stage)) as read_status,
+                  patch.object(PROOF, "command_output", return_value=PROOF.encoded(source_stop)) as read_stop,
                   patch.object(PROOF.time, "time_ns", side_effect=[sequence * 10_000_000, sequence * 10_000_000 + 1_000_000])):
                 documents[f"partition-{stage}.json"] = PROOF.observe_s10("hostwright", project, WORKER, stage, config)
                 self.assertEqual(read_status.call_count, int(stage != "not-ready"))
+                if stage == "recovered":
+                    read_stop.assert_called_once_with(
+                        ["hostwright", "node", "drain", WORKER, "--project", project, "--replacement-plan", "--json"],
+                        timeout=45, label="hostwright node drain --replacement-plan",
+                    )
+                else:
+                    read_stop.assert_not_called()
 
         checks = {"worker-serving": "source-traffic.txt", "not-ready-then-unknown": "partition-unknown.json",
-                  "stateless-replaced": "partition-unknown.json", "superseded-stopped": "source-stop.txt",
+                  "stateless-replaced": "partition-unknown.json", "superseded-stopped": "partition-recovered.json",
                   "stateful-singleton": "native-queue.txt"}
         evidence = {node: {"stateSHA256": "a" * 64, "auditHeadSHA256": "b" * 64, "eventCursor": 1}
                     for node in (CONTROL, WORKER, destination)}
@@ -1145,8 +1160,7 @@ class PartitionEvidenceTests(unittest.TestCase):
 
         def collect(observations, scenario_receipt=receipt):
             files = {name: PROOF.encoded(value) for name, value in observations.items()}
-            files.update({name: b"fixture evidence" for name in ("transcript.txt", "source-traffic.txt", "source-stop.txt",
-                                                                 "native-queue.txt", "screen.mp4")})
+            files.update({name: b"fixture evidence" for name in ("transcript.txt", "source-traffic.txt", "native-queue.txt", "screen.mp4")})
             files["scenario.json"] = PROOF.encoded(scenario_receipt)
             return PROOF.collect_scenario(config, "S10", set(files), lambda member: io.BytesIO(files[member[4:]]), ())
 
@@ -1165,6 +1179,13 @@ class PartitionEvidenceTests(unittest.TestCase):
             ("partition-recovered.json", ("status", "replicas", 1, "assignmentGeneration"), 4, "next source generation"),
             ("partition-recovered.json", ("status", "replicas", 0, "assignmentGeneration"), 2, "same destination generation"),
             ("partition-recovered.json", ("status", "replicas", 0, "observation", "observedAtMilliseconds"), 300, "fresh observation"),
+            ("partition-recovered.json", ("sourceStop",), None, "verified source stop receipt"),
+            ("partition-recovered.json", ("sourceStop", "operationUUID"), original, "exact replacement operation"),
+            ("partition-recovered.json", ("sourceStop", "sourceNodeUUID"), destination, "exact replacement operation"),
+            ("partition-recovered.json", ("sourceStop", "sourceStopStatus"), "pending", "verified source stop receipt"),
+            ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "previousGeneration"), 3, "exact former generation"),
+            ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "fenceGeneration"), 6, "successor fence"),
+            ("partition-recovered.json", ("sourceStop", "isolatedSourceStop", "planSHA256"), "", "stop plan"),
         ):
             with self.subTest(path=path):
                 tampered = PROOF.decode(PROOF.encoded(documents))
@@ -1174,9 +1195,12 @@ class PartitionEvidenceTests(unittest.TestCase):
                 location[path[-1]] = value
                 with self.assertRaisesRegex(PROOF.Rejected, reason):
                     collect(tampered)
-        collapsed = {**receipt, "checks": {**checks, "worker-serving": "source-stop.txt"}}
+        collapsed = {**receipt, "checks": {**checks, "worker-serving": "native-queue.txt"}}
         with self.assertRaisesRegex(PROOF.Rejected, "separate local traffic"):
             collect(documents, collapsed)
+        manual_stop = {**receipt, "checks": {**checks, "superseded-stopped": "transcript.txt"}}
+        with self.assertRaisesRegex(PROOF.Rejected, "receipt captured after the source reconnects"):
+            collect(documents, manual_stop)
 
 
 class WorkerRemovalEvidenceTests(unittest.TestCase):

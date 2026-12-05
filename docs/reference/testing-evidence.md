@@ -254,7 +254,9 @@ release and topology arguments as preflight. Collect the four stages in order:
 - `not-ready` after link isolation, in `S10/partition-not-ready.json`.
 - `unknown` while isolation is still in effect and the replacement is running,
   in `S10/partition-unknown.json`.
-- `recovered` after the source reconnects, in `S10/partition-recovered.json`.
+- `recovered` after the source reconnects and the controller verifies the stop,
+  in `S10/partition-recovered.json`. This capture also reads the stop receipt
+  through `node drain --replacement-plan --json`.
 
 Reference `partition-unknown.json` for both `not-ready-then-unknown` and
 `stateless-replaced`. The control roster must report the expected source
@@ -264,10 +266,12 @@ per node. During isolation, status reports the queue as unreachable at its
 original placement and generation. After recovery, the queue must be observed
 at the same placement and native instance under the next source generation.
 The web replacement must keep its own generation across those two reads.
-Capture the worker's local traffic response during isolation, the exact superseded instance's stop
-after reconnect, and native queue observations across the transition in three
-separate attachments. Reference them from the other three checks and include
-the control, source and destination nodes in `nodeEvidence`.
+Reference `partition-recovered.json` from `superseded-stopped`. The stop receipt
+must name the same project, source and replacement operation, and record the
+original generation, verified successor fence and stop plan digest. Capture the
+worker's local traffic response during isolation and the native queue observations
+across the transition in separate attachments. Include the control, source and
+destination nodes in `nodeEvidence`.
 
 For S11, save the original deploy preview as `S11/restart-preview.json`.
 Interrupt the confirmed operation while at least one node has already completed

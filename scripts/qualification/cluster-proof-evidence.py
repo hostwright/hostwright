@@ -688,11 +688,20 @@ def observe_s10(hostwright, project, source, stage, config):
     first = read_roster(hostwright)
     require_partition_roster(first, source, condition, config)
     status = None if stage == "not-ready" else read_project_status(hostwright, project, 0)
+    source_stop = None
+    if stage == "recovered":
+        source_stop = decode(command_output(
+            [hostwright, "node", "drain", source, "--project", project, "--replacement-plan", "--json"],
+            timeout=45, label="hostwright node drain --replacement-plan",
+        ))
+        require(isinstance(source_stop, dict) and source_stop.get("kind") == "node.replacement.status"
+                and source_stop.get("status") == "completed" and source_stop.get("sourceStopStatus") == "verified",
+                "S10 recovered capture needs the verified source stop receipt")
     last = read_roster(hostwright)
     require_partition_roster(last, source, condition, config)
     return {"receiptBinding": {"scenarioID": "S10", **config}, "stage": stage, "projectUUID": project,
             "sourceWorkerUUID": source, "startedAtMilliseconds": started, "finishedAtMilliseconds": time.time_ns() // 1_000_000,
-            "rosterBefore": first, "status": status, "rosterAfter": last}
+            "rosterBefore": first, "status": status, "sourceStop": source_stop, "rosterAfter": last}
 
 
 def validate_partition(receipt, documents, config):
@@ -700,9 +709,11 @@ def validate_partition(receipt, documents, config):
     checks = receipt["checks"]
     require(checks["not-ready-then-unknown"] == checks["stateless-replaced"] == "partition-unknown.json",
             "S10 replacement needs the observation captured while the source was Unknown")
-    manual = [checks[key] for key in ("worker-serving", "superseded-stopped", "stateful-singleton")]
+    require(checks["superseded-stopped"] == "partition-recovered.json",
+            "S10 superseded stop needs the receipt captured after the source reconnects")
+    manual = [checks[key] for key in ("worker-serving", "stateful-singleton")]
     require(len(set(manual)) == len(manual) and not (set(manual) & S10_RECEIPTS),
-            "S10 needs separate local traffic, superseded-stop and stateful singleton evidence")
+            "S10 needs separate local traffic and stateful singleton evidence")
     first = documents["partition-before.json"]
     project, source = reported_uuid(first.get("projectUUID")), reported_uuid(first.get("sourceWorkerUUID"))
     require(project and source in config["workerNodeUUIDs"], "S10 needs a project and an enrolled source worker")
@@ -754,6 +765,23 @@ def validate_partition(receipt, documents, config):
             and after[web]["observedAt"] > replacement[web]["observedAt"]
             and after[queue]["observedAt"] > before[queue]["observedAt"],
             "S10 recovery needs a fresh observation of the same destination generation and the next source generation")
+    stop = recovered.get("sourceStop")
+    require(isinstance(stop, dict) and stop.get("kind") == "node.replacement.status"
+            and reported_uuid(stop.get("projectUUID")) == project
+            and reported_uuid(stop.get("sourceNodeUUID")) == source
+            and reported_uuid(stop.get("baseOperationUUID")) == before_operation
+            and reported_uuid(stop.get("operationUUID")) == after_operation
+            and stop.get("status") == "completed" and stop.get("sourceStopStatus") == "verified"
+            and stop.get("nodeOutcomes") == {replacement[web]["node"]: "executed"},
+            "S10 needs the verified source stop receipt for the exact replacement operation")
+    source_fence = stop.get("isolatedSourceStop")
+    require(isinstance(source_fence, dict)
+            and type(source_fence.get("previousGeneration")) is int
+            and source_fence["previousGeneration"] == before[queue]["generation"]
+            and type(source_fence.get("fenceGeneration")) is int
+            and source_fence["fenceGeneration"] == after[queue]["generation"]
+            and digest(source_fence.get("planSHA256")),
+            "S10 verified source stop must bind the exact former generation, successor fence and stop plan")
     require({config["controlNodeUUID"], source, replacement[web]["node"]} <= receipt["nodeEvidence"].keys(),
             "S10 needs evidence from the control, source and replacement nodes")
 

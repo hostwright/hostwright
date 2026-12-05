@@ -20,6 +20,7 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
     public let stateDatabasePath: String?
     public let confirmationPlanSHA256: String?
     public let dryRun: Bool
+    public let cluster: Bool
     public let runtimeProvider: RuntimeProviderSelection
     public let timeoutSeconds: Int
     public let parallelism: Int
@@ -35,6 +36,7 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
         stateDatabasePath: String? = nil,
         confirmationPlanSHA256: String? = nil,
         dryRun: Bool,
+        cluster: Bool = false,
         runtimeProvider: RuntimeProviderSelection = .automatic,
         timeoutSeconds: Int = 300,
         parallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
@@ -49,6 +51,7 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
         self.stateDatabasePath = stateDatabasePath
         self.confirmationPlanSHA256 = confirmationPlanSHA256
         self.dryRun = dryRun
+        self.cluster = cluster
         self.runtimeProvider = runtimeProvider
         self.timeoutSeconds = timeoutSeconds
         self.parallelism = parallelism
@@ -62,7 +65,7 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
         Self(
             command: command, manifestPath: manifestPath, serviceNames: serviceNames,
             stateDatabasePath: stateDatabasePath, confirmationPlanSHA256: confirmationPlanSHA256,
-            dryRun: dryRun, runtimeProvider: runtimeProvider, timeoutSeconds: timeoutSeconds,
+            dryRun: dryRun, cluster: cluster, runtimeProvider: runtimeProvider, timeoutSeconds: timeoutSeconds,
             parallelism: parallelism, output: output,
             operationIdempotencyKeySHA256: operationIdempotencyKeySHA256 ?? key,
             workloadProfileID: workloadProfileID, workloadProfileSHA256: workloadProfileSHA256
@@ -84,6 +87,7 @@ enum LifecycleCLIParser {
         var stateDatabasePath: String?
         var confirmationPlanSHA256: String?
         var dryRun = false
+        var cluster = false
         var runtimeProvider = RuntimeProviderSelection.automatic
         var runtimeProviderSelected = false
         var timeoutSeconds = 300
@@ -118,6 +122,12 @@ enum LifecycleCLIParser {
                     command: rawCommand
                 )
                 index += 2
+            case "--cluster":
+                guard command == .up, !cluster else {
+                    throw CLIUsageError("--cluster is available once on up.")
+                }
+                cluster = true
+                index += 1
             case "--dry-run":
                 guard !dryRun, confirmationPlanSHA256 == nil else {
                     throw CLIUsageError("\(rawCommand) accepts exactly one of --dry-run or --confirm-plan.")
@@ -217,6 +227,7 @@ enum LifecycleCLIParser {
             stateDatabasePath: stateDatabasePath,
             confirmationPlanSHA256: confirmationPlanSHA256,
             dryRun: dryRun,
+            cluster: cluster,
             runtimeProvider: runtimeProvider,
             timeoutSeconds: timeoutSeconds,
             parallelism: parallelism,

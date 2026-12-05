@@ -14,6 +14,7 @@ struct SchedulerControlAuthoritySnapshot: Sendable {
   let currentAuthorities: [UUID: SchedulerAdmissionCurrentAuthority]
   let controlNodeID: UUID?
   let advisoryCapacity: [UUID: SchedulerNodeCapacitySnapshot]
+  var advisoryMetadataDigests: [UUID: String] = [:]
 
   func currentAuthority(for binding: SchedulerDecisionWorkloadBinding) throws -> SchedulerAdmissionCurrentAuthority {
     if let controlNodeID, binding.nodeID != controlNodeID {
@@ -21,6 +22,9 @@ struct SchedulerControlAuthoritySnapshot: Sendable {
             report.generation == binding.capacityGeneration,
             report.capacityDigest == binding.capacityDigest else {
         throw SchedulerAdmissionError.staleInput(field: "apply-authority")
+      }
+      if let expected = binding.nodeMetadataDigest, advisoryMetadataDigests[binding.nodeID] != expected {
+        throw SchedulerAdmissionError.staleInput(field: "node-placement-metadata")
       }
       throw SchedulerControlOperationError.remotePlacementRequiresAssignment
     }
@@ -96,6 +100,7 @@ extension HostwrightDaemonControlService {
       let controlNodeID = try roster.localControlIdentity()?.nodeUUID
       if controlNodeID == nil { try roster.requireStandaloneScheduling() }
       var advisoryCapacity: [UUID: SchedulerNodeCapacitySnapshot] = [:]
+      var advisoryMetadataDigests: [UUID: String] = [:]
       let bindings: [SchedulerDecisionWorkloadBinding]
       if let planning {
         guard planning.controlNodeID == controlNodeID else {
@@ -121,7 +126,8 @@ extension HostwrightDaemonControlService {
                 workloadID: workload.workloadID, nodeID: nodeID,
                 resources: workloadDecision.capacityExplanation?.chargedCapacity ?? workload.requirements.request,
                 capacityDigest: report.capacity.capacityDigest, capacityGeneration: report.capacity.generation,
-                ownerSubjectID: workload.subjectID, projectUUID: project.resourceUUID
+                ownerSubjectID: workload.subjectID, projectUUID: project.resourceUUID,
+                nodeMetadataDigest: planning.metadataDigests[nodeID]
               )
             }
             guard let capacity = try (planning.reports[nodeID]?.capacity ?? repository.nodeCapacity(nodeID: nodeID)) else {
@@ -177,7 +183,8 @@ extension HostwrightDaemonControlService {
               capacityGeneration: capacity.generation,
               ownerSubjectID: workload.subjectID,
               projectUUID: project.resourceUUID,
-              runtimeOwnership: runtimeOwnership
+              runtimeOwnership: runtimeOwnership,
+              nodeMetadataDigest: planning.metadataDigests[nodeID]
             )
           }
       } else {
@@ -190,6 +197,7 @@ extension HostwrightDaemonControlService {
             if let entry = try roster.load(nameOrUUID: binding.nodeID.uuidString, now: now),
                ClusterLifecycleSchedulerNodes.exclusionReason(entry) == nil {
               advisoryCapacity[binding.nodeID] = entry.capacity?.capacity
+              advisoryMetadataDigests[binding.nodeID] = try entry.placementMetadataDigest()
             }
             continue
           }
@@ -241,7 +249,8 @@ extension HostwrightDaemonControlService {
         profileDigest: profileDigest,
         lifecyclePlanDigest: lifecyclePlanDigest,
         workloadBindings: bindings,
-        currentAuthorities: authorities, controlNodeID: controlNodeID, advisoryCapacity: advisoryCapacity
+        currentAuthorities: authorities, controlNodeID: controlNodeID, advisoryCapacity: advisoryCapacity,
+        advisoryMetadataDigests: advisoryMetadataDigests
       )
     }
   }

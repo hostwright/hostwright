@@ -15,10 +15,9 @@ final class DaemonClusterControlLinks: Sendable {
 
     func link(for node: UUID) -> Link? { links.withLock { $0[node] } }
 
-    @discardableResult
-    func recordForCurrent(_ link: Link, _ record: () throws -> Void) rethrows -> Bool {
-        try links.withLock { current in
-            guard current[link.target.nodeUUID]?.id == link.id else { return false }
+    func recordIfCurrent(_ link: Link, _ record: () throws -> Void) rethrows -> Bool {
+        try links.withLock { active in
+            guard active[link.target.nodeUUID]?.id == link.id else { return false }
             try record()
             return true
         }

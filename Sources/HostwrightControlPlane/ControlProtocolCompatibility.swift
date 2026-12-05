@@ -30,7 +30,7 @@ public enum ControlProtocolCompatibility {
       "scheduler.explain", "scheduler.apply", "scheduler.release":
       return .scheduler
     case "cluster.init", "cluster.events.worker", "node.add", "node.join", "node.list", "node.show",
-      "node.remove", "node.reset", "node.reset.preview":
+      "node.remove", "node.reset", "node.reset.preview", "node.label", "node.taint":
       return .current
     default:
       return nil

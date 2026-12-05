@@ -489,6 +489,48 @@ final class RBACAuthorizationEngineTests: XCTestCase {
     }
   }
 
+  func testClusterNodeMetadataRequiresExactUpdateScope() throws {
+    try withSystem(subjects: ["viewer", "operator", "member"]) { repository, engine in
+      let node = UUID().uuidString.lowercased()
+      let neighbor = UUID().uuidString.lowercased()
+      let scope = RBACScope(kind: .resource, identifier: node)
+      try bind("viewer", role: "viewer", id: "metadata-viewer", repository: repository)
+      try bind("operator", role: "operator", id: "metadata-operator", repository: repository)
+      try createRole("node-metadata-editor", rules: [
+        rule("node-update", resources: [.clusterNode], verbs: [.update], scope: scope)
+      ], repository: repository)
+      try bind("member", role: "node-metadata-editor", id: "metadata-editor", scope: scope, repository: repository)
+
+      for subcommand in ["label", "taint"] {
+        let operation = "node.\(subcommand)"
+        let fields: [String: ControlPlaneJSONValue] = [
+          "commandOperation": .string(operation), "subcommand": .string(subcommand), "mutating": .bool(true)
+        ]
+        let valid = request(operation, body: .object(fields))
+        for id in ["viewer", "operator"] {
+          XCTAssertEqual(try engine.authorize(
+            subject: subject(id), request: valid, authoritativeResourceIdentifier: node, at: evaluationDate
+          ).effect, .deny)
+        }
+        XCTAssertEqual(try engine.authorize(
+          subject: subject("member"), request: valid, authoritativeResourceIdentifier: node, at: evaluationDate
+        ).effect, .allow)
+        XCTAssertEqual(try engine.authorize(
+          subject: subject("member"), request: valid, authoritativeResourceIdentifier: neighbor, at: evaluationDate
+        ).effect, .deny)
+        XCTAssertEqual(try engine.authorize(
+          subject: subject("member"), request: valid, at: evaluationDate
+        ).effect, .deny)
+        var forged = fields
+        forged["mutating"] = .bool(false)
+        XCTAssertThrowsError(try engine.authorize(
+          subject: subject("member"), request: request(operation, body: .object(forged)),
+          authoritativeResourceIdentifier: node, at: evaluationDate
+        ))
+      }
+    }
+  }
+
   private func withSystem(
     subjects: [String], _ body: (RBACRepository, RBACAuthorizationEngine) throws -> Void
   ) throws {

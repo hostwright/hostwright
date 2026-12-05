@@ -1,0 +1,97 @@
+import CryptoKit
+import Foundation
+import HostwrightCLI
+import HostwrightCluster
+import HostwrightControlPlane
+import HostwrightReconciler
+import HostwrightState
+
+struct DaemonWorkerLifecycleExecution: Sendable {
+    let store: SQLiteStateStore
+    let environment: CLIEnvironment
+    let readiness: ClusterAssignedLiveReadiness
+
+    init(store: SQLiteStateStore, environment: CLIEnvironment) {
+        self.store = store
+        self.environment = environment
+        readiness = ClusterAssignedLiveReadiness(store: store)
+    }
+
+    func execute(
+        _ request: ClusterWorkerPlanSliceRequest, confirmation: String, options: LifecycleCLIOptions,
+        authority: ClusterWorkerAssignmentAuthority
+    ) async throws -> ClusterWorkerExecuteSliceResult {
+        let owner = try ownerSubjectID()
+        let sampler = ClusterControlCapacitySampler(store: store)
+        let target = request.targetNodeUUID
+        var worker = environment
+        worker.lifecycleScheduler = LifecycleSchedulerContext(
+            subjectID: owner,
+            authorize: { plan in
+                guard plan.planSHA256 == confirmation, plan.clusterScope?.nodeUUID == target else {
+                    throw ClusterAssignmentStateError.invalidAuthority
+                }
+            },
+            refresh: {
+                let now = Date()
+                let report = try sampler.measure(nodeID: target, now: now)
+                let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
+                let profileDigest = SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined()
+                return LifecycleSchedulerHostSnapshot(
+                    capacity: report.capacity, pressure: report.pressure, configDigest: confirmation,
+                    profileDigest: profileDigest, labels: ["hostwright.io/architecture": "arm64"], observedAt: Date()
+                )
+            }
+        )
+        let lifecycle = ClusterWorkerLifecyclePlanning(environment: worker)
+        let result = if let offer = request.offer {
+            try await lifecycle.executeOffer(
+                options: options, offer: offer, operationUUID: request.operationUUID,
+                assignmentGenerations: request.assignmentGenerations, authority: authority
+            )
+        } else if let binding = request.binding {
+            try await lifecycle.executeAccepted(
+                options: options, binding: binding, operationUUID: request.operationUUID,
+                assignmentGenerations: request.assignmentGenerations, authority: authority
+            )
+        } else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let status: ClusterWorkerExecuteSliceResult.Status = switch result.status {
+        case .succeeded: .succeeded
+        case .alreadySucceeded: .alreadySucceeded
+        case .compensated: .compensated
+        case .interrupted: .interrupted
+        case .safeHold: .safeHold
+        }
+        let waitSuffix = ":remote-dependency-wait"
+        var waitingPlacementID: UUID?
+        if status == .interrupted, result.checkpoint.hasSuffix(waitSuffix) {
+            guard let group = try store.operationGroups.load(id: result.groupID), group.planHash == result.planSHA256 else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            let intent = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            let blockedKey = result.checkpoint.dropLast(waitSuffix.count)
+            guard let placement = intent.nodes.first(where: { $0.key == blockedKey })?.clusterPlacement,
+                  intent.clusterScope?.remoteGates.contains(where: { $0.waitingPlacementID == placement.placementID }) == true else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            waitingPlacementID = placement.placementID
+        }
+        return ClusterWorkerExecuteSliceResult(
+            status: status, operationUUID: request.operationUUID, nodePlanSHA256: result.planSHA256, waitingPlacementID: waitingPlacementID
+        )
+    }
+
+    private func ownerSubjectID() throws -> String {
+        let now = Date()
+        let owners = Set(try store.rbac.listBindings().filter { $0.roleID == "owner" && $0.scope.kind == .global }.map(\.subjectID))
+        let active = try owners.filter { owner in
+            guard let identity = try store.controlIdentities.loadIdentity(owner), identity.revokedAt == nil else { return false }
+            guard let expiresAt = identity.credentialExpiresAt else { return true }
+            return ISO8601DateFormatter().date(from: expiresAt).map { $0 > now } ?? false
+        }
+        guard active.count == 1, let owner = active.first else { throw ClusterAssignmentStateError.invalidAuthority }
+        return owner
+    }
+}

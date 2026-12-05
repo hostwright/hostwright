@@ -2,6 +2,7 @@ import Foundation
 import HostwrightCore
 import HostwrightNetworking
 import HostwrightRuntime
+import HostwrightSecrets
 
 public enum LifecycleUpdatePlanningError: Error, Equatable, Sendable {
     case projectMismatch(expected: String, actual: String)
@@ -841,7 +842,6 @@ public enum LifecycleRevisionCodec {
         let valueText: String
         let reference: String?
         let referenceDigest: String?
-
         init(from decoder: Decoder) throws {
             let container = try decoder.container(keyedBy: RevisionCodingKey.self)
             try LifecycleRevisionCodec.validateKeys(
@@ -869,7 +869,7 @@ public enum LifecycleRevisionCodec {
                 }
                 if let reference {
                     guard sensitive,
-                          reference == "keychain://[REDACTED]",
+                          HostwrightSecretProviderKind.allCases.contains(where: { reference == "\($0.rawValue)://[REDACTED]" }),
                           let referenceDigest,
                           referenceDigest.count == 64,
                           referenceDigest.allSatisfy({

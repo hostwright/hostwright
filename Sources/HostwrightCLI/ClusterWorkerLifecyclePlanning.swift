@@ -1,4 +1,6 @@
 import Foundation
+import HostwrightCore
+import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
@@ -67,6 +69,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             explicitPath: options.stateDatabasePath, environment: environment
         ))
         let journal = ClusterWorkerAssignmentJournal(store: store)
+        var intent: OperationGroupRecord?
         if try journal.current(project: offer.projectUUID)?.binding != binding {
             let planned = try preview(
                 options: previewOptions(options), offer: offer, operationUUID: operationUUID,
@@ -75,9 +78,11 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             guard planned.planSHA256 == confirmation else {
                 throw LifecycleCommandRunnerError.confirmationMismatch(expected: planned.planSHA256, provided: confirmation)
             }
+            if options.command == .up { intent = try LifecycleSagaExecutor.acceptedWorkerIntent(planned) }
         }
         _ = try journal.accept(
-            binding, inputs: offer.inputs, operationUUID: operationUUID, authority: authority, requireLiveSession: requireLiveSession
+            binding, inputs: offer.inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+            requireLiveSession: requireLiveSession
         )
         return try await executeAccepted(
             options: options, binding: binding, operationUUID: operationUUID,
@@ -140,7 +145,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                     throw ClusterAssignmentStateError.invalidBinding
                 }
                 (compiled, preparation) = try restoreUp(
-                    plan, options: initialOptions, input: input, placement: assigned
+                    plan, options: initialOptions, input: input, slice: assigned.slice
                 )
             } else {
                 let compiler = LifecycleCommandPlanCompiler()
@@ -155,33 +160,120 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                     assignmentGenerations: assignmentGenerations, runtimePreparedSlice: true
                 )
             }
-            var worker = environment
-            worker.lifecycleScheduler = LifecycleSchedulerContext(
-                subjectID: scheduler.subjectID, authorize: scheduler.authorize,
-                refresh: {
-                    let snapshot = try scheduler.refresh()
-                    guard snapshot.capacity.nodeID == assignment.nodeUUID else { throw ClusterAssignmentStateError.invalidAuthority }
-                    return snapshot
-                }
+            return try execute(
+                compiled: compiled, preparation: preparation, options: options, scheduler: scheduler,
+                assignment: assignment, authority: authority, requireCurrent: requireLiveSession
             )
-            worker.lifecycleOperationIdempotencyKeySHA256 = nil
-            let inherited = RuntimeActivationAuthority.validator
-            return try RuntimeActivationAuthority.$validator.withValue({
-                try inherited?()
-                do { try requireLiveSession() }
-                catch { throw CancellationError() }
-            }) {
-                try LifecycleLiveDriver(environment: worker, options: options).execute(
-                    compiled: compiled, preparation: preparation, options: options,
-                    cluster: ClusterLifecycleExecutionContext(assignment: assignment, sessionAuthority: authority)
-                )
+        }
+    }
+
+    package func resumePersistedUp(
+        accepted: ClusterAcceptedAssignment, credential: ClusterWorkerMembershipRepository.Credential,
+        requireOrdinaryMode: @escaping @Sendable () throws -> Void
+    ) async throws -> LifecycleSagaExecutionResult? {
+        guard let scheduler = environment.lifecycleScheduler else {
+            throw ClusterAssignmentStateError.invalidAuthority
+        }
+        let store = SQLiteStateStore(configuration: try hostwrightStateStoreConfiguration(explicitPath: nil, environment: environment))
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        let membership = ClusterWorkerMembershipRepository(store: store)
+        let requireCurrent: @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            try requireOrdinaryMode()
+            guard try membership.workerCredential() == credential,
+                  Date().timeIntervalSince1970 * 1_000 < Double(credential.expiresAtMilliseconds) else {
+                throw ClusterAssignmentStateError.invalidAuthority
             }
+        }
+        try requireCurrent()
+        return try await journal.withPersistedCurrent(accepted) { assignment -> LifecycleSagaExecutionResult? in
+            try requireCurrent()
+            let binding = assignment.binding
+            guard let group = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256),
+                  Self.canResumeUp(group) else { return nil }
+            let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            guard let scope = plan.clusterScope, group.operationID == assignment.clusterOperationUUID.uuidString.lowercased(),
+                  group.fencingToken == binding.fencingToken.uuidString.lowercased(), group.planHash == binding.nodePlanSHA256,
+                  plan.planSHA256 == group.planHash, plan.command == .up, plan.projectID == group.projectID,
+                  plan.projectResourceUUID == binding.projectUUID.uuidString.lowercased(), plan.manifestSHA256 == binding.manifestSHA256,
+                  scope.assignmentGeneration == binding.generation, scope.fencingToken == binding.fencingToken,
+                  scope.placementMapSHA256 == binding.placementMapSHA256, scope.operationUUID == assignment.clusterOperationUUID,
+                  scope.nodeUUID == credential.nodeUUID, assignment.nodeUUID == credential.nodeUUID,
+                  assignment.controlNodeUUID == credential.controlNodeUUID else { throw ClusterAssignmentStateError.invalidBinding }
+            let authority = try ClusterWorkerAssignmentAuthority(
+                clusterUUID: credential.clusterUUID, nodeUUID: credential.nodeUUID, controlNodeUUID: credential.controlNodeUUID,
+                caSHA256: credential.authoritySHA256, certificateGeneration: credential.generation, membershipEpoch: credential.membershipEpoch,
+                controlRelease: HostwrightIdentity.version, expiresAt: Date(timeIntervalSince1970: Double(credential.expiresAtMilliseconds) / 1_000)
+            )
+            try journal.requireCurrent(assignment, authority: authority)
+            let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
+            let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(assignment.inputs.canonicalPlacementMapJSON.utf8))
+            let slice = try ManifestRuntimeMapper.mapClusterSlice(
+                manifest, placements: placements, nodeUUID: assignment.nodeUUID, controlNodeUUID: assignment.controlNodeUUID
+            )
+            let localServices = Set(slice.replicas.map(\.serviceName))
+            guard !manifest.services.contains(where: { localServices.contains($0.name) && !$0.secretEnv.isEmpty }) else { return nil }
+            let options = LifecycleCLIOptions(
+                command: .up, stateDatabasePath: store.path, confirmationPlanSHA256: binding.nodePlanSHA256, dryRun: false,
+                timeoutSeconds: plan.nodes.map(\.timeoutSeconds).max() ?? 60, parallelism: plan.parallelism
+            )
+            let (compiled, preparation) = try restoreUp(
+                plan, options: previewOptions(options), input: ClusterAssignmentPlanningInput(accepted: assignment), slice: slice
+            )
+            try requireCurrent()
+            return try execute(
+                compiled: compiled, preparation: preparation, options: options, scheduler: scheduler,
+                assignment: assignment, authority: authority, requireCurrent: requireCurrent, recovering: true
+            )
+        }
+    }
+
+    private static func canResumeUp(_ group: OperationGroupRecord) -> Bool {
+        guard group.groupKind == "lifecycle-v1", group.plannedActionType == LifecycleCommand.up.rawValue,
+              let checkpoint = LifecycleMutationCheckpointRecord(checkpoint: group.checkpoint),
+              checkpoint.recovery != .safeHold, checkpoint.classification != .terminal else { return false }
+        if group.status == .interrupted {
+            return checkpoint.classification == .intent || checkpoint.classification == .interruption || checkpoint.classification == .finalizer
+        }
+        guard group.status == .active, let expiry = group.lockExpiresAt.flatMap(ISO8601DateFormatter().date(from:)) else {
+            return false
+        }
+        return expiry <= Date()
+    }
+
+    private func execute(
+        compiled: LifecycleCompiledCommand, preparation: LifecycleCommandPreparation, options: LifecycleCLIOptions,
+        scheduler: LifecycleSchedulerContext, assignment: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority,
+        requireCurrent: @escaping @Sendable () throws -> Void, recovering: Bool = false
+    ) throws -> LifecycleSagaExecutionResult {
+        var worker = environment
+        worker.lifecycleScheduler = LifecycleSchedulerContext(
+            subjectID: scheduler.subjectID, authorize: scheduler.authorize,
+            refresh: {
+                let snapshot = try scheduler.refresh()
+                guard snapshot.capacity.nodeID == assignment.nodeUUID else { throw ClusterAssignmentStateError.invalidAuthority }
+                return snapshot
+            }
+        )
+        worker.lifecycleOperationIdempotencyKeySHA256 = nil
+        let inherited = RuntimeActivationAuthority.validator
+        return try RuntimeActivationAuthority.$validator.withValue({
+            try inherited?()
+            do { try requireCurrent() }
+            catch { throw CancellationError() }
+        }) {
+            try LifecycleLiveDriver(environment: worker, options: options).execute(
+                compiled: compiled, preparation: preparation, options: options,
+                cluster: ClusterLifecycleExecutionContext(
+                    assignment: assignment, sessionAuthority: authority, requireRecoveryAuthority: recovering ? requireCurrent : nil
+                )
+            )
         }
     }
 
     private func restoreUp(
         _ plan: LifecyclePlan, options: LifecycleCLIOptions, input: ClusterAssignmentPlanningInput,
-        placement: ClusterAssignedPlacement
+        slice: ClusterPlacementSlice
     ) throws -> (LifecycleCompiledCommand, LifecycleCommandPreparation) {
         let driver = LifecycleLiveDriver(environment: environment, options: options)
         let fresh = try driver.prepare(options: options, assignment: input)
@@ -189,7 +281,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
               fresh.projectGeneration == plan.projectGeneration, fresh.providerID == plan.providerID,
               fresh.providerGeneration == plan.providerGeneration, fresh.capabilitySHA256 == plan.capabilitySHA256,
               fresh.manifestSHA256 == plan.manifestSHA256 else { throw ClusterAssignmentStateError.invalidBinding }
-        let placements = try placement.slice.ownershipPlacements()
+        let placements = try slice.ownershipPlacements()
         func desiredByNode(_ preparation: LifecycleCommandPreparation) throws -> [String: DesiredRuntimeService] {
             let services = Dictionary(grouping: preparation.desiredState.services) { placements[$0.identity]?.placementID }
             var desired: [String: DesiredRuntimeService] = [:]

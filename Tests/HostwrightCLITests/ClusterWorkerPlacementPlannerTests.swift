@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 @testable import HostwrightCLI
 import HostwrightCore
@@ -410,7 +411,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
 
     func testConfirmedAssignmentExecutesThroughWorkerRuntimeOnlyOnce() throws {
         try withFixture { fixture in
-            let worker = try Worker(store: fixture.store)
+            let worker = try Worker(store: fixture.store, credentialDER: Data([1, 2, 3]))
             try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
             let environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
             let engine = ClusterWorkerLifecyclePlanning(environment: environment)
@@ -450,6 +451,23 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
             XCTAssertNil(try journal.current(project: worker.project))
             XCTAssertEqual(try worker.store.events.loadAll(), events)
+            XCTAssertTrue(try worker.store.operationGroups.loadAll().isEmpty)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let handoffChecks = Mutex(0)
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.executeOffer(
+                    options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority, requireLiveSession: {
+                        let count = handoffChecks.withLock { value in value += 1; return value }
+                        if count > 1 { throw SessionFailure.linkClosed }
+                    }
+                )
+            }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
+            let retained = try XCTUnwrap(worker.store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256))
+            XCTAssertEqual(retained.checkpoint, "intent-persisted")
+            XCTAssertEqual(retained.status, .interrupted)
+            XCTAssertEqual(try journal.current(project: worker.project)?.binding, binding)
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
 
             let checks = Mutex(0)
@@ -464,6 +482,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 )
             }
             XCTAssertEqual(interrupted.status, .interrupted)
+            XCTAssertEqual(interrupted.groupID, retained.id)
             XCTAssertGreaterThan(checks.withLock { $0 }, 2)
             XCTAssertEqual(try journal.current(project: worker.project)?.binding, binding)
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
@@ -483,12 +502,17 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
             }
 
-            let waiting = try fixture.wait {
-                try await engine.executeOffer(
-                    options: options, offer: offer, operationUUID: worker.operation,
-                    assignmentGenerations: generations, authority: authority
-                )
-            }
+            let reopened = SQLiteStateStore(configuration: worker.store.configuration)
+            let accepted = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: reopened).current(project: worker.project))
+            let credential = try ClusterWorkerMembershipRepository(store: reopened).workerCredential()
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.resumePersistedUp(accepted: accepted, credential: credential) { throw SessionFailure.linkClosed }
+            }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
+            XCTAssertEqual(try reopened.operationGroups.load(id: originalGroup.id), originalGroup)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+            let waiting = try XCTUnwrap(fixture.wait {
+                try await engine.resumePersistedUp(accepted: accepted, credential: credential) {}
+            })
             XCTAssertEqual(waiting.status, .interrupted)
             XCTAssertEqual(waiting.groupID, interrupted.groupID)
             let beforeGate = try fixture.adapterSnapshot()
@@ -593,15 +617,17 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         let worker: UUID
         let control: UUID
         let operation: UUID
-        let ca = String(repeating: "a", count: 64)
+        let ca: String
 
-        init(store: SQLiteStateStore, matching source: Worker? = nil) throws {
+        init(store: SQLiteStateStore, matching source: Worker? = nil, credentialDER: Data? = nil) throws {
             self.store = store
             project = source?.project ?? UUID()
             cluster = source?.cluster ?? UUID()
             worker = source?.worker ?? UUID()
             control = source?.control ?? UUID()
             operation = source?.operation ?? UUID()
+            ca = credentialDER.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+                ?? source?.ca ?? String(repeating: "a", count: 64)
             try store.migrate()
             try store.withValidatedConnection { connection in
                 try connection.run("""
@@ -613,6 +639,21 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                         .text(cluster.uuidString.lowercased()), .text(worker.uuidString.lowercased()),
                         .text(control.uuidString.lowercased()), .text(ca)
                     ])
+                if let credentialDER {
+                    let owner = UUID().uuidString.lowercased()
+                    try connection.run("""
+                        INSERT INTO cluster_worker_credential_owners (owner_uuid, cluster_uuid, node_uuid, authority_generation)
+                        VALUES (?, ?, ?, 1)
+                        """, bindings: [.text(owner), .text(cluster.uuidString.lowercased()), .text(worker.uuidString.lowercased())])
+                    try connection.run("""
+                        UPDATE cluster_membership SET credential_owner_uuid = ?, server_certificate_sha256 = ?,
+                            client_certificate_sha256 = ?, leaf_expires_at_ms = ?, ca_der_base64 = ? WHERE singleton = 1
+                        """, bindings: [
+                            .text(owner), .text(String(repeating: "b", count: 64)), .text(String(repeating: "c", count: 64)),
+                            .int64(Int64(Date().addingTimeInterval(180).timeIntervalSince1970 * 1_000)),
+                            .text(credentialDER.base64EncodedString())
+                        ])
+                }
             }
         }
 

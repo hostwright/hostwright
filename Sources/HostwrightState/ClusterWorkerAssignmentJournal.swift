@@ -12,7 +12,8 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
 
     package func accept(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
-        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, requireLiveSession: () throws -> Void = {}
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord? = nil,
+        requireLiveSession: () throws -> Void = {}
     ) throws -> Admission {
         try inputs.requireMatching(binding)
         return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
@@ -37,6 +38,14 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                         cluster: authority.clusterUUID, operation: operationUUID, on: connection
                     )
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
+                    if let intent {
+                        guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
+                              intent.plannedActionType == "up", intent.checkpoint == "intent-persisted", intent.status == .interrupted,
+                              intent.lockOwner == nil, intent.lockExpiresAt == nil, intent.planHash == binding.nodePlanSHA256,
+                              intent.groupIdempotencyKey == binding.nodePlanSHA256, intent.fencingToken == binding.fencingToken.uuidString.lowercased()
+                        else { throw ClusterAssignmentStateError.invalidBinding }
+                        try store.operationGroups.insert(intent.redacted(), on: connection)
+                    }
                     let event = try EventLedger.clusterRecord(
                         .assignmentAccepted, operation: ClusterOperationContext(clusterOperationUUID: operationUUID),
                         nodeUUID: authority.nodeUUID

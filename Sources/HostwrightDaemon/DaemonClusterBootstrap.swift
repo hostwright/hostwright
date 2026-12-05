@@ -84,6 +84,14 @@ extension HostwrightDaemonControlService {
     guard let worker, let reset = environment.clusterWorkerReset else { return nil }
     let removal = ClusterWorkerRemovalHandler(reset: reset, runtime: environment.runtimeAdapterForProvider)
     let rotation = ClusterWorkerCertificateRotation(store: store, keychain: keychain)
-    return Task { await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation, environment: environment) }
+    return Task {
+      await withTaskGroup(of: Void.self) { tasks in
+        tasks.addTask {
+          await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation, environment: environment)
+        }
+        tasks.addTask { await DaemonWorkerLifecycleExecution(store: store, environment: environment).runRecovery(removal: removal, rotation: rotation) }
+        await tasks.waitForAll()
+      }
+    }
   }
 }

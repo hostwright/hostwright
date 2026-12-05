@@ -351,14 +351,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     }
 
     func runRecovery() async {
-        var cursor: UUID?
-        while !Task.isCancelled {
-            do { cursor = try await recover(after: cursor) }
-            catch is CancellationError { return }
-            catch { cursor = nil }
-            do { try await Task.sleep(for: cursor == nil ? .seconds(5) : .seconds(1)) }
-            catch { return }
-        }
+        await DaemonClusterRecoveryLoop.run { try await recover(after: $0) }
     }
 
     func recover(after cursor: UUID?) async throws -> UUID? {

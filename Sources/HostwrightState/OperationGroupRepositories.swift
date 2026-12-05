@@ -1324,7 +1324,7 @@ public struct OperationGroupRepository: Sendable {
         )
     }
 
-    private func insert(_ group: OperationGroupRecord, on connection: SQLiteConnection) throws {
+    func insert(_ group: OperationGroupRecord, on connection: SQLiteConnection) throws {
         try connection.run(
             """
             INSERT INTO operation_groups (

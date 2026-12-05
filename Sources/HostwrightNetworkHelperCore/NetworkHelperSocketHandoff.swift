@@ -46,7 +46,7 @@ public final class NetworkHelperReceivedSocket: Sendable {
     public let target: NetworkHelperSocketHandoffTarget
     private let descriptor: Int32
 
-    fileprivate init(target: NetworkHelperSocketHandoffTarget, descriptor: Int32) {
+    init(target: NetworkHelperSocketHandoffTarget, descriptor: Int32) {
         self.target = target
         self.descriptor = descriptor
     }
@@ -68,6 +68,7 @@ public final class NetworkHelperSocketHandoffQueue: Sendable {
 
     private struct Pending {
         var sockets: [NetworkHelperReceivedSocket] = []
+        var reservations: [UUID: UUID] = [:]
         var recent: [UUID: Int64] = [:]
     }
 
@@ -75,19 +76,31 @@ public final class NetworkHelperSocketHandoffQueue: Sendable {
 
     public init() {}
 
-    fileprivate func insert(_ socket: NetworkHelperReceivedSocket, acknowledge: () throws -> Void) throws {
+    func insert(_ socket: NetworkHelperReceivedSocket, acknowledge: () throws -> Void) throws {
+        let request = socket.target.requestUUID
+        let reservation = UUID()
         try state.withLock { pending in
             let now = NetworkHelperConnectionHandler.monotonicMilliseconds()
             pending.recent = pending.recent.filter { $0.value > now }
-            guard pending.sockets.count < Self.capacity,
-                  pending.recent.count < Self.maximumRecentRequests,
-                  pending.recent[socket.target.requestUUID] == nil,
-                  !pending.sockets.contains(where: { $0.target.requestUUID == socket.target.requestUUID }) else {
+            guard pending.sockets.count + pending.reservations.count < Self.capacity,
+                  pending.recent.count + pending.reservations.count < Self.maximumRecentRequests,
+                  pending.reservations[request] == nil, pending.recent[request] == nil,
+                  !pending.sockets.contains(where: { $0.target.requestUUID == request }) else {
                 throw NetworkHelperSocketHandoffError.queueFull
             }
-            try acknowledge()
+            pending.reservations[request] = reservation
+        }
+        defer {
+            state.withLock { pending in
+                if pending.reservations[request] == reservation { pending.reservations[request] = nil }
+            }
+        }
+        try acknowledge()
+        try state.withLock { pending in
+            guard pending.reservations[request] == reservation else { throw NetworkHelperSocketHandoffError.refused }
+            pending.reservations[request] = nil
             pending.sockets.append(socket)
-            pending.recent[socket.target.requestUUID] = now + Self.replayWindowMilliseconds
+            pending.recent[request] = NetworkHelperConnectionHandler.monotonicMilliseconds() + Self.replayWindowMilliseconds
         }
     }
 

@@ -113,6 +113,71 @@ final class NetworkHelperSocketHandoffTests: XCTestCase {
         XCTAssertEqual(queued, NetworkHelperSocketHandoffQueue.capacity - 1)
     }
 
+    func testPendingAcknowledgementReservesCapacityWithoutBlockingDequeue() async throws {
+        let queue = NetworkHelperSocketHandoffQueue()
+        let sockets = try (0..<NetworkHelperSocketHandoffQueue.capacity + 1).map { _ in
+            let target = try makeTarget(kind: .ingressUpstream)
+            let data = try socketPair()
+            Darwin.close(data.peer)
+            return NetworkHelperReceivedSocket(target: target, descriptor: data.transfer)
+        }
+        let staged = sockets[NetworkHelperSocketHandoffQueue.capacity - 1]
+        let surplus = try XCTUnwrap(sockets.last)
+        let first = try XCTUnwrap(sockets.first)
+        for socket in sockets.prefix(NetworkHelperSocketHandoffQueue.capacity - 1) {
+            try queue.insert(socket) {}
+        }
+
+        let acknowledging = expectation(description: "One handoff is waiting for its receipt")
+        let drained = expectation(description: "The queue drains while that receipt is pending")
+        let release = DispatchSemaphore(value: 0)
+        let insertion = Task.detached {
+            try queue.insert(staged) {
+                acknowledging.fulfill()
+                guard release.wait(timeout: .now() + 8) == .success else {
+                    throw NetworkHelperSocketHandoffError.timedOut
+                }
+            }
+        }
+        await fulfillment(of: [acknowledging], timeout: 3)
+        let dispatcher = Task.detached {
+            XCTAssertThrowsError(try queue.insert(surplus) { XCTFail("No queue slot is available.") }) {
+                XCTAssertEqual($0 as? NetworkHelperSocketHandoffError, .queueFull)
+            }
+            XCTAssertEqual(queue.pop()?.target, first.target)
+            XCTAssertThrowsError(try queue.insert(staged) { XCTFail("The handoff is already reserved.") }) {
+                XCTAssertEqual($0 as? NetworkHelperSocketHandoffError, .queueFull)
+            }
+            var removed = 1
+            while let socket = queue.pop() {
+                XCTAssertNotEqual(socket.target, staged.target)
+                removed += 1
+            }
+            XCTAssertEqual(removed, NetworkHelperSocketHandoffQueue.capacity - 1)
+            drained.fulfill()
+        }
+        await fulfillment(of: [drained], timeout: 3)
+        release.signal()
+        try await dispatcher.value
+        try await insertion.value
+        XCTAssertEqual(queue.pop()?.target, staged.target)
+        XCTAssertNil(queue.pop())
+    }
+
+    func testFailedHandoffAcknowledgementReleasesItsReservation() throws {
+        let queue = NetworkHelperSocketHandoffQueue()
+        let target = try makeTarget(kind: .ingressUpstream)
+        let pair = try socketPair()
+        defer { Darwin.close(pair.peer) }
+        let socket = NetworkHelperReceivedSocket(target: target, descriptor: pair.transfer)
+        XCTAssertThrowsError(try queue.insert(socket) { throw NetworkHelperSocketHandoffError.timedOut }) {
+            XCTAssertEqual($0 as? NetworkHelperSocketHandoffError, .timedOut)
+        }
+        XCTAssertNil(queue.pop())
+        try queue.insert(socket) {}
+        XCTAssertEqual(queue.pop()?.target, target)
+    }
+
     func testIngressRefusesNamedAndUnconnectedSocketsBeforeSendingMetadata() throws {
         let fixture = try RuntimeSocketFixture()
         defer { fixture.remove() }

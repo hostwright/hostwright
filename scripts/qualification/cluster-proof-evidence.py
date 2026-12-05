@@ -14,6 +14,7 @@ import platform
 import re
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -164,7 +165,9 @@ def command_result(arguments, *, timeout, label, exit_codes):
     deadline = time.monotonic() + timeout
     data = bytearray()
     try:
-        with subprocess.Popen(arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+        with subprocess.Popen(
+            arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True,
+        ) as process:
             try:
                 with selectors.DefaultSelector() as selector:
                     selector.register(process.stdout, selectors.EVENT_READ)
@@ -179,8 +182,10 @@ def command_result(arguments, *, timeout, label, exit_codes):
                         require(len(data) <= TEXT_LIMIT, f"{label} output has an invalid size")
                 status = process.wait(timeout=max(0, deadline - time.monotonic()))
             except BaseException:
-                if process.poll() is None:
-                    process.kill()
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 raise
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Rejected(f"could not run {label}") from error

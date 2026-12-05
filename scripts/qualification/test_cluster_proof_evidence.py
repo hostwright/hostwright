@@ -8,6 +8,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 import zipfile
@@ -617,6 +618,27 @@ class CommandCaptureTests(unittest.TestCase):
                 [sys.executable, "-c", "import time; print('private probe line', flush=True); time.sleep(30)"],
                 timeout=0.5, label="test command", exit_codes=(0,),
             )
+
+    def test_timeout_terminates_a_child_that_retained_command_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            started = Path(directory) / "started"
+            survived = Path(directory) / "survived"
+            descendant = (
+                "import sys, time; from pathlib import Path; "
+                "Path(sys.argv[1]).touch(); time.sleep(1.5); Path(sys.argv[2]).touch()"
+            )
+            launcher = (
+                "import subprocess, sys; "
+                "subprocess.Popen([sys.executable, '-c', *sys.argv[1:]])"
+            )
+            with self.assertRaisesRegex(PROOF.Rejected, "^could not run test command$"):
+                PROOF.command_result(
+                    [sys.executable, "-c", launcher, descendant, str(started), str(survived)],
+                    timeout=1, label="test command", exit_codes=(0,),
+                )
+            self.assertTrue(started.is_file())
+            time.sleep(1.5)
+            self.assertFalse(survived.exists())
 
 
 class WorkloadOperationTests(unittest.TestCase):

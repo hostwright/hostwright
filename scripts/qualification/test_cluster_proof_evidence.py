@@ -539,6 +539,8 @@ class LocalRehearsalTests(unittest.TestCase):
         self.assertEqual(report["prerequisites"]["readiness"]["reason"], "verified-release-required")
         self.assertEqual(tuple(report["scenarios"]), tuple(PROOF.CHECKS))
         self.assertEqual(report["scenarios"]["S2"]["state"], "blocked")
+        self.assertEqual(report["scenarios"]["S10"]["state"], "blocked")
+        self.assertEqual(report["scenarios"]["S10"]["reason"], "replacement-worker-required")
         self.assertEqual(report["scenarios"]["S15"]["reason"], "two-node-topology")
 
     def test_partial_run_validates_each_capture_and_detects_credentials_without_exposing_them(self):
@@ -1095,61 +1097,74 @@ class DrainEvidenceTests(unittest.TestCase):
 
 class PartitionEvidenceTests(unittest.TestCase):
     def test_requires_running_replacement_while_source_is_unknown_and_keeps_exact_queue(self):
-        project, original, successor, web, web_instance, queue, queue_instance, moved, moved_instance = (
-            str(uuid.UUID(int=i)) for i in range(21, 30)
+        project, original, successor, web, web_instance, queue, queue_instance, moved, moved_instance, destination = (
+            str(uuid.UUID(int=i)) for i in range(21, 31)
         )
+        config = {**CONFIG, "workerNodeUUIDs": [WORKER, destination]}
 
-        def replica(service, node, placement, instance, generation):
+
+        def replica(service, node, placement, instance, generation, observed_at=100):
             return {"service": service, "index": 0, "nodeUUID": node, "placementID": placement,
                     "assignmentGeneration": generation, "assignmentOutcome": "executed", "observationStatus": "observed",
                     "observation": {"lifecycle": "running", "resourceUUID": placement, "runtimeInstanceUUID": instance,
-                                    "observedAtMilliseconds": 100}}
+                                    "observedAtMilliseconds": observed_at}}
 
         def status(operation, *replicas):
             return {"kind": "status.cluster.project", "projectUUID": project, "operationUUID": operation, "replicas": list(replicas)}
 
-        stateful = replica("queue", WORKER, queue, queue_instance, 1)
-        source = replica("web", WORKER, web, web_instance, 1)
-        target = replica("web", CONTROL, moved, moved_instance, 2)
+        stateful = replica("queue", WORKER, queue, queue_instance, 4)
+        source = replica("web", WORKER, web, web_instance, 4)
+        # A destination's first assignment starts at one even when the source had several generations.
+        target = replica("web", destination, moved, moved_instance, 1, 300)
+        isolated_queue = {key: value for key, value in stateful.items() if key != "observation"}
+        isolated_queue.update(assignmentOutcome="unreachable", observationStatus="unavailable")
         snapshots = {
             "before": status(original, source, stateful),
-            "unknown": status(successor, target, {**stateful, "observationStatus": "unavailable", "observation": None}),
-            "recovered": status(successor, target, stateful),
+            "unknown": status(successor, target, isolated_queue),
+            "recovered": status(successor, replica("web", destination, moved, moved_instance, 1, 400),
+                                replica("queue", WORKER, queue, queue_instance, 5, 450)),
         }
         documents = {}
         for sequence, (stage, condition) in enumerate(PROOF.S10_STAGES.items(), start=1):
             sampled = roster()
+            sampled["nodes"].append({**sampled["nodes"][0], "nodeUUID": destination, "condition": "Ready"})
             sampled["nodes"][0]["condition"] = condition
             with (patch.object(PROOF, "read_roster", return_value=sampled),
                   patch.object(PROOF, "read_project_status", return_value=snapshots.get(stage)) as read_status,
                   patch.object(PROOF.time, "time_ns", side_effect=[sequence * 10_000_000, sequence * 10_000_000 + 1_000_000])):
-                documents[f"partition-{stage}.json"] = PROOF.observe_s10("hostwright", project, WORKER, stage, CONFIG)
+                documents[f"partition-{stage}.json"] = PROOF.observe_s10("hostwright", project, WORKER, stage, config)
                 self.assertEqual(read_status.call_count, int(stage != "not-ready"))
 
         checks = {"worker-serving": "source-traffic.txt", "not-ready-then-unknown": "partition-unknown.json",
                   "stateless-replaced": "partition-unknown.json", "superseded-stopped": "source-stop.txt",
                   "stateful-singleton": "native-queue.txt"}
         evidence = {node: {"stateSHA256": "a" * 64, "auditHeadSHA256": "b" * 64, "eventCursor": 1}
-                    for node in (CONTROL, WORKER)}
+                    for node in (CONTROL, WORKER, destination)}
         receipt = fixture_receipt("S10", "passed", checks, evidence)
+        receipt["receiptBinding"] = {"scenarioID": "S10", **config}
 
         def collect(observations, scenario_receipt=receipt):
             files = {name: PROOF.encoded(value) for name, value in observations.items()}
             files.update({name: b"fixture evidence" for name in ("transcript.txt", "source-traffic.txt", "source-stop.txt",
                                                                  "native-queue.txt", "screen.mp4")})
             files["scenario.json"] = PROOF.encoded(scenario_receipt)
-            return PROOF.collect_scenario(CONFIG, "S10", set(files), lambda member: io.BytesIO(files[member[4:]]), ())
+            return PROOF.collect_scenario(config, "S10", set(files), lambda member: io.BytesIO(files[member[4:]]), ())
 
         self.assertEqual(collect(documents)[0], "passed")
         delayed = {**documents, "partition-unknown.json": {**documents["partition-unknown.json"], "status": snapshots["before"]}}
-        with self.assertRaisesRegex(PROOF.Rejected, "exact running assignments"):
+        with self.assertRaisesRegex(PROOF.Rejected, "sole source placement"):
             collect(delayed)
         for file, path, value, reason in (
             ("partition-unknown.json", ("rosterAfter", "nodes", 0, "condition"), "Ready", "source worker Unknown"),
             ("partition-not-ready.json", ("startedAtMilliseconds",), 1, "phases must be ordered"),
-            ("partition-unknown.json", ("status", "replicas", 0, "assignmentGeneration"), 1, "higher-generation"),
+            ("partition-unknown.json", ("status", "replicas", 0, "nodeUUID"), CONTROL, "exact running assignments"),
+            ("partition-unknown.json", ("status", "replicas", 1, "assignmentOutcome"), "executed", "sole source placement"),
+            ("partition-unknown.json", ("status", "replicas", 1, "assignmentGeneration"), 5, "sole source placement"),
             ("partition-unknown.json", ("status", "replicas", 1, "nodeUUID"), CONTROL, "sole source placement"),
             ("partition-recovered.json", ("status", "replicas", 1, "observation", "runtimeInstanceUUID"), web_instance, "original queue instance"),
+            ("partition-recovered.json", ("status", "replicas", 1, "assignmentGeneration"), 4, "next source generation"),
+            ("partition-recovered.json", ("status", "replicas", 0, "assignmentGeneration"), 2, "same destination generation"),
+            ("partition-recovered.json", ("status", "replicas", 0, "observation", "observedAtMilliseconds"), 300, "fresh observation"),
         ):
             with self.subTest(path=path):
                 tampered = PROOF.decode(PROOF.encoded(documents))

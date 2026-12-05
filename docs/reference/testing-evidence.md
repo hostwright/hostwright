@@ -244,7 +244,9 @@ observed failure if the release cannot provide the required health evidence.
 The verifier also accepts a placement across two distinct enrolled workers.
 
 For S10, start with one `web` replica and one stateful `queue` replica on the
-worker under test. From the control Mac, run `observe-s10 --project <project-uuid>
+worker under test. Enroll a separate destination worker for this scenario.
+Preflight reports S10 as blocked when only one worker is enrolled.
+From the control Mac, run `observe-s10 --project <project-uuid>
 --partition-worker <worker-uuid> --partition-stage <stage>` with the same
 release and topology arguments as preflight. Collect the four stages in order:
 
@@ -256,9 +258,13 @@ release and topology arguments as preflight. Collect the four stages in order:
 
 Reference `partition-unknown.json` for both `not-ready-then-unknown` and
 `stateless-replaced`. The control roster must report the expected source
-condition around each status read. The destination must already be running the
-higher-generation replacement while the source is Unknown. Capture the worker's
-local traffic response during isolation, the exact superseded instance's stop
+condition around each status read. The separate worker must already be running
+the new web instance while the source is Unknown. Assignment generations are
+per node. During isolation, status reports the queue as unreachable at its
+original placement and generation. After recovery, the queue must be observed
+at the same placement and native instance under the next source generation.
+The web replacement must keep its own generation across those two reads.
+Capture the worker's local traffic response during isolation, the exact superseded instance's stop
 after reconnect, and native queue observations across the transition in three
 separate attachments. Reference them from the other three checks and include
 the control, source and destination nodes in `nodeEvidence`.

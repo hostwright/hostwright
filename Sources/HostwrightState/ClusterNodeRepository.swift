@@ -40,6 +40,11 @@ package struct ClusterNodeStatusRecord: Encodable, Sendable {
     package let capacity: ClusterNodeCapacityReport?
     package let labels: [String: String]?
     package let taints: [NodeTaint]?
+
+    package func placementMetadataDigest() throws -> String? {
+        guard let labels, let taints else { return nil }
+        return try SchedulerAdmissionCanonicalJSON.digest(ClusterNodeMetadata(labels: labels, taints: taints))
+    }
 }
 
 enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {

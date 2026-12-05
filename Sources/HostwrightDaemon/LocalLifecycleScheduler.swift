@@ -78,6 +78,7 @@ enum LocalLifecycleScheduler {
             let report: ClusterNodeCapacityReport
             let labels: [String: String]
             let taints: [NodeTaint]
+            let nodeMetadataDigest: String?
             if let control = try roster.localControlIdentity() {
                 report = try ClusterControlCapacitySampler(store: store).measure(nodeID: control.nodeUUID, now: now)
                 try roster.recordLocalControlReport(report, identity: control, now: now)
@@ -86,6 +87,7 @@ enum LocalLifecycleScheduler {
                 }
                 labels = node.schedulerLabels
                 taints = node.taints ?? []
+                nodeMetadataDigest = try node.placementMetadataDigest()
             } else {
                 try roster.requireStandaloneScheduling()
                 report = try ClusterControlCapacitySampler(store: store).measure(
@@ -93,6 +95,7 @@ enum LocalLifecycleScheduler {
                 )
                 labels = ["hostwright.io/node": "local", "hostwright.io/architecture": "arm64"]
                 taints = []
+                nodeMetadataDigest = nil
             }
             let config = try Data(contentsOf: URL(fileURLWithPath: configPath))
             let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
@@ -100,7 +103,7 @@ enum LocalLifecycleScheduler {
                 capacity: report.capacity, pressure: report.pressure,
                 configDigest: SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined(),
                 profileDigest: SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined(),
-                labels: labels, taints: taints,
+                labels: labels, taints: taints, nodeMetadataDigest: nodeMetadataDigest,
                 observedAt: Date()
             )
         }

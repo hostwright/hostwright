@@ -23,6 +23,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
         try roster.recordLocalControlReport(control, identity: identity, now: now)
 
         var reports: [UUID: ClusterNodeCapacityReport] = [:]
+        var metadataDigests: [UUID: String] = [:]
         var exclusions: [UUID: String] = [:]
         var nodes: [SchedulerNode] = []
         var cursor: String?
@@ -36,6 +37,9 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                 }
                 guard let report = entry.capacity else {
                     throw SchedulerAdmissionError.staleInput(field: "cluster-capacity")
+                }
+                guard let metadataDigest = try entry.placementMetadataDigest() else {
+                    throw SchedulerAdmissionError.staleInput(field: "node-placement-metadata")
                 }
                 let admissions = store.schedulerAdmissions
                 let allocation = try admissions.nodeCapacity(nodeID: entry.nodeUUID) == nil
@@ -53,6 +57,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                 )
                 nodes.append(try SchedulerNode(snapshot: placement, topologyDomains: placement.labels, posture: report.pressure.posture))
                 reports[entry.nodeUUID] = report
+                metadataDigests[entry.nodeUUID] = metadataDigest
             }
         } while cursor != nil
         guard try roster.localControlIdentity() == identity else {
@@ -64,7 +69,8 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
             )),
             controlNodeID: identity.nodeUUID,
             reports: reports,
-            exclusions: exclusions
+            exclusions: exclusions,
+            metadataDigests: metadataDigests
         )
     }
 
@@ -103,6 +109,7 @@ struct SchedulerPlanningSnapshot: Sendable {
     var controlNodeID: UUID? = nil
     var reports: [UUID: ClusterNodeCapacityReport] = [:]
     var exclusions: [UUID: String] = [:]
+    var metadataDigests: [UUID: String] = [:]
 
     func encodeDecision(_ decision: SchedulerDecision) throws -> Data {
         let data = try ControlPlaneCanonicalJSON.encode(decision)

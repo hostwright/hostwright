@@ -238,6 +238,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             let binding = try XCTUnwrap(artifact.binding(for: workload.workloadID))
             XCTAssertEqual(binding.capacityGeneration, 1)
             XCTAssertNil(binding.runtimeOwnership)
+            XCTAssertNotNil(binding.nodeMetadataDigest)
 
             let request = ControlRequestEnvelope(
                 protocolRevision: .current, requestID: "cluster-apply", operation: "scheduler.apply",
@@ -257,6 +258,32 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             }
             XCTAssertEqual(try apply().error?.code, "schedulerRemotePlacementRequiresAssignment")
 
+            let roster = ClusterNodeRepository(store: store)
+            let nodeMetadata = roster.metadata
+            let pressure = try fixture.report(cores: cores).pressure
+            let issued = try SchedulerAdmissionCurrentAuthority(
+                nodeCapacityDigest: binding.capacityDigest, nodeCapacityGeneration: binding.capacityGeneration,
+                configDigest: artifact.configDigest, profileDigest: artifact.profileDigest,
+                lifecyclePlanDigest: artifact.lifecyclePlanDigest, expectedNodeEpoch: 1,
+                expectedPressureGeneration: pressure.generation, expectedPressureEvidenceDigest: pressure.evidenceDigest,
+                expectedPressurePosture: pressure.posture.pressure, leaseCreatedAt: timestamp,
+                leaseExpiresAt: ISO8601DateFormatter().string(from: fixture.now.addingTimeInterval(60))
+            )
+            try nodeMetadata.apply(.setTaint(try NodeTaint(key: "dedicated", effect: .noSchedule)), to: fixture.worker)
+            let tainted = try authority(fixture.project, decision, nil)
+            XCTAssertThrowsError(try tainted.currentAuthority(for: binding)) {
+                XCTAssertEqual(($0 as? SchedulerAdmissionError)?.stableKey, "stale-input:node-placement-metadata")
+            }
+            XCTAssertThrowsError(try repository.applyDecision(
+                decisionID: decision.decisionID, projectUUID: fixture.project, workloadID: workload.workloadID,
+                expectedInputDigest: artifact.inputDigest, currentAuthority: issued
+            )) {
+                XCTAssertEqual(($0 as? SchedulerAdmissionError)?.stableKey, "stale-input:node-placement-metadata")
+            }
+            XCTAssertEqual(try apply().error?.code, "schedulerApplyRejected")
+            try nodeMetadata.apply(.removeTaint(key: "dedicated", effect: .noSchedule), to: fixture.worker)
+            XCTAssertEqual(try apply().error?.code, "schedulerRemotePlacementRequiresAssignment")
+
             try fixture.record(fixture.report(generation: 2, cores: cores + 1))
             let current = try authority(fixture.project, decision, nil)
             XCTAssertThrowsError(try current.currentAuthority(for: binding)) {
@@ -267,11 +294,29 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
     }
 
     func testControlOnlyClusterUsesTheControlRosterUUID() throws {
-        try withFixture(enrolled: false) { fixture in
+        try withStore { store, _ in
+            let fixture = try Fixture(store: store, enrolled: false, now: Date().addingTimeInterval(-60))
+            let roster = ClusterNodeRepository(store: fixture.store)
+            let nodeID = fixture.identity.nodeUUID
+            let taint = try NodeTaint(key: "dedicated", effect: .noSchedule)
+            try roster.metadata.apply(.label(key: "zone", value: "east"), to: nodeID)
+            try roster.metadata.apply(.setTaint(taint), to: nodeID)
             let snapshot = try fixture.snapshot()
-            XCTAssertEqual(snapshot.input.nodes.map(\.nodeID), [fixture.identity.nodeUUID])
+            XCTAssertEqual(snapshot.input.nodes.map(\.nodeID), [nodeID])
             XCTAssertTrue(snapshot.exclusions.isEmpty)
             XCTAssertGreaterThan(try XCTUnwrap(snapshot.input.nodes.first).capacity["cpu"], 0)
+
+            let config = URL(fileURLWithPath: fixture.store.path).deletingLastPathComponent().appendingPathComponent("hostwright.yaml")
+            try Data("cluster".utf8).write(to: config)
+            let coordinator = SchedulerPressureAuthorityCoordinator(
+                probe: NominalPressureProbe(), repository: fixture.store.schedulerAdmissions, clock: { Date() }
+            )
+            let local = try LocalLifecycleScheduler.context(
+                subjectID: "owner", store: fixture.store, configPath: config.path, pressure: coordinator
+            ).refresh()
+            XCTAssertEqual(local.labels["zone"], "east")
+            XCTAssertEqual(local.taints, [taint])
+            XCTAssertEqual(try XCTUnwrap(local.nodeMetadataDigest), snapshot.metadataDigests[nodeID])
         }
     }
 

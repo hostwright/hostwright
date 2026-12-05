@@ -137,7 +137,7 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
                 capacityGeneration: snapshot.capacity.generation, ownerSubjectID: context.subjectID,
                 projectUUID: project.resourceUUID,
                 runtimeOwnership: retained.first { $0.workloadID == entry.workload.workloadID }?.runtimeOwnership ?? entry.ownership,
-                lifecycleWorkload: entry.workload
+                lifecycleWorkload: entry.workload, nodeMetadataDigest: snapshot.nodeMetadataDigest
             )
         }
         try repository.recordDecisionArtifact(
@@ -176,6 +176,7 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
             guard fresh.capacity == snapshot.capacity,
                   fresh.configDigest == snapshot.configDigest,
                   fresh.profileDigest == snapshot.profileDigest,
+                  fresh.nodeMetadataDigest == snapshot.nodeMetadataDigest,
                   let index = reservations.firstIndex(where: {
                       $0.runtimeOwnership?.resourceUUID == node.resourceUUID &&
                         $0.runtimeOwnership?.resourceGeneration == Int64(node.resourceGeneration)

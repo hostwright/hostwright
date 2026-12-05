@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightHealth
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
@@ -69,10 +70,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 )
             )
             XCTAssertTrue(LocalLifecycleScheduler.supports(input))
-            let snapshot = try ClusterLifecycleSchedulerNodes(store: fixture.store).snapshot(
-                input: input, identity: fixture.identity, provider: "apple-container-cli", runtime: "1.0.0",
-                now: fixture.now
-            )
+            let snapshot = try fixture.snapshot(input: input, at: fixture.now)
             let decisions = try SchedulerEngine().plan(snapshot.input).workloadDecisions
             XCTAssertEqual(decisions.map(\.chosenNodeID), [fixture.worker, fixture.identity.nodeUUID])
             let first = try XCTUnwrap(decisions.first)
@@ -116,9 +114,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                         fragmentation: 0, fairness: 0, topology: 1, locality: 0, hostPressureEnergy: 0, disruption: 0
                     )
                 )
-                let snapshot = try ClusterLifecycleSchedulerNodes(store: fixture.store).snapshot(
-                    input: input, identity: fixture.identity, provider: "apple-container-cli", runtime: "1.0.0", now: fixture.now
-                )
+                let snapshot = try fixture.snapshot(input: input, at: fixture.now)
                 return try XCTUnwrap(SchedulerEngine().plan(snapshot.input).workloadDecisions.first)
             }
             XCTAssertEqual(try plan(preferredWorker).chosenNodeID, fixture.worker)
@@ -360,10 +356,16 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         }
 
         func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0, controlHostNodeID: UUID? = nil) throws -> SchedulerPlanningSnapshot {
-            try ClusterLifecycleSchedulerNodes(store: store).snapshot(
-                input: input(cpu: cpu, controlHostNodeID: controlHostNodeID), identity: identity,
-                provider: "apple-container-cli", runtime: "1.0.0",
-                now: now.addingTimeInterval(offset)
+            try snapshot(input: input(cpu: cpu, controlHostNodeID: controlHostNodeID), at: now.addingTimeInterval(offset))
+        }
+
+        func snapshot(input: SchedulerEngineInput, at time: Date) throws -> SchedulerPlanningSnapshot {
+            let pressure = SchedulerPressureAuthorityCoordinator(
+                probe: NominalPressureProbe(), repository: store.schedulerAdmissions, clock: { time }
+            )
+            return try ClusterLifecycleSchedulerNodes(store: store).snapshot(
+                input: input, identity: identity, provider: "apple-container-cli", runtime: "1.0.0",
+                now: time, pressure: pressure
             )
         }
 
@@ -397,5 +399,11 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 )
             )
         }
+    }
+}
+
+private struct NominalPressureProbe: HostPressureProbe {
+    func sample(at observationTime: Date) -> HostPressureSample {
+        HostPressureSample(observedAt: observationTime)
     }
 }

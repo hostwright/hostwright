@@ -1,4 +1,6 @@
 import Foundation
+import HostwrightManifest
+import HostwrightReconciler
 import XCTest
 
 @testable import HostwrightControlPlane
@@ -47,6 +49,42 @@ final class SchedulerControlOperationsTests: XCTestCase {
     XCTAssertTrue(alternative.topologyDetails?.contains("score:preferred-anti-affinity:penalty=3500") == true)
   }
 
+  func testReleaseAdmitsHardOnlySpreadMappedFromAManifest() throws {
+    let source = """
+      version: 3
+      project: demo
+      services:
+        web:
+          image: ghcr.io/example/web:latest
+          resources:
+            requests: {cpus: 1, memory: 256MiB}
+            limits: {cpus: 1, memory: 256MiB}
+          scheduling:
+            topologySpread:
+              - {topologyKey: zone, maxSkew: 1, whenUnsatisfiable: do-not-schedule}
+      """
+    let manifest = try ManifestValidator.validated(source)
+    let workload = try XCTUnwrap(ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: "owner").first).workload
+    XCTAssertEqual(workload.topology.groupID, "demo/web")
+    XCTAssertNil(workload.topology.spreadKey)
+    let node = try SchedulerNode(snapshot: NodePlacementSnapshot(
+      nodeID: UUID(), capacity: ResourceVector(["cpu": 4, "memory": 4_294_967_296]), allocation: .zero,
+      architecture: "arm64", runtime: "linux-vm", provider: "apple-container-cli", labels: ["zone": "east"]
+    ), topologyDomains: ["zone": "east"])
+    let input = try SchedulerEngineInput(pendingWorkloads: [workload], nodes: [node])
+    XCTAssertTrue(LocalLifecycleScheduler.supports(input))
+    let decision = try XCTUnwrap(SchedulerEngine().plan(input).workloadDecisions.first)
+    XCTAssertEqual(decision.chosenNodeID, node.nodeID)
+    XCTAssertFalse(decision.explanation.detailKeys.contains { $0.hasPrefix("score:schedule-anyway:") })
+
+    let mixedManifest = try ManifestValidator.validated(
+      source + "\n        - {topologyKey: zone-secondary, maxSkew: 1, whenUnsatisfiable: schedule-anyway}"
+    )
+    let mixedWorkload = try XCTUnwrap(ManifestSchedulerAdmissionBridge.admit(manifest: mixedManifest, subjectID: "owner").first).workload
+    XCTAssertEqual(mixedWorkload.topology.spreadKey, "zone-secondary")
+    XCTAssertTrue(try LocalLifecycleScheduler.supports(SchedulerEngineInput(pendingWorkloads: [mixedWorkload], nodes: [node])))
+  }
+
   func testReleaseKeepsHardFilteringWhenTheFirstSpreadKeyIsHardAndAnotherIsSoft() throws {
     let capacity = try ResourceVector(["cpu": 4])
     let charge = try ResourceVector(["cpu": 1])
@@ -68,12 +106,16 @@ final class SchedulerControlOperationsTests: XCTestCase {
       requirements: WorkloadPlacementRequirements(workloadID: existingID, request: charge),
       priority: 2, subjectID: "owner", projectID: "demo", topology: SchedulerTopologyPreference(groupID: group)
     )
-    let pending = try SchedulerWorkload(
-      requirements: WorkloadPlacementRequirements(workloadID: pendingID, request: charge, affinity: NodeAffinity(topologySpreads: [hard, soft])),
-      priority: 1, subjectID: "owner", projectID: "demo", topology: SchedulerTopologyPreference(groupID: group, spreadKey: "zone")
-    )
     let placement = try SchedulerExistingPlacement(workloadID: existingID, nodeID: east.nodeID, allocation: charge, topologyGroupID: group)
-    let input = try SchedulerEngineInput(pendingWorkloads: [pending, existing], nodes: [east, west], existingPlacements: [placement])
+    func input(spreadKey: String) throws -> SchedulerEngineInput {
+      let pending = try SchedulerWorkload(
+        requirements: WorkloadPlacementRequirements(workloadID: pendingID, request: charge, affinity: NodeAffinity(topologySpreads: [hard, soft])),
+        priority: 1, subjectID: "owner", projectID: "demo", topology: SchedulerTopologyPreference(groupID: group, spreadKey: spreadKey)
+      )
+      return try SchedulerEngineInput(pendingWorkloads: [pending, existing], nodes: [east, west], existingPlacements: [placement])
+    }
+    XCTAssertFalse(try LocalLifecycleScheduler.supports(input(spreadKey: "zone")))
+    let input = try input(spreadKey: "rack")
     XCTAssertTrue(LocalLifecycleScheduler.supports(input))
     let decision = try XCTUnwrap(SchedulerEngine().plan(input).workloadDecisions.first { $0.workloadID == pendingID })
     XCTAssertEqual(decision.chosenNodeID, west.nodeID)

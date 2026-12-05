@@ -656,28 +656,11 @@ public enum ManifestSchedulerAdmissionBridge {
             )
         }
 
-        guard let spread = mapped.first else {
-            do {
-                return (
-                    try SchedulerTopologyPreference(
-                        preferredAffinity: preferredAffinity,
-                        preferredAntiAffinity: preferredAntiAffinity
-                    ),
-                    mapped
-                )
-            } catch let error as SchedulerEngineValidationError {
-                throw ManifestSchedulerAdmissionError.schedulerContract(error.stableKey)
-            } catch {
-                throw ManifestSchedulerAdmissionError.schedulerContract(
-                    String(describing: error)
-                )
-            }
-        }
         do {
             return (
                 try SchedulerTopologyPreference(
-                    groupID: groupID,
-                    spreadKey: spread.topologyKey,
+                    groupID: mapped.isEmpty ? nil : groupID,
+                    spreadKey: mapped.first { $0.whenUnsatisfiable == .scheduleAnyway }?.topologyKey,
                     preferredAffinity: preferredAffinity,
                     preferredAntiAffinity: preferredAntiAffinity
                 ),

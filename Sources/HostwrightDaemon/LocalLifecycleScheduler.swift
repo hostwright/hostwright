@@ -61,9 +61,8 @@ enum LocalLifecycleScheduler {
 
     private static func supportsSpreadPreference(_ workload: SchedulerWorkload) -> Bool {
         guard let key = workload.topology.spreadKey else { return true }
-        let spreads = workload.requirements.affinity.topologySpreads
-        return spreads.contains { $0.whenUnsatisfiable == .scheduleAnyway } && spreads.contains {
-            $0.topologyKey == key && $0.groupID == workload.topology.groupID
+        return workload.requirements.affinity.topologySpreads.contains {
+            $0.whenUnsatisfiable == .scheduleAnyway && $0.topologyKey == key && $0.groupID == workload.topology.groupID
         }
     }
 

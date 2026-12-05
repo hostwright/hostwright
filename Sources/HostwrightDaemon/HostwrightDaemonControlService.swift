@@ -437,7 +437,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       socketIdentity: listener.identity,
       mutatingOperations: DaemonControlOperationClassification.mutatingOperations,
       requestInputPreparer: { peer, request, input, deadline in
-        var peerEnvironment = commandEnvironment
+        var peerEnvironment = commandEnvironment.authorizingClusterLifecycle(as: peer.binding.subject.identifier)
         peerEnvironment.lifecycleOperationIdempotencyKeySHA256 = try Self.lifecycleOperationIdentity(
           subjectID: peer.binding.subject.identifier, request: request
         )

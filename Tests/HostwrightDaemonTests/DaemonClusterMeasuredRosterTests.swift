@@ -11,6 +11,7 @@ import HostwrightControlPlane
 import HostwrightControlSecurity
 import HostwrightControlTransport
 import HostwrightCore
+import HostwrightObservability
 @testable import HostwrightDaemon
 import HostwrightPolicy
 @testable import HostwrightState
@@ -39,7 +40,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         XCTAssertNil(unreported.capacity)
 
         try ClusterControlCapacitySampler(store: controlStore).sample()
-        let received = try await fixture.ingestMeasurement(from: workerStore, into: roster)
+        let received = try await fixture.ingestMeasurement(from: workerStore, into: controlStore)
         XCTAssertEqual(received.capacity.nodeID, fixture.workerID)
         XCTAssertEqual(received.pressure.nodeID, fixture.workerID)
         XCTAssertGreaterThan(received.capacity.capacity["cpu"], 0)
@@ -131,7 +132,7 @@ private struct MeasuredWorkerLink: Sendable {
         }
     }
 
-    func ingestMeasurement(from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository) async throws -> ClusterNodeCapacityReport {
+    func ingestMeasurement(from workerStore: SQLiteStateStore, into controlStore: SQLiteStateStore) async throws -> ClusterNodeCapacityReport {
         let timeout = Duration.seconds(5)
         let workerID = self.workerID
         let sampler = ClusterControlCapacitySampler(store: workerStore)
@@ -158,18 +159,55 @@ private struct MeasuredWorkerLink: Sendable {
                             membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
                             credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer)
                         )
-                    }, sample: { try sampler.measure(nodeID: workerID) }
+                    }, sample: { try sampler.measure(nodeID: workerID) }, onOrdinaryLinkState: { state, operationUUID in
+                        DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)
+                    }
                 )
             }
             defer { serving.cancel() }
             let session = try await ClusterEnrolledHeartbeat.establishControl(
                 on: link, controlIdentity: control.localIdentity, membershipEpoch: epoch, timeout: timeout
             )
-            report = try await session.readCapacity(timeout: timeout)
-            try roster.recordWorkerReport(report, authenticatedWorker: .init(
-                clusterUUID: authority.clusterUUID, nodeUUID: workerID, certificateGeneration: authority.authorityGeneration,
-                authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
-            ), authority: authority)
+            let links = DaemonClusterControlLinks()
+            let roster = ClusterNodeRepository(store: controlStore)
+            let repository = ClusterWorkerRemovalRepository(store: controlStore)
+            let target = try XCTUnwrap(ClusterWorkerEndpointRepository(store: controlStore).activeEndpoints(
+                generation: authority.authorityGeneration, after: nil, limit: 1, now: Date()
+            ).first)
+            let entry = DaemonClusterControlLinks.Link(target: target, authority: authority, session: session, events: controlStore.events)
+            try links.register(entry, repository: repository)
+            defer { links.discard(entry) }
+            let start = ContinuousClock.now
+            func receive(at elapsed: Int) async throws -> ClusterNodeCapacityReport {
+                try await DaemonClusterHeartbeats.receiveHeartbeat(
+                    entry, roster: roster, links: links, events: controlStore.events, timeout: timeout,
+                    sampleAt: start.advanced(by: .seconds(elapsed))
+                )
+            }
+            _ = try await receive(at: 0)
+            _ = try await receive(at: 2)
+            report = try await receive(at: 60)
+            links.discard(entry)
+            try await serving.value
+            let controlEvents = try controlStore.events.loadAll()
+            let workerEvents = try workerStore.events.loadAll()
+            let lifecycle = [ClusterEventKind.linkConnected.rawValue, ClusterEventKind.linkDisconnected.rawValue]
+            let controlLinkEvents = controlEvents.filter { lifecycle.contains($0.type) }
+            let workerLinkEvents = workerEvents.filter { lifecycle.contains($0.type) }
+            XCTAssertEqual(controlLinkEvents.map(\.type), lifecycle)
+            XCTAssertEqual(workerLinkEvents.map(\.type), lifecycle)
+
+            let heartbeats = controlEvents.filter { $0.type == ClusterEventKind.linkHeartbeat.rawValue }
+            XCTAssertEqual(heartbeats.count, 2)
+            let payloads = try (heartbeats + controlLinkEvents + workerLinkEvents).map {
+                try XCTUnwrap(ClusterEventPayload.decode($0))
+            }
+            XCTAssertTrue(payloads.allSatisfy { $0.clusterOperationUUID == session.clusterOperationUUID && $0.nodeUUID == workerID })
+            let samples = payloads.compactMap(\.link)
+            XCTAssertEqual(samples.count, 2)
+            XCTAssertTrue(samples.allSatisfy { $0.roundTripMilliseconds != nil })
+            XCTAssertNil(samples.first?.heartbeatAgeMilliseconds)
+            XCTAssertEqual(samples.last?.heartbeatAgeMilliseconds, 58_000)
         } catch {
             await listener.shutdown()
             throw error

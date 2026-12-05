@@ -520,7 +520,7 @@ private extension ClusterCertificateRole {
     }
 }
 
-private enum ClusterCertificateValidation {
+enum ClusterCertificateValidation {
     static func hasAllowedAuthorityCriticalExtensions(
         in certificate: Certificate
     ) -> Bool {

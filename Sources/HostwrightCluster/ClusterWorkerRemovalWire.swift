@@ -35,7 +35,7 @@ enum ClusterWorkerRemovalWire {
     static let request = Data([43])
     private static let maximumBytes = 4_096
 
-    private struct Acknowledgement: Codable, Equatable, Sendable {
+    struct Acknowledgement: Codable, Equatable, Sendable {
         let removalUUID: UUID
         let proofSHA256: String
     }
@@ -60,8 +60,7 @@ enum ClusterWorkerRemovalWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let intent = try decode(ClusterWorkerRemovalIntent.self, payload)
-        try intent.validate()
+        let intent = try decodeIntent(payload)
         let verified = try await session.verifiedControlPeerAndHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let previousEpoch = UInt64(exactly: intent.previousEpoch),
               verified.handoff.membershipEpoch.value <= previousEpoch else {
@@ -84,7 +83,14 @@ enum ClusterWorkerRemovalWire {
         return Acknowledgement(removalUUID: intent.id, proofSHA256: digest)
     }
 
-    private static func decode<T: Codable>(_ type: T.Type, _ bytes: Data) throws -> T {
+    static func decodeIntent(_ bytes: Data) throws -> ClusterWorkerRemovalIntent {
+        let intent = try decode(ClusterWorkerRemovalIntent.self, bytes)
+        try intent.validate()
+        return intent
+    }
+
+    static func decode<T: Codable>(_ type: T.Type, _ bytes: Data) throws -> T {
+        guard (1...maximumBytes).contains(bytes.count) else { throw ClusterEnrolledLinkError.invalidHandshake }
         let value = try JSONDecoder().decode(type, from: bytes)
         guard try ControlPlaneCanonicalJSON.encode(value) == bytes else {
             throw ClusterEnrolledLinkError.invalidHandshake

@@ -18,12 +18,12 @@ enum ClusterWorkerRotationWire {
         case confirmed(UUID)
     }
 
-    private struct Request: Codable, Sendable {
+    struct Request: Codable, Sendable {
         let id: UUID
         let action: Action
     }
 
-    private struct Reply: Codable, Sendable {
+    struct Reply: Codable, Sendable {
         let id: UUID
         let outcome: Outcome
     }
@@ -73,6 +73,11 @@ enum ClusterWorkerRotationWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
+        return try decode(type, bytes)
+    }
+
+    static func decode<Value: Codable>(_ type: Value.Type, _ bytes: Data) throws -> Value {
+        guard (1...maximumPayload).contains(bytes.count) else { throw ClusterEnrolledLinkError.invalidHandshake }
         let decoded = try JSONDecoder().decode(type, from: bytes)
         guard try ControlPlaneCanonicalJSON.encode(decoded) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         return decoded

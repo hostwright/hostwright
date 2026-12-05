@@ -36,9 +36,8 @@ package enum ClusterEnrolledHeartbeat {
                       try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
-                let capacity = try JSONDecoder().decode(ClusterNodeCapacityReport.self, from: bytes)
-                guard capacity.capacity.nodeID.uuidString.lowercased() == worker.identity.nodeID.rawValue,
-                      try ControlPlaneCanonicalJSON.encode(capacity) == bytes else {
+                let capacity = try decodeCapacity(bytes)
+                guard capacity.capacity.nodeID.uuidString.lowercased() == worker.identity.nodeID.rawValue else {
                     throw ClusterEnrolledLinkError.unauthorizedPeer
                 }
                 try requireUnfenced()
@@ -123,6 +122,13 @@ package enum ClusterEnrolledHeartbeat {
 
     private static let capacityRequest = Data([2])
     private static let maximumReportBytes = ClusterNodeCapacityReport.maximumEncodedBytes
+
+    static func decodeCapacity(_ bytes: Data) throws -> ClusterNodeCapacityReport {
+        guard (1...maximumReportBytes).contains(bytes.count) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let capacity = try JSONDecoder().decode(ClusterNodeCapacityReport.self, from: bytes)
+        guard try ControlPlaneCanonicalJSON.encode(capacity) == bytes else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        return capacity
+    }
 
     package static func establishControl(
         on link: ClusterQUICLink, controlIdentity: ClusterNodeAgentTransportIdentity,

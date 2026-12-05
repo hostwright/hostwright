@@ -156,7 +156,11 @@ else:
     lanes.append(lane('build', build))
     binary = root / 'build/arm64-apple-macosx/debug/hostwright-critical-fuzzer'
     binary_hash = sha(binary)
-    targets = ('manifest-v3', 'compose-import', 'control-stream-v2.1', 'containerization-helper-v1', 'apple-container-json', 'release-qualification-json')
+    targets = (
+        'manifest-v3', 'compose-import', 'control-stream-v2.1', 'cluster-link-frame-v1',
+        'cluster-listener-wire-v1', 'cluster-listener-der-v1', 'containerization-helper-v1',
+        'apple-container-json', 'release-qualification-json',
+    )
     for target in targets:
         initial = root / 'initial-corpora' / target
         corpus = root / 'final-corpora' / target

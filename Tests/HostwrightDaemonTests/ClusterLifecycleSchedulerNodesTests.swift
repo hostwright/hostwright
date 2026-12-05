@@ -36,6 +36,10 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
     func testManifestPreferencesRebalanceTheSecondReplicaAcrossMeasuredNodes() throws {
         try withFixture { fixture in
             try fixture.record(fixture.report())
+            let roster = ClusterNodeRepository(store: fixture.store)
+            try roster.metadata.apply(.label(key: "zone", value: "east"), to: fixture.identity.nodeUUID)
+            try roster.metadata.apply(.label(key: "zone", value: "west"), to: fixture.worker)
+            try roster.metadata.apply(.label(key: "tier", value: "preferred"), to: fixture.worker)
             let manifest = try ManifestValidator.validated("""
                 version: 3
                 project: demo
@@ -53,11 +57,11 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                     scheduling:
                       preferredAffinity:
                         - weight: 10
-                          key: hostwright.io/node
+                          key: tier
                           operator: in
-                          values: [worker]
+                          values: [preferred]
                       topologySpread:
-                        - topologyKey: hostwright.io/node
+                        - topologyKey: zone
                           maxSkew: 1
                           whenUnsatisfiable: schedule-anyway
                 """)
@@ -71,17 +75,28 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             )
             XCTAssertTrue(LocalLifecycleScheduler.supports(input))
             let snapshot = try fixture.snapshot(input: input, at: fixture.now)
-            let decisions = try SchedulerEngine().plan(snapshot.input).workloadDecisions
+            let plan = try SchedulerEngine().plan(snapshot.input)
+            let decisions = plan.workloadDecisions
             XCTAssertEqual(decisions.map(\.chosenNodeID), [fixture.worker, fixture.identity.nodeUUID])
             let first = try XCTUnwrap(decisions.first)
             XCTAssertTrue(first.explanation.detailKeys.contains("score:preferred-affinity:reward=2500"))
             let second = try XCTUnwrap(decisions.dropFirst().first)
             XCTAssertTrue(second.explanation.detailKeys.contains {
-                $0.hasPrefix("score:schedule-anyway:hostwright.io/node:") && $0.contains("projected-skew=0")
+                $0.hasPrefix("score:schedule-anyway:zone:") && $0.contains("projected-skew=0")
             })
             let worker = try XCTUnwrap(second.feasibleAlternatives.first { $0.nodeID == fixture.worker })
             XCTAssertTrue(worker.topologyDetails?.contains {
-                $0.hasPrefix("score:schedule-anyway:hostwright.io/node:") && $0.contains("projected-skew=2")
+                $0.hasPrefix("score:schedule-anyway:zone:") && $0.contains("projected-skew=2")
+            } == true)
+            XCTAssertTrue(try roster.list(after: nil, now: fixture.now).nodes.allSatisfy { $0.labels == nil && $0.taints == nil })
+
+            try roster.metadata.apply(.setTaint(try NodeTaint(key: "dedicated", effect: .noSchedule)), to: fixture.worker)
+            let tainted = try fixture.snapshot(input: input, at: fixture.now)
+            let revised = try SchedulerEngine().plan(tainted.input)
+            XCTAssertNotEqual(revised.inputDigest, plan.inputDigest)
+            XCTAssertEqual(revised.workloadDecisions.first?.chosenNodeID, fixture.identity.nodeUUID)
+            XCTAssertTrue(revised.workloadDecisions.first?.filterFailures.contains {
+                $0.nodeID == fixture.worker && $0.code == .untoleratedTaint
             } == true)
         }
     }

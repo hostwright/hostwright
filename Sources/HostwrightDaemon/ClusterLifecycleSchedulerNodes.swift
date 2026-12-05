@@ -27,7 +27,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
         var nodes: [SchedulerNode] = []
         var cursor: String?
         repeat {
-            let page = try roster.list(after: cursor, now: now)
+            let page = try roster.list(after: cursor, now: now, includeMetadata: true)
             cursor = page.nextName
             for entry in page.nodes {
                 if let reason = Self.exclusionReason(entry) {
@@ -49,7 +49,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                     nodeID: entry.nodeUUID, capacity: report.capacity.capacity, allocation: allocation,
                     architecture: "arm64", runtime: isControl ? runtime : "unreported",
                     provider: isControl ? provider : "unreported",
-                    labels: ["hostwright.io/node": entry.name, "hostwright.io/architecture": "arm64"]
+                    labels: entry.schedulerLabels, taints: entry.taints ?? []
                 )
                 nodes.append(try SchedulerNode(snapshot: placement, topologyDomains: placement.labels, posture: report.pressure.posture))
                 reports[entry.nodeUUID] = report
@@ -86,6 +86,15 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
         } + exclusions.map { "\($0.key.uuidString):\($0.value)" }
         let digest = SHA256.hash(data: Data(evidence.sorted().joined(separator: "\n").utf8))
         return "cluster-" + digest.map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+extension ClusterNodeStatusRecord {
+    var schedulerLabels: [String: String] {
+        var placementLabels = labels ?? [:]
+        placementLabels["hostwright.io/node"] = name
+        placementLabels["hostwright.io/architecture"] = "arm64"
+        return placementLabels
     }
 }
 

@@ -9,6 +9,7 @@ public struct LifecycleSchedulerHostSnapshot: Sendable {
     public let configDigest: String
     public let profileDigest: String
     public let labels: [String: String]
+    public let taints: [NodeTaint]
     public let observedAt: Date
 
     public init(
@@ -17,6 +18,7 @@ public struct LifecycleSchedulerHostSnapshot: Sendable {
         configDigest: String,
         profileDigest: String,
         labels: [String: String],
+        taints: [NodeTaint] = [],
         observedAt: Date
     ) {
         self.capacity = capacity
@@ -24,6 +26,7 @@ public struct LifecycleSchedulerHostSnapshot: Sendable {
         self.configDigest = configDigest
         self.profileDigest = profileDigest
         self.labels = labels
+        self.taints = taints
         self.observedAt = observedAt
     }
 }

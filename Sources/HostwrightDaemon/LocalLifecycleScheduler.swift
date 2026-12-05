@@ -76,17 +76,23 @@ enum LocalLifecycleScheduler {
             let roster = ClusterNodeRepository(store: store)
             let now = Date()
             let report: ClusterNodeCapacityReport
-            let nodeLabel: String
+            let labels: [String: String]
+            let taints: [NodeTaint]
             if let control = try roster.localControlIdentity() {
                 report = try ClusterControlCapacitySampler(store: store).measure(nodeID: control.nodeUUID, now: now)
                 try roster.recordLocalControlReport(report, identity: control, now: now)
-                nodeLabel = try roster.load(nameOrUUID: control.nodeUUID.uuidString, now: now)?.name ?? "control"
+                guard let node = try roster.load(nameOrUUID: control.nodeUUID.uuidString, now: now) else {
+                    throw SchedulerAdmissionError.staleInput(field: "cluster-control-identity")
+                }
+                labels = node.schedulerLabels
+                taints = node.taints ?? []
             } else {
                 try roster.requireStandaloneScheduling()
                 report = try ClusterControlCapacitySampler(store: store).measure(
                     nodeID: ClusterControlCapacitySampler.standaloneNodeID, now: now, pressure: pressure
                 )
-                nodeLabel = "local"
+                labels = ["hostwright.io/node": "local", "hostwright.io/architecture": "arm64"]
+                taints = []
             }
             let config = try Data(contentsOf: URL(fileURLWithPath: configPath))
             let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
@@ -94,7 +100,7 @@ enum LocalLifecycleScheduler {
                 capacity: report.capacity, pressure: report.pressure,
                 configDigest: SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined(),
                 profileDigest: SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined(),
-                labels: ["hostwright.io/node": nodeLabel, "hostwright.io/architecture": "arm64"],
+                labels: labels, taints: taints,
                 observedAt: Date()
             )
         }

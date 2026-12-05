@@ -87,16 +87,17 @@ package struct ClusterNodeRepository: Sendable {
                revoked_at_ms, requires_reauthorization, leaf_expires_at_ms, current_generation
         """
     private static let roster = rosterProjection + "\nFROM roster"
+    private static let rosterWithMetadata = rosterProjection + ", labels_json, taints_json FROM roster"
 
     package init(store: SQLiteStateStore) {
         self.store = store
     }
 
-    package func list(after name: String?, now: Date = Date()) throws -> Page {
+    package func list(after name: String?, now: Date = Date(), includeMetadata: Bool = false) throws -> Page {
         guard let current = Self.milliseconds(now) else { throw ClusterHeartbeatError.invalidClock }
         return try store.withValidatedConnection(readOnly: true) { connection in
             let rows = try connection.query(
-                Self.roster + " WHERE (? IS NULL OR name > ?) ORDER BY name LIMIT ?",
+                (includeMetadata ? Self.rosterWithMetadata : Self.roster) + " WHERE (? IS NULL OR name > ?) ORDER BY name LIMIT ?",
                 bindings: [.int64(current), optionalText(name), optionalText(name), .int(Self.pageSize + 1)]
             )
             let nodes = try rows.prefix(Self.pageSize).map { try Self.status($0, now: current) }
@@ -109,8 +110,7 @@ package struct ClusterNodeRepository: Sendable {
         let id = UUID(uuidString: identifier)?.uuidString.lowercased()
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.query(
-                Self.rosterProjection + ", labels_json, taints_json FROM roster"
-                    + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
+                Self.rosterWithMetadata + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
                 bindings: [.int64(current), optionalText(id), .text(identifier), optionalText(id)]
             ).first.map { try Self.status($0, now: current) }
         }

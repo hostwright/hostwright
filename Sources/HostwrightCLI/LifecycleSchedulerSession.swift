@@ -106,7 +106,7 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
                 nodeID: snapshot.capacity.nodeID, capacity: snapshot.capacity.capacity,
                 allocation: repository.activeCapacity(nodeID: snapshot.capacity.nodeID),
                 architecture: "arm64", runtime: "linux-vm", provider: plan.providerID.rawValue,
-                labels: labels
+                labels: labels, taints: snapshot.taints
             ), topologyDomains: snapshot.labels, posture: snapshot.pressure.posture
         )
         let existingPlacements = try retained.map { reservation in

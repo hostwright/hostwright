@@ -414,18 +414,14 @@ public enum HostwrightCLI {
             )
         case .help:
             return CLIRunResult(standardOutput: helpText)
-        case .nodeAdd(let options):
-            return try options.run(environment: environment)
+        case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus:
+            return try ClusterWorkerJoinCommand.run(command, environment: environment)
         case .clusterInit(let output):
             return try ClusterInitCommand.run(output: output, environment: environment)
-        case .nodeJoin(let rejoin, let output):
-            return try ClusterWorkerJoinCommand.run(rejoin: rejoin, output: output, environment: environment)
         case .nodeRemove(let options):
             return try options.run(environment: environment)
         case .nodeReset(let options):
             return try options.run(environment: environment)
-        case .nodeStatus(let action, let output):
-            return try NodeStatusCommand.run(action, output: output, environment: environment)
         case .initManifest:
             return try initManifest(environment: environment)
         case .importStack(let path, let output, let teamProfilePath):

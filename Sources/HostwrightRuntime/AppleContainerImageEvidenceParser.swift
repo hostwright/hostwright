@@ -69,7 +69,7 @@ public enum AppleContainerImageEvidenceParser {
             }
             return RuntimeLocalImageEvidence(
                 reference: expectedReference,
-                descriptorDigest: image.descriptorDigest,
+                descriptorDigest: expectedDescriptorDigest ?? image.descriptorDigest,
                 variantDigest: variant.digest,
                 architecture: variant.architecture,
                 operatingSystem: variant.operatingSystem

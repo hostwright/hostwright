@@ -129,12 +129,18 @@ final class BenchmarkRuntimeTests: XCTestCase {
 
         XCTAssertEqual(
             evidence.descriptorDigest,
-            "sha256:\(descriptor)"
+            "sha256:\(armVariant)"
         )
         XCTAssertEqual(
             evidence.variantDigest,
             "sha256:\(armVariant)"
         )
+        let lock = try RuntimeImageDigestLock.resolve(
+            requestedReference: expected, evidence: evidence, providerID: .appleContainerCLI,
+            capabilitySHA256: String(repeating: "c", count: 64)
+        )
+        XCTAssertEqual(lock.resolvedReference, expected)
+        XCTAssertNoThrow(try lock.verify(evidence, providerID: .appleContainerCLI, capabilitySHA256: lock.capabilitySHA256))
     }
 
     func testLocalImageEvidenceParserRejectsConflictingDigestPinnedAliases() {

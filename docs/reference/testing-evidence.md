@@ -369,7 +369,8 @@ original manifest. Review the Down operation and plan in the preview, then
 repeat the command with `--operation <operation-uuid> --confirm-plan <sha256>`.
 The script prints the exact worker outcomes. If a result is incomplete, keep
 the receipt and repeat the same confirmed command after the required workers
-are reachable. Teardown receipts record cleanup separately from scenario results.
+are reachable. A retry must preserve each node already reported as executed.
+Teardown receipts record cleanup separately from scenario results.
 
 Use `rehearse --capture` to check partial captures, `seal --capture --bundle` to
 write the archive, and `verify --bundle --prompt-canary` to recheck it on the

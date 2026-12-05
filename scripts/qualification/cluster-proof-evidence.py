@@ -438,6 +438,7 @@ def workload_operation(hostwright, manifest, config, project, confirmation, oper
     if confirmation is not None:
         require((operation, confirmation) == (observed["operationUUID"], observed["clusterPlanSHA256"]),
                 f"{action} preview changed. Review the current operation and plan before confirming")
+        verified_nodes = {entry["nodeUUID"] for entry in observed.get("nodes", ()) if entry["status"] == "executed"}
         confirmed_exit, confirmed_body = command_result(
             command + ["--confirm-plan", confirmation], timeout=120, label=f"hostwright {verb} --confirm-plan", exit_codes=(0, 72)
         )
@@ -447,6 +448,8 @@ def workload_operation(hostwright, manifest, config, project, confirmation, oper
         require((operation, confirmation) == (observed["operationUUID"], observed["clusterPlanSHA256"])
                 and {entry["nodeUUID"] for entry in observed["nodes"]} == expected_workers,
                 f"confirmed {action} returned a different operation, plan, or node set")
+        require(verified_nodes <= {entry["nodeUUID"] for entry in observed["nodes"] if entry["status"] == "executed"},
+                f"confirmed {action} lost a verified node outcome")
     return {"schemaVersion": 1, "kind": f"hostwright-cluster-{kind}", "receiptBinding": config, **observed}
 
 

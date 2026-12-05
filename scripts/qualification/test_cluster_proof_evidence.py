@@ -761,6 +761,32 @@ class WorkloadOperationTests(unittest.TestCase):
             self.run_operation([pending, dict(self.result, operationUUID=CONTROL)], confirmation=self.plan,
                               operation=self.operation, exit_codes=[72, 0])
 
+    def test_teardown_retry_preserves_verified_node_outcomes(self):
+        partial = {
+            **self.result,
+            "nodes": [
+                {"nodeUUID": CONTROL, "outcome": {"status": "executed"}},
+                {"nodeUUID": WORKER, "outcome": {"status": "unreachable"}},
+            ],
+        }
+        for regressed_status in ("held", "pending", "unreachable", "failed", "refused"):
+            regressed = {
+                **partial,
+                "nodes": [
+                    {"nodeUUID": CONTROL, "outcome": {"status": regressed_status}},
+                    {"nodeUUID": WORKER, "outcome": {"status": "executed"}},
+                ],
+            }
+            with self.subTest(status=regressed_status), self.assertRaisesRegex(PROOF.Rejected, "lost a verified node outcome"):
+                self.run_operation([partial, regressed], confirmation=self.plan, operation=self.operation, exit_codes=[72, 72])
+
+        complete = {**partial, "nodes": [
+            {"nodeUUID": node, "outcome": {"status": "executed"}} for node in (WORKER, CONTROL)
+        ]}
+        report = self.run_operation([partial, complete], confirmation=self.plan, operation=self.operation, exit_codes=[72, 0])
+        self.assertEqual(report["disposition"], "completed")
+        self.assertEqual({entry["nodeUUID"] for entry in report["nodes"]}, {CONTROL, WORKER})
+
     def test_teardown_refuses_exit_status_that_disagrees_with_outcomes(self):
         pending = {**self.result, "nodes": [{"nodeUUID": WORKER, "outcome": {"status": "held"}}]}
         with self.assertRaisesRegex(PROOF.Rejected, "preview exit status"):

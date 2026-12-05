@@ -3,9 +3,11 @@ import HostwrightRuntime
 import XCTest
 
 #if HOSTWRIGHT_TEST_RUNTIME
+import CryptoKit
 import HostwrightCLI
-import HostwrightState
+import HostwrightCluster
 @testable import HostwrightDaemon
+@testable import HostwrightState
 #endif
 
 final class TestRuntimeFlavorTests: XCTestCase {
@@ -116,6 +118,115 @@ final class TestRuntimeFlavorTests: XCTestCase {
         } catch is RuntimeActivationAuthorityRejection {}
         let actions = try await runtime.recordedActions()
         XCTAssertTrue(actions.isEmpty)
+    }
+
+    func testFlaggedWorkerResetStopsOnlyItsExactRecordedPlacement() async throws {
+        let home = try makeNodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let node = try HostwrightTestRuntimeCommand.node(arguments: nodeArguments(home, iterations: 1) + [
+            "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
+            "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32",
+        ])
+        let store = SQLiteStateStore(configuration: node.configuration.stateStoreConfiguration)
+        try store.migrate()
+        let project = UUID()
+        let worker = UUID()
+        let owned = try await RecordedWorkerResetFixture.startService("api", project: project, runtime: node.runtime)
+        let unrelated = try await RecordedWorkerResetFixture.startService("web", project: project, runtime: node.runtime)
+        try seedRecordedPlacement(store: store, project: project, worker: worker, context: owned)
+
+        var environment = node.environment
+        _ = HostwrightDaemonControlService.configureClusterControl(
+            role: node.configuration.role, store: store, clusterKeychain: nil, links: DaemonClusterControlLinks(),
+            environment: &environment
+        )
+        let reset = try XCTUnwrap(environment.clusterWorkerReset)
+        let plan = try reset.preview()
+        XCTAssertEqual(plan.targets.map(\.ownership.resourceUUID), [owned.resourceUUID])
+        let confirmation = try plan.sha256()
+        let repository = ClusterWorkerResetRepository(store: store)
+        let pending = try repository.stageOffline(confirmation: confirmation)
+        XCTAssertFalse(pending.completed)
+        XCTAssertEqual(pending.planSHA256, confirmation)
+        // This fixture only exercises workload cleanup and holds no actual certificate material.
+        let owner = try XCTUnwrap(repository.credentialOwners(for: pending).first)
+        try repository.recordCredentialRemoval(owner, reset: pending)
+        guard try repository.credentialOwners(for: pending).isEmpty else {
+            return XCTFail("The recording fixture still has a pending credential removal.")
+        }
+
+        let initial = try await node.runtime.inventory()
+        XCTAssertEqual(initial.authority, .testRecordingRuntimeLedger)
+        XCTAssertFalse(initial.authority.isAuthoritative)
+        for context in [owned, unrelated] {
+            XCTAssertEqual(initial.containers.first { $0.ownership?.resourceUUID == context.resourceUUID }?.lifecycle, .running)
+        }
+        do {
+            _ = try await ClusterWorkerReset(store: store).confirmOffline(
+                planSHA256: confirmation, runtime: environment.runtimeAdapterForProvider
+            )
+            XCTFail("Production reset trusted the recording inventory")
+        } catch ClusterWorkerResetError.cleanupIncomplete {}
+        let before = try await node.runtime.recordedActions()
+        XCTAssertEqual(before.map(\.kind), ["create", "start", "create", "start"])
+
+        let command = ["node", "reset", "--confirm-plan", confirmation, "--json"]
+        let completed = await runLifecycleCommand(command, environment: environment)
+        XCTAssertEqual(completed.exitCode, 0, completed.standardError)
+        let completion = try XCTUnwrap(repository.status())
+        XCTAssertTrue(completion.completed)
+        XCTAssertEqual(completion.id, pending.id)
+        XCTAssertEqual(completion.planSHA256, confirmation)
+        let replayed = await runLifecycleCommand(command, environment: environment)
+        XCTAssertEqual(replayed.exitCode, 0, replayed.standardError)
+        XCTAssertEqual(replayed.standardOutput, completed.standardOutput)
+        XCTAssertEqual(try repository.status(), completion)
+        let inventory = try await node.runtime.inventory()
+        let byOwner = Dictionary(uniqueKeysWithValues: inventory.containers.compactMap { container in
+            container.ownership.map { ($0.resourceUUID, container.lifecycle) }
+        })
+        XCTAssertEqual(byOwner[owned.resourceUUID], .stopped)
+        XCTAssertEqual(byOwner[unrelated.resourceUUID], .running)
+        let actions = try await node.runtime.recordedActions()
+        XCTAssertEqual(Array(actions.dropLast()), before)
+        let stopped = actions.filter { $0.kind == "stop" }
+        XCTAssertEqual(stopped.map(\.service), ["api"])
+        XCTAssertEqual(stopped.map(\.resource), plan.targets.map(\.resourceIdentifier))
+        XCTAssertEqual(try store.events.loadAll().filter { $0.type == "cluster.node.reset" }.count, 1)
+    }
+
+    private func seedRecordedPlacement(
+        store: SQLiteStateStore, project: UUID, worker: UUID, context: RuntimeMutationContext
+    ) throws {
+        let node = worker.uuidString.lowercased()
+        let cluster = UUID()
+        let control = UUID()
+        let owner = UUID().uuidString.lowercased()
+        let authorityDER = Data([1, 2, 3])
+        let authority = SHA256.hash(data: authorityDER).map { String(format: "%02x", $0) }.joined()
+        let digest = String(repeating: "a", count: 64)
+        let client = String(repeating: "b", count: 64)
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try connection.run("""
+                    INSERT INTO cluster_membership (
+                        singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                        certificate_generation, membership_epoch, credential_owner_uuid,
+                        server_certificate_sha256, client_certificate_sha256, ca_der_base64
+                    ) VALUES (1, ?, ?, ?, ?, 1, 2, ?, ?, ?, ?)
+                    """, bindings: [
+                        .text(cluster.uuidString.lowercased()), .text(node), .text(control.uuidString.lowercased()), .text(authority), .text(owner),
+                        .text(digest), .text(client), .text(authorityDER.base64EncodedString()),
+                    ])
+                try connection.run("INSERT INTO cluster_worker_credential_owners VALUES (?, ?, ?, 1)", bindings: [
+                    .text(owner), .text(cluster.uuidString.lowercased()), .text(node),
+                ])
+            }
+        }
+        try RecordedWorkerResetFixture.seedAcceptedPlacement(
+            store: store, project: project, worker: worker, cluster: cluster, control: control,
+            authority: authority, epoch: 2, context: context
+        )
     }
 
     private func makeNodeHome() throws -> URL {

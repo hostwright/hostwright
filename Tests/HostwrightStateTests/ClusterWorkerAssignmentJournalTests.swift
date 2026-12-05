@@ -255,6 +255,38 @@ extension HostwrightStateTests {
         }
     }
 
+    func testWorkerAssignmentJournalRefusesOperationReuseForAnotherProjectAfterReopen() throws {
+        try withTemporaryStore { store, _ in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let original = try member.assignment(project: UUID(), generation: 1)
+            let other = try member.assignment(project: UUID(), generation: 1)
+            let operation = UUID()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            XCTAssertEqual(try journal.accept(
+                original.binding, inputs: original.inputs, operationUUID: operation, authority: authority
+            ), .accepted)
+
+            let reopenedStore = SQLiteStateStore(configuration: store.configuration)
+            let reopened = ClusterWorkerAssignmentJournal(store: reopenedStore)
+            let before = try reopenedStore.events.loadAll()
+            XCTAssertThrowsError(try reopened.accept(
+                other.binding, inputs: other.inputs, operationUUID: operation, authority: authority
+            )) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay) }
+            XCTAssertNil(try reopened.current(project: other.binding.projectUUID))
+            XCTAssertEqual(try reopenedStore.events.loadAll(), before)
+
+            XCTAssertEqual(try reopened.accept(
+                original.binding, inputs: original.inputs, operationUUID: operation, authority: authority
+            ), .replayed)
+            XCTAssertEqual(try reopenedStore.events.loadAll(), before)
+            XCTAssertEqual(try reopened.accept(
+                other.binding, inputs: other.inputs, operationUUID: UUID(), authority: authority
+            ), .accepted)
+        }
+    }
+
     func testWorkerAssignmentJournalCurrentReadFencesOnlyTheActiveCluster() throws {
         try withTemporaryStore { store, _ in
             let former = AssignmentMember()

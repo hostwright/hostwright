@@ -785,13 +785,12 @@ def validate_partition(receipt, documents, config):
             require_partition_roster(phase.get(key), source, condition, config)
 
     web, queue = ("web", 0), ("queue", 0)
-    workers = set(config["workerNodeUUIDs"])
-    require(len(workers) >= 2, "S10 needs a distinct enrolled worker for the replacement destination")
+    nodes = {config["controlNodeUUID"], *config["workerNodeUUIDs"]}
     before_operation, before = exact_running_status(first.get("status"), project, {source}, "S10")
     require(before.keys() == {web, queue} and before[web]["generation"] == before[queue]["generation"],
             "S10 needs exactly one web and one queue in the same source assignment before isolation")
     recovered = documents["partition-recovered.json"]
-    after_operation, after = exact_running_status(recovered.get("status"), project, workers, "S10")
+    after_operation, after = exact_running_status(recovered.get("status"), project, nodes, "S10")
     require(after.keys() == before.keys(), "S10 recovered project must contain the same two logical replicas")
     during = documents["partition-unknown.json"].get("status")
     require(isinstance(during, dict) and isinstance(during.get("replicas"), list) and len(during["replicas"]) == 2
@@ -807,7 +806,7 @@ def validate_partition(receipt, documents, config):
             and queue_rows[0].get("observationStatus") == "unavailable" and queue_rows[0].get("observation") is None,
             "S10 queue must retain its sole source placement and previous generation without a live observation during isolation")
     available_rows = [row for row in during["replicas"] if row is not queue_rows[0]]
-    during_operation, replacement = exact_running_status({**during, "replicas": available_rows}, project, workers - {source}, "S10")
+    during_operation, replacement = exact_running_status({**during, "replicas": available_rows}, project, nodes - {source}, "S10")
     require(replacement.keys() == {web} and before_operation != during_operation == after_operation
             and replacement[web]["placement"] != before[web]["placement"]
             and replacement[web]["instance"] != before[web]["instance"],
@@ -1862,9 +1861,6 @@ def rehearsal(args, canaries=()):
         details = {"scenario": SCENARIOS[scenario], "requiredChecks": requirements}
         if scenario == "S15" and nodes and len(nodes["workerNodeUUIDs"]) < 2:
             results[scenario] = scenario_state("unproved", "two-node-topology", **details)
-            continue
-        if scenario == "S10" and nodes and len(nodes["workerNodeUUIDs"]) < 2:
-            results[scenario] = scenario_state("blocked", "replacement-worker-required", **details)
             continue
         if config is None:
             results[scenario] = scenario_state("blocked", "verified-release-required", **details)

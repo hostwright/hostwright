@@ -540,7 +540,7 @@ class LocalRehearsalTests(unittest.TestCase):
         self.assertEqual(tuple(report["scenarios"]), tuple(PROOF.CHECKS))
         self.assertEqual(report["scenarios"]["S2"]["state"], "blocked")
         self.assertEqual(report["scenarios"]["S10"]["state"], "blocked")
-        self.assertEqual(report["scenarios"]["S10"]["reason"], "replacement-worker-required")
+        self.assertEqual(report["scenarios"]["S10"]["reason"], "verified-release-required")
         self.assertEqual(report["scenarios"]["S15"]["reason"], "two-node-topology")
 
     def test_partial_run_validates_each_capture_and_detects_credentials_without_exposing_them(self):
@@ -1131,10 +1131,18 @@ class PartitionEvidenceTests(unittest.TestCase):
                 serving.join()
 
     def test_requires_running_replacement_while_source_is_unknown_and_keeps_exact_queue(self):
-        project, original, successor, web, web_instance, queue, queue_instance, moved, moved_instance, destination = (
+        self.verify_partition(replacement_on_control=False)
+
+    def test_accepts_the_control_destination_with_one_enrolled_worker(self):
+        self.verify_partition(replacement_on_control=True)
+
+    def verify_partition(self, *, replacement_on_control):
+        project, original, successor, web, web_instance, queue, queue_instance, moved, moved_instance, extra = (
             str(uuid.UUID(int=i)) for i in range(21, 31)
         )
-        config = {**CONFIG, "workerNodeUUIDs": [WORKER, destination]}
+        destination = CONTROL if replacement_on_control else extra
+        config = CONFIG if replacement_on_control else {**CONFIG, "workerNodeUUIDs": [WORKER, destination]}
+        unknown_node = str(uuid.UUID(int=31))
 
 
         def replica(service, node, placement, instance, generation, observed_at=100):
@@ -1168,7 +1176,8 @@ class PartitionEvidenceTests(unittest.TestCase):
         documents = {}
         for sequence, (stage, condition) in enumerate(PROOF.S10_STAGES.items(), start=1):
             sampled = roster()
-            sampled["nodes"].append({**sampled["nodes"][0], "nodeUUID": destination, "condition": "Ready"})
+            if not replacement_on_control:
+                sampled["nodes"].append({**sampled["nodes"][0], "nodeUUID": destination, "condition": "Ready"})
             sampled["nodes"][0]["condition"] = condition
             with (patch.object(PROOF, "read_roster", return_value=sampled),
                   patch.object(PROOF, "read_project_status", return_value=snapshots.get(stage)) as read_status,
@@ -1206,7 +1215,7 @@ class PartitionEvidenceTests(unittest.TestCase):
         for file, path, value, reason in (
             ("partition-unknown.json", ("rosterAfter", "nodes", 0, "condition"), "Ready", "source worker Unknown"),
             ("partition-not-ready.json", ("startedAtMilliseconds",), 1, "phases must be ordered"),
-            ("partition-unknown.json", ("status", "replicas", 0, "nodeUUID"), CONTROL, "exact running assignments"),
+            ("partition-unknown.json", ("status", "replicas", 0, "nodeUUID"), unknown_node, "exact running assignments"),
             ("partition-unknown.json", ("status", "replicas", 1, "assignmentOutcome"), "executed", "sole source placement"),
             ("partition-unknown.json", ("status", "replicas", 1, "assignmentGeneration"), 5, "sole source placement"),
             ("partition-unknown.json", ("status", "replicas", 1, "nodeUUID"), CONTROL, "sole source placement"),

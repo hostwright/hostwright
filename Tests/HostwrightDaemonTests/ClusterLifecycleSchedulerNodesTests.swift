@@ -88,6 +88,49 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         }
     }
 
+    func testWorkerAffinityCannotOverrideAControlHostBindMount() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            let preferredWorker = """
+                version: 3
+                project: demo
+                services:
+                  web:
+                    image: ghcr.io/example/web:latest
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                    scheduling:
+                      preferredAffinity:
+                        - {key: hostwright.io/node, operator: in, values: [worker], weight: 100}
+                """
+            func plan(_ text: String) throws -> SchedulerWorkloadDecision {
+                let manifest = try ManifestValidator.validated(text)
+                let admissions = try ManifestSchedulerAdmissionBridge.map(
+                    manifest: manifest, subjectID: "owner", controlHostNodeID: fixture.identity.nodeUUID
+                )
+                try admissions.forEach { try $0.requireRuntimeAdmission() }
+                let input = try SchedulerEngineInput(
+                    pendingWorkloads: admissions.map(\.workload), nodes: fixture.input(cpu: 1).nodes,
+                    scoringWeights: SchedulerScoreWeights(
+                        fragmentation: 0, fairness: 0, topology: 1, locality: 0, hostPressureEnergy: 0, disruption: 0
+                    )
+                )
+                let snapshot = try ClusterLifecycleSchedulerNodes(store: fixture.store).snapshot(
+                    input: input, identity: fixture.identity, provider: "apple-container-cli", runtime: "1.0.0", now: fixture.now
+                )
+                return try XCTUnwrap(SchedulerEngine().plan(snapshot.input).workloadDecisions.first)
+            }
+            XCTAssertEqual(try plan(preferredWorker).chosenNodeID, fixture.worker)
+            let pinned = try plan(preferredWorker + "\n    volumes: [{type: bind, source: ./data, target: /data, readOnly: true}]")
+            XCTAssertEqual(pinned.chosenNodeID, fixture.identity.nodeUUID)
+            XCTAssertFalse(pinned.feasibleAlternatives.contains { $0.nodeID == fixture.worker })
+            XCTAssertTrue(pinned.filterFailures.contains {
+                $0.nodeID == fixture.worker && $0.message == SchedulerControlHostFeature.bindMount.description
+            })
+        }
+    }
+
     func testStaleAndUnavailableReportsAreExplainedAndNeverBecomeCandidates() throws {
         try withFixture { fixture in
             let missing = try fixture.snapshot()
@@ -101,6 +144,19 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             let result = try JSONDecoder().decode(ControlPlaneJSONValue.self, from: data)
             guard case .object(let fields) = result else { return XCTFail("Expected decision object") }
             XCTAssertEqual(fields["excludedNodes"], .object([fixture.worker.uuidString.lowercased(): .string("capacity-stale")]))
+        }
+    }
+
+    func testLivePlacementRequiresTheRosterIdentityForControlHostPins() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            XCTAssertThrowsError(try fixture.snapshot(controlHostNodeID: fixture.worker)) {
+                XCTAssertEqual($0 as? SchedulerAdmissionError, .staleInput(field: "cluster-control-identity"))
+            }
+
+            let valid = try fixture.snapshot(controlHostNodeID: fixture.identity.nodeUUID)
+            let decision = try XCTUnwrap(SchedulerEngine().plan(valid.input).workloadDecisions.first)
+            XCTAssertEqual(decision.chosenNodeID, fixture.identity.nodeUUID)
         }
     }
 
@@ -287,21 +343,26 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             }
         }
 
-        func input(cpu: Int64) throws -> SchedulerEngineInput {
+        func input(cpu: Int64, controlHostNodeID: UUID? = nil) throws -> SchedulerEngineInput {
             let request = try ResourceVector(["cpu": cpu, "memory": 256 * 1_024 * 1_024])
             let callerNode = try SchedulerNode(snapshot: NodePlacementSnapshot(
                 nodeID: UUID(), capacity: request, allocation: .zero, architecture: "arm64",
                 runtime: "1.0.0", provider: "apple-container-cli"
             ))
             return try SchedulerEngineInput(pendingWorkloads: [SchedulerWorkload(
-                requirements: WorkloadPlacementRequirements(workloadID: UUID(), request: request, limit: request),
+                requirements: WorkloadPlacementRequirements(
+                    workloadID: UUID(), request: request, limit: request,
+                    requiredCapabilities: controlHostNodeID == nil ? [] : SchedulerControlHostFeature.allCases.map(\.rawValue),
+                    controlHostNodeID: controlHostNodeID
+                ),
                 priority: 0, subjectID: "owner", projectID: project
             )], nodes: [callerNode])
         }
 
-        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0) throws -> SchedulerPlanningSnapshot {
+        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0, controlHostNodeID: UUID? = nil) throws -> SchedulerPlanningSnapshot {
             try ClusterLifecycleSchedulerNodes(store: store).snapshot(
-                input: input(cpu: cpu), identity: identity, provider: "apple-container-cli", runtime: "1.0.0",
+                input: input(cpu: cpu, controlHostNodeID: controlHostNodeID), identity: identity,
+                provider: "apple-container-cli", runtime: "1.0.0",
                 now: now.addingTimeInterval(offset)
             )
         }

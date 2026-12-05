@@ -422,6 +422,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch first {
         case "--version": return "version"
         case "--help", "-h": return "help"
+        case "explain": return "explain.placement"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
         case "cluster" where arguments.dropFirst().first == "events": return "events"
         case "node" where Array(arguments.prefix(3)) == ["node", "reset", "--dry-run"]:
@@ -473,7 +474,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return "inspect"
         case "observability", "runtime", "state", "secret", "daemon",
              "restart-budget", "maintenance", "ownership", "metrics", "traces",
-             "migrate", "recovery", "scheduler", "cluster", "node":
+             "migrate", "recovery", "scheduler", "cluster", "node", "explain":
             return value(1) ?? operation
         default:
             return operation
@@ -490,7 +491,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return options.confirmation != nil
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
-             .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus:
+             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
              .initManifest, .clusterInit, .nodeAdd, .nodeJoin, .nodeRemove:

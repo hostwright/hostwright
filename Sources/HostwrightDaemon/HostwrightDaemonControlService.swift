@@ -441,9 +441,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         peerEnvironment.lifecycleOperationIdempotencyKeySHA256 = try Self.lifecycleOperationIdentity(
           subjectID: peer.binding.subject.identifier, request: request
         )
-        peerEnvironment.lifecycleScheduler = LocalLifecycleScheduler.context(
-          subjectID: peer.binding.subject.identifier, store: store,
-          configPath: schedulerManifestPath, pressure: schedulerPressureCoordinator
+        LocalLifecycleScheduler.configure(
+          &peerEnvironment, subjectID: peer.binding.subject.identifier, store: store, configPath: schedulerManifestPath,
+          pressure: schedulerPressureCoordinator, runtimeMetadata: schedulerRuntimeMetadata, runtimeVersion: schedulerRuntimeVersion
         )
         if let prepared = try CLIControlCommandExecutor.prepare(
           request: request,

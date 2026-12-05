@@ -1,6 +1,9 @@
 import Foundation
+import HostwrightCLI
+import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightManifest
 import HostwrightRuntime
 import HostwrightScheduler
 import XCTest
@@ -8,6 +11,87 @@ import XCTest
 @testable import HostwrightState
 
 final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
+    func testPlacementExplanationUsesReportsWithoutWritingADecisionOrRefreshingCapacity() throws {
+        try withFixture { fixture in
+            let control = try XCTUnwrap(fixture.snapshot().reports[fixture.identity.nodeUUID])
+            let workerCPU = control.capacity.capacity["cpu"] + 1
+            try fixture.record(fixture.report(cores: workerCPU))
+            let resources = HostwrightResourceSet(cpus: Int(workerCPU), memory: "512MiB")
+            let manifest = HostwrightManifest(version: 3, project: "demo", services: [
+                HostwrightService(name: "web", image: "example.invalid/web:latest",
+                                  resources: HostwrightResources(requests: resources, limits: resources))
+            ])
+            let advisor = ClusterPlacementAdvisor(store: fixture.store)
+            let explanation = try advisor.explain(manifest: manifest, subjectID: "owner",
+                                                  provider: .appleContainerCLI, runtime: "1.0.0", now: fixture.now)
+            let decision = try XCTUnwrap(explanation.decision.workloadDecisions.first)
+            XCTAssertEqual(decision.chosenNodeID, fixture.worker)
+            XCTAssertNotNil(decision.scoreComponents)
+            XCTAssertTrue(decision.filterFailures.contains { $0.nodeID == fixture.identity.nodeUUID })
+            XCTAssertNil(try fixture.store.schedulerAdmissions.decision(id: explanation.decision.decisionID))
+
+            let text = """
+                version: 3
+                project: demo
+                services:
+                  web:
+                    image: example.invalid/web:latest
+                    resources:
+                      requests: {cpus: 1, memory: 512MiB}
+                      limits: {cpus: 1, memory: 512MiB}
+                """
+            var environment = CLIEnvironment.live
+            environment.fileExists = { _ in false }
+            environment.readBoundedTextFile = { _, _ in text }
+            environment.lifecycleScheduler = LocalLifecycleScheduler.context(
+                subjectID: "owner", store: fixture.store, configPath: "/unused",
+                pressure: SchedulerPressureAuthorityCoordinator(
+                    probe: SchedulerMacOSHostPressureProbe(), repository: fixture.store.schedulerAdmissions, clock: { Date() }
+                )
+            )
+            let store = fixture.store
+            let now = fixture.now
+            environment.explainClusterPlacement = { manifest, subjectID in
+                try ClusterPlacementAdvisor(store: store).explain(manifest: manifest, subjectID: subjectID,
+                                                                 provider: .appleContainerCLI, runtime: "1.0.0", now: now)
+            }
+            let arguments = ["explain", "placement", "web", "--config", "/test/hostwright.yaml", "--json"]
+            let route = try CLIControlRoute.classify(arguments: arguments).withAuthorizationScope(
+                CLIControlAuthorizationScope(projectIdentifier: HostwrightResourceUUID.legacy(
+                    kind: "project", identifier: "project-demo"
+                ), resourceIdentifier: nil)
+            )
+            let response = try XCTUnwrap(CLIControlCommandExecutor.execute(
+                request: ControlRequestEnvelope(requestID: "explain", operation: route.operation, body: route.requestBody()),
+                environment: environment
+            ))
+            XCTAssertEqual(response.status, .completed, String(describing: response.error))
+            let result = try CLIControlResultContract.result(from: response)
+            let page = try JSONDecoder().decode(ExplanationPage.self, from: Data(result.standardOutput.utf8))
+            let row = try XCTUnwrap(page.replicas.first)
+            XCTAssertEqual(row.index, 0)
+            XCTAssertEqual(Set([try XCTUnwrap(row.decision.chosenNodeID)]
+                               + row.decision.feasibleAlternatives.map(\.nodeID)), [fixture.worker, fixture.identity.nodeUUID])
+
+            let later = fixture.now.addingTimeInterval(31)
+            let stale = try advisor.explain(manifest: manifest, subjectID: "owner",
+                                            provider: .appleContainerCLI, runtime: "1.0.0", now: later)
+            XCTAssertEqual(stale.exclusions[fixture.worker], "capacity-stale")
+            XCTAssertNil(stale.decision.workloadDecisions.first?.chosenNodeID)
+            XCTAssertEqual(
+                try fixture.store.schedulerAdmissions.hostPressure(nodeID: fixture.identity.nodeUUID), control.pressure
+            )
+        }
+    }
+
+    private struct ExplanationPage: Decodable {
+        struct Replica: Decodable {
+            let index: Int
+            let decision: SchedulerWorkloadDecision
+        }
+        let replicas: [Replica]
+    }
+
     func testPlacementUsesTheRosterUUIDAndEachNodesOwnCapacityAndPressure() throws {
         try withFixture { fixture in
             let controlCapacity = try ClusterControlCapacitySampler(store: fixture.store)

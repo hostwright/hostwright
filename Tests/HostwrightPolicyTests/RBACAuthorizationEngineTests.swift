@@ -205,6 +205,23 @@ final class RBACAuthorizationEngineTests: XCTestCase {
     }
   }
 
+  func testPlacementExplanationRequiresAProjectAndCannotRequestMutation() throws {
+    let project = UUID().uuidString.lowercased()
+    var fields: [String: ControlPlaneJSONValue] = [
+      "authorizationProjectID": .string(project), "authorizationResourceID": .null,
+      "commandOperation": .string("explain.placement"), "subcommand": .string("placement"), "mutating": .bool(false),
+    ]
+    let target = try RBACAuthorizationEngine.target(for: request("explain.placement", body: .object(fields)))
+    XCTAssertEqual(target.projectIdentifier, project)
+    XCTAssertEqual(target.resource, .project)
+    XCTAssertEqual(target.verb, .get)
+    fields["mutating"] = .bool(true)
+    XCTAssertThrowsError(try RBACAuthorizationEngine.target(for: request("explain.placement", body: .object(fields))))
+    fields["mutating"] = .bool(false)
+    fields["authorizationProjectID"] = .null
+    XCTAssertThrowsError(try RBACAuthorizationEngine.target(for: request("explain.placement", body: .object(fields))))
+  }
+
   func testMalformedOrConflictingTargetFieldsFailClosedBeforePolicyEvaluation() throws {
     try withSystem(subjects: []) { _, engine in
       XCTAssertThrowsError(

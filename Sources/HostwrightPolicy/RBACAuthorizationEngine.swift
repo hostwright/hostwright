@@ -192,7 +192,9 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     } else {
       fields = [:]
     }
-    let project = try string(in: fields, keys: ["projectUUID", "projectID", "project"])
+    let projectKeys = request.operation == "explain.placement"
+      ? ["authorizationProjectID"] : ["projectUUID", "projectID", "project"]
+    let project = try string(in: fields, keys: projectKeys)
     let resource = try string(
       in: fields,
       keys: ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
@@ -224,6 +226,13 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       default: throw RBACAuthorizationError.invalidTarget
       }
     case "plan": (resourceKind, verb) = (.project, .plan)
+    case "explain.placement":
+      guard commandOperation == request.operation, subcommand == "placement", declaredMutation == false,
+            let project, UUID(uuidString: project) != nil, resource == nil,
+            fields["authorizationResourceID"] == .null else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      (resourceKind, verb) = (.project, .get)
     case "scheduler.plan", "scheduler.simulate": (resourceKind, verb) = (.project, .plan)
     case "scheduler.status", "scheduler.explain": (resourceKind, verb) = (.project, .get)
     case "scheduler.apply", "scheduler.release":

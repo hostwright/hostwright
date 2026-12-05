@@ -533,6 +533,22 @@ JSON shape:
 }
 ```
 
+## `hostwright explain placement <service>`
+
+Run on the control node of an initialized cluster. The command uses the
+same project-scoped authorization as other reads and shows the scheduler's
+advisory choice, scores, alternatives, and filter failures for each replica
+of the service. It uses the retained per-node capacity and pressure reports.
+Nodes with stale or unavailable reports are shown as excluded.
+
+```sh
+hostwright explain placement web --config hostwright.yaml
+hostwright explain placement web --config hostwright.yaml --from-replica 8 --json
+```
+
+In JSON output, follow `nextReplica` to continue a paginated result. The
+command does not reserve resources or confirm a deployment.
+
 ## `hostwright scheduler status|plan|simulate|explain|apply|release`
 
 These commands use the persistent authenticated Control API 2.2 seam. They do not run a local scheduler, read SQLite directly, or bypass durable admission authority. Provide exactly one bounded JSON request with `--request <absolute-path>` or `--stdin`; `--output text|json` selects the presentation only.

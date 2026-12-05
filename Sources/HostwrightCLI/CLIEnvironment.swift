@@ -24,6 +24,7 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?
     public var interactiveOutputByteLimit: Int? = nil
+    package var explainClusterPlacement: (@Sendable (HostwrightManifest, String) throws -> PlacementExplanation)?
     public var lifecycleScheduler: LifecycleSchedulerContext? = nil
     public var lifecycleOperationIdempotencyKeySHA256: String? = nil
     public var fileExists: (String) -> Bool

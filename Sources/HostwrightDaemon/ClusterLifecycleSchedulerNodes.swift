@@ -9,11 +9,13 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
 
     func snapshot(
         input: SchedulerEngineInput, identity: ClusterNodeRepository.ControlIdentity,
-        provider: String, runtime: String, now: Date
+        provider: String, runtime: String, now: Date, refreshControl: Bool = true
     ) throws -> SchedulerPlanningSnapshot {
         let roster = ClusterNodeRepository(store: store)
-        let control = try ClusterControlCapacitySampler(store: store).measure(nodeID: identity.nodeUUID, now: now)
-        try roster.recordLocalControlReport(control, identity: identity, now: now)
+        if refreshControl {
+            let control = try ClusterControlCapacitySampler(store: store).measure(nodeID: identity.nodeUUID, now: now)
+            try roster.recordLocalControlReport(control, identity: identity, now: now)
+        }
 
         var reports: [UUID: ClusterNodeCapacityReport] = [:]
         var exclusions: [UUID: String] = [:]

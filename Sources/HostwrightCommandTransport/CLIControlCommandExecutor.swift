@@ -47,11 +47,11 @@ public enum CLIControlCommandExecutor {
             )
         }
         let command = try CLICommand.parse(arguments: route.arguments)
-        try validateComposeDeclaredScopeBeforeInputRead(
+        try validateDeclaredScopeBeforeInputRead(
             command: command,
             declaredScope: route.authorizationScope
         )
-        if isComposeAuthorizationCommand(command) {
+        if requiresAuthorizedInputSnapshot(command) {
             return CLIControlPreparedCommand(
                 request: request,
                 route: route,
@@ -97,25 +97,25 @@ public enum CLIControlCommandExecutor {
         )
     }
 
-    private static func isComposeAuthorizationCommand(_ command: CLICommand) -> Bool {
+    private static func requiresAuthorizedInputSnapshot(_ command: CLICommand) -> Bool {
         switch command {
-        case .exportStack, .planStackUpdate: true
+        case .exportStack, .planStackUpdate, .explainPlacement: true
         default: false
         }
     }
 
-    private static func validateComposeDeclaredScopeBeforeInputRead(
+    private static func validateDeclaredScopeBeforeInputRead(
         command: CLICommand,
         declaredScope: CLIControlAuthorizationScope
     ) throws {
         switch command {
-        case .exportStack, .planStackUpdate:
+        case .exportStack, .planStackUpdate, .explainPlacement:
             guard let projectIdentifier = declaredScope.projectIdentifier,
                   HostwrightResourceUUID.isValid(projectIdentifier),
                   declaredScope.resourceIdentifier == nil else {
                 throw HostwrightDiagnostic(
                     code: .controlAPIInvalid,
-                    message: "Compose control commands require an exact project authorization scope."
+                    message: "This control command requires an exact project authorization scope."
                 )
             }
         default:
@@ -142,7 +142,7 @@ public enum CLIControlCommandExecutor {
         }
         let command = try CLICommand.parse(arguments: route.arguments)
         var executionEnvironment: CLIEnvironment
-        if isComposeAuthorizationCommand(command) {
+        if requiresAuthorizedInputSnapshot(command) {
             executionEnvironment = try snapshottingCommandInputs(
                 command: command,
                 environment: prepared.environment,
@@ -208,6 +208,14 @@ public enum CLIControlCommandExecutor {
         workingDirectory: String?
     ) throws -> CLIEnvironment {
         switch command {
+        case .explainPlacement(let options):
+            return try snapshottingTextFiles(
+                [options.manifestPath],
+                environment: environment,
+                validateManifest: true,
+                workingDirectory: workingDirectory,
+                maximumUTF8Bytes: ManifestParser.maximumUTF8Bytes
+            )
         case .importStack(let path, _, let teamProfilePath):
             return try snapshottingTextFiles(
                 [path, teamProfilePath].compactMap { $0 },

@@ -60,6 +60,20 @@ enum LocalLifecycleScheduler {
             }
     }
 
+    static func configure(
+        _ environment: inout CLIEnvironment, subjectID: String, store: SQLiteStateStore, configPath: String,
+        pressure: SchedulerPressureAuthorityCoordinator, runtimeMetadata: RuntimeAdapterMetadata,
+        runtimeVersion: @escaping @Sendable () throws -> String
+    ) {
+        environment.lifecycleScheduler = context(subjectID: subjectID, store: store, configPath: configPath, pressure: pressure)
+        environment.explainClusterPlacement = { manifest, subjectID in
+            try ClusterPlacementAdvisor(store: store).explain(
+                manifest: manifest, subjectID: subjectID,
+                provider: runtimeMetadata.providerID, runtime: runtimeVersion(), now: Date()
+            )
+        }
+    }
+
     static func context(
         subjectID: String,
         store: SQLiteStateStore,

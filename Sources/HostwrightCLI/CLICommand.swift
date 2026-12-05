@@ -255,6 +255,7 @@ public enum CLICommand: Equatable, Sendable {
     case exportStack(path: String, output: CLIOutputFormat)
     case planStackUpdate(currentPath: String, desiredPath: String, output: CLIOutputFormat)
     case validate(path: String, teamProfilePath: String?)
+    case explainPlacement(PlacementExplainOptions)
     case plan(path: String, output: CLIOutputFormat, teamProfilePath: String?)
     case status(
         path: String,
@@ -361,6 +362,7 @@ public enum CLICommand: Equatable, Sendable {
             return try planStackUpdateCommand(arguments: arguments)
         case "validate":
             return try validateCommand(arguments: arguments)
+        case "explain": return .explainPlacement(try PlacementExplainOptions.parse(arguments))
         case "plan":
             return try planCommand(arguments: arguments)
         case "status":
@@ -2623,16 +2625,6 @@ public enum CLICommand: Equatable, Sendable {
             throw CLIUsageError("cluster init accepts only --json or --output text|json.")
         }
         return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
-    }
-
-    static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {
-        guard index + 1 < arguments.count else {
-            throw CLIUsageError("\(commandName) requires a value after --output.")
-        }
-        guard let output = CLIOutputFormat(rawValue: arguments[index + 1]) else {
-            throw CLIUsageError("\(commandName) --output supports only 'text' or 'json'.")
-        }
-        return output
     }
 
     private static func cleanupCommand(arguments: [String]) throws -> CLICommand {

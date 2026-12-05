@@ -1129,7 +1129,7 @@ public struct SchedulerEngineInput:
             nodes.flatMap { $0.capacity.resourceNames }
         )
         for workload in pendingWorkloads {
-            if let limit = workload.requirements.limit {
+            if !nodes.isEmpty, let limit = workload.requirements.limit {
                 for resource in limit.resourceNames where !enforceableResources.contains(resource) {
                     throw SchedulerEngineValidationError.unsupportedLimit(resource: resource)
                 }

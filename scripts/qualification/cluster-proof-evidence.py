@@ -66,6 +66,13 @@ S2_DEPLOYMENT = "deployment.json"
 S2_OBSERVATION = "deployment-observation.json"
 S2_RECEIPTS = {S2_DEPLOYMENT_PREVIEW, S2_DEPLOYMENT, S2_OBSERVATION}
 S2_REPLICAS = {("api", 0), ("db", 0), ("queue", 0), ("web", 0), ("web", 1)}
+S5_CONTROL_SCAN = "control-redaction.json"
+S5_WORKER_SCAN = "worker-redaction.json"
+S5_GRANT = "secret-grant.json"
+S5_RECEIPTS = {S5_CONTROL_SCAN, S5_WORKER_SCAN, S5_GRANT}
+S5_SURFACES = {"logs": "logs.txt", "events": "events.jsonl", "state": "state.sqlite3", "diagnostics": "diagnostics.txt"}
+S5_SIDECARS = {"stateWAL": "state.sqlite3-wal", "stateJournal": "state.sqlite3-journal"}
+S5_SURFACE_LIMIT = 256 * 1024 * 1024
 S7_LOGS = "replica-logs.json"
 S7_EVENTS = "worker-events.json"
 S7_CONTROL_AUDIT = "control-audit.json"
@@ -446,7 +453,8 @@ def canary_values(prompt):
         warnings.simplefilter("error", getpass.GetPassWarning)
         value = getpass.getpass("S5 disposable secret canary: ").encode()
     require(re.fullmatch(rb"[A-Za-z0-9_-]{16,1024}", value), "use a disposable canary of 16 through 1024 URL-safe characters")
-    return (value, base64.b64encode(value), base64.urlsafe_b64encode(value).rstrip(b"="))
+    return (value, base64.b64encode(value), base64.urlsafe_b64encode(value).rstrip(b"="),
+            value.decode("ascii").encode("utf-16-le"), value.decode("ascii").encode("utf-16-be"))
 
 
 def inspect_stream(stream, limit, canaries, *, destination=None, read=False):
@@ -468,6 +476,64 @@ def inspect_stream(stream, limit, canaries, *, destination=None, read=False):
             captured.extend(chunk)
     require(length > 0, "empty evidence member")
     return {"bytes": length, "sha256": sha.hexdigest()}, bytes(captured)
+
+
+def scan_secret_surfaces(directory, raw_node, raw_project, config, canaries):
+    node = node_id(raw_node)
+    project = node_id(raw_project)
+    require(node in {config["controlNodeUUID"], *config["workerNodeUUIDs"]}, "S5 scan must identify an enrolled node")
+    require(canaries and directory.is_dir() and not directory.is_symlink(),
+            "S5 needs a local snapshot directory and the disposable canary")
+    selected = {**S5_SURFACES, **{key: name for key, name in S5_SIDECARS.items() if os.path.lexists(directory / name)}}
+    scanned = {}
+    seen = set()
+    for surface, filename in selected.items():
+        with open_regular(directory / filename) as stream:
+            initial = os.fstat(stream.fileno())
+            identity = initial.st_dev, initial.st_ino
+            require(identity not in seen, "S5 surfaces must be distinct files")
+            seen.add(identity)
+            if surface == "state":
+                require(stream.read(16) == b"SQLite format 3\x00", "S5 state input must be a SQLite snapshot")
+                stream.seek(0)
+            if surface in S5_SIDECARS and initial.st_size == 0:
+                require(stream.read(1) == b"", "S5 snapshot changed during the scan")
+                proof = {"bytes": 0, "sha256": hashlib.sha256(b"").hexdigest()}
+            else:
+                proof, _ = inspect_stream(stream, S5_SURFACE_LIMIT, canaries)
+            final = os.fstat(stream.fileno())
+            require(proof["bytes"] == initial.st_size == final.st_size
+                    and initial.st_mtime_ns == final.st_mtime_ns and initial.st_ctime_ns == final.st_ctime_ns,
+                    "S5 snapshot changed during the scan")
+            scanned[surface] = proof
+    return {"schemaVersion": 1, "kind": "hostwright-cluster-secret-surface-scan",
+            "receiptBinding": config, "nodeUUID": node, "projectUUID": project, "surfaces": scanned}
+
+
+def validate_secret_surface_scans(receipt, documents, config):
+    require(S5_RECEIPTS <= documents.keys() and receipt["checks"]["redacted-surfaces"] == S5_CONTROL_SCAN,
+            "S5 redaction requires both local surface scans and the exact project grant")
+    grant = documents[S5_GRANT]
+    require(isinstance(grant, dict) and grant.keys() == {"kind", "allowed", "nodeUUID", "projectUUID"}
+            and grant["kind"] == "cluster.policy.secrets" and grant["allowed"] is True
+            and reported_uuid(grant["nodeUUID"]) in config["workerNodeUUIDs"] and reported_uuid(grant["projectUUID"]),
+            "S5 needs a project-scoped grant for an enrolled worker")
+    project, worker = reported_uuid(grant["projectUUID"]), reported_uuid(grant["nodeUUID"])
+    for filename, expected_node in ((S5_CONTROL_SCAN, config["controlNodeUUID"]), (S5_WORKER_SCAN, worker)):
+        report = documents[filename]
+        require(isinstance(report, dict) and report.keys() == {"schemaVersion", "kind", "receiptBinding", "nodeUUID", "projectUUID", "surfaces"}
+                and report["schemaVersion"] == 1 and report["kind"] == "hostwright-cluster-secret-surface-scan"
+                and report["receiptBinding"] == config, "S5 surface scan does not match the release and topology")
+        require(report["nodeUUID"] == expected_node and expected_node in receipt["nodeEvidence"]
+                and report["projectUUID"] == project,
+                "S5 needs surface scans from the control and granted worker for the exact project")
+        surfaces = report["surfaces"]
+        require(isinstance(surfaces, dict) and S5_SURFACES.keys() <= surfaces.keys() <= (S5_SURFACES | S5_SIDECARS).keys(),
+                "S5 surface scan must cover logs, events, state, and diagnostics")
+        for surface, value in surfaces.items():
+            require(isinstance(value, dict) and value.keys() == {"bytes", "sha256"} and digest(value["sha256"])
+                    and type(value["bytes"]) is int and (0 if surface in S5_SIDECARS else 1) <= value["bytes"] <= S5_SURFACE_LIMIT,
+                    "S5 malformed surface scan digest or length")
 
 
 def validate_scenario(scenario, receipt, names, config):
@@ -1245,6 +1311,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         is_video = SCREEN.fullmatch(name) is not None
         read = (name == "scenario.json" or (scenario, name) in (("S1", S1_READINESS), ("S14", "measurement.json"))
                 or (scenario == "S2" and name in S2_RECEIPTS) or (scenario == "S11" and name in S11_RECEIPTS)
+                or (scenario == "S5" and name in S5_RECEIPTS)
                 or (scenario == "S7" and name in S7_RECEIPTS)
                 or (scenario == "S9" and name in S9_RECEIPTS)
                 or (scenario == "S15" and name in S15_RECEIPTS)
@@ -1271,6 +1338,8 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         validate_readiness(documents[S1_READINESS], config)
     if scenario == "S2" and outcome == "passed":
         validate_deployment(receipt, documents, config)
+    if scenario == "S5" and outcome == "passed":
+        validate_secret_surface_scans(receipt, documents, config)
     if scenario == "S7" and outcome == "passed":
         validate_operator_observability(receipt, documents, config)
     if scenario == "S8" and outcome == "passed":
@@ -1478,7 +1547,7 @@ def main():
         epilog="Save observe-s1 output to S1/node-readiness.json and reference it from "
                "the nodes-ready and same-release checks. Attach installation evidence separately.",
     )
-    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s11", "assemble-s8",
+    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s11", "assemble-s8", "scan-s5",
                                            "deploy", "teardown", "seal", "verify"),
                         help="deploy and teardown preview or confirm the exact proof project")
     parser.add_argument("--tier", choices=TIER_MODES, required=True)
@@ -1499,7 +1568,15 @@ def main():
     parser.add_argument("--operation", help="operation UUID from the deployment or teardown preview")
     parser.add_argument("--confirm-plan", help="plan SHA-256 from the deployment or teardown preview")
     parser.add_argument("--restart-stage", choices=("before", "after"), help="S11 observation before or after daemon recovery")
+    parser.add_argument("--surface-dir", type=Path, help="local private snapshot directory for scan-s5")
+    parser.add_argument("--scan-node", help="UUID of the node whose surfaces scan-s5 checks")
+    parser.add_argument("--scan-project", help="UUID of the project under test in scan-s5")
     args = parser.parse_args()
+    if args.action == "scan-s5":
+        if args.surface_dir is None or args.scan_node is None or args.scan_project is None:
+            parser.error("scan-s5 requires --surface-dir, --scan-node, and --scan-project")
+    elif any((args.surface_dir, args.scan_node, args.scan_project)):
+        parser.error("provide --surface-dir, --scan-node, and --scan-project only for scan-s5")
     if (args.action == "observe-s11") != (args.restart_stage is not None):
         parser.error("provide --restart-stage only for observe-s11")
 
@@ -1542,6 +1619,10 @@ def main():
                                             for item in report["scenarios"].values())
             return 0 if accepted else 1
         config = configuration(args)
+        if args.action == "scan-s5":
+            report = scan_secret_surfaces(args.surface_dir, args.scan_node, args.scan_project, config, canary_values(True))
+            sys.stdout.buffer.write(encoded(report))
+            return 0
         if args.action == "observe-s1":
             sys.stdout.buffer.write(encoded(observe_s1(args.hostwright, config)))
             return 0

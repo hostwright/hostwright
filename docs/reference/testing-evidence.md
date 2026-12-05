@@ -139,6 +139,27 @@ and `node-reset-completion.json`. Capture the control and worker ledger
 evidence, stream closure, reconnect refusal, and scoped cleanup observations
 separately from those CLI receipts.
 
+For S5, save the JSON from
+`hostwright cluster policy secrets allow --node <worker> --project <project> --json`
+as `S5/secret-grant.json`. Use one disposable randomly generated canary for
+the scenario and both node scans. On each node, collect the scenario's actual
+logs, exported events, and diagnostics in a private local directory as
+`logs.txt`, `events.jsonl`, and `diagnostics.txt`. Save a SQLite snapshot as
+`state.sqlite3`. If copying the database files after the daemon has stopped,
+include its WAL and rollback journal when present as `state.sqlite3-wal` and
+`state.sqlite3-journal`. Keep these raw inputs outside the proof capture
+directory.
+
+Run `cluster-proof-evidence.py scan-s5` with the same release and topology
+options as sealing, plus `--surface-dir <local-directory>`,
+`--scan-node <this-node-uuid>`, and `--scan-project <project-uuid>`. Enter the
+canary at the hidden prompt. Save the successful outputs as
+`S5/control-redaction.json` and `S5/worker-redaction.json`. Reference
+`control-redaction.json` for `redacted-surfaces`. The reports contain file
+sizes and SHA-256 digests. The scanner rejects files containing the canary in
+plain text, base64, or UTF-16. Separately capture the pre-grant refusal, actual
+delivery, and removal on scale-down.
+
 For S7, save `hostwright logs <service> --cluster --project <project-uuid>
 --replica <index> --tail <count> --json` as `replica-logs.json`. Save the
 control daemon's retained `hostwright cluster events --node <worker-uuid>

@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 from pathlib import Path
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -554,12 +555,12 @@ class LocalRehearsalTests(unittest.TestCase):
                              artifact_sha256="a" * 64, release_dir=Path("release"), team_id="ABCDEFGHIJ")
             with patch.object(PROOF, "configuration", return_value=CONFIG):
                 report = PROOF.rehearsal(args)
-                self.assertEqual(PROOF.rehearsal(args, (b"disposable-test-canary",))["scenarios"]["S5"]["state"], "passed")
+                self.assertEqual(PROOF.rehearsal(args, (b"disposable-test-canary",))["scenarios"]["S5"]["state"], "blocked")
             self.assertEqual(report["receiptBinding"], CONFIG)
             self.assertEqual(report["scenarios"]["S3"]["state"], "passed")
             self.assertIn("S3/transcript.txt", report["scenarios"]["S3"]["members"])
             self.assertEqual(report["scenarios"]["S4"]["reason"], "capture-invalid")
-            self.assertEqual(report["scenarios"]["S5"]["reason"], "secret-canary-scan-required")
+            self.assertEqual(report["scenarios"]["S5"]["reason"], "capture-invalid")
             self.assertEqual(report["scenarios"]["S6"]["state"], "unproved")
             self.assertNotIn(secret, PROOF.encoded(report))
 
@@ -763,6 +764,103 @@ class WorkloadOperationTests(unittest.TestCase):
             self.run_operation([self.preview, self.result], confirmation=self.plan, operation=self.operation, exit_codes=[0, 72])
         with self.assertRaisesRegex(PROOF.Rejected, "confirmed teardown exit status"):
             self.run_operation([self.preview, pending], confirmation=self.plan, operation=self.operation)
+
+
+class SecretSurfaceEvidenceTests(unittest.TestCase):
+    project = "11111111-2222-3333-4444-555555555551"
+    canary = "disposable-surface-canary-value"
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.state = self.root / PROOF.S5_SURFACES["state"]
+        for surface in ("logs", "events", "diagnostics"):
+            (self.root / PROOF.S5_SURFACES[surface]).write_text("redacted evidence\n")
+        with sqlite3.connect(self.state) as connection:
+            connection.execute("CREATE TABLE observed (sample TEXT)")
+            connection.execute("INSERT INTO observed VALUES ('safe value')")
+        connection.close()
+        with patch.object(PROOF.getpass, "getpass", return_value=self.canary):
+            self.patterns = PROOF.canary_values(True)
+
+    def scan(self, node=WORKER):
+        return PROOF.scan_secret_surfaces(self.root, node, self.project, CONFIG, self.patterns)
+
+    def test_scans_real_state_and_exports_only_surface_digests(self):
+        (self.root / PROOF.S5_SIDECARS["stateJournal"]).touch()
+        report = self.scan()
+        self.assertEqual(report["receiptBinding"], CONFIG)
+        self.assertEqual(report["nodeUUID"], WORKER)
+        self.assertEqual(report["surfaces"]["state"], {
+            "bytes": self.state.stat().st_size,
+            "sha256": hashlib.sha256(self.state.read_bytes()).hexdigest(),
+        })
+        self.assertEqual(report["surfaces"]["stateJournal"]["bytes"], 0)
+        encoded = PROOF.encoded(report)
+        for ignored in (self.canary, "safe value", "redacted evidence", str(self.root)):
+            self.assertNotIn(ignored.encode(), encoded)
+
+    def test_refuses_a_canary_committed_to_sqlite_wal(self):
+        connection = sqlite3.connect(self.state)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA wal_autocheckpoint=0")
+            connection.execute("INSERT INTO observed VALUES (?)", (self.canary,))
+            connection.commit()
+            self.assertNotIn(self.canary.encode(), self.state.read_bytes())
+            with self.assertRaisesRegex(PROOF.Rejected, "credential found"):
+                self.scan()
+        finally:
+            connection.close()
+
+    def test_refuses_utf16_canary_across_scan_chunks(self):
+        needle = self.canary.encode("utf-16-le")
+        (self.root / PROOF.S5_SURFACES["diagnostics"]).write_bytes(b"x" * (PROOF.CHUNK - 7) + needle)
+        with self.assertRaisesRegex(PROOF.Rejected, "credential found"):
+            self.scan()
+
+    def test_refuses_duplicate_or_missing_surfaces(self):
+        diagnostics = self.root / PROOF.S5_SURFACES["diagnostics"]
+        diagnostics.unlink()
+        with self.assertRaises(FileNotFoundError):
+            self.scan()
+        diagnostics.hardlink_to(self.root / PROOF.S5_SURFACES["logs"])
+        with self.assertRaisesRegex(PROOF.Rejected, "distinct files"):
+            self.scan()
+
+    def test_s5_bundle_requires_both_scans_and_exact_node_evidence(self):
+        checks = dict.fromkeys(PROOF.CHECKS["S5"], "transcript.txt")
+        checks["redacted-surfaces"] = PROOF.S5_CONTROL_SCAN
+        receipt = fixture_receipt("S5", "passed", checks, {
+            node: {"auditHeadSHA256": "a" * 64, "eventCursor": 1, "stateSHA256": "b" * 64}
+            for node in (CONTROL, WORKER)
+        })
+        documents = {
+            "scenario.json": receipt, PROOF.S5_CONTROL_SCAN: self.scan(CONTROL), PROOF.S5_WORKER_SCAN: self.scan(),
+            PROOF.S5_GRANT: {"kind": "cluster.policy.secrets", "allowed": True, "nodeUUID": WORKER, "projectUUID": self.project},
+        }
+
+        def collect():
+            captures = {name: PROOF.encoded(document) for name, document in documents.items()}
+            captures.update({"transcript.txt": b"reviewed S5 transcript", "screen.mov": b"reviewed capture"})
+            return PROOF.collect_scenario(
+                CONFIG, "S5", set(captures), lambda member: io.BytesIO(captures[member.split("/")[1]]), self.patterns,
+            )
+
+        result, _ = collect()
+        self.assertEqual(result, "passed")
+        documents[PROOF.S5_GRANT]["projectUUID"] = CONTROL
+        with self.assertRaisesRegex(PROOF.Rejected, "for the exact project"):
+            collect()
+        documents[PROOF.S5_GRANT]["projectUUID"] = self.project
+        documents[PROOF.S5_WORKER_SCAN]["nodeUUID"] = CONTROL
+        with self.assertRaisesRegex(PROOF.Rejected, "control and granted worker"):
+            collect()
+        documents[PROOF.S5_WORKER_SCAN]["nodeUUID"] = WORKER
+        del documents[PROOF.S5_WORKER_SCAN]["surfaces"]["state"]
+        with self.assertRaisesRegex(PROOF.Rejected, "must cover logs"):
+            collect()
 
 
 class DrainEvidenceTests(unittest.TestCase):

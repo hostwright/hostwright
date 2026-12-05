@@ -113,7 +113,7 @@ enum DaemonClusterHeartbeats {
         _ worker: DaemonClusterControlLinks.Link, roster: ClusterNodeRepository, links: DaemonClusterControlLinks,
         events: EventLedger, timeout: Duration, sampleAt: ContinuousClock.Instant? = nil
     ) async throws -> ClusterNodeCapacityReport {
-        let observation = try await worker.session.readMeasuredCapacity(timeout: timeout)
+        let observation = try await worker.session.readMeasuredCompatibleCapacity(timeout: timeout)
         let authority = worker.authority
         let node = worker.target.nodeUUID
         let recorded = try links.recordForCurrent(worker) {

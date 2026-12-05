@@ -69,6 +69,21 @@ press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
 worker's node UUID, readiness, capacity, and pressure.
 
+## Upgrade the control Mac and workers
+
+1. Upgrade the control Mac using the [verified installer](install.md). Preserve
+   its role, state, and cluster credentials.
+2. Upgrade workers one at a time to the same release. Preserve their state and
+   enrollment. If macOS asks for Local Network access, allow it for the verified
+   installation.
+3. Run `hostwright node show <name-or-uuid> --json` from the control Mac.
+   Check `node.capacity.productVersion` and wait for `node.condition` to be
+   `Ready` before placing workloads on that worker.
+
+A mismatched or legacy worker can still report capacity. Its roster condition
+is `VersionSkew`, and placement excludes it until a fresh heartbeat reports the
+control release.
+
 ## Revoke a worker
 
 On the control Mac, run `hostwright node remove build-worker --json` with the

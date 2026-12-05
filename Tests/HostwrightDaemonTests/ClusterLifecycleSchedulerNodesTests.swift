@@ -45,6 +45,21 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         }
     }
 
+    func testMismatchedWorkerReleaseIsVisibleAndExcludedFromPlacement() throws {
+        try withFixture { fixture in
+            let report = try fixture.report(productVersion: "0.0.1")
+            try fixture.record(report)
+            let roster = ClusterNodeRepository(store: fixture.store)
+            let worker = try XCTUnwrap(roster.load(nameOrUUID: fixture.worker.uuidString, now: fixture.now))
+            XCTAssertEqual(worker.condition, "VersionSkew")
+            XCTAssertEqual(worker.capacity?.productVersion, "0.0.1")
+            XCTAssertEqual(worker.capacityStatus, .current)
+            let snapshot = try fixture.snapshot(cpu: 1)
+            XCTAssertEqual(snapshot.input.nodes.map(\.nodeID), [fixture.identity.nodeUUID])
+            XCTAssertEqual(snapshot.exclusions[fixture.worker], "version-skew")
+        }
+    }
+
     func testWorkerRevokedAfterItsReportIsExcluded() throws {
         try withFixture { fixture in
             try fixture.record(fixture.report())
@@ -257,7 +272,9 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             )
         }
 
-        func report(generation: Int64 = 1, cores: Int64 = 8) throws -> ClusterNodeCapacityReport {
+        func report(
+            generation: Int64 = 1, cores: Int64 = 8, productVersion: String? = HostwrightIdentity.version
+        ) throws -> ClusterNodeCapacityReport {
             let timestamp = ISO8601DateFormatter().string(from: now)
             return try ClusterNodeCapacityReport(
                 capacity: SchedulerNodeCapacitySnapshot(
@@ -274,7 +291,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                             version: SchedulerHostPressurePolicyState.currentVersion
                         )
                     )
-                )
+                ), productVersion: productVersion
             )
         }
     }

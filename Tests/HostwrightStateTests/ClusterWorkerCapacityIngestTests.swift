@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCore
 import HostwrightScheduler
 @testable import HostwrightState
 import XCTest
@@ -145,15 +146,19 @@ final class ClusterWorkerCapacityIngestTests: XCTestCase {
         }
     }
 
-    func testExistingVersionSkewRemainsEvenWithFreshObservedCapacity() throws {
+    func testLegacyCapacityPreservesVersionSkewAndMatchingReleaseRestoresReadiness() throws {
         try withFixture { fixture in
             try fixture.change("UPDATE cluster_nodes SET condition = 'VersionSkew', versions_json = '{\"product\":\"0.0.1\"}' WHERE role = 'worker'")
-            try fixture.record(try fixture.report())
+            try fixture.record(try fixture.report(productVersion: nil))
             let status = try XCTUnwrap(fixture.roster.load(nameOrUUID: "worker", now: fixture.now))
             XCTAssertEqual(status.condition, "VersionSkew")
             XCTAssertEqual(status.capacityStatus, .current)
             XCTAssertEqual(try fixture.conditions(), [])
             XCTAssertEqual(try fixture.query("SELECT versions_json FROM cluster_nodes WHERE role = 'worker'"), [["{\"product\":\"0.0.1\"}"]])
+            let matched = try fixture.report(pressureGeneration: 2, observedAt: 1)
+            try fixture.record(matched, at: 1)
+            XCTAssertEqual(try fixture.roster.load(nameOrUUID: "worker", now: fixture.now.addingTimeInterval(1))?.condition, "Ready")
+            XCTAssertEqual(try fixture.conditions(), ["Ready"])
         }
     }
 
@@ -227,7 +232,10 @@ final class ClusterWorkerCapacityIngestTests: XCTestCase {
                   authoritySHA256: authoritySHA256 ?? authority.authoritySHA256, presentedLeaf: leaf)
         }
 
-        func report(pressureGeneration: Int64 = 1, observedAt: TimeInterval = 0, cores: Int64 = 8) throws -> ClusterNodeCapacityReport {
+        func report(
+            pressureGeneration: Int64 = 1, observedAt: TimeInterval = 0, cores: Int64 = 8,
+            productVersion: String? = HostwrightIdentity.version
+        ) throws -> ClusterNodeCapacityReport {
             let formatter = ISO8601DateFormatter()
             let capacity = try SchedulerNodeCapacitySnapshot(
                 nodeID: worker, capacity: ResourceVector(["cpu": cores, "memory": 4_294_967_296]),
@@ -243,7 +251,7 @@ final class ClusterWorkerCapacityIngestTests: XCTestCase {
                     )
                 )
             )
-            return try ClusterNodeCapacityReport(capacity: capacity, pressure: pressure)
+            return try ClusterNodeCapacityReport(capacity: capacity, pressure: pressure, productVersion: productVersion)
         }
 
         func record(

@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightCore
 import HostwrightState
 import Synchronization
 
@@ -53,31 +54,63 @@ package enum ClusterEnrolledHeartbeat {
         }
 
         package func readCapacity(timeout: Duration) async throws -> ClusterNodeCapacityReport {
-            try await readMeasuredCapacity(timeout: timeout).report
+            try await withQUICTimeout(timeout) { try await readReport(request: capacityRequest).report }
         }
 
-        package func readMeasuredCapacity(timeout: Duration) async throws -> CapacityObservation {
+        package func readCompatibleCapacity(timeout: Duration) async throws -> ClusterNodeCapacityReport {
+            try await readMeasuredCompatibleCapacity(timeout: timeout).report
+        }
+
+        package func readMeasuredCompatibleCapacity(timeout: Duration) async throws -> CapacityObservation {
             try await withQUICTimeout(timeout) {
-                let stream = try await openStream()
-                defer { stream.cancel() }
-                let startedAt = ContinuousClock.now
-                let header = capacityHeader(clusterOperationUUID)
-                try await stream.sendFrame(header, maximumPayloadBytes: capacityHeaderBytes)
-                try await stream.finishSending()
-                guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumReportBytes),
-                      try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
-                    throw ClusterEnrolledLinkError.invalidHandshake
+                for request in [tracedCapacityRequest, versionedCapacityRequest] {
+                    do {
+                        return try await readReport(request: request)
+                    } catch ClusterEnrolledLinkError.unauthorizedPeer {
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    } catch is ClusterLinkFrameError {
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    } catch {
+                        try Task.checkCancellation()
+                    }
                 }
-                let receivedAt = ContinuousClock.now
-                guard bytes.starts(with: header) else { throw ClusterEnrolledLinkError.invalidHandshake }
-                let payload = bytes.dropFirst(header.count)
-                let capacity = try JSONDecoder().decode(ClusterNodeCapacityReport.self, from: payload)
-                guard capacity.capacity.nodeID.uuidString.lowercased() == worker.identity.nodeID.rawValue,
+                return try await readReport(request: capacityRequest)
+            }
+        }
+
+        private func readReport(request: Data) async throws -> CapacityObservation {
+            let stream = try await openStream()
+            defer { stream.cancel() }
+            let startedAt = ContinuousClock.now
+            let traced = request == tracedCapacityRequest
+            let header = traced ? capacityHeader(clusterOperationUUID) : request
+            try await stream.sendFrame(header, maximumPayloadBytes: capacityHeaderBytes)
+            try await stream.finishSending()
+            let limit = ClusterNodeCapacityReport.maximumEncodedBytes + (traced ? capacityHeaderBytes : 0)
+            guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: limit) else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            let receivedAt = ContinuousClock.now
+            let payload: Data
+            if traced {
+                guard bytes.starts(with: header) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                payload = bytes.dropFirst(header.count)
+            } else {
+                payload = bytes
+            }
+            do {
+                guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil,
+                      let capacity = try? JSONDecoder().decode(ClusterNodeCapacityReport.self, from: payload),
+                      capacity.capacity.nodeID.uuidString.lowercased() == worker.identity.nodeID.rawValue,
+                      (request != capacityRequest) == (capacity.productVersion != nil),
                       try ControlPlaneCanonicalJSON.encode(capacity) == payload else {
                     throw ClusterEnrolledLinkError.unauthorizedPeer
                 }
                 try requireUnfenced()
                 return CapacityObservation(report: capacity, startedAt: startedAt, receivedAt: receivedAt)
+            } catch {
+                try Task.checkCancellation()
+                throw ClusterEnrolledLinkError.unauthorizedPeer
             }
         }
 
@@ -192,11 +225,13 @@ package enum ClusterEnrolledHeartbeat {
     }
 
     package static let capacityHeaderBytes = 17
-    private static let capacityMarker: UInt8 = 2
+    private static let capacityRequest = Data([2])
+    private static let versionedCapacityRequest = Data([6])
+    private static let tracedCapacityRequest = Data([7])
     private static let maximumReportBytes = capacityHeaderBytes + ClusterNodeCapacityReport.maximumEncodedBytes
 
     private static func capacityHeader(_ operationUUID: UUID) -> Data {
-        withUnsafeBytes(of: operationUUID.uuid) { Data([capacityMarker]) + Data($0) }
+        withUnsafeBytes(of: operationUUID.uuid) { tracedCapacityRequest + Data($0) }
     }
 
     package static func establishControl(
@@ -323,6 +358,8 @@ package enum ClusterEnrolledHeartbeat {
     ) async throws {
         let request = try await stream.receiveFrame(maximumPayloadBytes: capacityHeaderBytes)
         switch request {
+        case let request? where purpose == .heartbeat && [capacityRequest, versionedCapacityRequest].contains(request):
+            try await serveReport(on: stream, session: session, versioned: request == versionedCapacityRequest, sample: sample)
         case ClusterWorkerRotationWire.marker:
             guard let rotation else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRotationWire.serve(
@@ -332,17 +369,17 @@ package enum ClusterEnrolledHeartbeat {
         case ClusterWorkerRemovalWire.request where purpose != .rotation:
             guard let removal else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRemovalWire.receive(on: stream, link: link, session: session, handler: removal)
-        case let request? where request.first == capacityMarker && purpose == .heartbeat:
+        case let request? where request.first == tracedCapacityRequest.first && purpose == .heartbeat:
             guard let operationUUID = await session.authenticatedChallengeUUID,
                   request == capacityHeader(operationUUID) else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await serveReport(on: stream, session: session, header: request, sample: sample)
+            try await serveReport(on: stream, session: session, versioned: true, header: request, sample: sample)
         default:
             throw ClusterEnrolledLinkError.invalidHandshake
         }
     }
 
     private static func serveReport(
-        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, header: Data,
+        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, versioned: Bool, header: Data = Data(),
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport
     ) async throws {
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
@@ -351,7 +388,10 @@ package enum ClusterEnrolledHeartbeat {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         let capacity = try await sample()
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let bytes = try ControlPlaneCanonicalJSON.encode(capacity)
+        let report = try ClusterNodeCapacityReport(
+            capacity: capacity.capacity, pressure: capacity.pressure, productVersion: versioned ? HostwrightIdentity.version : nil
+        )
+        let bytes = try ControlPlaneCanonicalJSON.encode(report)
         try await stream.sendFrame(header + bytes, maximumPayloadBytes: maximumReportBytes)
         try await stream.finishSending()
     }

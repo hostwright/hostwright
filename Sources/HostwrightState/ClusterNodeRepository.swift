@@ -1,25 +1,37 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightCore
 
 package struct ClusterNodeCapacityReport: Codable, Equatable, Sendable {
     package static let maximumEncodedBytes = 65_536
 
     package let capacity: SchedulerNodeCapacitySnapshot
     package let pressure: SchedulerHostPressureRecord
+    package let productVersion: String?
 
-    package init(capacity: SchedulerNodeCapacitySnapshot, pressure: SchedulerHostPressureRecord) throws {
+    package init(capacity: SchedulerNodeCapacitySnapshot, pressure: SchedulerHostPressureRecord, productVersion: String? = nil) throws {
         guard capacity.nodeID == pressure.nodeID, capacity.capacity.resourceNames == ["cpu", "memory"] else {
             throw ClusterNodeReportError.invalidReport
         }
         self.capacity = capacity
         self.pressure = pressure
+        if let productVersion {
+            _ = try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: productVersion)
+        }
+        self.productVersion = productVersion
+    }
+
+    package func sessionMode(localRelease: String = HostwrightIdentity.version) throws -> ClusterNodeSessionMode {
+        guard let productVersion else { return .observationOnly }
+        return try ClusterNodeSessionMode(localRelease: localRelease, peerRelease: productVersion)
     }
 
     package init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         try self.init(
             capacity: fields.decode(SchedulerNodeCapacitySnapshot.self, forKey: .capacity),
-            pressure: fields.decode(SchedulerHostPressureRecord.self, forKey: .pressure)
+            pressure: fields.decode(SchedulerHostPressureRecord.self, forKey: .pressure),
+            productVersion: fields.decodeIfPresent(String.self, forKey: .productVersion)
         )
     }
 }
@@ -92,7 +104,7 @@ package struct ClusterNodeRepository: Sendable {
         return try store.withValidatedConnection(readOnly: true) { connection in
             let rows = try connection.query(
                 Self.roster + " WHERE (? IS NULL OR name > ?) ORDER BY name LIMIT ?",
-                bindings: [.int64(current), optionalText(name), optionalText(name), .int(Self.pageSize + 1)]
+                bindings: ClusterHeartbeatRepository.conditionBindings(now: current) + [optionalText(name), optionalText(name), .int(Self.pageSize + 1)]
             )
             let nodes = try rows.prefix(Self.pageSize).map { try Self.status($0, now: current) }
             return Page(nodes: nodes, nextName: rows.count > Self.pageSize ? nodes.last?.name : nil)
@@ -105,7 +117,7 @@ package struct ClusterNodeRepository: Sendable {
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.query(
                 Self.roster + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
-                bindings: [.int64(current), optionalText(id), .text(identifier), optionalText(id)]
+                bindings: ClusterHeartbeatRepository.conditionBindings(now: current) + [optionalText(id), .text(identifier), optionalText(id)]
             ).first.map { try Self.status($0, now: current) }
         }
     }
@@ -195,6 +207,7 @@ package struct ClusterNodeRepository: Sendable {
         let json = try ControlPlaneCanonicalJSON.encode(report)
         guard json.count <= ClusterNodeCapacityReport.maximumEncodedBytes else { throw ClusterNodeReportError.invalidReport }
         let nodeID = worker.nodeUUID.uuidString.lowercased()
+        let condition: ClusterHeartbeatRepository.Condition = try report.sessionMode() == .operational ? .ready : .versionSkew
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 try ClusterWorkerRemovalRepository.requireActiveWorker(
@@ -211,7 +224,14 @@ package struct ClusterNodeRepository: Sendable {
                     throw ClusterNodeReportError.staleReport
                 }
                 if let prior = try Self.report(for: worker.nodeUUID, digest: row[0], json: row[1]) {
-                    if prior == report { return }
+                    if prior == report {
+                        if condition == .versionSkew {
+                            try ClusterHeartbeatRepository.transition(
+                                nodeID: nodeID, from: previousCondition, to: condition, now: now, on: connection
+                            )
+                        }
+                        return
+                    }
                     guard let priorObservedAt = Self.timestamp(prior.pressure.observedAt), observedAt >= priorObservedAt,
                           report.pressure.generation > prior.pressure.generation,
                           report.capacity.generation > prior.capacity.generation || report.capacity == prior.capacity else {
@@ -226,11 +246,9 @@ package struct ClusterNodeRepository: Sendable {
                         .text(report.capacity.capacityDigest), .text(String(decoding: json, as: UTF8.self)),
                         .int64(receivedAt), .int64(receivedAt), .text(nodeID)
                     ])
-                if previousCondition != ClusterHeartbeatRepository.Condition.versionSkew.rawValue {
-                    try ClusterHeartbeatRepository.transition(
-                        nodeID: nodeID, from: previousCondition, to: .ready, now: now, on: connection
-                    )
-                }
+                try ClusterHeartbeatRepository.transition(
+                    nodeID: nodeID, from: previousCondition, to: condition, now: now, on: connection
+                )
             }
         }
     }

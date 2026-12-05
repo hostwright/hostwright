@@ -298,6 +298,11 @@ struct LifecyclePersistedRecoveryDriver {
               persistedPlan.projectID == sourceGroup.projectID else {
             throw LifecyclePersistedRecoveryError.confirmationMismatch
         }
+        guard persistedPlan.clusterScope == nil else {
+            throw LifecyclePersistedRecoveryError.invalidRequest(
+                "Recovery requires the current cluster assignment. Retry the original confirmed cluster lifecycle command."
+            )
+        }
         if request.action != .rollback ||
             !isCompletedCompensation(sourceGroup) {
             try preflightImageTrustRecovery(

@@ -468,6 +468,21 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertEqual(try journal.current(project: worker.project)?.binding, binding)
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
 
+            let originalGroup = try XCTUnwrap(worker.store.operationGroups.load(id: interrupted.groupID))
+            for action in [LifecyclePersistedRecoveryAction.resume, .rollback] {
+                XCTAssertThrowsError(try LifecyclePersistedRecoveryDriver(environment: environment).execute(.init(
+                    action: action, groupID: originalGroup.id, confirmationPlanSHA256: preview.planSHA256,
+                    stateStoreConfiguration: worker.store.configuration, timeoutSeconds: 30
+                ))) {
+                    guard case .invalidRequest(let message)? = $0 as? LifecyclePersistedRecoveryError else {
+                        return XCTFail("Expected cluster recovery refusal, got \($0).")
+                    }
+                    XCTAssertTrue(message.contains("current cluster assignment"))
+                }
+                XCTAssertEqual(try worker.store.operationGroups.load(id: originalGroup.id), originalGroup)
+                XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+            }
+
             let waiting = try fixture.wait {
                 try await engine.executeOffer(
                     options: options, offer: offer, operationUUID: worker.operation,

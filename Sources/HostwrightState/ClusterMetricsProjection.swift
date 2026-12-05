@@ -9,7 +9,7 @@ func clusterMetricSeries(
     var heartbeatAge = ClusterDurationSummary()
     var assignmentLatency = ClusterDurationSummary()
     var bytesTransferred: UInt64?
-    var openStreamsByNode: [UUID: UInt32] = [:]
+    var openStreamsByNode: [UUID: (linkID: UUID, count: UInt32)] = [:]
     var measuredOpenStreams = false
 
     try connection.forEachRow(
@@ -38,7 +38,7 @@ func clusterMetricSeries(
             heartbeatAge.record(sample.heartbeatAgeMilliseconds)
             if let value = sample.openStreams {
                 measuredOpenStreams = true
-                openStreamsByNode[payload.nodeUUID] = value
+                openStreamsByNode[payload.nodeUUID] = (payload.clusterOperationUUID, value)
             }
             if let bytes = sample.bytesTransferred {
                 let next = (bytesTransferred ?? 0).addingReportingOverflow(bytes)
@@ -46,7 +46,9 @@ func clusterMetricSeries(
                 if next.overflow { dropped["overflow", default: 0] += 1 }
             }
         case .linkDisconnected:
-            openStreamsByNode.removeValue(forKey: payload.nodeUUID)
+            if openStreamsByNode[payload.nodeUUID]?.linkID == payload.clusterOperationUUID {
+                openStreamsByNode.removeValue(forKey: payload.nodeUUID)
+            }
         case .assignmentCompleted:
             assignmentLatency.record(payload.assignmentLatencyMilliseconds)
         default:
@@ -65,7 +67,7 @@ func clusterMetricSeries(
         ))
     }
     if measuredOpenStreams {
-        let openStreams = openStreamsByNode.values.reduce(UInt64(0)) { $0 + UInt64($1) }
+        let openStreams = openStreamsByNode.values.reduce(UInt64(0)) { $0 + UInt64($1.count) }
         series.append(HostwrightMetricSeries(name: ClusterMetric.openStreams, type: .gauge, value: openStreams))
     }
     return series

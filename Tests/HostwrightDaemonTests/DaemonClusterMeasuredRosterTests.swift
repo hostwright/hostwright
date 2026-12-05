@@ -184,10 +184,19 @@ private struct MeasuredWorkerLink: Sendable {
                     sampleAt: start.advanced(by: .seconds(elapsed))
                 )
             }
-            _ = try await receive(at: 0)
-            _ = try await receive(at: 2)
+            let first = try await receive(at: 0)
+            let ongoing = try await session.openStream(priority: .bulk)
+            defer { ongoing.cancel() }
+            let middle = try await receive(at: 2)
             report = try await receive(at: 60)
+            let liveMetrics = try StateMetricsService(store: controlStore).snapshot().series
+            XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 1)
+            let expectedBytes = try [first, middle, report].map { UInt64(1 + (try ControlPlaneCanonicalJSON.encode($0)).count) }
+            XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
             links.discard(entry)
+            let disconnectedMetrics = try StateMetricsService(store: controlStore).snapshot().series
+            XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+            XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
             try await serving.value
             let controlEvents = try controlStore.events.loadAll()
             let workerEvents = try workerStore.events.loadAll()
@@ -208,6 +217,8 @@ private struct MeasuredWorkerLink: Sendable {
             XCTAssertTrue(samples.allSatisfy { $0.roundTripMilliseconds != nil })
             XCTAssertNil(samples.first?.heartbeatAgeMilliseconds)
             XCTAssertEqual(samples.last?.heartbeatAgeMilliseconds, 58_000)
+            XCTAssertEqual(samples.map(\.openStreams), [0, 1])
+            XCTAssertEqual(samples.map(\.bytesTransferred), [expectedBytes[0], expectedBytes[1] + expectedBytes[2]])
         } catch {
             await listener.shutdown()
             throw error

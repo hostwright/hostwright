@@ -21,6 +21,10 @@ final class StateMetricsTests: XCTestCase {
                 link: ClusterLinkMeasurement(roundTripMilliseconds: 40, bytesTransferred: 256, openStreams: 2)
             )
             try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: firstNode)
+            let replacement = ClusterOperationContext()
+            try store.events.appendClusterEvent(.linkHeartbeat, operation: replacement, nodeUUID: secondNode,
+                                               link: ClusterLinkMeasurement(openStreams: 2))
+            try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: secondNode)
             try store.events.appendClusterEvent(
                 .assignmentCompleted, operation: operation, nodeUUID: secondNode, assignmentLatencyMilliseconds: 700
             )
@@ -38,7 +42,7 @@ final class StateMetricsTests: XCTestCase {
             XCTAssertEqual(series[ClusterMetric.heartbeatAge]?.summary?.maximum, 0.3)
             XCTAssertEqual(series[ClusterMetric.assignmentLatency]?.summary?.maximum, 0.7)
 
-            try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: secondNode)
+            try store.events.appendClusterEvent(.linkDisconnected, operation: replacement, nodeUUID: secondNode)
             let disconnected = try StateMetricsService(store: store).snapshot()
             XCTAssertEqual(disconnected.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
         }

@@ -124,10 +124,15 @@ enum DaemonClusterHeartbeats {
                 presentedLeaf: .server(worker.session.worker.certificateSHA256)
             ), authority: authority)
             guard let sample = worker.session.sampleAcceptedHeartbeat(observation, at: sampleAt) else { return }
-            try? events.appendClusterEvent(
-                .linkHeartbeat, operation: .init(clusterOperationUUID: worker.session.clusterOperationUUID), nodeUUID: node,
-                link: .init(roundTripMilliseconds: sample.roundTripMilliseconds, heartbeatAgeMilliseconds: sample.heartbeatAgeMilliseconds)
+            let measurement = ClusterLinkMeasurement(
+                roundTripMilliseconds: sample.roundTripMilliseconds, bytesTransferred: sample.bytesTransferred,
+                openStreams: sample.openStreams, heartbeatAgeMilliseconds: sample.heartbeatAgeMilliseconds
             )
+            if (try? events.appendClusterEvent(
+                .linkHeartbeat, operation: .init(clusterOperationUUID: worker.session.clusterOperationUUID), nodeUUID: node, link: measurement
+            )) != nil {
+                worker.session.recordPublishedHeartbeatSample(sample)
+            }
         }
         guard recorded else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         return observation.report

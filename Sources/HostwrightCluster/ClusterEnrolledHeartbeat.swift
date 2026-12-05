@@ -18,6 +18,9 @@ package enum ClusterEnrolledHeartbeat {
         package struct HeartbeatSample: Sendable {
             package let roundTripMilliseconds: UInt64?
             package let heartbeatAgeMilliseconds: UInt64?
+            package let bytesTransferred: UInt64?
+            package let openStreams: UInt32?
+            fileprivate let cumulativePayloadBytes: UInt64?
         }
 
         fileprivate final class Admission: Sendable {
@@ -25,6 +28,7 @@ package enum ClusterEnrolledHeartbeat {
                 var fenced = false
                 var lastAcceptedHeartbeat: ContinuousClock.Instant?
                 var lastSample: ContinuousClock.Instant?
+                var publishedPayloadBytes: UInt64 = 0
             }
 
             let state = Mutex(State())
@@ -82,11 +86,19 @@ package enum ClusterEnrolledHeartbeat {
                 state.lastAcceptedHeartbeat = now
                 guard state.lastSample.map({ $0.duration(to: now) >= .seconds(60) }) ?? true else { return nil }
                 state.lastSample = now
+                let measurement = link.applicationMeasurement()
                 return HeartbeatSample(
                     roundTripMilliseconds: milliseconds(observation.startedAt.duration(to: observation.receivedAt)),
-                    heartbeatAgeMilliseconds: age.flatMap(milliseconds)
+                    heartbeatAgeMilliseconds: age.flatMap(milliseconds),
+                    bytesTransferred: measurement.map { $0.payloadBytes - state.publishedPayloadBytes },
+                    openStreams: measurement?.openStreams, cumulativePayloadBytes: measurement?.payloadBytes
                 )
             }
+        }
+
+        package func recordPublishedHeartbeatSample(_ sample: HeartbeatSample) {
+            guard let bytes = sample.cumulativePayloadBytes else { return }
+            admission.state.withLock { $0.publishedPayloadBytes = max($0.publishedPayloadBytes, bytes) }
         }
 
         private func milliseconds(_ duration: Duration) -> UInt64? {
@@ -182,6 +194,7 @@ package enum ClusterEnrolledHeartbeat {
             let operationUUID = try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
                 on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, purpose: .heartbeat, timeout: timeout
             )
+            link.beginApplicationMeasurements()
             return ControlSession(worker: worker, clusterOperationUUID: operationUUID, membershipEpoch: membershipEpoch, link: link)
         } catch {
             link.cancel()

@@ -57,6 +57,58 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         await listener.shutdown()
     }
 
+    func testPayloadMeasurementsExcludeFramingAndStreamNegotiation() async throws {
+        let timeout = self.timeout
+        let fixture = try HeartbeatFixture()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let next = await arrivals.next()
+            return try XCTUnwrap(next)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        XCTAssertNil(control.applicationMeasurement())
+        control.beginApplicationMeasurements()
+        worker.beginApplicationMeasurements()
+
+        try await withQUICTimeout(timeout) {
+            let outgoing = try await control.openStream(priority: .bulk)
+            defer { outgoing.cancel() }
+            var arrivals = worker.inboundStreams.makeAsyncIterator()
+            let next = await arrivals.next()
+            let incoming = try XCTUnwrap(next)
+            defer { incoming.cancel() }
+            XCTAssertEqual(control.applicationMeasurement()?.openStreams, 1)
+            XCTAssertEqual(worker.applicationMeasurement()?.openStreams, 1)
+            XCTAssertEqual(control.applicationMeasurement()?.payloadBytes, 0)
+
+            let raw = Data([1, 2, 3])
+            let framed = Data(repeating: 4, count: ClusterQUICStream.maximumChunkBytes + 1)
+            try await outgoing.send(raw, priority: .bulk)
+            let receivedRaw = try await incoming.receive(minimumBytes: raw.count, maximumBytes: raw.count)
+            XCTAssertEqual(receivedRaw, raw)
+            async let sent: Void = incoming.sendFrame(framed, maximumPayloadBytes: framed.count)
+            let receivedFrame = try await outgoing.receiveFrame(maximumPayloadBytes: framed.count)
+            XCTAssertEqual(receivedFrame, framed)
+            try await sent
+
+            try await outgoing.finishSending()
+            let endOfRaw = try await incoming.receive()
+            XCTAssertNil(endOfRaw)
+            try await incoming.finishSending()
+            let endOfFrames = try await outgoing.receiveFrame()
+            XCTAssertNil(endOfFrames)
+            for link in [control, worker] {
+                XCTAssertEqual(link.applicationMeasurement()?.payloadBytes, UInt64(raw.count + framed.count))
+                XCTAssertEqual(link.applicationMeasurement()?.openStreams, 0)
+            }
+        }
+    }
+
     func testWorkerAllowlistRejectsLoopbackOutsideItsCIDR() async throws {
         let fixture = try HeartbeatFixture()
         let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(

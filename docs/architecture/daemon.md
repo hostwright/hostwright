@@ -101,6 +101,12 @@ Both daemon modes may execute only the supported `up` lifecycle DAG through the 
 
 The daemon uses the shared Gate 7 last-verified-healthy compensation contract: exact inverse effects must be followed by fresh prior-revision ownership, running, and configured-probe proof or a reason-coded safe hold. It does not add garbage collection, broad deletion, Phase 09 transport, or multi-host authority. Unsupported drift and unmanaged collisions fail before mutation. Explicit CLI lifecycle and cleanup confirmation contracts remain unchanged.
 
+### Cluster assignment recovery
+
+The control daemon stores confirmed cluster `up` projects with their canonical manifest, placement, node plan hashes, and assignment fences before dispatch. On restart it scans incomplete projects, rechecks the confirming operator's identity generation and authorization, and retries the original operation through enrolled links. Recorded completions remain valid while a worker is offline.
+
+An enrolled worker commits the assignment, acceptance event, and exact `up` intent together. The worker daemon scans its own store independently of the listener and resumes the saved group under the current assignment and credential. Remote dependencies still require fresh readiness evidence. Local slices that reference secrets require a controller retry. Both scans restart from the first project after wake. Standalone reconciliation continues to read the manifest selected by `--config`.
+
 ### Health-gated rollout
 
 The shared update DAG persists exact prior and candidate revision identity before effects and orders startup, readiness, liveness, dependency, and optional stable-observation gates before promotion. Stable observation re-runs configured readiness and liveness probes and persists its first continuously healthy timestamp. A process restart therefore resumes the exact stage and candidate rather than creating a duplicate workload. Promotion freshly re-observes the provider, exact candidate lifecycle, dependency states, probe checkpoint, and elapsed stable interval; missing, stale, unhealthy, or ambiguous evidence refuses promotion. Versioned lifecycle text and JSON status report the stage, node counts, exact prior/candidate identity, configured gates, stable duration, and progress deadline.

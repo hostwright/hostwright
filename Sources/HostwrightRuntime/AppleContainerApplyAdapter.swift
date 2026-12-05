@@ -243,7 +243,7 @@ public struct AppleContainerApplyAdapter: RuntimeAdapter {
                 "Create-missing-service requires an action identity and scoped versioned identifier bound to the desired service."
             )
         }
-        try RuntimeCreateSubsetPolicy.validate(desiredService, providerID: .appleContainerCLI)
+        try RuntimeCreateSubsetPolicy.validate(desiredService, providerID: .appleContainerCLI, clusterNodeUUID: context.clusterNodeUUID)
         let bindMountLeases = try openBindMountLeases(for: desiredService)
 
         let imageListSpec = AppleContainerCommand.spec(
@@ -263,7 +263,7 @@ public struct AppleContainerApplyAdapter: RuntimeAdapter {
                 try lock.verify(
                     evidence,
                     providerID: context.providerID,
-                    capabilitySHA256: context.capabilitySHA256
+                    capabilitySHA256: context.capabilitySHA256, nodeUUID: context.clusterNodeUUID
                 )
             } catch {
                 throw RuntimeAdapterError.commandRejected(

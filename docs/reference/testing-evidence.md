@@ -139,6 +139,21 @@ and `node-reset-completion.json`. Capture the control and worker ledger
 evidence, stream closure, reconnect refusal, and scoped cleanup observations
 separately from those CLI receipts.
 
+For S4, deploy one replica on an enrolled worker and route HTTP and WebSocket
+through the control Mac's ingress listener to that service. Configure the
+worker workload with a fresh, nonsecret 64-digit lowercase hex challenge. Have
+`GET /proof-http` return the challenge as the complete HTTP 200 body and
+`GET /proof-ws` upgrade and send it in a single text frame immediately. Serve
+the challenge only from that workload. Run `observe-s4 --project <project-uuid>
+--ingress-host <route-host> --ingress-port <control-listener-port>
+--ingress-challenge <challenge>` on the control Mac with the same release and
+topology arguments as preflight. Save the output as
+`S4/ingress-observation.json` and reference it from both S4 checks. The probe
+uses the control Mac's IPv4 loopback address and the configured route Host
+header. It verifies the WebSocket upgrade and both response bodies, and
+compares the running native worker replica before and after. Include the
+control and observed worker in `nodeEvidence`.
+
 For S5, save the JSON from
 `hostwright cluster policy secrets allow --node <worker> --project <project> --json`
 as `S5/secret-grant.json`. Use one disposable randomly generated canary for

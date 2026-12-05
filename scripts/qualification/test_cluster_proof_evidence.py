@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """Exercise cluster proof validation without producing qualification evidence."""
+import base64
 import copy
 import hashlib
+from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import io
 from pathlib import Path
@@ -10,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -764,6 +767,92 @@ class WorkloadOperationTests(unittest.TestCase):
             self.run_operation([self.preview, self.result], confirmation=self.plan, operation=self.operation, exit_codes=[0, 72])
         with self.assertRaisesRegex(PROOF.Rejected, "confirmed teardown exit status"):
             self.run_operation([self.preview, pending], confirmation=self.plan, operation=self.operation)
+
+
+class IngressEvidenceTests(unittest.TestCase):
+    def test_observes_real_http_and_websocket_responses_and_seals_only_exact_worker_evidence(self):
+        challenge = "e" * 64
+        routes = []
+        faults = set()
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self):
+                routes.append((self.headers["Host"], self.path))
+                marker = b"f" * 64 if "wrong-body" in faults else challenge.encode("ascii")
+                self.close_connection = True
+                if self.path == "/proof-http":
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(marker)))
+                    self.end_headers()
+                    self.wfile.write(marker)
+                elif self.path == "/proof-ws":
+                    key = self.headers["Sec-WebSocket-Key"] + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+                    accept = base64.b64encode(hashlib.sha1(key.encode("ascii")).digest()).decode("ascii")
+                    self.send_response(101)
+                    self.send_header("Connection", "Upgrade")
+                    self.send_header("Upgrade", "websocket")
+                    self.send_header("Sec-WebSocket-Accept", "wrong" if "wrong-nonce" in faults else accept)
+                    self.end_headers()
+                    self.wfile.write(bytes((0x81, len(marker))) + marker)
+
+            def log_message(self, *_):
+                pass
+
+        project, operation, placement, instance = (str(uuid.UUID(int=i)) for i in range(1, 5))
+        status = {"kind": "status.cluster.project", "projectUUID": project, "operationUUID": operation, "replicas": [{
+            "service": "web", "index": 0, "nodeUUID": WORKER, "placementID": placement,
+            "assignmentGeneration": 7, "assignmentOutcome": "executed", "observationStatus": "observed",
+            "observation": {"lifecycle": "running", "resourceUUID": placement, "runtimeInstanceUUID": instance,
+                            "observedAtMilliseconds": 1},
+        }]}
+        with HTTPServer(("127.0.0.1", 0), Handler) as server:
+            port = server.server_address[1]
+            serving = threading.Thread(target=server.serve_forever)
+            serving.start()
+            try:
+                with patch.object(PROOF, "read_project_status", return_value=status) as read_status:
+                    report = PROOF.observe_s4("hostwright", project, "proof.example", port, challenge, CONFIG)
+                self.assertEqual(read_status.call_count, 2)
+                self.assertEqual(routes, [("proof.example", "/proof-http"), ("proof.example", "/proof-ws")])
+                faults.add("wrong-nonce")
+                with self.assertRaisesRegex(PROOF.Rejected, "upgrade was not verified"):
+                    PROOF.ingress_probe("proof.example", port, challenge, websocket=True)
+                faults.add("wrong-body")
+                with self.assertRaisesRegex(PROOF.Rejected, "did not match"):
+                    PROOF.ingress_probe("proof.example", port, challenge, websocket=False)
+            finally:
+                server.shutdown()
+                serving.join()
+
+        def collect(observation, check_attachment=PROOF.S4_INGRESS, node_ids=(CONTROL, WORKER)):
+            evidence = {node: {"stateSHA256": "a" * 64, "auditHeadSHA256": "b" * 64, "eventCursor": 1}
+                        for node in node_ids}
+            receipt = fixture_receipt("S4", "passed", {check: check_attachment for check in PROOF.CHECKS["S4"]}, evidence)
+            files = {"scenario.json": PROOF.encoded(receipt), "transcript.txt": b"test transcript",
+                     "screen.mp4": b"test video", PROOF.S4_INGRESS: PROOF.encoded(observation)}
+            return PROOF.collect_scenario(CONFIG, "S4", set(files), lambda member: io.BytesIO(files[member[3:]]), ())
+
+        self.assertEqual(collect(report)[0], "passed")
+        with self.assertRaisesRegex(PROOF.Rejected, "ingress observation for both"):
+            collect(report, check_attachment="transcript.txt")
+        with self.assertRaisesRegex(PROOF.Rejected, "control node and the observed worker"):
+            collect(report, node_ids=(CONTROL,))
+        for change, message in (
+            (("statusAfter", "replicas", 0, "nodeUUID", CONTROL), "exact running assignments"),
+            (("statusAfter", "replicas", 0, "assignmentGeneration", 8), "placement changed"),
+            (("websocket", "status", 200), "websocket response"),
+            (("http", "responseSHA256", "a" * 64), "http response"),
+        ):
+            with self.subTest(change=change):
+                tampered = PROOF.decode(PROOF.encoded(report))
+                location = tampered
+                for part in change[:-2]:
+                    location = location[part]
+                location[change[-2]] = change[-1]
+                with self.assertRaisesRegex(PROOF.Rejected, message):
+                    collect(tampered)
 
 
 class SecretSurfaceEvidenceTests(unittest.TestCase):

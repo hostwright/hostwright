@@ -5,6 +5,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import http.client
 import io
 import json
 import math
@@ -66,6 +67,7 @@ S2_DEPLOYMENT = "deployment.json"
 S2_OBSERVATION = "deployment-observation.json"
 S2_RECEIPTS = {S2_DEPLOYMENT_PREVIEW, S2_DEPLOYMENT, S2_OBSERVATION}
 S2_REPLICAS = {("api", 0), ("db", 0), ("queue", 0), ("web", 0), ("web", 1)}
+S4_INGRESS = "ingress-observation.json"
 S5_CONTROL_SCAN = "control-redaction.json"
 S5_WORKER_SCAN = "worker-redaction.json"
 S5_GRANT = "secret-grant.json"
@@ -543,18 +545,18 @@ def validate_secret_surface_scans(receipt, documents, config):
     validate_secret_scale_down(receipt, documents, config, project, worker)
 
 
-def s5_running_status(page, project, nodes):
+def exact_running_status(page, project, nodes, scenario):
     require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
             and reported_uuid(page.get("projectUUID")) == project and reported_uuid(page.get("operationUUID"))
             and page.get("nextReplicaOffset") is None
             and isinstance(page.get("replicas"), list) and 1 <= len(page["replicas"]) <= 4,
-            "S5 needs a complete project status page")
+            f"{scenario} needs a complete project status page")
     replicas = {}
     for row in page["replicas"]:
         require(isinstance(row, dict) and isinstance(row.get("service"), str)
                 and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", row["service"])
                 and type(row.get("index")) is int and row["index"] >= 0,
-                "S5 status contains a malformed replica")
+                f"{scenario} status contains a malformed replica")
         key = row["service"], row["index"]
         node, placement = reported_uuid(row.get("nodeUUID")), reported_uuid(row.get("placementID"))
         generation, observation = row.get("assignmentGeneration"), row.get("observation")
@@ -563,17 +565,96 @@ def s5_running_status(page, project, nodes):
                 and row.get("observationStatus") == "observed" and isinstance(observation, dict)
                 and observation.get("lifecycle") == "running"
                 and reported_uuid(observation.get("resourceUUID")) == placement,
-                "S5 needs exact running assignments")
+                f"{scenario} needs exact running assignments")
         instance = reported_uuid(observation.get("runtimeInstanceUUID"))
         observed_at = observation.get("observedAtMilliseconds")
         require(instance is not None and instance != placement and type(observed_at) is int and observed_at > 0,
-                "S5 needs a time and native instance for every observation")
+                f"{scenario} needs a time and native instance for every observation")
         replicas[key] = {"node": node, "placement": placement, "instance": instance,
                          "generation": generation, "observedAt": observed_at}
     require(len({row["placement"] for row in replicas.values()}) == len(replicas)
             and len({row["instance"] for row in replicas.values()}) == len(replicas),
-            "S5 needs distinct replicas and native instances")
+            f"{scenario} needs distinct replicas and native instances")
     return reported_uuid(page["operationUUID"]), replicas
+
+
+def ingress_target(host, port):
+    require(isinstance(host, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.-]{0,252}", host)
+            and type(port) is int and 1 <= port <= 65535, "S4 needs an ingress host and loopback port")
+
+
+def ingress_probe(host, port, challenge, websocket):
+    initial = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        headers = {"Host": host}
+        if websocket:
+            nonce = base64.b64encode(os.urandom(16)).decode("ascii")
+            headers.update({"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Key": nonce,
+                            "Sec-WebSocket-Version": "13"})
+        initial.request("GET", "/proof-ws" if websocket else "/proof-http", headers=headers)
+        with initial.getresponse() as response:
+            expected = challenge.encode("ascii")
+            if websocket:
+                accept = base64.b64encode(hashlib.sha1(
+                    (nonce + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode("ascii")
+                ).digest()).decode("ascii")
+                connection = (response.getheader("Connection") or "").lower().split(",")
+                require(response.status == 101 and (response.getheader("Upgrade") or "").lower() == "websocket"
+                        and "upgrade" in {token.strip() for token in connection}
+                        and response.getheader("Sec-WebSocket-Accept") == accept and response.fp is not None,
+                        "S4 WebSocket upgrade was not verified")
+                require(response.fp.read(2) == bytes((0x81, len(expected))),
+                        "S4 needs one short unmasked WebSocket challenge frame")
+                observed = response.fp.read(len(expected))
+            else:
+                require(response.status == 200, "S4 HTTP request did not succeed")
+                observed = response.read(len(expected) + 1)
+            require(observed == expected, "S4 response did not match the worker challenge")
+            return {"status": response.status, "responseSHA256": hashlib.sha256(observed).hexdigest()}
+    finally:
+        initial.close()
+
+
+def observe_s4(hostwright, project, host, port, challenge, config):
+    project = reported_uuid(project)
+    require(project is not None and digest(challenge), "S4 needs a project UUID and a 64-digit hex challenge")
+    ingress_target(host, port)
+    before = read_project_status(hostwright, project, 0)
+    _, replicas = exact_running_status(before, project, set(config["workerNodeUUIDs"]), "S4")
+    require(len(replicas) == 1, "S4 needs one confirmed worker replica before probing")
+    report = {
+        "receiptBinding": {"scenarioID": "S4", **config},
+        "projectUUID": project, "ingressHost": host, "loopbackPort": port, "challenge": challenge,
+        "statusBefore": before,
+        "http": ingress_probe(host, port, challenge, websocket=False),
+        "websocket": ingress_probe(host, port, challenge, websocket=True),
+        "statusAfter": read_project_status(hostwright, project, 0),
+    }
+    validate_ingress_observation(report, config)
+    return report
+
+
+def validate_ingress_observation(report, config):
+    require(isinstance(report, dict)
+            and report.get("receiptBinding") == {"scenarioID": "S4", **config},
+            "S4 needs an ingress observation bound to this release and topology")
+    project, challenge = reported_uuid(report.get("projectUUID")), report.get("challenge")
+    require(project is not None and digest(challenge), "S4 needs a project UUID and a 64-digit hex challenge")
+    ingress_target(report.get("ingressHost"), report.get("loopbackPort"))
+    workers = set(config["workerNodeUUIDs"])
+    before_operation, before = exact_running_status(report.get("statusBefore"), project, workers, "S4")
+    after_operation, after = exact_running_status(report.get("statusAfter"), project, workers, "S4")
+    require(before_operation == after_operation and len(before) == len(after) == 1 and before.keys() == after.keys(),
+            "S4 needs one confirmed worker replica throughout both probes")
+    original, final = next(iter(before.values())), next(iter(after.values()))
+    require(final["observedAt"] >= original["observedAt"]
+            and all(final[key] == original[key] for key in ("node", "placement", "instance", "generation")),
+            "S4 worker placement changed during the probes")
+    expected_digest = hashlib.sha256(challenge.encode("ascii")).hexdigest()
+    for protocol, status in (("http", 200), ("websocket", 101)):
+        require(report.get(protocol) == {"status": status, "responseSHA256": expected_digest},
+                f"S4 {protocol} response does not prove the worker challenge")
+    return original["node"]
 
 
 def validate_secret_scale_down(receipt, documents, config, project, worker):
@@ -582,8 +663,8 @@ def validate_secret_scale_down(receipt, documents, config, project, worker):
             and checks["delivered-after-grant"] == S5_WORKER_EVENTS and checks["removed-on-scale-down"] == S5_SCALE_DOWN,
             "S5 needs the worker event page, both status pages, and the confirmed scale-down receipt")
     nodes = {config["controlNodeUUID"], *config["workerNodeUUIDs"]}
-    before_operation, before = s5_running_status(documents[S5_BEFORE], project, nodes)
-    after_operation, after = s5_running_status(documents[S5_AFTER], project, nodes)
+    before_operation, before = exact_running_status(documents[S5_BEFORE], project, nodes, "S5")
+    after_operation, after = exact_running_status(documents[S5_AFTER], project, nodes, "S5")
     removed = before.keys() - after.keys()
     require(after.keys() < before.keys() and before_operation != after_operation
             and any(before[key]["node"] == worker for key in removed)
@@ -1406,6 +1487,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         is_video = SCREEN.fullmatch(name) is not None
         read = (name == "scenario.json" or (scenario, name) in (("S1", S1_READINESS), ("S14", "measurement.json"))
                 or (scenario == "S2" and name in S2_RECEIPTS) or (scenario == "S11" and name in S11_RECEIPTS)
+                or (scenario == "S4" and name == S4_INGRESS)
                 or (scenario == "S5" and name in S5_RECEIPTS)
                 or (scenario == "S7" and name in S7_RECEIPTS)
                 or (scenario == "S9" and name in S9_RECEIPTS)
@@ -1433,6 +1515,11 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
         validate_readiness(documents[S1_READINESS], config)
     if scenario == "S2" and outcome == "passed":
         validate_deployment(receipt, documents, config)
+    if scenario == "S4" and outcome == "passed":
+        require(set(receipt["checks"].values()) == {S4_INGRESS}, "S4 needs the ingress observation for both checks")
+        worker = validate_ingress_observation(documents.get(S4_INGRESS), config)
+        require({config["controlNodeUUID"], worker} <= receipt["nodeEvidence"].keys(),
+                "S4 needs evidence from the control node and the observed worker")
     if scenario == "S5" and outcome == "passed":
         validate_secret_surface_scans(receipt, documents, config)
     if scenario == "S7" and outcome == "passed":
@@ -1642,7 +1729,7 @@ def main():
         epilog="Save observe-s1 output to S1/node-readiness.json and reference it from "
                "the nodes-ready and same-release checks. Attach installation evidence separately.",
     )
-    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s11", "assemble-s8", "scan-s5",
+    parser.add_argument("action", choices=("preflight", "rehearse", "observe-s1", "observe-s2", "observe-s4", "observe-s11", "assemble-s8", "scan-s5",
                                            "deploy", "teardown", "seal", "verify"),
                         help="deploy and teardown preview or confirm the exact proof project")
     parser.add_argument("--tier", choices=TIER_MODES, required=True)
@@ -1659,10 +1746,13 @@ def main():
     parser.add_argument("--prompt-canary", action="store_true", help="repeat the disposable S5 canary scan during rehearsal or verification")
     parser.add_argument("--probe", action="store_true", help="collect a signed-release-bound readiness observation on the control Mac")
     parser.add_argument("--manifest", type=Path, help="proof manifest for S2, deployment, or teardown")
-    parser.add_argument("--project", help="exact proof project UUID for deployment or teardown")
+    parser.add_argument("--project", help="exact proof project UUID for deployment, teardown, or ingress observation")
     parser.add_argument("--operation", help="operation UUID from the deployment or teardown preview")
     parser.add_argument("--confirm-plan", help="plan SHA-256 from the deployment or teardown preview")
     parser.add_argument("--restart-stage", choices=("before", "after"), help="S11 observation before or after daemon recovery")
+    parser.add_argument("--ingress-host", help="Host header for the S4 loopback ingress listener")
+    parser.add_argument("--ingress-port", type=int, help="local ingress listener port for S4")
+    parser.add_argument("--ingress-challenge", help="nonsecret 64-digit hex challenge served by the S4 workload")
     parser.add_argument("--surface-dir", type=Path, help="local private snapshot directory for scan-s5")
     parser.add_argument("--scan-node", help="UUID of the node whose surfaces scan-s5 checks")
     parser.add_argument("--scan-project", help="UUID of the project under test in scan-s5")
@@ -1674,6 +1764,12 @@ def main():
         parser.error("provide --surface-dir, --scan-node, and --scan-project only for scan-s5")
     if (args.action == "observe-s11") != (args.restart_stage is not None):
         parser.error("provide --restart-stage only for observe-s11")
+    ingress_args = (args.ingress_host, args.ingress_port, args.ingress_challenge)
+    if args.action == "observe-s4":
+        if args.project is None or any(value is None for value in ingress_args):
+            parser.error("observe-s4 requires --project, --ingress-host, --ingress-port, and --ingress-challenge")
+    elif any(value is not None for value in ingress_args):
+        parser.error("provide ingress arguments only for observe-s4")
 
     local_report = args.action in ("preflight", "rehearse")
     capture_actions = {"seal", "observe-s2", "observe-s11", "assemble-s8"}
@@ -1694,8 +1790,8 @@ def main():
                 parser.error("observe-s2 requires --manifest")
         elif args.manifest and (args.action != "rehearse" or not args.probe):
             parser.error("provide --manifest for deploy, teardown, observe-s2, or when rehearsing with --probe")
-        if any((args.project, args.operation, args.confirm_plan)):
-            parser.error("provide --project, --operation, and --confirm-plan only for deploy or teardown")
+        if args.operation or args.confirm_plan or (args.project and args.action != "observe-s4"):
+            parser.error("provide --operation and --confirm-plan only for deploy or teardown, and --project also for observe-s4")
     if args.action == "assemble-s8":
         if any(getattr(args, field) for field in RELEASE_ARGUMENTS):
             parser.error("assemble-s8 reads the release binding from the captured deployment preview")
@@ -1724,6 +1820,10 @@ def main():
         if args.action == "observe-s2":
             sys.stdout.buffer.write(encoded(observe_s2(args.hostwright, args.manifest, args.capture, config)))
             return 0
+        if args.action == "observe-s4":
+            report = observe_s4(args.hostwright, args.project, args.ingress_host, args.ingress_port, args.ingress_challenge, config)
+            sys.stdout.buffer.write(encoded(report))
+            return 0
         if args.action == "observe-s11":
             sys.stdout.buffer.write(encoded(observe_s11(args.hostwright, args.capture, config, args.restart_stage)))
             return 0
@@ -1739,7 +1839,8 @@ def main():
         return 1 if "failed" in index["scenarios"].values() else 0
     except Rejected as error:
         print(f"cluster-proof-evidence: {error}", file=sys.stderr)
-    except (ValueError, OSError, RuntimeError, KeyError, EOFError, OverflowError, getpass.GetPassWarning, zipfile.BadZipFile):
+    except (ValueError, OSError, RuntimeError, KeyError, EOFError, OverflowError, getpass.GetPassWarning,
+            http.client.HTTPException, zipfile.BadZipFile):
         print("cluster-proof-evidence: unreadable evidence, artifact, or bundle destination", file=sys.stderr)
     return 2
 

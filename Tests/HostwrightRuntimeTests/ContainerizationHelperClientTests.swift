@@ -1003,6 +1003,24 @@ final class ContainerizationHelperClientTests: XCTestCase {
     }
 
     func testRuntimeAdapterBindsHelperCreateToExactDigestLock() async throws {
+        try await assertHelperCreateImageLock(lockNode: nil, mutationNode: nil, expectsCreate: true)
+    }
+
+    func testRuntimeAdapterRequiresExactNodeForClusterImageLock() async throws {
+        let worker = UUID()
+        try await assertHelperCreateImageLock(lockNode: worker, mutationNode: worker, expectsCreate: true)
+        try await assertHelperCreateImageLock(lockNode: worker, mutationNode: UUID(), expectsCreate: false)
+        try await assertHelperCreateImageLock(lockNode: worker, mutationNode: nil, expectsCreate: false)
+        try await assertHelperCreateImageLock(lockNode: nil, mutationNode: worker, expectsCreate: false)
+        try await assertHelperCreateImageLock(lockNode: nil, mutationNode: worker, expectsCreate: false, includesLock: false)
+    }
+
+    private func assertHelperCreateImageLock(
+        lockNode: UUID?,
+        mutationNode: UUID?,
+        expectsCreate: Bool,
+        includesLock: Bool = true
+    ) async throws {
         let fixture = try ClientFixture()
         let helper = ScriptedHelper(snapshot: snapshot())
         let client = directClient(fixture: fixture, helper: helper)
@@ -1012,7 +1030,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
             projectName: "demo",
             serviceName: "api"
         )
-        let context = mutationContext(digest: negotiated.canonicalSHA256)
+        let context = mutationContext(digest: negotiated.canonicalSHA256, clusterNodeUUID: mutationNode)
         let descriptor =
             "sha256:\(String(repeating: "a", count: 64))"
         let resolved = "example.local/demo@\(descriptor)"
@@ -1025,33 +1043,45 @@ final class ContainerizationHelperClientTests: XCTestCase {
             operatingSystem: "linux",
             architecture: "arm64",
             providerID: .appleContainerization,
-            capabilitySHA256: negotiated.canonicalSHA256
+            capabilitySHA256: negotiated.canonicalSHA256,
+            nodeUUID: lockNode
         )
         let service = DesiredRuntimeService(
             identity: identity,
             image: resolved,
-            imageLock: lock,
+            imageLock: includesLock ? lock : nil,
             cpuCount: 1,
             memoryBytes: 536_870_912,
             command: ["/bin/demo"]
         )
 
-        _ = try await adapter.execute(
-            PlannedRuntimeAction(
-                kind: .create,
-                identity: identity,
-                resourceIdentifier: identity.managedResourceIdentifier,
-                isDestructive: false,
-                summary: "create locked",
-                desiredService: service
-            ),
-            confirmation: RuntimeMutationConfirmation(
-                confirmed: true,
-                reason: "test",
-                planHash: String(repeating: "9", count: 64),
-                context: context
-            )
+        let action = PlannedRuntimeAction(
+            kind: .create,
+            identity: identity,
+            resourceIdentifier: identity.managedResourceIdentifier,
+            isDestructive: false,
+            summary: "create locked",
+            desiredService: service
         )
+        let confirmation = RuntimeMutationConfirmation(
+            confirmed: true,
+            reason: "test",
+            planHash: String(repeating: "9", count: 64),
+            context: context
+        )
+        if !expectsCreate {
+            await XCTAssertThrowsErrorAsync(try await adapter.execute(action, confirmation: confirmation)) { error in
+                guard case RuntimeAdapterError.commandRejected(classification: .mutating, message: let message) = error else {
+                    return XCTFail("Expected image-lock rejection, got \(error)")
+                }
+                XCTAssertTrue(message.contains(includesLock ? "matches the confirmed digest lock" : "requires a confirmed node-bound image lock"))
+            }
+            let operations = await helper.operations()
+            XCTAssertEqual(operations, includesLock ? [.negotiate, .localImageEvidence] : [.negotiate])
+            return
+        }
+
+        _ = try await adapter.execute(action, confirmation: confirmation)
 
         let createPayload = await helper.lastCreatePayload()
         let operations = await helper.operations()
@@ -1282,7 +1312,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
         )
     }
 
-    private func mutationContext(digest: String) -> RuntimeMutationContext {
+    private func mutationContext(digest: String, clusterNodeUUID: UUID? = nil) -> RuntimeMutationContext {
         RuntimeMutationContext(
             providerID: .appleContainerization,
             capabilitySHA256: digest,
@@ -1292,7 +1322,8 @@ final class ContainerizationHelperClientTests: XCTestCase {
             projectResourceUUID: projectUUID,
             projectGeneration: 1,
             providerGeneration: 1,
-            fencingToken: fencingToken
+            fencingToken: fencingToken,
+            clusterNodeUUID: clusterNodeUUID
         )
     }
 }

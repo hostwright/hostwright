@@ -114,6 +114,10 @@ final class HostwrightRuntimeTests: XCTestCase {
     }
 
     var proofObservationMutationContext: RuntimeMutationContext {
+        makeProofObservationMutationContext(clusterNodeUUID: nil)
+    }
+
+    func makeProofObservationMutationContext(clusterNodeUUID: UUID?) -> RuntimeMutationContext {
         RuntimeMutationContext(
             providerID: .appleContainerCLI,
             capabilitySHA256: String(repeating: "b", count: 64),
@@ -123,7 +127,8 @@ final class HostwrightRuntimeTests: XCTestCase {
             projectResourceUUID: "55555555-5555-4555-8555-555555555555",
             projectGeneration: 1,
             providerGeneration: 1,
-            fencingToken: "66666666-6666-4666-8666-666666666666"
+            fencingToken: "66666666-6666-4666-8666-666666666666",
+            clusterNodeUUID: clusterNodeUUID
         )
     }
 

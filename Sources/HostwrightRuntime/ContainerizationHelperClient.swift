@@ -1712,14 +1712,14 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                 throw RuntimeAdapterError.commandRejected(classification: .mutating,
                     message: "Containerization requires explicit positive CPU and memory limits within SDK bounds.")
             }
-            try RuntimeCreateSubsetPolicy.validate(service, providerID: .appleContainerization)
+            try RuntimeCreateSubsetPolicy.validate(service, providerID: .appleContainerization, clusterNodeUUID: context.clusterNodeUUID)
             let image = try await localImageEvidence(for: service.image)
             if let lock = service.imageLock {
                 do {
                     try lock.verify(
                         image,
                         providerID: context.providerID,
-                        capabilitySHA256: context.capabilitySHA256
+                        capabilitySHA256: context.capabilitySHA256, nodeUUID: context.clusterNodeUUID
                     )
                 } catch {
                     throw RuntimeAdapterError.commandRejected(

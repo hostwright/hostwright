@@ -1,6 +1,8 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightManifest
+import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightScheduler
 import XCTest
@@ -27,6 +29,62 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             XCTAssertEqual(
                 try SchedulerEngine().plan(snapshot.input).workloadDecisions.first?.chosenNodeID, fixture.worker
             )
+        }
+    }
+
+    func testManifestPreferencesRebalanceTheSecondReplicaAcrossMeasuredNodes() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            let manifest = try ManifestValidator.validated("""
+                version: 3
+                project: demo
+                services:
+                  web:
+                    image: ghcr.io/example/web:latest
+                    replicas: 2
+                    resources:
+                      requests:
+                        cpus: 1
+                        memory: 512MiB
+                      limits:
+                        cpus: 1
+                        memory: 512MiB
+                    scheduling:
+                      preferredAffinity:
+                        - weight: 10
+                          key: hostwright.io/node
+                          operator: in
+                          values: [worker]
+                      topologySpread:
+                        - topologyKey: hostwright.io/node
+                          maxSkew: 1
+                          whenUnsatisfiable: schedule-anyway
+                """)
+            let admissions = try ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: "owner")
+            let input = try SchedulerEngineInput(
+                pendingWorkloads: admissions.map(\.workload), nodes: fixture.input(cpu: 1).nodes,
+                scoringWeights: SchedulerScoreWeights(
+                    fragmentation: 0, fairness: 0, topology: 1, locality: 0,
+                    hostPressureEnergy: 0, disruption: 0
+                )
+            )
+            XCTAssertTrue(LocalLifecycleScheduler.supports(input))
+            let snapshot = try ClusterLifecycleSchedulerNodes(store: fixture.store).snapshot(
+                input: input, identity: fixture.identity, provider: "apple-container-cli", runtime: "1.0.0",
+                now: fixture.now
+            )
+            let decisions = try SchedulerEngine().plan(snapshot.input).workloadDecisions
+            XCTAssertEqual(decisions.map(\.chosenNodeID), [fixture.worker, fixture.identity.nodeUUID])
+            let first = try XCTUnwrap(decisions.first)
+            XCTAssertTrue(first.explanation.detailKeys.contains("score:preferred-affinity:reward=2500"))
+            let second = try XCTUnwrap(decisions.dropFirst().first)
+            XCTAssertTrue(second.explanation.detailKeys.contains {
+                $0.hasPrefix("score:schedule-anyway:hostwright.io/node:") && $0.contains("projected-skew=0")
+            })
+            let worker = try XCTUnwrap(second.feasibleAlternatives.first { $0.nodeID == fixture.worker })
+            XCTAssertTrue(worker.topologyDetails?.contains {
+                $0.hasPrefix("score:schedule-anyway:hostwright.io/node:") && $0.contains("projected-skew=2")
+            } == true)
         }
     }
 

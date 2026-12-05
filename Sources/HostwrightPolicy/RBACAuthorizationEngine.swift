@@ -60,6 +60,14 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
   ) throws -> RBACDecision {
     try subject.validate()
     let requested = try Self.target(for: request)
+    if request.operation == "cluster.policy.secrets" {
+      func isCanonicalUUID(_ value: String) -> Bool {
+        UUID(uuidString: value)?.uuidString.lowercased() == value
+      }
+      guard authoritativeResourceIdentifier.map(isCanonicalUUID) == true,
+        authoritativeProjectIdentifier.map(isCanonicalUUID) ?? true
+      else { throw RBACAuthorizationError.invalidTarget }
+    }
     guard requested.projectIdentifier == nil || authoritativeProjectIdentifier == nil
       || requested.projectIdentifier == authoritativeProjectIdentifier,
       requested.resourceIdentifier == nil || authoritativeResourceIdentifier == nil
@@ -263,6 +271,12 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.cluster, .admin)
+    case "cluster.policy.secrets":
+      guard commandOperation == request.operation, let subcommand, ["allow", "deny"].contains(subcommand),
+        declaredMutation == true, project == nil, resource == nil, profileHash == nil else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      (resourceKind, verb) = (.clusterPolicy, .update)
     case "node.list", "node.show":
       guard subcommand == request.operation.split(separator: ".").last.map(String.init),
             declaredMutation == false, project == nil, resource == nil else {
@@ -480,11 +494,17 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
   ) throws -> RBACDecision {
     let roles = Dictionary(uniqueKeysWithValues: snapshot.roles.map { ($0.roleID, $0) })
     guard roles.count == snapshot.roles.count else { throw RBACAuthorizationError.invalidPolicyState }
+    let requiresGlobalGrant = operation == "cluster.policy.secrets" && target.projectIdentifier == nil
+    func applies(_ rule: RBACRule, outerScope: RBACScope) -> Bool {
+      if requiresGlobalGrant && rule.effect == .allow,
+        outerScope.kind != .global || rule.scope.kind != .global { return false }
+      return Self.rule(rule, matches: target, operation: operation, at: at)
+    }
     var matchingRules: [RBACRule] = []
     for binding in snapshot.bindings where binding.subjectID == subjectID {
       guard scope(binding.scope, matches: target), let role = roles[binding.roleID] else { continue }
       matchingRules += role.rules.filter {
-        rule($0, matches: target, operation: operation, at: at)
+        applies($0, outerScope: binding.scope)
       }
     }
     for delegation in snapshot.delegations
@@ -497,11 +517,11 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
           throw RBACAuthorizationError.invalidPolicyState
         }
         matchingRules += role.rules.filter {
-          rule($0, matches: target, operation: operation, at: at)
+          applies($0, outerScope: delegation.scope)
         }
       }
       matchingRules += delegation.delegatedRules.filter {
-        rule($0, matches: target, operation: operation, at: at)
+        applies($0, outerScope: delegation.scope)
       }
     }
     let denies = matchingRules.filter { $0.effect == .deny }.map(\.identifier).sorted()

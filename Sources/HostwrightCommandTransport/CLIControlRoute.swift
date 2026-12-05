@@ -423,6 +423,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         case "--version": return "version"
         case "--help", "-h": return "help"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
+        case "cluster" where arguments.dropFirst().first == "policy": return "cluster.policy.secrets"
         case "cluster" where arguments.dropFirst().first == "events": return "events"
         case "node" where Array(arguments.prefix(3)) == ["node", "reset", "--dry-run"]:
             return "node.reset.preview"
@@ -448,6 +449,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return arguments[index]
         }
         switch operation {
+        case "cluster" where value(1) == "policy": return value(3) ?? operation
         case "cluster" where value(1) == "events":
             return normalizedOperation(arguments)
         case "extension":
@@ -493,7 +495,7 @@ public struct CLIControlRoute: Equatable, Sendable {
              .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
-             .initManifest, .clusterInit, .nodeAdd, .nodeJoin, .nodeRemove:
+             .initManifest, .clusterInit, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove:
             return true
         case .plugin(let options):
             switch options.action {

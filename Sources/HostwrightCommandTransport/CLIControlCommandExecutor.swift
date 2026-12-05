@@ -3,6 +3,7 @@ import HostwrightCLI
 import HostwrightControlPlane
 import HostwrightManifest
 import HostwrightCore
+import HostwrightState
 
 public struct CLIControlPreparedCommand: @unchecked Sendable {
     public let request: ControlRequestEnvelope
@@ -68,13 +69,14 @@ public enum CLIControlCommandExecutor {
             arguments: route.arguments,
             environment: snapshotEnvironment
         )
-        let daemonResolvesWorker: Bool
-        if case .nodeRemove = command {
-            daemonResolvesWorker = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
-        } else {
-            daemonResolvesWorker = false
+        let daemonResolvesTarget: Bool
+        switch command {
+        case .nodeRemove, .clusterSecretPolicy:
+            daemonResolvesTarget = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
+        default:
+            daemonResolvesTarget = false
         }
-        guard authoritativeScope == route.authorizationScope || daemonResolvesWorker else {
+        guard authoritativeScope == route.authorizationScope || daemonResolvesTarget else {
             throw HostwrightDiagnostic(
                 code: .controlAPIInvalid,
                 message: "The declared CLI authorization scope does not match the daemon-authoritative target."
@@ -150,6 +152,12 @@ public enum CLIControlCommandExecutor {
             )
         } else {
             executionEnvironment = prepared.environment
+        }
+        if case .clusterSecretPolicy = command,
+           let node = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:)) {
+            executionEnvironment.authorizedClusterSecretPolicyScope = ClusterSecretPolicyScope(
+                nodeUUID: node, projectUUID: route.authorizationScope.projectIdentifier.flatMap(UUID.init(uuidString:))
+            )
         }
         executionEnvironment.interactiveOutputByteLimit = CLIControlResultContract.maximumCombinedOutputBytes
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(

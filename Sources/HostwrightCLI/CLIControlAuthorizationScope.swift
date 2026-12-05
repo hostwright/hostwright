@@ -93,6 +93,17 @@ public enum CLIControlAuthorizationScopeResolver {
             let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())
         }
+        if case .clusterSecretPolicy(let options) = command {
+            do {
+                let scope = try environment.clusterNodeRoster?.secretPolicy.resolve(node: options.node, project: options.project)
+                return CLIControlAuthorizationScope(
+                    projectIdentifier: scope?.projectUUID?.uuidString.lowercased(),
+                    resourceIdentifier: scope?.nodeUUID.uuidString.lowercased()
+                )
+            } catch ClusterSecretPolicyError.targetUnavailable {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "The worker or project is unavailable for secret policy.")
+            }
+        }
         let explicitProject = option("--project", in: arguments)
         let explicitServices = options("--service", in: arguments)
         let manifestPath = manifestPath(for: command)

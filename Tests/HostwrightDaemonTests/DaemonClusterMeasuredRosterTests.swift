@@ -12,6 +12,7 @@ import HostwrightControlPlane
 import HostwrightControlSecurity
 import HostwrightControlTransport
 import HostwrightCore
+import HostwrightHealth
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightScheduler
@@ -253,12 +254,13 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         }) { session, _ in
             let repository = ClusterWorkerRemovalRepository(store: controlStore)
             let links = DaemonClusterControlLinks()
-            try links.register(.init(
+            let registered = DaemonClusterControlLinks.Link(
                 target: ClusterWorkerEndpointRepository.Endpoint(
                     nodeUUID: node, address: "127.0.0.1:4431", serverSHA256: session.worker.certificateSHA256
                 ),
                 authority: fixture.authority, session: session
-            ), repository: repository)
+            )
+            try links.register(registered, repository: repository)
             let dispatch = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
             let preview = try await dispatch.preview(
                 offers: [node: offer], operationUUID: operation, command: .up, timeoutSeconds: 60, parallelism: 1
@@ -275,6 +277,12 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             let outcomes = try await dispatch.execute(preview, confirmation: preview.commitment.clusterPlanSHA256)
             XCTAssertEqual(outcomes.map(\.nodeUUID), [node])
             XCTAssertEqual(outcomes.first?.result?.status, .succeeded)
+
+            var saved: ClusterWorkerExecuteSliceResult?
+            XCTAssertTrue(links.recordIfCurrent(registered) { saved = outcomes.first?.result })
+            XCTAssertEqual(saved?.status, .succeeded)
+            links.discard(registered)
+            XCTAssertFalse(links.recordIfCurrent(registered) { XCTFail("A disconnected link must not record its receipt.") })
 
             _ = try repository.revokeWorker(node, authority: fixture.authority, operationUUID: UUID())
             do {
@@ -325,7 +333,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 status: count == 1 ? .interrupted : .succeeded,
                 operationUUID: request.operationUUID, nodePlanSHA256: confirmation
             )
-        }) { session, timeout in
+        }, pressureProbe: NominalWorkerPressure()) { session, timeout in
             let report = try await session.readCapacity(timeout: timeout)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: fixture.authority.clusterUUID, nodeUUID: fixture.workerID,
@@ -436,7 +444,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             firstRequests.withLock { $0.append(request) }
             XCTAssertEqual(confirmation, firstDigest)
             return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
-        }) { firstSession, firstTimeout in
+        }, pressureProbe: NominalWorkerPressure()) { firstSession, firstTimeout in
             try await register(first, session: firstSession, timeout: firstTimeout)
             try await second.withSession(workerStore: secondStore, planSlice: { request, _ in
                 XCTAssertEqual(request.assignmentGenerations, [first.workerID: 1, second.workerID: 1])
@@ -449,7 +457,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(confirmation, secondDigest)
                 return .init(status: count == 1 ? .interrupted : .succeeded,
                              operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
-            }) { secondSession, secondTimeout in
+            }, pressureProbe: NominalWorkerPressure()) { secondSession, secondTimeout in
                 try await register(second, session: secondSession, timeout: secondTimeout)
                 let initial = DaemonClusterLifecycleCommand(store: store, links: links)
                 let dryRun = try await initial.run(options(), text: manifest, subject: "controller")
@@ -590,6 +598,7 @@ struct MeasuredWorkerLink: Sendable {
         executeSlice: (@Sendable (ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        pressureProbe: (any HostPressureProbe)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
     ) async throws -> Result {
         let timeout = Duration.seconds(5)
@@ -618,7 +627,13 @@ struct MeasuredWorkerLink: Sendable {
                             membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
                             credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer)
                         )
-                    }, sample: { try sampler.measure(nodeID: workerID) }, planSlice: planSlice, executeSlice: executeSlice,
+                    }, sample: {
+                        let now = Date()
+                        let pressure = pressureProbe.map { probe in
+                            SchedulerPressureAuthorityCoordinator(probe: probe, repository: workerStore.schedulerAdmissions, clock: { now })
+                        }
+                        return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
+                    }, planSlice: planSlice, executeSlice: executeSlice,
                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness
                 )
             }
@@ -642,6 +657,12 @@ struct MeasuredWorkerLink: Sendable {
             try credential == peer.sessionCredential()
                 && peer.notValidBeforeMilliseconds <= nowMilliseconds && nowMilliseconds < peer.notValidAfterMilliseconds
         }
+    }
+}
+
+private struct NominalWorkerPressure: HostPressureProbe {
+    func sample(at observationTime: Date) -> HostPressureSample {
+        HostPressureSample(observedAt: observationTime)
     }
 }
 

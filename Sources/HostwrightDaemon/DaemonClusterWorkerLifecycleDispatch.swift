@@ -82,16 +82,15 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             guard let binding = bindings[node] else { throw DispatchError.invalidOffers }
             try Task.checkCancellation()
             try requireCurrent(preview)
-            let result: ClusterWorkerExecuteSliceResult?
             if completed.contains(node) {
-                result = .init(status: .alreadySucceeded, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256)
+                try save(.init(status: .alreadySucceeded, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256), node: node)
             } else if let placement = waiting[node] {
-                result = .init(status: .interrupted, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256,
-                               waitingPlacementID: placement)
+                try save(.init(status: .interrupted, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256,
+                               waitingPlacementID: placement), node: node)
             } else {
-                result = try await executeSlice(request, binding: binding, preview: preview)
+                let result = try await executeSlice(request, binding: binding, preview: preview) { try save($0, node: node) }
+                if result == nil { try save(nil, node: node) }
             }
-            try save(result, node: node)
         }
 
         var revisited: [UUID: Set<UUID>] = [:]
@@ -105,8 +104,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 let gates = preview.gates[node, default: []].filter { $0.waitingPlacementID == placement }
                 guard try await forward(gates, to: request, binding: binding, bindings: bindings, preview: preview) else { continue }
                 revisited[node, default: []].insert(placement)
-                if let result = try await executeSlice(request, binding: binding, preview: preview) {
-                    try save(result, node: node)
+                if let result = try await executeSlice(request, binding: binding, preview: preview, record: { try save($0, node: node) }) {
                     advanced = advanced || result.waitingPlacementID != placement
                 }
             }
@@ -115,11 +113,13 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     }
 
     private func executeSlice(
-        _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview
+        _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview,
+        record: (ClusterWorkerExecuteSliceResult) throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult? {
         let result: ClusterWorkerExecuteSliceResult
+        let link: DaemonClusterControlLinks.Link
         do {
-            let link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
+            link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
             result = try await link.session.executeSlice(
                 request, confirmation: binding.nodePlanSHA256, timeout: .seconds(300)
             )
@@ -134,7 +134,15 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
            preview.gates[request.targetNodeUUID]?.contains(where: { $0.waitingPlacementID == placement }) != true {
             throw DispatchError.invalidOffers
         }
-        return result
+        let recorded = try links.recordIfCurrent(link) {
+            try requireCurrent(preview)
+            try repository.requireActiveWorker(
+                request.targetNodeUUID, authority: preview.authority, presentedLeaf: .server(link.session.worker.certificateSHA256)
+            )
+            try record(result)
+        }
+        if !recorded { try requireCurrent(preview) }
+        return recorded ? result : nil
     }
 
     private func forward(

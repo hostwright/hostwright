@@ -970,6 +970,23 @@ class BundleTests(unittest.TestCase):
                 PROOF.seal(args, CONFIG, (canary,))
 
             original_path = args.bundle
+            for field in ("archive comment", "member comment", "trailing bytes"):
+                with self.subTest(field=field):
+                    args.bundle = root / (field + ".zip")
+                    with zipfile.ZipFile(original_path) as original, zipfile.ZipFile(args.bundle, "x") as archive:
+                        if field == "archive comment":
+                            archive.comment = enrollment_token
+                        for member in original.namelist():
+                            info = zipfile.ZipInfo(member)
+                            if field == "member comment" and member == "S1/transcript.txt":
+                                info.comment = enrollment_token
+                            archive.writestr(info, original.read(member))
+                    if field == "trailing bytes":
+                        with args.bundle.open("ab") as output:
+                            output.write(enrollment_token)
+                    with self.assertRaisesRegex(PROOF.Rejected, "credential found"):
+                        PROOF.verify(args, CONFIG, (canary,))
+
             for replacement, error in ((b"changed", "member digest"), (enrollment_token, "credential found")):
                 args.bundle = root / ("changed-" + error.replace(" ", "-") + ".zip")
                 with zipfile.ZipFile(original_path) as original, zipfile.ZipFile(args.bundle, "x") as archive:

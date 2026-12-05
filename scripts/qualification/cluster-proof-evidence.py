@@ -89,6 +89,7 @@ TEXT_LIMIT = 4 * 1024 * 1024
 VIDEO_LIMIT = 2 * 1024 ** 3
 MAX_ATTACHMENTS = 32
 CHUNK = 256 * 1024
+ZIP_METADATA_LIMIT = 2 * 1024 * 1024
 
 
 class Rejected(ValueError):
@@ -1149,10 +1150,16 @@ def verify(args, config, canaries):
                 "archive contains unsupported entries")
         files = {}
         for entry in entries:
+            name = entry.filename.rsplit("/", 1)[-1]
+            limit = VIDEO_LIMIT if SCREEN.fullmatch(name) else TEXT_LIMIT
+            require(0 < entry.file_size <= limit, "an evidence member has an invalid size")
             if entry.filename != "index.json":
                 parts = entry.filename.split("/")
                 require(len(parts) == 2 and parts[0] in CHECKS, "unexpected archive member path")
                 files.setdefault(parts[0], set()).add(parts[1])
+        # ZIP_STORED preserves payload bytes; scanning the container also covers metadata and padding.
+        bundle.seek(0)
+        inspect_stream(bundle, sum(entry.file_size for entry in entries) + ZIP_METADATA_LIMIT, canaries)
         with archive.open("index.json") as source:
             _, data = inspect_stream(source, TEXT_LIMIT, canaries, read=True)
         index = collect(config, files, archive.open, canaries)

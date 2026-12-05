@@ -36,8 +36,17 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                         """
                         SELECT 1 FROM cluster_accepted_assignments
                         WHERE assignment_uuid = ? OR (project_uuid = ? AND fencing_token = ?)
+                        UNION ALL
+                        SELECT 1 FROM cluster_accepted_assignments AS accepted
+                        JOIN cluster_assignment_recovery_inputs AS recovery USING (assignment_uuid)
+                        WHERE accepted.cluster_uuid = ? AND accepted.project_uuid = ? AND recovery.cluster_operation_uuid = ?
+                        LIMIT 1
                         """,
-                        bindings: [.text(assignment), .text(project.uuidString.lowercased()), .text(binding.fencingToken.uuidString.lowercased())]
+                        bindings: [
+                            .text(assignment), .text(project.uuidString.lowercased()), .text(binding.fencingToken.uuidString.lowercased()),
+                            .text(authority.clusterUUID.uuidString.lowercased()), .text(project.uuidString.lowercased()),
+                            .text(operationUUID.uuidString.lowercased())
+                        ]
                     ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
                     let event = try EventLedger.clusterRecord(

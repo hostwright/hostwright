@@ -54,10 +54,18 @@ extension HostwrightStateTests {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
             }
             let successor = try scope.assignment(project: project, generation: 2)
+            XCTAssertThrowsError(try reopened.accept(successor.binding, inputs: successor.inputs, operationUUID: operation, authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
+            XCTAssertEqual(try reopened.current(project: project)?.binding, first.binding)
             let successorOperation = UUID()
             XCTAssertEqual(try reopened.accept(
                 successor.binding, inputs: successor.inputs, operationUUID: successorOperation, authority: authority
             ), .accepted)
+            let third = try scope.assignment(project: project, generation: 3)
+            XCTAssertThrowsError(try reopened.accept(third.binding, inputs: third.inputs, operationUUID: operation, authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
             XCTAssertThrowsError(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: operation, authority: authority)) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }

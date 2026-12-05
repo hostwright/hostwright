@@ -201,7 +201,7 @@ package struct ClusterWorkerRemovalRepository: Sendable {
         }
     }
 
-    private static func controlAuthority(_ connection: SQLiteConnection) throws -> ClusterWorkerRemovalAuthority? {
+    static func controlAuthority(_ connection: SQLiteConnection) throws -> ClusterWorkerRemovalAuthority? {
         guard let row = try connection.query("""
             SELECT c.cluster_uuid, c.control_node_uuid, c.membership_epoch, c.certificate_generation, c.ca_certificate_sha256
             FROM cluster_identity c JOIN cluster_nodes n ON n.node_uuid = c.control_node_uuid

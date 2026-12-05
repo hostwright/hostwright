@@ -92,14 +92,23 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     private let store: SQLiteStateStore
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
+    private let journal: ClusterInitialUpJournal
+    private let authorization: DaemonClusterInitialUpAuthorization?
     private let pending = Mutex<[String: Pending]>([:])
 
-    init(store: SQLiteStateStore, links: DaemonClusterControlLinks) {
+    init(
+        store: SQLiteStateStore, links: DaemonClusterControlLinks,
+        authorization: DaemonClusterInitialUpAuthorization? = nil
+    ) {
         self.store = store
+        journal = ClusterInitialUpJournal(store: store)
+        self.authorization = authorization
         dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
     }
 
-    func run(_ options: LifecycleCLIOptions, text: String, subject: String) async throws -> CLIRunResult {
+    func run(
+        _ options: LifecycleCLIOptions, text: String, subject: String, caller: ClusterLifecycleCaller? = nil
+    ) async throws -> CLIRunResult {
         guard options.command == .up, options.cluster, options.serviceNames.isEmpty, options.stateDatabasePath == nil,
               options.runtimeProvider == .automatic, options.workloadProfileID == nil,
               options.dryRun == (options.confirmationPlanSHA256 == nil),
@@ -120,11 +129,11 @@ final class DaemonClusterLifecycleCommand: Sendable {
             return try await StateUpgradeService(store: store).withSerializedLifecycleMutation {
                 try await confirm(
                     digest, options: options, manifest: manifest, canonical: canonical, project: project, key: key,
-                    manifestSHA256: manifestSHA256, subject: subject
+                    manifestSHA256: manifestSHA256, subject: subject, caller: caller
                 )
             }
         }
-        guard try store.operationGroups.latest(groupIdempotencyKey: key) == nil else {
+        guard try store.operationGroups.latest(groupIdempotencyKey: key) == nil, try journal.load(project: project) == nil else {
             throw HostwrightDiagnostic(code: .daemonConflict, message: "This project already has a confirmed cluster up. Retry its exact plan digest.")
         }
         try requireNoStandaloneProject(projectID)
@@ -173,8 +182,15 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     private func confirm(
         _ digest: String, options: LifecycleCLIOptions, manifest: HostwrightManifest, canonical: String,
-        project: UUID, key: String, manifestSHA256: String, subject: String
+        project: UUID, key: String, manifestSHA256: String, subject: String, caller: ClusterLifecycleCaller?
     ) async throws -> CLIRunResult {
+        if let entry = try journal.load(project: project) {
+            guard entry.options.subject == subject, entry.planSHA256 == digest, entry.inputs.manifestSHA256 == manifestSHA256,
+                  entry.options.timeoutSeconds == options.timeoutSeconds, entry.options.parallelism == options.parallelism else {
+                throw ClusterPlanCommitmentError.confirmationMismatch
+            }
+            return try await replay(entry, options: options)
+        }
         let groups = store.operationGroups
         let existing = try groups.latest(groupIdempotencyKey: key)
         let confirmation: Confirmation
@@ -220,60 +236,151 @@ final class DaemonClusterLifecycleCommand: Sendable {
             clusterUUID: confirmation.clusterUUID, membershipEpoch: confirmation.membershipEpoch,
             authoritySHA256: confirmation.caFingerprint, authorityGeneration: confirmation.certificateGeneration
         )
-        let now = ISO8601DateFormatter().string(from: Date())
         let operationID = confirmation.operationUUID.uuidString.lowercased()
-        let group: OperationGroupRecord
-        if let existing {
-            group = existing
-        } else {
+        guard let group = existing else {
             guard let projectName = manifest.project else { throw ClusterPlanCommitmentError.invalidNodeSet }
             try requireNoStandaloneProject("project-\(projectName)")
-            let intent = try String(decoding: ControlPlaneCanonicalJSON.encode(confirmation), as: UTF8.self)
-            group = OperationGroupRecord(
-                id: operationID, operationID: operationID, groupKind: "cluster-initial-up", projectID: nil, serviceName: nil,
-                plannedActionType: "up", status: .active, groupIdempotencyKey: key, planHash: digest, checkpoint: "confirmed",
-                lockOwner: subject, lockExpiresAt: nil, rollbackAvailable: false, manualRecoveryHintRedacted: "",
-                createdAt: now, updatedAt: now, metadataJSONRedacted: "{}", intentJSONRedacted: intent,
-                verificationJSONRedacted: try String(decoding: ControlPlaneCanonicalJSON.encode(Progress()), as: UTF8.self)
+            guard let inputs = offers.values.first?.inputs else { throw ClusterPlanCommitmentError.invalidNodeSet }
+            let assignments = try Dictionary(uniqueKeysWithValues: confirmation.commitment.nodePlans.map { reference in
+                guard let offer = offers[reference.nodeUUID] else { throw ClusterPlanCommitmentError.invalidNodeSet }
+                return (reference.nodeUUID, try offer.confirmed(nodePlanSHA256: reference.nodePlanSHA256))
+            })
+            let authority = preview.authority
+            let recovery = try authorization?.capture(
+                caller, subject: subject, project: project, digest: digest,
+                timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
             )
-            guard try groups.acquire(group).acquired != nil else { throw ClusterPlanCommitmentError.confirmationMismatch }
+            let entry = try journal.begin(
+                operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
+                options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
+                               parallelism: options.parallelism, recoveryAuthorization: recovery),
+                assignments: assignments, authority: authority
+            )
             _ = pending.withLock { $0.removeValue(forKey: digest) }
+            return try await replay(entry, options: options)
         }
-        var progress = if group.checkpoint == "confirmed", group.verificationJSONRedacted == "{}" {
+        let progress = if group.checkpoint == "confirmed", group.verificationJSONRedacted == "{}" {
             Progress()
         } else {
             try JSONDecoder().decode(Progress.self, from: Data(group.verificationJSONRedacted.utf8))
         }
-        let completed = Set(progress.nodeOutcomes.filter(\.succeeded).map(\.nodeUUID))
-        let waiting = Dictionary(uniqueKeysWithValues: progress.nodeOutcomes.compactMap { outcome in
-            outcome.waitingPlacementID.map { (outcome.nodeUUID, $0) }
-        })
-        _ = try await dispatch.execute(preview, confirmation: digest, completed: completed, waiting: waiting) { outcome in
-            let reported = NodeOutcome(
-                nodeUUID: outcome.nodeUUID, status: outcome.result?.status.rawValue ?? "unconfirmed",
-                waitingPlacementID: outcome.result?.waitingPlacementID
-            )
-            progress.nodeOutcomes.removeAll { $0.nodeUUID == outcome.nodeUUID }
-            progress.nodeOutcomes.append(reported)
-            progress.nodeOutcomes.sort { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
-            let evidence = try String(decoding: ControlPlaneCanonicalJSON.encode(progress), as: UTF8.self)
+        let outcomes = try await execute(preview, digest: digest, previous: progress.nodeOutcomes) { _, outcomes in
+            let evidence = try String(decoding: ControlPlaneCanonicalJSON.encode(Progress(nodeOutcomes: outcomes)), as: UTF8.self)
             try groups.recordCheckpoint(
                 groupID: operationID, expectedFencingToken: group.fencingToken, checkpoint: "worker-outcome",
                 verificationJSONRedacted: evidence, updatedAt: ISO8601DateFormatter().string(from: Date())
             )
         }
-        let success = progress.nodeOutcomes.count == confirmation.workers.count && progress.nodeOutcomes.allSatisfy(\.succeeded)
+        let success = outcomes.count == confirmation.workers.count && outcomes.allSatisfy(\.succeeded)
         if success {
             try groups.finish(
                 groupID: operationID, status: .succeeded, checkpoint: "verified",
                 manualRecoveryHintRedacted: "", updatedAt: ISO8601DateFormatter().string(from: Date()), metadataJSONRedacted: "{}"
             )
         }
-        let status = progress.nodeOutcomes.count == 1 ? progress.nodeOutcomes[0].status : (success ? "succeeded" : "incomplete")
+        let status = outcomes.count == 1 ? outcomes[0].status : (success ? "succeeded" : "incomplete")
         return try render(
             digest: digest, operation: confirmation.operationUUID, status: status,
-            nodes: progress.nodeOutcomes, options: options, success: success
+            nodes: outcomes, options: options, success: success
         )
+    }
+
+    private func replay(_ entry: ClusterInitialUpJournal.Entry, options: LifecycleCLIOptions) async throws -> CLIRunResult {
+        guard let authority = try dispatch.repository.controlAuthority(), entry.options.matches(authority) else {
+            throw DaemonClusterWorkerLifecycleDispatch.DispatchError.controlUnavailable
+        }
+        let offers = try entry.assignments.mapValues { binding in
+            try ClusterAssignmentOffer(
+                assignmentUUID: binding.assignmentUUID, projectUUID: binding.projectUUID, generation: binding.generation,
+                fencingToken: binding.fencingToken, inputs: entry.inputs
+            )
+        }
+        let nodePlans = try entry.assignments.map { node, binding in
+            try ClusterNodePlanReference(nodeUUID: node, assignmentGeneration: binding.generation, nodePlanSHA256: binding.nodePlanSHA256)
+        }
+        let preview = try dispatch.restore(
+            offers: offers, operationUUID: entry.operationUUID, timeoutSeconds: entry.options.timeoutSeconds,
+            parallelism: entry.options.parallelism, nodePlans: nodePlans, expectedClusterSHA256: entry.planSHA256, authority: authority
+        )
+        let previous = entry.outcomes.compactMap { node, outcome in
+            outcome.result.map { NodeOutcome(nodeUUID: node, status: $0, waitingPlacementID: outcome.waitingPlacementID) }
+        }
+        if !previous.isEmpty, previous.count == entry.assignments.count, previous.allSatisfy(\.succeeded) {
+            return try render(digest: entry.planSHA256, operation: entry.operationUUID, status: "alreadySucceeded",
+                              nodes: previous.map { NodeOutcome(nodeUUID: $0.nodeUUID, status: "alreadySucceeded") }, options: options)
+        }
+        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, requireAuthorization: {
+            _ = try authorization?.require(entry)
+        }) { reported, _ in
+            let status: ClusterInitialUpJournal.Outcome.Status = if reported.succeeded {
+                .executed
+            } else if reported.status == "interrupted" || reported.status == "safeHold" {
+                .held
+            } else {
+                reported.status == "unconfirmed" ? .unreachable : .failed
+            }
+            try journal.record(operation: entry.operationUUID, project: entry.projectUUID, node: reported.nodeUUID,
+                               outcome: .init(status: status, result: reported.status, waitingPlacementID: reported.waitingPlacementID),
+                               authority: authority)
+        }
+        let success = outcomes.count == entry.assignments.count && outcomes.allSatisfy(\.succeeded)
+        let status = outcomes.count == 1 ? outcomes[0].status : (success ? "succeeded" : "incomplete")
+        return try render(digest: entry.planSHA256, operation: entry.operationUUID, status: status,
+                          nodes: outcomes, options: options, success: success)
+    }
+
+    private func execute(
+        _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome],
+        requireAuthorization: () throws -> Void = {},
+        record: (NodeOutcome, [NodeOutcome]) throws -> Void
+    ) async throws -> [NodeOutcome] {
+        guard Set(previous.map(\.nodeUUID)).count == previous.count else { throw ClusterAssignmentStateError.invalidBinding }
+        var outcomes = Dictionary(uniqueKeysWithValues: previous.map { ($0.nodeUUID, $0) })
+        let completed = Set(previous.filter(\.succeeded).map(\.nodeUUID))
+        let waiting = Dictionary(uniqueKeysWithValues: previous.compactMap { outcome in
+            outcome.waitingPlacementID.map { (outcome.nodeUUID, $0) }
+        })
+        _ = try await dispatch.execute(preview, confirmation: digest, completed: completed, waiting: waiting,
+                                       requireAuthorization: requireAuthorization) { outcome in
+            let reported = NodeOutcome(nodeUUID: outcome.nodeUUID, status: outcome.result?.status.rawValue ?? "unconfirmed",
+                                       waitingPlacementID: outcome.result?.waitingPlacementID)
+            outcomes[outcome.nodeUUID] = reported
+            try record(reported, outcomes.values.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString })
+        }
+        return outcomes.values.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
+    }
+
+    func runRecovery() async {
+        var cursor: UUID?
+        while !Task.isCancelled {
+            do { cursor = try await recover(after: cursor) }
+            catch is CancellationError { return }
+            catch { cursor = nil }
+            do { try await Task.sleep(for: cursor == nil ? .seconds(5) : .seconds(1)) }
+            catch { return }
+        }
+    }
+
+    func recover(after cursor: UUID?) async throws -> UUID? {
+        guard let authorization, let authority = try dispatch.repository.controlAuthority() else { return nil }
+        let page = try journal.recoveryProjects(after: cursor, authority: authority)
+        for project in page.projects {
+            try Task.checkCancellation()
+            do {
+                try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 250) {
+                    guard let entry = try journal.load(project: project), entry.options.matches(authority),
+                          entry.outcomes.values.contains(where: { $0.status != .executed }) else { return }
+                    let options = try authorization.require(entry)
+                    _ = try await replay(entry, options: options)
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                // A stale assignment or an unavailable worker must not prevent another project from recovering.
+                try Task.checkCancellation()
+            }
+        }
+        return page.hasMore ? page.projects.last : nil
     }
 
     private func requireNoStandaloneProject(_ projectID: String) throws {

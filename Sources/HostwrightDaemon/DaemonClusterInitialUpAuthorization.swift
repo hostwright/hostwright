@@ -1,0 +1,78 @@
+import Foundation
+import HostwrightCLI
+import HostwrightCommandTransport
+import HostwrightControlPlane
+import HostwrightCore
+import HostwrightPolicy
+import HostwrightState
+
+struct DaemonClusterInitialUpAuthorization: Sendable {
+    let store: SQLiteStateStore
+    let rbac: RBACAuthorizationEngine
+    let admission: AdmissionPolicyEngine
+
+    func capture(
+        _ caller: ClusterLifecycleCaller?, subject: String, project: UUID, digest: String,
+        timeoutSeconds: Int, parallelism: Int
+    ) throws -> ClusterInitialUpJournal.RecoveryAuthorization {
+        guard let caller, caller.actor.identifier == subject else { throw Self.denied }
+        let now = Date()
+        let identity = try activeIdentity(subject, now: now)
+        guard identity.userID == caller.actor.userID, identity.credentialID == caller.actor.credentialID,
+              identity.codeIdentity.codeDirectoryHash == caller.actor.codeIdentityHash else { throw Self.denied }
+        let request = ControlRequestEnvelope(
+            apiVersion: caller.request.apiVersion, protocolRevision: caller.request.protocolRevision,
+            requestID: caller.request.requestID, operation: caller.request.operation,
+            timeoutMilliseconds: caller.request.timeoutMilliseconds, body: caller.request.body
+        )
+        guard try ControlPlaneCanonicalJSON.encode(request).count <= 12_288 else { throw Self.denied }
+        let saved = ClusterInitialUpJournal.RecoveryAuthorization(request: request, identityGeneration: identity.generation)
+        _ = try require(saved, identity: identity, project: project, digest: digest,
+                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now)
+        return saved
+    }
+
+    func require(_ entry: ClusterInitialUpJournal.Entry) throws -> LifecycleCLIOptions {
+        guard let saved = entry.options.recoveryAuthorization else { throw Self.denied }
+        let now = Date()
+        return try require(saved, identity: activeIdentity(entry.options.subject, now: now), project: entry.projectUUID,
+                           digest: entry.planSHA256, timeoutSeconds: entry.options.timeoutSeconds,
+                           parallelism: entry.options.parallelism, now: now)
+    }
+
+    private func require(
+        _ saved: ClusterInitialUpJournal.RecoveryAuthorization, identity: ControlPeerIdentityRecord, project: UUID,
+        digest: String, timeoutSeconds: Int, parallelism: Int, now: Date
+    ) throws -> LifecycleCLIOptions {
+        let request = saved.request
+        try request.validate()
+        let projectID = project.uuidString.lowercased()
+        guard saved.identityGeneration == identity.generation, request.idempotencyKey == nil, request.operation == "up",
+              let route = try CLIControlRoute.validate(request: request), route.mutating,
+              route.authorizationScope.projectIdentifier == projectID, route.authorizationScope.resourceIdentifier == nil,
+              case .lifecycle(let options) = try CLICommand.parse(arguments: route.arguments),
+              options.command == .up, options.cluster, !options.dryRun, options.confirmationPlanSHA256 == digest,
+              options.serviceNames.isEmpty, options.stateDatabasePath == nil, options.runtimeProvider == .automatic,
+              options.workloadProfileID == nil, options.workloadProfileSHA256 == nil,
+              options.timeoutSeconds == timeoutSeconds, options.parallelism == parallelism else { throw Self.denied }
+        let subject = LocalSubject(identifier: identity.subjectID, userID: identity.userID,
+                                   codeIdentityHash: identity.codeIdentity.codeDirectoryHash, credentialID: identity.credentialID)
+        let decision = try rbac.authorize(subject: subject, request: request, authoritativeProjectIdentifier: projectID,
+                                          authoritativeResourceIdentifier: nil, at: now)
+        let policy = try admission.evaluate(subjectID: subject.identifier, request: request, at: now)
+        guard decision.effect == .allow, policy.allowed, !policy.dryRun, policy.effectiveRequest == request else { throw Self.denied }
+        return options
+    }
+
+    private func activeIdentity(_ subject: String, now: Date) throws -> ControlPeerIdentityRecord {
+        guard let identity = try store.controlIdentities.loadIdentity(subject), identity.revokedAt == nil else { throw Self.denied }
+        if let expires = identity.credentialExpiresAt {
+            guard let expiration = ISO8601DateFormatter().date(from: expires), expiration > now else { throw Self.denied }
+        }
+        return identity
+    }
+
+    private static var denied: HostwrightDiagnostic {
+        HostwrightDiagnostic(code: .daemonDenied, message: "Cluster Up recovery requires current authorization for the confirmed project.")
+    }
+}

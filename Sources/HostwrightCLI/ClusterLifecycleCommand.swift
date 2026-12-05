@@ -13,5 +13,5 @@ func runLifecycleCommand(_ options: LifecycleCLIOptions, environment: CLIEnviron
     let manifest = try hostwrightReadBoundedManifestText(
         path: options.manifestPath, maximumBytes: ManifestParser.maximumUTF8Bytes, environment: environment
     )
-    return try hostwrightWaitForAsync { try await run(options, manifest, subject) }
+    return try hostwrightWaitForAsync { try await run(options, manifest, subject, environment.clusterLifecycleCaller) }
 }

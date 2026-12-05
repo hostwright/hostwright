@@ -19,7 +19,7 @@ struct DaemonWorkerLifecycleExecution: Sendable {
 
     func execute(
         _ request: ClusterWorkerPlanSliceRequest, confirmation: String, options: LifecycleCLIOptions,
-        authority: ClusterWorkerAssignmentAuthority
+        authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult {
         let owner = try ownerSubjectID()
         let sampler = ClusterControlCapacitySampler(store: store)
@@ -47,12 +47,12 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         let result = if let offer = request.offer {
             try await lifecycle.executeOffer(
                 options: options, offer: offer, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority
+                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
             )
         } else if let binding = request.binding {
             try await lifecycle.executeAccepted(
                 options: options, binding: binding, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority
+                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
             )
         } else {
             throw ClusterAssignmentStateError.invalidBinding

@@ -4,6 +4,7 @@ import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
+import Synchronization
 @testable import HostwrightState
 import XCTest
 
@@ -74,14 +75,17 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             let previous = try fixture.plan(first).slice.mapping.desiredState
             let placement = try XCTUnwrap(fixture.plan(first).localPlan.nodes.first { $0.action == .create }?.clusterPlacement)
             let current = try fixture.storeStoppedRevision(placement: placement)
-            let updated = try fixture.accept(generation: 2, webTag: "next")
-            let plan = try fixture.compile(updated, remoteGeneration: 7, stoppedRevision: current, previous: previous)
+            let updateOperation = UUID()
+            let updated = try fixture.accept(generation: 2, webTag: "next", operation: updateOperation)
+            let plan = try fixture.compile(updated, remoteGeneration: 7, stoppedRevision: current, previous: previous,
+                                           operation: updateOperation)
             let scope = try XCTUnwrap(plan.clusterScope)
             let candidate = try XCTUnwrap(plan.nodes.first { $0.action == .create })
             let retired = try XCTUnwrap(plan.nodes.first { $0.action == .retire })
 
             XCTAssertEqual(plan.command, .update)
             XCTAssertEqual(scope.assignmentGeneration, 2)
+            XCTAssertEqual(scope.operationUUID, updateOperation)
             XCTAssertEqual(scope.remoteGates.first?.required.nodeUUID, fixture.control)
             XCTAssertEqual(scope.remoteGates.first?.waitingPlacementID, placement.placementID)
             XCTAssertTrue(plan.nodes.allSatisfy { $0.clusterPlacement == placement })
@@ -435,6 +439,35 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertNil(try journal.current(project: worker.project))
 
             let options = fixture.options(command: .up, dryRun: false, confirmation: preview.planSHA256)
+            enum SessionFailure: Error { case linkClosed }
+            let events = try worker.store.events.loadAll()
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.executeOffer(
+                    options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority,
+                    requireLiveSession: { throw SessionFailure.linkClosed }
+                )
+            }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
+            XCTAssertNil(try journal.current(project: worker.project))
+            XCTAssertEqual(try worker.store.events.loadAll(), events)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let checks = Mutex(0)
+            let interrupted = try fixture.wait {
+                try await engine.executeOffer(
+                    options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority,
+                    requireLiveSession: {
+                        let count = checks.withLock { value in value += 1; return value }
+                        if count > 2 { throw SessionFailure.linkClosed }
+                    }
+                )
+            }
+            XCTAssertEqual(interrupted.status, .interrupted)
+            XCTAssertGreaterThan(checks.withLock { $0 }, 2)
+            XCTAssertEqual(try journal.current(project: worker.project)?.binding, binding)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
             let waiting = try fixture.wait {
                 try await engine.executeOffer(
                     options: options, offer: offer, operationUUID: worker.operation,
@@ -442,6 +475,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 )
             }
             XCTAssertEqual(waiting.status, .interrupted)
+            XCTAssertEqual(waiting.groupID, interrupted.groupID)
             let beforeGate = try fixture.adapterSnapshot()
             XCTAssertEqual(beforeGate.mutations, [.create, .start])
             XCTAssertEqual(beforeGate.completionRequirements, [false, true])
@@ -514,7 +548,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertThrowsError(try fixture.plan(binding, operation: UUID())) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
-            _ = try fixture.accept(generation: 2)
+            _ = try fixture.accept(generation: 2, operation: UUID())
             XCTAssertThrowsError(try fixture.plan(binding)) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
@@ -570,14 +604,14 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         func accept(
             generation: Int64, includeRemoteService: Bool = true, webTag: String = "latest",
             fence: UUID = UUID(), nodePlanSHA256: String = String(repeating: "b", count: 64), webImage: String? = nil,
-            includeIndependentService: Bool = false, configureReadiness: Bool = false
+            includeIndependentService: Bool = false, configureReadiness: Bool = false, operation: UUID? = nil
         ) throws -> ClusterAssignmentBinding {
             let offer = try offer(generation: generation, includeRemoteService: includeRemoteService, webTag: webTag,
                                   fence: fence, webImage: webImage, includeIndependentService: includeIndependentService,
                                   configureReadiness: configureReadiness)
             let binding = try offer.confirmed(nodePlanSHA256: nodePlanSHA256)
             _ = try ClusterWorkerAssignmentJournal(store: store).accept(
-                binding, inputs: offer.inputs, operationUUID: operation, authority: sessionAuthority()
+                binding, inputs: offer.inputs, operationUUID: operation ?? self.operation, authority: sessionAuthority()
             )
             return binding
         }
@@ -687,7 +721,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         func compile(
             _ binding: ClusterAssignmentBinding, remoteGeneration: Int64,
             stoppedRevision: LifecycleResourceBinding? = nil, previous: DesiredRuntimeState? = nil,
-            confirmation: String? = nil, parallelism: Int = 1
+            confirmation: String? = nil, parallelism: Int = 1, operation: UUID? = nil
         ) throws -> LifecyclePlan {
             let digest = String(repeating: "c", count: 64)
             let metadata = RuntimeAdapterMetadata(
@@ -719,7 +753,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             )
             return try LifecycleCommandPlanCompiler().compileAssigned(
                 options: options, preparation: preparation, store: store, binding: binding,
-                operationUUID: operation, assignmentGenerations: [worker: binding.generation, control: remoteGeneration]
+                operationUUID: operation ?? self.operation, assignmentGenerations: [worker: binding.generation, control: remoteGeneration]
             ).plan
         }
 

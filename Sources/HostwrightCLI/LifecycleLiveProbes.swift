@@ -522,6 +522,8 @@ extension LifecycleLiveEffects {
             category = .timedOut
         case RuntimeInteractiveError.processCancelled:
             category = .cancelled
+        case let rejection as RuntimeActivationAuthorityRejection where rejection.isCancellation:
+            category = .cancelled
         case RuntimeInteractiveError.inputBackpressureExceeded:
             category = .outputLimited
         default:

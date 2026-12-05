@@ -85,6 +85,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         let result = String(repeating: "e", count: 64)
         let seen = Mutex<[UUID]>([])
         let confirmed = Mutex<[UUID]>([])
+        let validator = Mutex<(@Sendable () throws -> Void)?>(nil)
         let delivered = Mutex<[ClusterDependencyFact]>([])
         let binding = try ClusterAssignmentBinding(
             assignmentUUID: UUID(), projectUUID: UUID(), generation: 7, fencingToken: UUID(),
@@ -135,7 +136,9 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: control))
             seen.withLock { $0.append(request.requestUUID) }
             return result
-        }, executeSlice: { request, confirmation, handoff in
+        }, executeSlice: { request, confirmation, handoff, requireLiveSession in
+            try requireLiveSession()
+            validator.withLock { $0 = requireLiveSession }
             XCTAssertEqual(request.targetNodeUUID, fixture.workerID)
             XCTAssertEqual(request.binding, binding)
             XCTAssertEqual(confirmation, binding.nodePlanSHA256)
@@ -204,6 +207,8 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTFail("The worker reply did not match the requested target.")
             } catch {}
         }
+        let afterDisconnect = try XCTUnwrap(validator.withLock { $0 })
+        XCTAssertThrowsError(try afterDisconnect())
     }
 
     func testControllerDispatchRequiresTheClusterDigestAndCurrentMembership() async throws {
@@ -246,7 +251,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             XCTAssertEqual(request.offer, offer)
             XCTAssertEqual(request.operationUUID, operation)
             return localDigest
-        }, executeSlice: { request, confirmation, _ in
+        }, executeSlice: { request, confirmation, _, _ in
             XCTAssertEqual(request.offer, offer)
             XCTAssertEqual(confirmation, localDigest)
             applied.withLock { $0 += 1 }
@@ -323,7 +328,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         try await fixture.withSession(workerStore: workerStore, planSlice: { request, _ in
             XCTAssertNotNil(request.offer)
             return localDigest
-        }, executeSlice: { request, confirmation, _ in
+        }, executeSlice: { request, confirmation, _, _ in
             XCTAssertEqual(confirmation, localDigest)
             let count = requests.withLock { values in
                 values.append(request.operationUUID)
@@ -440,7 +445,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         try await first.withSession(workerStore: firstStore, planSlice: { request, _ in
             XCTAssertEqual(request.assignmentGenerations, [first.workerID: 1, second.workerID: 1])
             return firstDigest
-        }, executeSlice: { request, confirmation, _ in
+        }, executeSlice: { request, confirmation, _, _ in
             firstRequests.withLock { $0.append(request) }
             XCTAssertEqual(confirmation, firstDigest)
             return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
@@ -449,7 +454,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             try await second.withSession(workerStore: secondStore, planSlice: { request, _ in
                 XCTAssertEqual(request.assignmentGenerations, [first.workerID: 1, second.workerID: 1])
                 return secondDigest
-            }, executeSlice: { request, confirmation, _ in
+            }, executeSlice: { request, confirmation, _, _ in
                 let count = secondRequests.withLock { requests in
                     requests.append(request)
                     return requests.count
@@ -595,7 +600,9 @@ struct MeasuredWorkerLink: Sendable {
     func withSession<Result>(
         workerStore: SQLiteStateStore,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
-        executeSlice: (@Sendable (ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        executeSlice: (@Sendable (
+            ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         pressureProbe: (any HostPressureProbe)? = nil,

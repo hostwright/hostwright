@@ -114,6 +114,8 @@ final class QUICClosure: Sendable {
 
     private let state = Mutex(State())
 
+    var isClosing: Bool { state.withLock { $0.askedToCancel || $0.terminal } }
+
     func cancel(_ action: () -> Void) {
         let first = state.withLock { state in
             guard !state.askedToCancel else { return false }

@@ -57,8 +57,8 @@ public final class ClusterQUICLink: Sendable {
         connection.cancel()
     }
 
+    var isActive: Bool { connection.isActive }
     package func cancelCurrentStreams() { connection.cancelCurrentStreams() }
-
     package func waitForShutdown() async { await connection.waitForShutdown() }
 
     deinit { connection.cancel() }
@@ -701,6 +701,7 @@ final class QUICGroup: Sendable {
         }
     }
 
+    var isActive: Bool { !nativeClosure.isClosing && native.withLock { $0?.state == .ready } }
     func cancelCurrentStreams() { activeStreams.cancelCurrent() }
 
     func waitForShutdown() async { await nativeClosure.wait() }

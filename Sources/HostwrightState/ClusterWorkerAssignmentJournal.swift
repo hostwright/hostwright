@@ -11,12 +11,12 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
 
     package func accept(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
-        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, requireLiveSession: () throws -> Void = {}
     ) throws -> Admission {
         try inputs.requireMatching(binding)
         return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
             try store.withValidatedConnection { connection in
-                try connection.transaction {
+                try Self.commitAdmission(on: connection, requireLiveSession: requireLiveSession) {
                     try authority.require(on: connection)
                     let project = binding.projectUUID
                     if let previous = try latestBinding(project: project, cluster: authority.clusterUUID, on: connection) {
@@ -57,6 +57,25 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                     return .accepted
                 }
             }
+        }
+    }
+
+    private struct HandoffRefused: StateTransactionPreservedError {
+        let cause: any Error
+    }
+
+    private static func commitAdmission(
+        on connection: SQLiteConnection, requireLiveSession: () throws -> Void, _ admit: () throws -> Admission
+    ) throws -> Admission {
+        do {
+            return try connection.transaction {
+                let admission = try admit()
+                do { try requireLiveSession() }
+                catch { throw HandoffRefused(cause: error) }
+                return admission
+            }
+        } catch let failure as HandoffRefused {
+            throw failure.cause
         }
     }
 

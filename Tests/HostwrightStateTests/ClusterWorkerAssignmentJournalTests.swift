@@ -79,6 +79,43 @@ extension HostwrightStateTests {
         }
     }
 
+    func testAssignmentCommitRollsBackFenceAndAcceptanceEventWhenHandoffCloses() throws {
+        enum Closed: Error { case handoff }
+        try withTemporaryStore { store, database in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let project = UUID()
+            let first = try member.assignment(project: project, generation: 1)
+            let next = try member.assignment(project: project, generation: 2)
+            let operation = UUID()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            XCTAssertEqual(try journal.accept(first.binding, inputs: first.inputs, operationUUID: UUID(), authority: authority), .accepted)
+            let acceptedEvents = try store.events.loadAll()
+
+            XCTAssertThrowsError(try journal.accept(
+                next.binding, inputs: next.inputs, operationUUID: operation, authority: authority,
+                requireLiveSession: {
+                    XCTAssertEqual(try journal.current(project: project)?.binding, first.binding)
+                    throw Closed.handoff
+                }
+            )) { XCTAssertEqual($0 as? Closed, .handoff) }
+            let reopened = ClusterWorkerAssignmentJournal(store: SQLiteStateStore(path: database.path))
+            XCTAssertEqual(try reopened.current(project: project)?.binding, first.binding)
+            XCTAssertEqual(try store.events.loadAll(), acceptedEvents)
+
+            XCTAssertEqual(try reopened.accept(next.binding, inputs: next.inputs, operationUUID: operation, authority: authority), .accepted)
+            let committedEvents = try store.events.loadAll()
+            XCTAssertEqual(committedEvents.count, acceptedEvents.count + 1)
+            XCTAssertThrowsError(try reopened.accept(
+                next.binding, inputs: next.inputs, operationUUID: operation, authority: authority,
+                requireLiveSession: { throw Closed.handoff }
+            )) { XCTAssertEqual($0 as? Closed, .handoff) }
+            XCTAssertEqual(try reopened.accept(next.binding, inputs: next.inputs, operationUUID: operation, authority: authority), .replayed)
+            XCTAssertEqual(try store.events.loadAll(), committedEvents)
+        }
+    }
+
     func testWorkerAssignmentJournalStartsSameProjectAtNewAuthorityAndRefusesOldSession() throws {
         try withTemporaryStore { store, _ in
             let former = AssignmentMember()

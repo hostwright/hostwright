@@ -4,6 +4,12 @@ import HostwrightState
 import Synchronization
 
 package enum ClusterEnrolledHeartbeat {
+    package typealias EventHandler = @Sendable (Data, ClusterLinkWorkerSession) async throws -> Data
+    package static let eventRequestMarker: UInt8 = 49
+    package static let maximumEventRequestBytes = 4_096
+    package static let maximumEventReplyBytes = ClusterRemoteEventPage.maximumEncodedBytes + maximumEventRequestBytes
+    private static let eventStreamRequest = Data([16])
+
     package struct ControlSession: Sendable {
         fileprivate final class Admission: Sendable {
             let fenced = Mutex(false)
@@ -43,6 +49,28 @@ package enum ClusterEnrolledHeartbeat {
                 }
                 try requireUnfenced()
                 return capacity
+            }
+        }
+
+        package var authorityEpoch: UInt64 { membershipEpoch.value }
+
+        package func exchangeEvents(_ bytes: Data, timeout: Duration, maximumReplyBytes: Int) async throws -> Data {
+            guard bytes.first == eventRequestMarker, bytes.count <= maximumEventRequestBytes,
+                  (1...maximumEventReplyBytes).contains(maximumReplyBytes) else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            return try await withQUICTimeout(timeout) {
+                let stream = try await openStream(priority: .bulk)
+                defer { stream.cancel() }
+                try await stream.sendFrame(eventStreamRequest, maximumPayloadBytes: 1)
+                try await stream.sendFrame(bytes, maximumPayloadBytes: maximumEventRequestBytes)
+                try await stream.finishSending()
+                guard let reply = try await stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes),
+                      try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                    throw ClusterEnrolledLinkError.invalidHandshake
+                }
+                try requireUnfenced()
+                return reply
             }
         }
 
@@ -199,7 +227,8 @@ package enum ClusterEnrolledHeartbeat {
         on link: ClusterQUICLink, timeout: Duration,
         authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
-        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil
+        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil,
+        events: EventHandler? = nil
     ) async throws {
         do {
             let (session, purpose) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
@@ -220,7 +249,7 @@ package enum ClusterEnrolledHeartbeat {
                             try await withQUICTimeout(timeout) {
                                 try await serveRequest(
                                     on: stream, link: link, session: session, purpose: purpose, sample: sample,
-                                    removal: removal, rotation: rotation
+                                    removal: removal, rotation: rotation, events: events
                                 )
                             }
                         } catch {}
@@ -238,11 +267,19 @@ package enum ClusterEnrolledHeartbeat {
     private static func serveRequest(
         on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
-        removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?
+        removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?, events: EventHandler?
     ) async throws {
         switch try await stream.receiveFrame(maximumPayloadBytes: 1) {
         case capacityRequest where purpose == .heartbeat:
             try await serveReport(on: stream, session: session, sample: sample)
+        case eventStreamRequest where purpose == .heartbeat:
+            guard let events, let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumEventRequestBytes),
+                  bytes.first == eventRequestMarker, try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            let reply = try await events(bytes, session)
+            try await stream.sendFrame(reply, maximumPayloadBytes: maximumEventReplyBytes)
+            try await stream.finishSending()
         case ClusterWorkerRotationWire.marker:
             guard let rotation else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRotationWire.serve(

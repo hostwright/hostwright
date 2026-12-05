@@ -52,5 +52,7 @@ revocation events carry the secret name only.
 
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
-The metrics omit node and operation labels. Cross-node fetching and production
-event producers belong to the daemon link and lifecycle changes.
+The metrics omit node and operation labels. The controller also copies typed,
+redacted worker events over authenticated cluster links and keeps a separate
+cursor per worker. A retention gap or a cursor integrity failure is recorded in
+the controller's local event ledger.

@@ -15,6 +15,7 @@ enum DaemonClusterHeartbeats {
         let authorityRepository = ClusterWorkerRemovalRepository(store: store)
         let endpoints = ClusterWorkerEndpointRepository(store: store)
         let roster = ClusterNodeRepository(store: store)
+        let events = DaemonClusterRemoteEvents(store: store, links: links)
         let rotation = DaemonClusterCertificateRotation(
             authority: rotationAuthority, repository: ClusterCertificateRotationRepository(store: store)
         )
@@ -25,7 +26,7 @@ enum DaemonClusterHeartbeats {
             do {
                 if let authority = try authorityRepository.controlAuthority() {
                     try await sweep(authority: authority, enrollment: enrollment, endpoints: endpoints,
-                                    authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation)
+                                    authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation, events: events)
                 } else {
                     links.discardAbsent([])
                 }
@@ -40,7 +41,8 @@ enum DaemonClusterHeartbeats {
     private static func sweep(
         authority: ClusterWorkerRemovalAuthority, enrollment: ClusterEnrollmentAuthority,
         endpoints: ClusterWorkerEndpointRepository, authorityRepository: ClusterWorkerRemovalRepository,
-        roster: ClusterNodeRepository, links: DaemonClusterControlLinks, rotation: DaemonClusterCertificateRotation
+        roster: ClusterNodeRepository, links: DaemonClusterControlLinks, rotation: DaemonClusterCertificateRotation,
+        events: DaemonClusterRemoteEvents
     ) async throws {
         var seen = Set<UUID>()
         defer { links.discardAbsent(seen) }
@@ -54,7 +56,7 @@ enum DaemonClusterHeartbeats {
                     group.addTask {
                         try? await poll(
                             target, authority: authority, enrollment: enrollment,
-                            authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation
+                            authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation, events: events
                         )
                     }
                 }
@@ -69,7 +71,8 @@ enum DaemonClusterHeartbeats {
     private static func poll(
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
         enrollment: ClusterEnrollmentAuthority, authorityRepository: ClusterWorkerRemovalRepository,
-        roster: ClusterNodeRepository, links: DaemonClusterControlLinks, rotation: DaemonClusterCertificateRotation
+        roster: ClusterNodeRepository, links: DaemonClusterControlLinks, rotation: DaemonClusterCertificateRotation,
+        events: DaemonClusterRemoteEvents
     ) async throws {
         let previous = links.link(for: target.nodeUUID)
         let candidate = try? rotation.candidate(for: target.nodeUUID)
@@ -112,6 +115,7 @@ enum DaemonClusterHeartbeats {
             throw error
         }
         try? await rotation.requestIfDue(on: worker.session)
+        try? await events.collect(worker)
     }
 
     private static func confirmRotation(
@@ -246,7 +250,7 @@ enum DaemonClusterHeartbeats {
                     let transport = try WorkerTransport(credential, installation: enrollment.installation, rotation: rotation)
                     let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: transport.adapter)
                     await supervise(listener, membership: membership, transport: transport,
-                                    sampler: sampler, removal: removal, rotation: rotation)
+                                    sampler: sampler, removal: removal, rotation: rotation, store: store)
                 }
             } catch {}
             do { try await Task.sleep(for: interval) }
@@ -304,7 +308,8 @@ enum DaemonClusterHeartbeats {
 
     private static func supervise(
         _ listener: ClusterQUICListener, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
-        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation
+        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
+        store: SQLiteStateStore
     ) async {
         await withTaskGroup(of: Void.self) { tasks in
             tasks.addTask {
@@ -312,7 +317,7 @@ enum DaemonClusterHeartbeats {
                     for await link in listener.links {
                         peers.addTask {
                             await serve(link, membership: membership, transport: transport, sampler: sampler,
-                                        removal: removal, rotation: rotation)
+                                        removal: removal, rotation: rotation, store: store)
                         }
                     }
                     peers.cancelAll()
@@ -348,7 +353,8 @@ enum DaemonClusterHeartbeats {
 
     private static func serve(
         _ link: ClusterQUICLink, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
-        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation
+        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
+        store: SQLiteStateStore
     ) async {
         defer { link.cancel() }
         let credential = transport.credential
@@ -372,7 +378,9 @@ enum DaemonClusterHeartbeats {
                 rotation: .init(
                     service: rotation, localMembershipEpoch: credential.membershipEpoch,
                     localServerSHA256: transport.adapter.localIdentity.certificateSHA256, proofOnly: transport.proofRotation != nil
-                )
+                ), events: { bytes, session in
+                    try await DaemonClusterRemoteEvents.serve(bytes, session: session, store: store, credential: credential)
+                }
             )
         } catch {}
     }

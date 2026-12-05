@@ -45,6 +45,9 @@ extension HostwrightStateTests {
 
             let reopened = ClusterWorkerAssignmentJournal(store: SQLiteStateStore(path: database.path))
             XCTAssertEqual(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: operation, authority: authority), .replayed)
+            let events = try ClusterRemoteEventPage.readWorker(store: store, node: scope.worker, after: nil)
+            XCTAssertEqual(events.events.map(\.type), ["cluster.assignment.accepted"])
+            XCTAssertEqual(ClusterEventPayload.decode(try XCTUnwrap(events.events.first).payloadJSONRedacted)?.clusterOperationUUID, operation)
             XCTAssertThrowsError(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: UUID(), authority: authority)) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
             }

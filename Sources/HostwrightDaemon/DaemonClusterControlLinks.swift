@@ -15,6 +15,15 @@ final class DaemonClusterControlLinks: Sendable {
 
     func link(for node: UUID) -> Link? { links.withLock { $0[node] } }
 
+    @discardableResult
+    func recordForCurrent(_ link: Link, _ record: () throws -> Void) rethrows -> Bool {
+        try links.withLock { current in
+            guard current[link.target.nodeUUID]?.id == link.id else { return false }
+            try record()
+            return true
+        }
+    }
+
     func register(_ link: Link, repository: ClusterWorkerRemovalRepository) throws {
         let discarded = try links.withLock { active in
             try Task.checkCancellation()

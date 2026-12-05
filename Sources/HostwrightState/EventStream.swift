@@ -457,7 +457,7 @@ extension EventLedger {
     }
 }
 
-private func streamRecord(_ row: [String?]) throws -> HostwrightEventStreamRecord {
+func streamRecord(_ row: [String?]) throws -> HostwrightEventStreamRecord {
     guard row.count == 11,
           let rawPosition = row[0],
           let position = UInt64(rawPosition),

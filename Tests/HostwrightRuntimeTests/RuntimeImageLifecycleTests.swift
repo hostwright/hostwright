@@ -7,6 +7,31 @@ final class RuntimeImageLifecycleTests: XCTestCase {
     private let idempotencyKey = String(repeating: "a", count: 64)
     private let capabilitySHA256 = String(repeating: "b", count: 64)
 
+    func testNativeImageEvidencePreservesExactManifestAndIndexPins() throws {
+        let index = "sha256:\(digestBody("c"))"
+        let manifest = "sha256:\(digestBody("d"))"
+        for expected in [index, manifest] {
+            let reference = "registry.example/team/app@\(expected)"
+            let evidence = try ContainerizationHelperImageEvidence.verifiedLocalImage(
+                reference: reference, storedDescriptorDigest: index, variantDigest: manifest, architecture: "arm64", operatingSystem: "linux"
+            )
+            XCTAssertEqual(evidence.reference, reference)
+            XCTAssertEqual(evidence.descriptorDigest, expected)
+            XCTAssertEqual(evidence.variantDigest, manifest)
+        }
+        let tagged = try ContainerizationHelperImageEvidence.verifiedLocalImage(
+            reference: "registry.example/team/app:stable", storedDescriptorDigest: index,
+            variantDigest: manifest, architecture: "arm64", operatingSystem: "linux"
+        )
+        XCTAssertEqual(tagged.descriptorDigest, index)
+        XCTAssertThrowsError(try ContainerizationHelperImageEvidence.verifiedLocalImage(
+            reference: "registry.example/team/app@sha256:\(digestBody("e"))", storedDescriptorDigest: index,
+            variantDigest: manifest, architecture: "arm64", operatingSystem: "linux"
+        )) {
+            XCTAssertEqual($0 as? RuntimeImageDigestLockError, .evidenceMismatch)
+        }
+    }
+
     func testDigestLockBindsRequestedReferencePlatformAndProviderEvidence() throws {
         let descriptor = "sha256:\(digestBody("c"))"
         let variant = "sha256:\(digestBody("d"))"

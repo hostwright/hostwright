@@ -44,8 +44,11 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         XCTAssertThrowsError(try DaemonClusterRemoteEvents.Reply.decode(reply, for: request, worker: peer(leaf), release: "9.8.7"))
         let another = try DaemonClusterRemoteEvents.Request(
             nodeUUID: node, controlNodeUUID: control, sessionEpoch: 4, certificateGeneration: 2,
-            certificateSHA256: leaf, after: nil, controlRelease: "9.8.7"
+            certificateSHA256: leaf, after: cursor, controlRelease: "9.8.7"
         )
-        XCTAssertThrowsError(try DaemonClusterRemoteEvents.Reply.decode(reply, for: another, worker: peer(leaf), release: "9.8.6"))
+        XCTAssertNotEqual(request.requestUUID, another.requestUUID)
+        XCTAssertThrowsError(try DaemonClusterRemoteEvents.Reply.decode(reply, for: another, worker: peer(leaf), release: "9.8.6")) {
+            XCTAssertEqual($0 as? ClusterRemoteEventError, .invalidPage)
+        }
     }
 }

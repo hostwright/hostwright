@@ -134,8 +134,9 @@ struct DaemonClusterRemoteEvents: Sendable {
         )
         let reply = try Reply.decode(response, for: request, worker: worker, release: release)
         try requireCurrent(link, worker: worker)
-        guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
         let recorded = try links.recordForCurrent(link) {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
             do {
                 switch reply.payload {
                 case .cursorIntegrityMismatch:

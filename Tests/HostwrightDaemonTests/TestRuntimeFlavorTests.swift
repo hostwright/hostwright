@@ -5,6 +5,7 @@ import XCTest
 #if HOSTWRIGHT_TEST_RUNTIME
 import CryptoKit
 import HostwrightCLI
+import HostwrightDaemonCore
 import HostwrightCluster
 @testable import HostwrightDaemon
 @testable import HostwrightState
@@ -118,6 +119,34 @@ final class TestRuntimeFlavorTests: XCTestCase {
         } catch is RuntimeActivationAuthorityRejection {}
         let actions = try await runtime.recordedActions()
         XCTAssertTrue(actions.isEmpty)
+    }
+
+    func testFlaggedWorkerLoopDoesNotStartTheProductionNetworkHelper() async throws {
+        let home = try makeNodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let node = try HostwrightTestRuntimeCommand.node(arguments: nodeArguments(home, iterations: 1) + [
+            "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
+            "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32",
+        ])
+        let store = SQLiteStateStore(configuration: node.configuration.stateStoreConfiguration)
+        try store.migrate()
+        let manifest = try String(contentsOfFile: node.configuration.configPath, encoding: .utf8)
+        try seedDaemonSchedulerAuthority(
+            databasePath: node.configuration.stateDatabasePath,
+            manifestText: manifest,
+            manifestPath: node.configuration.configPath
+        )
+
+        let result = await node.run(shutdownToken: DaemonShutdownToken(), controlServiceFactory: nil)
+        XCTAssertEqual(result.exitCode, 0, result.standardError)
+        let events = try store.events.loadAll()
+        XCTAssertTrue(result.standardOutput.contains("Successful: 1"), result.standardOutput + events.map(\.message).joined(separator: "\n"))
+        let actions = try await node.runtime.recordedActions()
+        XCTAssertEqual(actions.map(\.kind).sorted(), ["create", "create", "start", "start"])
+        let resolution = try XCTUnwrap(node.configuration.stateStoreConfiguration.localPathResolution)
+        let helperDirectory = URL(fileURLWithPath: resolution.layout.runtimeDirectory).appendingPathComponent("network-helper")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: helperDirectory.path))
+        XCTAssertFalse(events.contains { $0.type == "daemon.worker.helper-unavailable" })
     }
 
     func testFlaggedWorkerResetStopsOnlyItsExactRecordedPlacement() async throws {

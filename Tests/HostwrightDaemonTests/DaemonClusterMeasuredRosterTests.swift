@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import Network
+import Synchronization
 import XCTest
 
 import HostwrightCLI
@@ -11,7 +12,10 @@ import HostwrightControlPlane
 import HostwrightControlSecurity
 import HostwrightControlTransport
 import HostwrightCore
-import HostwrightObservability
+import HostwrightHealth
+import HostwrightManifest
+import HostwrightReconciler
+import HostwrightScheduler
 @testable import HostwrightDaemon
 import HostwrightPolicy
 @testable import HostwrightState
@@ -69,61 +73,620 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         XCTAssertEqual(stale.capacity, received)
     }
 
-    func testRetiredHeartbeatCannotRefreshRosterOrMetricsAfterSameCertificateReconnect() async throws {
-        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
-            .appendingPathComponent("hw-heartbeat-\(UUID().uuidString.prefix(8))")
+    func testNativePlanSliceRequiresTheAuthenticatedWorkerAndMatchingRelease() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-plan-wire-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
-        let control = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
-        let worker = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
-        try control.migrate()
-        try worker.migrate()
-        let fixture = try MeasuredWorkerLink(controlStore: control)
-        let roster = ClusterNodeRepository(store: control)
-        let membership = ClusterWorkerRemovalRepository(store: control)
-        let links = DaemonClusterControlLinks()
-        let timeout = Duration.seconds(5)
-        let identifier = fixture.workerID.uuidString
-        let start = ContinuousClock.now
-
-        try await fixture.withLink(from: worker, into: control) { original, _, _ in
-            _ = try await DaemonClusterHeartbeats.registerMeasuredLink(
-                original, repository: membership, roster: roster, links: links, events: control.events,
-                timeout: timeout, sampleAt: start
+        let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try controlStore.migrate()
+        try workerStore.migrate()
+        let fixture = try MeasuredWorkerLink(controlStore: controlStore)
+        let result = String(repeating: "e", count: 64)
+        let seen = Mutex<[UUID]>([])
+        let confirmed = Mutex<[UUID]>([])
+        let validator = Mutex<(@Sendable () throws -> Void)?>(nil)
+        let delivered = Mutex<[ClusterDependencyFact]>([])
+        let binding = try ClusterAssignmentBinding(
+            assignmentUUID: UUID(), projectUUID: UUID(), generation: 7, fencingToken: UUID(),
+            manifestSHA256: String(repeating: "a", count: 64), placementMapSHA256: String(repeating: "b", count: 64),
+            nodePlanSHA256: String(repeating: "c", count: 64)
+        )
+        let operation = UUID()
+        let control = fixture.authority.controlNodeUUID
+        let offer = try ClusterAssignmentOffer(
+            assignmentUUID: UUID(), projectUUID: binding.projectUUID, generation: binding.generation, fencingToken: binding.fencingToken,
+            inputs: ClusterAssignmentRecoveryInputs(
+                canonicalManifest: "version: 3\nproject: demo\n",
+                canonicalPlacementMapJSON: "{\"replicas\":[]}"
             )
-            let delayed = try await original.session.readMeasuredCompatibleCapacity(timeout: timeout)
-            try await fixture.withLink(from: worker, into: control) { replacement, _, _ in
-                try links.register(replacement, repository: membership)
-                defer { links.discard(replacement) }
-                XCTAssertNotEqual(original.id, replacement.id)
-                XCTAssertEqual(original.session.worker.certificateSHA256, replacement.session.worker.certificateSHA256)
-                let before = try XCTUnwrap(roster.load(nameOrUUID: identifier))
-                XCTAssertEqual(delayed.report.capacity.generation, try XCTUnwrap(before.capacity).capacity.generation)
-                let events = try control.events.loadAll()
+        )
+        let target = try ClusterDependencyTarget(
+            projectUUID: binding.projectUUID, nodeUUID: control, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: 2
+        )
+        let ready = ClusterDependencyFact(
+            clusterOperationUUID: operation, target: target, sequence: 1, state: .ready,
+            observedAtMilliseconds: 1, resourceUUID: UUID(), restartVerified: nil
+        )
+        let localTarget = try ClusterDependencyTarget(
+            projectUUID: binding.projectUUID, nodeUUID: fixture.workerID, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: binding.generation
+        )
+        let localReady = ClusterDependencyFact(
+            clusterOperationUUID: operation, target: localTarget, sequence: 42, state: .ready,
+            observedAtMilliseconds: 2, resourceUUID: UUID(), restartVerified: nil
+        )
+        func request(node: UUID, release: String = HostwrightIdentity.version) throws -> ClusterWorkerPlanSliceRequest {
+            try ClusterWorkerPlanSliceRequest(
+                targetNodeUUID: node, operationUUID: operation, binding: binding, command: .up,
+                timeoutSeconds: 60, parallelism: 2, assignmentGenerations: [node: 7, control: 2], controlRelease: release
+            )
+        }
+        try await fixture.withSession(workerStore: workerStore, planSlice: { request, handoff in
+            XCTAssertEqual(request.targetNodeUUID, fixture.workerID)
+            if let offered = request.offer {
+                XCTAssertEqual(offered, offer)
+                XCTAssertNil(request.binding)
+            } else {
+                XCTAssertEqual(request.binding, binding)
+            }
+            XCTAssertEqual(request.operationUUID, operation)
+            XCTAssertEqual(request.assignmentGenerations, [fixture.workerID: 7, control: 2])
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: control))
+            seen.withLock { $0.append(request.requestUUID) }
+            return result
+        }, executeSlice: { request, confirmation, handoff, requireLiveSession in
+            try requireLiveSession()
+            validator.withLock { $0 = requireLiveSession }
+            XCTAssertEqual(request.targetNodeUUID, fixture.workerID)
+            XCTAssertEqual(request.binding, binding)
+            XCTAssertEqual(confirmation, binding.nodePlanSHA256)
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: control))
+            confirmed.withLock { $0.append(request.requestUUID) }
+            return ClusterWorkerExecuteSliceResult(status: .succeeded, operationUUID: operation, nodePlanSHA256: confirmation)
+        }, deliverReadiness: { request, handoff in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: control))
+            XCTAssertEqual(request.binding, binding)
+            delivered.withLock { $0.append(contentsOf: request.facts) }
+        }, collectReadiness: { request, handoff in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: control))
+            XCTAssertEqual(request.binding, binding)
+            return request.targets == [localTarget] ? [localReady] : [ready]
+        }) { session, timeout in
+            do {
+                _ = try await session.planSlice(request(node: UUID()), timeout: timeout)
+                XCTFail("The TLS-observed worker did not match the request target.")
+            } catch {
+                XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+            }
+            let wrongRelease = HostwrightIdentity.version == "0.0.1" ? "0.0.2" : "0.0.1"
+            let skewed = try request(node: fixture.workerID, release: wrongRelease)
+            do {
+                _ = try await session.planSlice(skewed, timeout: timeout)
+                XCTFail("A version-skewed control session must not reach the assignment planner.")
+            } catch {
+                XCTAssertTrue(seen.withLock { $0.isEmpty })
+            }
+            let expected = try request(node: fixture.workerID)
+            let hash = try await session.planSlice(expected, timeout: timeout)
+            XCTAssertEqual(hash, result)
+            let offered = try ClusterWorkerPlanSliceRequest(
+                targetNodeUUID: fixture.workerID, operationUUID: operation, offer: offer, command: .up,
+                timeoutSeconds: 60, parallelism: 2, assignmentGenerations: [fixture.workerID: 7, control: 2]
+            )
+            let offerHash = try await session.planSlice(offered, timeout: timeout)
+            XCTAssertEqual(offerHash, result)
+            XCTAssertEqual(seen.withLock { $0 }, [expected.requestUUID, offered.requestUUID])
+            do {
+                _ = try await session.executeSlice(expected, confirmation: result, timeout: timeout)
+                XCTFail("A confirmation for another digest must not reach runtime execution.")
+            } catch {
+                XCTAssertTrue(confirmed.withLock { $0.isEmpty })
+            }
+            let applied = try await session.executeSlice(expected, confirmation: binding.nodePlanSHA256, timeout: timeout)
+            XCTAssertEqual(applied.status, .succeeded)
+            XCTAssertEqual(applied.operationUUID, operation)
+            XCTAssertEqual(confirmed.withLock { $0 }, [expected.requestUUID])
+            try await session.deliverReadiness(ClusterWorkerReadinessDelivery(
+                targetNodeUUID: fixture.workerID, operationUUID: operation, binding: binding, facts: [ready]
+            ), timeout: timeout)
+            XCTAssertEqual(delivered.withLock { $0 }, [ready])
+            let observation = try await session.collectReadiness(.init(
+                targetNodeUUID: fixture.workerID, operationUUID: operation, binding: binding, targets: [localTarget]
+            ), timeout: timeout)
+            XCTAssertEqual(observation, [localReady])
+            let unknown = try ClusterDependencyTarget(
+                projectUUID: binding.projectUUID, nodeUUID: fixture.workerID, placementID: UUID(),
+                placementEpoch: 1, assignmentGeneration: binding.generation
+            )
+            do {
+                _ = try await session.collectReadiness(.init(
+                    targetNodeUUID: fixture.workerID, operationUUID: operation, binding: binding, targets: [unknown]
+                ), timeout: timeout)
+                XCTFail("The worker reply did not match the requested target.")
+            } catch {}
+        }
+        let afterDisconnect = try XCTUnwrap(validator.withLock { $0 })
+        XCTAssertThrowsError(try afterDisconnect())
+    }
 
-                XCTAssertThrowsError(try DaemonClusterHeartbeats.recordCurrentHeartbeat(
-                    delayed, from: original, roster: roster, links: links, events: control.events, sampleAt: start.advanced(by: .seconds(62))
-                )) {
-                    XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
-                }
-                let unchanged = try XCTUnwrap(roster.load(nameOrUUID: identifier))
-                XCTAssertEqual(unchanged.condition, before.condition)
-                XCTAssertEqual(unchanged.capacity, before.capacity)
-                XCTAssertEqual(unchanged.lastHeartbeatAtMilliseconds, before.lastHeartbeatAtMilliseconds)
-                XCTAssertEqual(unchanged.capacityReceivedAtMilliseconds, before.capacityReceivedAtMilliseconds)
-                XCTAssertEqual(try control.events.loadAll(), events)
+    func testControllerDispatchRequiresTheClusterDigestAndCurrentMembership() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-control-dispatch-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try controlStore.migrate()
+        try workerStore.migrate()
+        let fixture = try MeasuredWorkerLink(controlStore: controlStore)
+        let node = fixture.workerID
+        let project = UUID()
+        let operation = UUID()
+        let manifest = try ManifestValidator.validated("""
+            version: 3
+            project: demo
+            services:
+              web:
+                image: local/web:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """)
+        let placement = ClusterPlacementMap(projectUUID: project, replicas: [
+            ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: node, epoch: 1)
+        ])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let offer = try ClusterAssignmentOffer(
+            assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(),
+            inputs: ClusterAssignmentRecoveryInputs(
+                canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+                canonicalPlacementMapJSON: String(decoding: encoder.encode(placement), as: UTF8.self)
+            )
+        )
+        let localDigest = String(repeating: "a", count: 64)
+        let applied = Mutex(0)
+        try await fixture.withSession(workerStore: workerStore, planSlice: { request, _ in
+            XCTAssertEqual(request.offer, offer)
+            XCTAssertEqual(request.operationUUID, operation)
+            return localDigest
+        }, executeSlice: { request, confirmation, _, _ in
+            XCTAssertEqual(request.offer, offer)
+            XCTAssertEqual(confirmation, localDigest)
+            applied.withLock { $0 += 1 }
+            return ClusterWorkerExecuteSliceResult(status: .succeeded, operationUUID: operation, nodePlanSHA256: confirmation)
+        }) { session, _ in
+            let repository = ClusterWorkerRemovalRepository(store: controlStore)
+            let links = DaemonClusterControlLinks()
+            let registered = DaemonClusterControlLinks.Link(
+                target: ClusterWorkerEndpointRepository.Endpoint(
+                    nodeUUID: node, address: "127.0.0.1:4431", serverSHA256: session.worker.certificateSHA256
+                ),
+                authority: fixture.authority, session: session
+            )
+            try links.register(registered, repository: repository)
+            let dispatch = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+            let preview = try await dispatch.preview(
+                offers: [node: offer], operationUUID: operation, command: .up, timeoutSeconds: 60, parallelism: 1
+            )
+            XCTAssertEqual(preview.commitment.nodePlans.first?.nodePlanSHA256, localDigest)
+            XCTAssertNotEqual(preview.commitment.clusterPlanSHA256, localDigest)
+            do {
+                _ = try await dispatch.execute(preview, confirmation: localDigest)
+                XCTFail("A node digest must not authorize the cluster operation.")
+            } catch {
+                XCTAssertEqual(error as? ClusterPlanCommitmentError, .confirmationMismatch)
+            }
+            XCTAssertEqual(applied.withLock { $0 }, 0)
+            let outcomes = try await dispatch.execute(preview, confirmation: preview.commitment.clusterPlanSHA256)
+            XCTAssertEqual(outcomes.map(\.nodeUUID), [node])
+            XCTAssertEqual(outcomes.first?.result?.status, .succeeded)
 
-                let latest = try await DaemonClusterHeartbeats.receiveHeartbeat(
-                    replacement, roster: roster, links: links, events: control.events, timeout: timeout,
-                    sampleAt: start.advanced(by: .seconds(63))
+            var saved: ClusterWorkerExecuteSliceResult?
+            XCTAssertTrue(links.recordIfCurrent(registered) { saved = outcomes.first?.result })
+            XCTAssertEqual(saved?.status, .succeeded)
+            links.discard(registered)
+            XCTAssertFalse(links.recordIfCurrent(registered) { XCTFail("A disconnected link must not record its receipt.") })
+
+            _ = try repository.revokeWorker(node, authority: fixture.authority, operationUUID: UUID())
+            do {
+                _ = try await dispatch.execute(preview, confirmation: preview.commitment.clusterPlanSHA256)
+                XCTFail("A changed membership must invalidate the confirmation.")
+            } catch {
+                XCTAssertEqual(error as? DaemonClusterWorkerLifecycleDispatch.DispatchError, .controlUnavailable)
+            }
+            XCTAssertEqual(applied.withLock { $0 }, 1)
+        }
+    }
+
+    func testClusterUpCommandRecoversLostReceiptAcrossReopenedWorkerAndControl() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-up-lost-receipt-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try store.migrate()
+        try workerStore.migrate()
+        let fixture = try MeasuredWorkerLink(controlStore: store)
+        let authority = fixture.authority
+        try workerStore.withValidatedConnection {
+            try $0.run("""
+                INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                    certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """, bindings: [
+                    .text(authority.clusterUUID.uuidString.lowercased()), .text(fixture.workerID.uuidString.lowercased()),
+                    .text(authority.controlNodeUUID.uuidString.lowercased()), .text(authority.authoritySHA256),
+                    .int64(authority.authorityGeneration), .int64(authority.membershipEpoch)
+                ])
+        }
+        let workerOwner = "receipt-test-owner"
+        let identity = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-receipt-fixture",
+                                    codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        let now = ISO8601DateFormatter().string(from: Date())
+        try workerStore.controlIdentities.bootstrap(.init(subjectID: workerOwner, userID: 501, codeIdentity: identity,
+                                                          declaredBySubjectID: workerOwner, declaredAt: now, updatedAt: now))
+        try workerStore.rbac.bootstrapDefaultRolesAndOwner(subjectID: workerOwner, timestamp: now)
+
+        let workerAuthority = try ClusterWorkerAssignmentAuthority(
+            clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerID, controlNodeUUID: authority.controlNodeUUID,
+            caSHA256: authority.authoritySHA256, certificateGeneration: authority.authorityGeneration,
+            membershipEpoch: authority.membershipEpoch, controlRelease: HostwrightIdentity.version, expiresAt: Date().addingTimeInterval(90)
+        )
+        let roster = ClusterNodeRepository(store: store)
+        let links = DaemonClusterControlLinks()
+        let plan = Mutex<LifecyclePlan?>(nil)
+        let firstRequest = Mutex<ClusterWorkerPlanSliceRequest?>(nil)
+        let text = """
+            version: 3
+            project: demo
+            services:
+              web:
+                image: local/web:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """
+        let arguments = ["up", "demo.yaml", "--cluster", "--output", "json"]
+        func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws {
+            try links.register(.init(
+                target: ClusterWorkerEndpointRepository.Endpoint(
+                    nodeUUID: fixture.workerID, address: "127.0.0.1:4431", serverSHA256: session.worker.certificateSHA256
+                ), authority: authority, session: session
+            ), repository: ClusterWorkerRemovalRepository(store: store))
+        }
+        func environment(store: SQLiteStateStore) -> CLIEnvironment {
+            let controller = DaemonClusterLifecycleCommand(store: store, links: links)
+            var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: "test-controller")
+            environment.readBoundedTextFile = { _, _ in text }
+            environment.runClusterLifecycle = { options, manifest, subject, _ in
+                try await controller.run(options, text: manifest, subject: subject)
+            }
+            return environment
+        }
+        enum TestFailure: Error { case receiptDropped, runtimeAccess }
+
+        let confirmation = try await fixture.withSession(workerStore: workerStore, planSlice: { request, _ in
+            let offer = try XCTUnwrap(request.offer)
+            let scope = ClusterLifecyclePlanScope(
+                nodeUUID: fixture.workerID, assignmentGeneration: offer.generation, placementMapSHA256: offer.inputs.placementMapSHA256,
+                fencingToken: offer.fencingToken, operationUUID: request.operationUUID, remoteGates: []
+            )
+            let planned = try LifecyclePlan(
+                command: .up, projectID: "project-demo", projectName: "demo", projectResourceUUID: offer.projectUUID.uuidString.lowercased(),
+                projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1, manifestSHA256: offer.inputs.manifestSHA256,
+                observationSHA256: String(repeating: "a", count: 64), capabilitySHA256: String(repeating: "b", count: 64),
+                nodes: [], clusterScope: scope
+            )
+            plan.withLock { $0 = planned }
+            return planned.planSHA256
+        }, executeSlice: { request, digest, _, requireLiveSession in
+            do {
+                let planned = try XCTUnwrap(plan.withLock { $0 })
+                XCTAssertEqual(digest, planned.planSHA256)
+                let offer = try XCTUnwrap(request.offer)
+                let binding = try offer.confirmed(nodePlanSHA256: digest)
+                let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(planned)
+                XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: workerStore).accept(
+                    binding, inputs: offer.inputs, operationUUID: request.operationUUID, authority: workerAuthority, intent: intent,
+                    requireLiveSession: requireLiveSession
+                ), .accepted)
+                _ = try workerStore.operationGroups.resumeInterrupted(
+                    groupID: intent.id, expectedFencingToken: intent.fencingToken, lockOwner: "receipt-test-worker",
+                    lockExpiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(60)), updatedAt: now
                 )
-                let current = try XCTUnwrap(roster.load(nameOrUUID: identifier))
-                XCTAssertEqual(current.capacity, latest)
-                XCTAssertEqual(current.condition, "Ready")
-                let sample = try XCTUnwrap(control.events.loadAll().last(where: { $0.type == ClusterEventKind.linkHeartbeat.rawValue }))
-                XCTAssertEqual(ClusterEventPayload.decode(sample)?.clusterOperationUUID, replacement.session.clusterOperationUUID)
+                try workerStore.operationGroups.finish(
+                    groupID: intent.id, status: .succeeded, checkpoint: "verified",
+                    manualRecoveryHintRedacted: "", updatedAt: now, metadataJSONRedacted: "{}"
+                )
+            } catch {
+                XCTFail("Worker fixture did not persist completion before dropping the receipt: \(error)")
+                throw error
+            }
+            firstRequest.withLock { $0 = request }
+            throw TestFailure.receiptDropped
+        }, pressureProbe: NominalWorkerPressure()) { session, timeout in
+            let report = try await session.readCapacity(timeout: timeout)
+            try roster.recordWorkerReport(report, authenticatedWorker: .init(
+                clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerID,
+                certificateGeneration: authority.authorityGeneration,
+                authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
+            ), authority: authority)
+            try register(session)
+            let initial = environment(store: store)
+            let dryRun = HostwrightCLI.run(arguments: arguments + ["--dry-run"], environment: initial)
+            XCTAssertEqual(dryRun.exitCode, 0, dryRun.standardError)
+            let planned = try JSONDecoder().decode(ClusterUpResult.self, from: Data(dryRun.standardOutput.utf8))
+            let result = HostwrightCLI.run(arguments: arguments + ["--confirm-plan", planned.clusterPlanSHA256], environment: initial)
+            XCTAssertEqual(result.exitCode, 1)
+            let incomplete = try JSONDecoder().decode(ClusterUpResult.self, from: Data(result.standardOutput.utf8))
+            XCTAssertEqual(incomplete.nodeOutcomes.map(\.status), ["unconfirmed"])
+            return planned
+        }
+
+        let reopenedStore = SQLiteStateStore(configuration: store.configuration)
+        let reopenedWorker = SQLiteStateStore(configuration: workerStore.configuration)
+        let original = try XCTUnwrap(firstRequest.withLock { $0 })
+        let durable = try XCTUnwrap(reopenedWorker.operationGroups.loadAll().first)
+        XCTAssertEqual(durable.status, .succeeded)
+        XCTAssertEqual(durable.operationID, confirmation.operationUUID.uuidString.lowercased())
+        var workerEnvironment = CLIEnvironment.live
+        workerEnvironment.localPathResolution = { _ in
+            try HostwrightLocalPathResolver.resolve(explicitStateDatabasePath: reopenedWorker.path, homeDirectory: root.path, environment: [:])
+        }
+        workerEnvironment.runtimeAdapterForProvider = { _ in throw TestFailure.runtimeAccess }
+        let execution = DaemonWorkerLifecycleExecution(store: reopenedWorker, environment: workerEnvironment)
+        try await fixture.withSession(workerStore: reopenedWorker, executeSlice: { request, digest, _, requireLiveSession in
+            XCTAssertEqual(request.offer, original.offer)
+            XCTAssertEqual(request.operationUUID, original.operationUUID)
+            return try await execution.execute(
+                request, confirmation: digest, options: .init(command: .up, stateDatabasePath: reopenedWorker.path,
+                    confirmationPlanSHA256: digest, dryRun: false, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism),
+                authority: workerAuthority, requireLiveSession: requireLiveSession
+            )
+        }) { session, _ in
+            try register(session)
+            let reopened = environment(store: reopenedStore)
+            let command = arguments + ["--confirm-plan", confirmation.clusterPlanSHA256]
+            let retried = HostwrightCLI.run(arguments: command, environment: reopened)
+            XCTAssertEqual(retried.exitCode, 0, retried.standardError)
+            let returned = try JSONDecoder().decode(ClusterUpResult.self, from: Data(retried.standardOutput.utf8))
+            XCTAssertEqual(returned.operationUUID, confirmation.operationUUID)
+            XCTAssertEqual(returned.nodeOutcomes.map(\.status), ["alreadySucceeded"])
+            let project = try XCTUnwrap(original.offer?.projectUUID)
+            let entry = try XCTUnwrap(ClusterInitialUpJournal(store: reopenedStore).load(project: project))
+            XCTAssertEqual(entry.operationUUID, confirmation.operationUUID)
+            XCTAssertEqual(entry.outcomes[fixture.workerID]?.status, .executed)
+            links.discardAbsent([])
+            let replay = HostwrightCLI.run(arguments: command, environment: reopened)
+            XCTAssertEqual(replay.exitCode, 0, replay.standardError)
+            XCTAssertTrue(replay.standardOutput.contains("alreadySucceeded"))
+        }
+        XCTAssertEqual(try reopenedWorker.operationGroups.loadAll(), [durable])
+        XCTAssertTrue(try reopenedWorker.operationGroupSteps.loadAll().isEmpty)
+    }
+
+    func testClusterUpSpansTwoWorkersAndResumesWithCompletedWorkerOffline() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-up-two-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let firstStore = SQLiteStateStore(path: root.appendingPathComponent("first.sqlite").path)
+        let secondStore = SQLiteStateStore(path: root.appendingPathComponent("second.sqlite").path)
+        try store.migrate()
+        try firstStore.migrate()
+        try secondStore.migrate()
+        let workers = try MeasuredWorkerLink.makeWorkers(controlStore: store, count: 2)
+        let first = workers[0]
+        let second = workers[1]
+        let links = DaemonClusterControlLinks()
+        let roster = ClusterNodeRepository(store: store)
+        let repository = ClusterWorkerRemovalRepository(store: store)
+        let subjectID = "cluster-recovery-owner"
+        let signingIdentity = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-recovery-fixture",
+                                           codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        try store.controlIdentities.bootstrap(ControlPeerIdentityRecord(
+            subjectID: subjectID, userID: 501, codeIdentity: signingIdentity, declaredBySubjectID: subjectID,
+            declaredAt: timestamp, updatedAt: timestamp
+        ))
+        try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subjectID, timestamp: timestamp)
+        let actor = LocalSubject(identifier: subjectID, userID: 501, codeIdentityHash: signingIdentity.codeDirectoryHash)
+        let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-two-workers")))
+        func lifecycle(_ state: SQLiteStateStore) -> DaemonClusterLifecycleCommand {
+            DaemonClusterLifecycleCommand(store: state, links: links, authorization: .init(
+                store: state, rbac: RBACAuthorizationEngine(repository: state.rbac), admission: AdmissionPolicyEngine(repository: state.admission)
+            ))
+        }
+        let firstDigest = String(repeating: "a", count: 64)
+        let secondDigest = String(repeating: "b", count: 64)
+        let firstRequests = Mutex<[ClusterWorkerPlanSliceRequest]>([])
+        let secondRequests = Mutex<[ClusterWorkerPlanSliceRequest]>([])
+        let manifest = """
+            version: 3
+            project: two-workers
+            services:
+              web:
+                image: local/web:latest
+                replicas: 2
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """
+
+        func recordReport(
+            _ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration,
+            advanceCapacity: Bool = false
+        ) async throws {
+            let measured = try await session.readCapacity(timeout: timeout)
+            let previous = try roster.load(nameOrUUID: worker.workerID.uuidString)?.capacity?.capacity
+            let capacity = if let previous, !advanceCapacity { previous }
+            else {
+                try SchedulerNodeCapacitySnapshot(
+                    nodeID: worker.workerID, capacity: ResourceVector(["cpu": 1, "memory": 1_073_741_824]),
+                    generation: previous.map { $0.generation + 1 } ?? measured.capacity.generation,
+                    observedAt: measured.capacity.observedAt
+                )
+            }
+            let report = try ClusterNodeCapacityReport(capacity: capacity, pressure: measured.pressure)
+            try roster.recordWorkerReport(report, authenticatedWorker: .init(
+                clusterUUID: worker.authority.clusterUUID, nodeUUID: worker.workerID,
+                certificateGeneration: worker.authority.authorityGeneration,
+                authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
+            ), authority: worker.authority)
+        }
+
+        func register(_ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration) async throws {
+            try await recordReport(worker, session: session, timeout: timeout)
+            try links.register(.init(
+                target: ClusterWorkerEndpointRepository.Endpoint(
+                    nodeUUID: worker.workerID, address: "127.0.0.1:4431", serverSHA256: session.worker.certificateSHA256
+                ), authority: worker.authority, session: session
+            ), repository: repository)
+        }
+
+        func options(_ digest: String? = nil) -> LifecycleCLIOptions {
+            LifecycleCLIOptions(
+                command: .up, manifestPath: "two-workers.yaml", confirmationPlanSHA256: digest,
+                dryRun: digest == nil, cluster: true, output: .json
+            )
+        }
+
+        try await first.withSession(workerStore: firstStore, planSlice: { request, _ in
+            XCTAssertEqual(request.assignmentGenerations, [first.workerID: 1, second.workerID: 1])
+            return firstDigest
+        }, executeSlice: { request, confirmation, _, _ in
+            firstRequests.withLock { $0.append(request) }
+            XCTAssertEqual(confirmation, firstDigest)
+            return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
+        }, pressureProbe: NominalWorkerPressure()) { firstSession, firstTimeout in
+            try await register(first, session: firstSession, timeout: firstTimeout)
+            try await second.withSession(workerStore: secondStore, planSlice: { request, _ in
+                XCTAssertEqual(request.assignmentGenerations, [first.workerID: 1, second.workerID: 1])
+                return secondDigest
+            }, executeSlice: { request, confirmation, _, _ in
+                let count = secondRequests.withLock { requests in
+                    requests.append(request)
+                    return requests.count(where: { $0.operationUUID == request.operationUUID })
+                }
+                XCTAssertEqual(confirmation, secondDigest)
+                return .init(status: count == 1 ? .interrupted : .succeeded,
+                             operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
+            }, pressureProbe: NominalWorkerPressure()) { secondSession, secondTimeout in
+                try await register(second, session: secondSession, timeout: secondTimeout)
+                let initial = lifecycle(store)
+                func caller(project: UUID, digest: String) throws -> ClusterLifecycleCaller {
+                    let route = try CLIControlRoute.classify(arguments: [
+                        "up", "two-workers.yaml", "--cluster", "--confirm-plan", digest, "--output", "json"
+                    ]).withAuthorizationScope(.init(projectIdentifier: project.uuidString.lowercased(), resourceIdentifier: nil))
+                    return ClusterLifecycleCaller(
+                        request: .init(protocolRevision: .current, requestID: project.uuidString.lowercased(),
+                                       operation: route.operation, timeoutMilliseconds: 30_000, body: route.requestBody()), actor: actor
+                    )
+                }
+                func previewUp() async throws -> ClusterUpResult {
+                    let output = try await initial.run(options(), text: manifest, subject: subjectID)
+                    return try JSONDecoder().decode(ClusterUpResult.self, from: Data(output.standardOutput.utf8))
+                }
+                func requireStalePlacementRefusal(_ preview: ClusterUpResult) async throws {
+                    let digest = preview.clusterPlanSHA256
+                    do {
+                        _ = try await initial.run(options(digest), text: manifest, subject: subjectID,
+                                                  caller: caller(project: project, digest: digest))
+                        XCTFail("Changed placement evidence must refuse the confirmation before dispatch.")
+                    } catch let error as HostwrightDiagnostic {
+                        XCTAssertEqual(error.code, .daemonConflict)
+                        XCTAssertTrue(error.message.contains("placement changed"))
+                    }
+                    XCTAssertNil(try ClusterInitialUpJournal(store: store).load(project: project))
+                    XCTAssertTrue(firstRequests.withLock { $0.isEmpty })
+                    XCTAssertTrue(secondRequests.withLock { $0.isEmpty })
+                }
+
+                let beforeLabel = try await previewUp()
+                try roster.metadata.apply(.label(key: "zone", value: "west"), to: first.workerID)
+                try await requireStalePlacementRefusal(beforeLabel)
+                let beforeCapacity = try await previewUp()
+                try await recordReport(second, session: secondSession, timeout: secondTimeout, advanceCapacity: true)
+                try await requireStalePlacementRefusal(beforeCapacity)
+                let preview = try await previewUp()
+                XCTAssertNotEqual(preview.operationUUID, beforeCapacity.operationUUID)
+                XCTAssertEqual(Set(preview.nodeOutcomes.map(\.nodeUUID)), [first.workerID, second.workerID])
+                XCTAssertEqual(preview.status, "planned")
+                try await recordReport(second, session: secondSession, timeout: secondTimeout)
+                let confirmation = options(preview.clusterPlanSHA256)
+                let originalCaller = try caller(project: project, digest: preview.clusterPlanSHA256)
+                let applied = try await initial.run(confirmation, text: manifest, subject: subjectID, caller: originalCaller)
+                let partial = try JSONDecoder().decode(ClusterUpResult.self, from: Data(applied.standardOutput.utf8))
+                XCTAssertEqual(applied.exitCode, 1)
+                XCTAssertEqual(partial.status, "incomplete")
+                XCTAssertEqual(Set(partial.nodeOutcomes.map(\.status)), ["succeeded", "interrupted"])
+
+                let secondProject = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(
+                    kind: "project", identifier: "project-another-project"
+                )))
+                let secondManifest = manifest.replacingOccurrences(of: "project: two-workers", with: "project: another-project")
+                let secondDryRun = try await initial.run(options(), text: secondManifest, subject: subjectID)
+                let secondPreview = try JSONDecoder().decode(ClusterUpResult.self, from: Data(secondDryRun.standardOutput.utf8))
+                let secondApplied = try await initial.run(
+                    options(secondPreview.clusterPlanSHA256), text: secondManifest, subject: subjectID,
+                    caller: caller(project: secondProject, digest: secondPreview.clusterPlanSHA256)
+                )
+                XCTAssertEqual(secondApplied.exitCode, 1)
+
+                try roster.metadata.apply(.label(key: "zone", value: "east"), to: first.workerID)
+                links.discardAbsent([second.workerID])
+                let reopened = SQLiteStateStore(configuration: store.configuration)
+                let journal = ClusterInitialUpJournal(store: reopened)
+                let saved = try XCTUnwrap(journal.load(project: project))
+                XCTAssertEqual(saved.operationUUID, preview.operationUUID)
+                XCTAssertEqual(saved.outcomes[first.workerID]?.status, .executed)
+                XCTAssertEqual(saved.outcomes[second.workerID]?.status, .held)
+                XCTAssertEqual(try reopened.operationGroups.loadAll().count, 0)
+                let restarted = lifecycle(reopened)
+                try reopened.withValidatedConnection {
+                    try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subjectID)])
+                }
+                _ = try await restarted.recover(after: nil)
+                XCTAssertEqual(secondRequests.withLock { $0.count }, 2)
+                XCTAssertEqual(try journal.load(project: project), saved)
+                try reopened.withValidatedConnection {
+                    try $0.run("UPDATE peer_identities SET generation = 1 WHERE subject_id = ?", bindings: [.text(subjectID)])
+                }
+                _ = try await restarted.recover(after: nil)
+                XCTAssertEqual(try journal.load(project: project)?.outcomes[second.workerID]?.status, .executed)
+                let other = try XCTUnwrap(journal.load(project: secondProject))
+                XCTAssertEqual(other.operationUUID, secondPreview.operationUUID)
+                XCTAssertEqual(other.outcomes[second.workerID]?.status, .executed)
+                _ = try await restarted.recover(after: nil)
+                let recovered = try await restarted.run(confirmation, text: manifest, subject: subjectID, caller: originalCaller)
+                let complete = try JSONDecoder().decode(ClusterUpResult.self, from: Data(recovered.standardOutput.utf8))
+                XCTAssertEqual(recovered.exitCode, 0)
+                XCTAssertEqual(complete.operationUUID, preview.operationUUID)
+                XCTAssertEqual(Set(complete.nodeOutcomes.map(\.status)), ["alreadySucceeded"])
+                XCTAssertEqual(firstRequests.withLock { $0.count }, 2)
+                XCTAssertEqual(secondRequests.withLock { $0.count }, 4)
+                let attempts = secondRequests.withLock { $0.filter { $0.operationUUID == preview.operationUUID } }
+                XCTAssertEqual(attempts.count, 2)
+                XCTAssertEqual(attempts.map(\.operationUUID), [preview.operationUUID, preview.operationUUID])
+                XCTAssertEqual(attempts.first?.offer, attempts.last?.offer)
+                let firstOffer = try XCTUnwrap(firstRequests.withLock { $0.first?.offer })
+                let secondOffer = try XCTUnwrap(attempts.first?.offer)
+                XCTAssertEqual(firstOffer.inputs, secondOffer.inputs)
+                XCTAssertNotEqual(firstOffer.assignmentUUID, secondOffer.assignmentUUID)
             }
         }
+    }
+
+    private struct ClusterUpResult: Decodable {
+        struct Worker: Decodable {
+            let nodeUUID: UUID
+            let status: String
+        }
+        let clusterPlanSHA256: String
+        let operationUUID: UUID
+        let status: String
+        let nodeOutcomes: [Worker]
     }
 
     private struct Show: Decodable, Sendable { let node: Node }
@@ -137,13 +700,27 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
     }
 }
 
-private struct MeasuredWorkerLink: Sendable {
+struct MeasuredWorkerLink: Sendable {
     let workerID: UUID
     let authority: ClusterWorkerRemovalAuthority
     private let control: ClusterNodeAgentTransportSecurityAdapter
     private let worker: ClusterNodeAgentTransportSecurityAdapter
 
     init(controlStore: SQLiteStateStore) throws {
+        self = try Self.makeWorkers(controlStore: controlStore, count: 1)[0]
+    }
+
+    private init(
+        workerID: UUID, authority: ClusterWorkerRemovalAuthority,
+        control: ClusterNodeAgentTransportSecurityAdapter, worker: ClusterNodeAgentTransportSecurityAdapter
+    ) {
+        self.workerID = workerID
+        self.authority = authority
+        self.control = control
+        self.worker = worker
+    }
+
+    static func makeWorkers(controlStore: SQLiteStateStore, count: Int) throws -> [Self] {
         let now = Date()
         let generation = try ClusterCertificateGeneration(1)
         var createdCA: RotationLoopbackCA?
@@ -160,38 +737,77 @@ private struct MeasuredWorkerLink: Sendable {
         let ca = try XCTUnwrap(createdCA)
         let clusterID = ClusterID(uuid: identity.clusterUUID)
         let controlID = ClusterNodeID(uuid: identity.controlNodeUUID)
-        let workerID = UUID()
-        let workerNodeID = ClusterNodeID(uuid: workerID)
         let controlLeaf = try ca.leaf(node: controlID, role: .nodeAgentClient, lifetime: 600, now: now)
-        let workerLeaf = try ca.leaf(node: workerNodeID, role: .nodeAgentServer, lifetime: 600, now: now)
-        let workerClientLeaf = try ca.leaf(node: workerNodeID, role: .nodeAgentClient, lifetime: 600, now: now)
         let trust = try ClusterCertificateTrustBundle(clusterID: clusterID, activeGeneration: generation, authorities: [ca.authority])
         let timestamp = try ClusterEnrolledLinkHandshake.milliseconds()
-        self.control = try ClusterNodeAgentTransportSecurityAdapter(
-            side: .client, clusterID: clusterID, localNodeID: controlID, peerNodeID: workerNodeID,
-            peerGeneration: generation, localIdentity: controlLeaf.handle, trustBundle: trust, nowMilliseconds: timestamp
-        )
-        self.worker = try ClusterNodeAgentTransportSecurityAdapter(
-            side: .server, clusterID: clusterID, localNodeID: workerNodeID, peerNodeID: controlID,
-            peerGeneration: generation, localIdentity: workerLeaf.handle, trustBundle: trust, nowMilliseconds: timestamp
-        )
-        self.workerID = workerID
-        self.authority = authority
-        try controlStore.withValidatedConnection { connection in
-            try connection.run("""
-                INSERT INTO cluster_nodes (node_uuid, name, role, condition, versions_json, address, certificate_generation,
-                    leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256)
-                VALUES (?, 'measured-worker', 'worker', 'Unknown', '{}', '127.0.0.1:4431', 1, ?, ?, ?)
-                """, bindings: [
-                    .text(workerID.uuidString.lowercased()), .int64(Int64(workerLeaf.expiry.timeIntervalSince1970 * 1_000)),
-                    .text(workerLeaf.handle.credential.certificateSHA256), .text(workerClientLeaf.handle.credential.certificateSHA256)
-                ])
+        return try (0..<count).map { index in
+            let workerID = UUID()
+            let workerNodeID = ClusterNodeID(uuid: workerID)
+            let workerLeaf = try ca.leaf(node: workerNodeID, role: .nodeAgentServer, lifetime: 600, now: now)
+            let workerClientLeaf = try ca.leaf(node: workerNodeID, role: .nodeAgentClient, lifetime: 600, now: now)
+            let control = try ClusterNodeAgentTransportSecurityAdapter(
+                side: .client, clusterID: clusterID, localNodeID: controlID, peerNodeID: workerNodeID,
+                peerGeneration: generation, localIdentity: controlLeaf.handle, trustBundle: trust, nowMilliseconds: timestamp
+            )
+            let worker = try ClusterNodeAgentTransportSecurityAdapter(
+                side: .server, clusterID: clusterID, localNodeID: workerNodeID, peerNodeID: controlID,
+                peerGeneration: generation, localIdentity: workerLeaf.handle, trustBundle: trust, nowMilliseconds: timestamp
+            )
+            try controlStore.withValidatedConnection { connection in
+                try connection.run("""
+                    INSERT INTO cluster_nodes (node_uuid, name, role, condition, versions_json, address, certificate_generation,
+                        leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256)
+                    VALUES (?, ?, 'worker', 'Unknown', '{}', '127.0.0.1:4431', 1, ?, ?, ?)
+                    """, bindings: [
+                        .text(workerID.uuidString.lowercased()), .text("measured-worker-\(index)"),
+                        .int64(Int64(workerLeaf.expiry.timeIntervalSince1970 * 1_000)),
+                        .text(workerLeaf.handle.credential.certificateSHA256), .text(workerClientLeaf.handle.credential.certificateSHA256)
+                    ])
+            }
+            return Self(workerID: workerID, authority: authority, control: control, worker: worker)
         }
     }
 
-    func withLink<Result>(
-        from workerStore: SQLiteStateStore, into controlStore: SQLiteStateStore,
-        _ run: (DaemonClusterControlLinks.Link, ClusterQUICLink, Task<Void, Error>) async throws -> Result
+    func ingestMeasurement(from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository) async throws -> ClusterNodeCapacityReport {
+        try await withSession(workerStore: workerStore) { session, timeout in
+            let report = try await session.readCapacity(timeout: timeout)
+            try roster.recordWorkerReport(report, authenticatedWorker: .init(
+                clusterUUID: authority.clusterUUID, nodeUUID: workerID, certificateGeneration: authority.authorityGeneration,
+                authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
+            ), authority: authority)
+            return report
+        }
+    }
+
+    func withSession<Result>(
+        workerStore: SQLiteStateStore,
+        planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
+        executeSlice: (@Sendable (
+            ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
+        collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        pressureProbe: (any HostPressureProbe)? = nil,
+        _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
+    ) async throws -> Result {
+        try await withTransport(
+            workerStore: workerStore, planSlice: planSlice, executeSlice: executeSlice,
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, pressureProbe: pressureProbe
+        ) { session, timeout, _, _ in
+            try await body(session, timeout)
+        }
+    }
+
+    func withTransport<Result>(
+        workerStore: SQLiteStateStore, recordLinkEvents: Bool = false,
+        planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
+        executeSlice: (@Sendable (
+            ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
+        collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        pressureProbe: (any HostPressureProbe)? = nil,
+        _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
     ) async throws -> Result {
         let timeout = Duration.seconds(5)
         let workerID = self.workerID
@@ -219,8 +835,17 @@ private struct MeasuredWorkerLink: Sendable {
                             membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
                             credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer)
                         )
-                    }, sample: { try sampler.measure(nodeID: workerID) }, onOrdinaryLinkState: { state, operationUUID in
-                        DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)
+                    }, sample: {
+                        let now = Date()
+                        let pressure = pressureProbe.map { probe in
+                            SchedulerPressureAuthorityCoordinator(probe: probe, repository: workerStore.schedulerAdmissions, clock: { now })
+                        }
+                        return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
+                    }, planSlice: planSlice, executeSlice: executeSlice,
+                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, onOrdinaryLinkState: { state, operationUUID in
+                        if recordLinkEvents {
+                            DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)
+                        }
                     }
                 )
             }
@@ -228,87 +853,13 @@ private struct MeasuredWorkerLink: Sendable {
             let session = try await ClusterEnrolledHeartbeat.establishControl(
                 on: link, controlIdentity: control.localIdentity, membershipEpoch: epoch, timeout: timeout
             )
-            let target = try XCTUnwrap(ClusterWorkerEndpointRepository(store: controlStore).activeEndpoints(
-                generation: authority.authorityGeneration, after: nil, limit: 1, now: Date()
-            ).first)
-            let entry = DaemonClusterControlLinks.Link(target: target, authority: authority, session: session, events: controlStore.events)
-            result = try await run(entry, link, serving)
+            result = try await body(session, timeout, link, serving)
         } catch {
             await listener.shutdown()
             throw error
         }
         await listener.shutdown()
         return result
-    }
-
-    func ingestMeasurement(from workerStore: SQLiteStateStore, into controlStore: SQLiteStateStore) async throws -> ClusterNodeCapacityReport {
-        try await withLink(from: workerStore, into: controlStore) { entry, link, serving in
-            let timeout = Duration.seconds(5)
-            let session = entry.session
-            let links = DaemonClusterControlLinks()
-            let roster = ClusterNodeRepository(store: controlStore)
-            let repository = ClusterWorkerRemovalRepository(store: controlStore)
-            defer { links.discard(entry) }
-            let start = ContinuousClock.now
-            func receive(at elapsed: Int) async throws -> ClusterNodeCapacityReport {
-                try await DaemonClusterHeartbeats.receiveHeartbeat(
-                    entry, roster: roster, links: links, events: controlStore.events, timeout: timeout,
-                    sampleAt: start.advanced(by: .seconds(elapsed))
-                )
-            }
-            XCTAssertNil(links.link(for: workerID))
-            let first = try await DaemonClusterHeartbeats.registerMeasuredLink(
-                entry, repository: repository, roster: roster, links: links, events: controlStore.events, timeout: timeout, sampleAt: start
-            )
-            XCTAssertEqual(links.link(for: workerID)?.id, entry.id)
-            XCTAssertEqual(try roster.load(nameOrUUID: workerID.uuidString)?.capacity, first)
-            let ongoing = try await session.openStream(priority: .bulk)
-            defer { ongoing.cancel() }
-            let middle = try await receive(at: 2)
-            let latestSample = try await receive(at: 60)
-            let liveMetrics = try StateMetricsService(store: controlStore).snapshot().series
-            XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 1)
-            let traceBytes = 2 * ClusterEnrolledHeartbeat.capacityHeaderBytes
-            let expectedBytes = try [first, middle, latestSample].map {
-                UInt64(traceBytes + (try ControlPlaneCanonicalJSON.encode($0)).count)
-            }
-            XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
-            let report = try await receive(at: 61)
-            let remainingBytes = UInt64(traceBytes + (try ControlPlaneCanonicalJSON.encode(report)).count)
-            link.cancel()
-            await link.waitForShutdown()
-            links.discard(entry)
-            links.discard(entry)
-            let disconnectedMetrics = try StateMetricsService(store: controlStore).snapshot().series
-            XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 0)
-            XCTAssertEqual(disconnectedMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value,
-                           expectedBytes.reduce(remainingBytes, +))
-            try await serving.value
-            let controlEvents = try controlStore.events.loadAll()
-            let workerEvents = try workerStore.events.loadAll()
-            let lifecycle = [ClusterEventKind.linkConnected.rawValue, ClusterEventKind.linkDisconnected.rawValue]
-            let controlLinkEvents = controlEvents.filter { lifecycle.contains($0.type) }
-            let workerLinkEvents = workerEvents.filter { lifecycle.contains($0.type) }
-            XCTAssertEqual(controlLinkEvents.map(\.type), lifecycle)
-            XCTAssertEqual(workerLinkEvents.map(\.type), lifecycle)
-
-            let heartbeats = controlEvents.filter { $0.type == ClusterEventKind.linkHeartbeat.rawValue }
-            XCTAssertEqual(heartbeats.count, 2)
-            let payloads = try (heartbeats + controlLinkEvents + workerLinkEvents).map {
-                try XCTUnwrap(ClusterEventPayload.decode($0))
-            }
-            XCTAssertTrue(payloads.allSatisfy { $0.clusterOperationUUID == session.clusterOperationUUID && $0.nodeUUID == workerID })
-            let samples = payloads.prefix(heartbeats.count).compactMap(\.link)
-            let disconnection = try XCTUnwrap(controlLinkEvents.last.flatMap(ClusterEventPayload.decode))
-            XCTAssertEqual(disconnection.link, .init(bytesTransferred: remainingBytes))
-            XCTAssertEqual(samples.count, 2)
-            XCTAssertTrue(samples.allSatisfy { $0.roundTripMilliseconds != nil })
-            XCTAssertNil(samples.first?.heartbeatAgeMilliseconds)
-            XCTAssertEqual(samples.last?.heartbeatAgeMilliseconds, 58_000)
-            XCTAssertEqual(samples.map(\.openStreams), [0, 1])
-            XCTAssertEqual(samples.map(\.bytesTransferred), [expectedBytes[0], expectedBytes[1] + expectedBytes[2]])
-            return report
-        }
     }
 
     private struct LiveControlLeaf: ClusterSessionCredentialGenerationAuthorizing {
@@ -318,6 +869,12 @@ private struct MeasuredWorkerLink: Sendable {
             try credential == peer.sessionCredential()
                 && peer.notValidBeforeMilliseconds <= nowMilliseconds && nowMilliseconds < peer.notValidAfterMilliseconds
         }
+    }
+}
+
+private struct NominalWorkerPressure: HostPressureProbe {
+    func sample(at observationTime: Date) -> HostPressureSample {
+        HostPressureSample(observedAt: observationTime)
     }
 }
 

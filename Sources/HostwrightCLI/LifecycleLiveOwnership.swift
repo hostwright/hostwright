@@ -179,11 +179,7 @@ extension LifecycleLiveEffects {
     }
 
     func isCompletionAwareStart(_ node: LifecyclePlanNode) -> Bool {
-        node.action == .start &&
-            node.postconditions.contains {
-                $0.kind == "lifecycle" &&
-                    $0.expectedValue == RuntimeLifecycleState.exited.rawValue
-            }
+        node.requiresVerifiedCompletion
     }
 
     func lifecycleDeleteTargetStillPresent(
@@ -284,6 +280,7 @@ extension LifecycleLiveEffects {
                       existing.serviceName == identity.serviceName,
                       existing.projectResourceUUID ==
                         context.plan.projectResourceUUID,
+                      (node.clusterPlacement == nil || existing.clusterPlacement == node.clusterPlacement),
                       existingAuthority?.deletionTimestamp == nil,
                       existingAuthority.map({
                           Set($0.finalizers.map(\.state)) == [.active]
@@ -316,7 +313,8 @@ extension LifecycleLiveEffects {
                 projectResourceUUID: context.plan.projectResourceUUID,
                 projectGeneration: context.plan.projectGeneration,
                 providerGeneration: context.plan.providerGeneration,
-                fencingToken: context.fencingToken
+                fencingToken: context.fencingToken,
+                clusterPlacement: node.clusterPlacement
             )
             guard let group = try store.operationGroups.load(
                 id: context.groupID
@@ -356,7 +354,8 @@ extension LifecycleLiveEffects {
                 projectResourceUUID: baseRecord.projectResourceUUID,
                 projectGeneration: baseRecord.projectGeneration,
                 providerGeneration: baseRecord.providerGeneration,
-                fencingToken: baseRecord.fencingToken
+                fencingToken: baseRecord.fencingToken,
+                clusterPlacement: baseRecord.clusterPlacement
             )
             try store.ownership.upsert(record)
             await state.setBinding(

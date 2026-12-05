@@ -2,6 +2,7 @@ import Darwin
 import Dispatch
 import Foundation
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightControlSecurity
 import HostwrightCore
 import HostwrightDaemonCore
@@ -14,15 +15,36 @@ import HostwrightSecrets
 import HostwrightState
 import HostwrightStorage
 
+package struct ClusterLifecycleCaller: Sendable {
+    package let request: ControlRequestEnvelope
+    package let actor: LocalSubject
+
+    package init(request: ControlRequestEnvelope, actor: LocalSubject) {
+        self.request = request
+        self.actor = actor
+    }
+}
+
 public struct CLIEnvironment: @unchecked Sendable {
     package var initializeCluster: (@Sendable () throws -> ClusterControlIdentity)?
     package var issueClusterInvitation: (@Sendable (String, String) throws -> Void)?
     package var joinClusterWorker: (@Sendable (Data) async throws -> ClusterWorkerJoinResult)?
     package var clusterWorkerReset: ClusterWorkerReset?
     package var clusterWorkerResetRuntimeMode: ClusterWorkerReset.RuntimeMode = .production
+    package func authorizingClusterLifecycle(as subject: String, caller: ClusterLifecycleCaller? = nil) -> Self {
+        var copy = self
+        copy.clusterLifecycleSubjectID = subject
+        copy.clusterLifecycleCaller = caller
+        return copy
+    }
+
+    package var clusterLifecycleSubjectID: String?
+    package var clusterLifecycleCaller: ClusterLifecycleCaller?
+    package var runClusterLifecycle: (@Sendable (LifecycleCLIOptions, String, String, ClusterLifecycleCaller?) async throws -> CLIRunResult)?
     package var clusterNodeRoster: ClusterNodeRepository?
     package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?
+    package var authorizedClusterNodeMetadataTarget: UUID?
     public var interactiveOutputByteLimit: Int? = nil
     public var lifecycleScheduler: LifecycleSchedulerContext? = nil
     public var lifecycleOperationIdempotencyKeySHA256: String? = nil

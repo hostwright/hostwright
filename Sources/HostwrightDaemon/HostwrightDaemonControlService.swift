@@ -147,9 +147,13 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       }
       return resolution
     }
-    let enrollmentAuthority = Self.configureClusterControl(
+    let rbacAuthorizer = RBACAuthorizationEngine(repository: store.rbac)
+    let profileEngine = WorkloadProfilePolicyEngine(repository: store.workloadProfiles)
+    let admissionEngine = AdmissionPolicyEngine(
+      repository: store.admission, workloadProfileResolver: { try profileEngine.resolve(id: $0) })
+    let (enrollmentAuthority, clusterLifecycle) = Self.configureClusterControl(
       role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
-      environment: &mutableCommandEnvironment
+      authorization: .init(store: store, rbac: rbacAuthorizer, admission: admissionEngine), environment: &mutableCommandEnvironment
     )
     let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
     let commandEnvironment = mutableCommandEnvironment
@@ -332,13 +336,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       auditRecorder: auditTrail,
       now: Date.init
     )
-    let rbacAuthorizer = RBACAuthorizationEngine(repository: store.rbac)
-    let rbacAdministration = RBACAdministrationService(
-      repository: store.rbac, authorizer: rbacAuthorizer)
-    let profileEngine = WorkloadProfilePolicyEngine(repository: store.workloadProfiles)
-    let admissionEngine = AdmissionPolicyEngine(
-      repository: store.admission,
-      workloadProfileResolver: { try profileEngine.resolve(id: $0) })
+    let rbacAdministration = RBACAdministrationService(repository: store.rbac, authorizer: rbacAuthorizer)
     let workerFence = configuration.role == .worker ? WorkerLocalControlFence(store: store) : nil
     let streamAuthorizationPipeline = DaemonControlStreamAuthorizationPipeline(
       store: store,
@@ -437,7 +435,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       socketIdentity: listener.identity,
       mutatingOperations: DaemonControlOperationClassification.mutatingOperations,
       requestInputPreparer: { peer, request, input, deadline in
-        var peerEnvironment = commandEnvironment
+        var peerEnvironment = commandEnvironment.authorizingClusterLifecycle(
+          as: peer.binding.subject.identifier, caller: .init(request: request, actor: peer.binding.subject))
         peerEnvironment.lifecycleOperationIdempotencyKeySHA256 = try Self.lifecycleOperationIdentity(
           subjectID: peer.binding.subject.identifier, request: request
         )
@@ -591,7 +590,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     self.listener = listener
     stopped = false
     clusterLinkTask = Self.clusterHeartbeats(
-      store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks, environment: commandEnvironment, keychain: clusterKeychain
+      store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks,
+      lifecycle: clusterLifecycle, environment: commandEnvironment, keychain: clusterKeychain
     )
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)

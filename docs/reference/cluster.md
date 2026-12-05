@@ -118,6 +118,23 @@ Use the plan digest returned by the dry run. If the connection drops after
 remote cleanup starts, the same local confirmation resumes that reset.
 Publish revocation on the control Mac with `node remove`.
 
+## Set node labels and taints
+
+Run these commands through the control daemon with update permission for the
+target node. Use its name or UUID.
+
+```bash
+hostwright node label build-worker set pool build
+hostwright node taint build-worker set dedicated no-schedule --value build
+hostwright node show build-worker --json
+hostwright node taint build-worker remove dedicated no-schedule
+hostwright node label build-worker remove pool
+```
+
+A taint is identified by its key and effect. Setting the same key and effect
+replaces the value. Use `no-schedule` or `no-execute` as the effect. The
+`hostwright.io/` namespace is reserved for system labels and taints.
+
 ## Back up the control store
 
 With the daemon available, run:

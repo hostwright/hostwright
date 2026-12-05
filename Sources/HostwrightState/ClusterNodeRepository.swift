@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightScheduler
 
 package struct ClusterNodeCapacityReport: Codable, Equatable, Sendable {
     package static let maximumEncodedBytes = 65_536
@@ -49,6 +50,13 @@ package struct ClusterNodeStatusRecord: Encodable, Sendable {
     package let capacityReceivedAtMilliseconds: Int64?
     package let capacityStatus: CapacityStatus
     package let capacity: ClusterNodeCapacityReport?
+    package let labels: [String: String]?
+    package let taints: [NodeTaint]?
+
+    package func placementMetadataDigest() throws -> String? {
+        guard let labels, let taints else { return nil }
+        return try SchedulerAdmissionCanonicalJSON.digest(ClusterNodeMetadata(labels: labels, taints: taints))
+    }
 }
 
 enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
@@ -56,6 +64,22 @@ enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
 }
 
 package struct ClusterNodeRepository: Sendable {
+    package struct PlacementPin: Equatable, Sendable {
+        private let name: String
+        private let metadataDigest: String
+        private let generation: Int64
+        private let capacityDigest: String
+        private let posture: SchedulerHostPosture
+
+        package init(name: String, metadataDigest: String, report: ClusterNodeCapacityReport) {
+            self.name = name
+            self.metadataDigest = metadataDigest
+            generation = report.capacity.generation
+            capacityDigest = report.capacity.capacityDigest
+            posture = report.pressure.posture
+        }
+    }
+
     package struct ControlIdentity: Equatable, Sendable {
         package let nodeUUID: UUID
         package let certificateGeneration: Int64
@@ -88,22 +112,25 @@ package struct ClusterNodeRepository: Sendable {
     package static let pageSize = 64
     private static let maximumAgeMilliseconds: Int64 = 30_000
     private let store: SQLiteStateStore
-    private static let roster = ClusterHeartbeatRepository.conditionQuery + "\n" + """
+    package var metadata: ClusterNodeMetadataRepository { ClusterNodeMetadataRepository(store: store) }
+
+    private static let rosterProjection = ClusterHeartbeatRepository.conditionQuery + "\n" + """
         SELECT node_uuid, name, role, current_condition, cordoned, last_heartbeat_at_ms,
                capacity_received_at_ms, capacity_sha256, capacity_report_json, recovery_hold,
                revoked_at_ms, requires_reauthorization, leaf_expires_at_ms, current_generation
-        FROM roster
         """
+    private static let roster = rosterProjection + "\nFROM roster"
+    private static let rosterWithMetadata = rosterProjection + ", labels_json, taints_json FROM roster"
 
     package init(store: SQLiteStateStore) {
         self.store = store
     }
 
-    package func list(after name: String?, now: Date = Date()) throws -> Page {
+    package func list(after name: String?, now: Date = Date(), includeMetadata: Bool = false) throws -> Page {
         guard let current = Self.milliseconds(now) else { throw ClusterHeartbeatError.invalidClock }
         return try store.withValidatedConnection(readOnly: true) { connection in
             let rows = try connection.query(
-                Self.roster + " WHERE (? IS NULL OR name > ?) ORDER BY name LIMIT ?",
+                (includeMetadata ? Self.rosterWithMetadata : Self.roster) + " WHERE (? IS NULL OR name > ?) ORDER BY name LIMIT ?",
                 bindings: ClusterHeartbeatRepository.conditionBindings(now: current) + [optionalText(name), optionalText(name), .int(Self.pageSize + 1)]
             )
             let nodes = try rows.prefix(Self.pageSize).map { try Self.status($0, now: current) }
@@ -116,10 +143,30 @@ package struct ClusterNodeRepository: Sendable {
         let id = UUID(uuidString: identifier)?.uuidString.lowercased()
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.query(
-                Self.roster + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
+                Self.rosterWithMetadata + " WHERE node_uuid = ? OR name = ? ORDER BY node_uuid = ? DESC LIMIT 1",
                 bindings: ClusterHeartbeatRepository.conditionBindings(now: current) + [optionalText(id), .text(identifier), optionalText(id)]
             ).first.map { try Self.status($0, now: current) }
         }
+    }
+
+    static func requirePlacementPins(_ pins: [UUID: PlacementPin], on connection: SQLiteConnection) throws {
+        guard let now = milliseconds(Date()) else { throw ClusterHeartbeatError.invalidClock }
+        for (node, pin) in pins {
+            let row = try connection.query(
+                rosterWithMetadata + " WHERE node_uuid = ?",
+                bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
+            ).first
+            guard let row, let current = try eligiblePlacementPin(row, now: now), current == pin else {
+                throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
+            }
+        }
+    }
+
+    private static func eligiblePlacementPin(_ row: [String?], now: Int64) throws -> PlacementPin? {
+        let entry = try status(row, now: now)
+        guard entry.role == .worker, entry.condition == "Ready", !entry.cordoned, entry.capacityStatus == .current,
+              let report = entry.capacity, let metadata = try entry.placementMetadataDigest() else { return nil }
+        return PlacementPin(name: entry.name, metadataDigest: metadata, report: report)
     }
 
     package func localControlIdentity() throws -> ControlIdentity? {
@@ -134,13 +181,15 @@ package struct ClusterNodeRepository: Sendable {
         }
     }
 
+    static let localControlIdentityQuery = """
+        SELECT n.node_uuid, n.certificate_generation
+        FROM cluster_identity c JOIN cluster_nodes n ON n.node_uuid = c.control_node_uuid
+        WHERE c.singleton = 1 AND c.recovery_hold = 0 AND c.certificate_generation = n.certificate_generation
+          AND n.role = 'control' AND n.revoked_at_ms IS NULL
+        """
+
     static func localControlIdentity(_ connection: SQLiteConnection) throws -> ControlIdentity? {
-        let row = try connection.query("""
-            SELECT n.node_uuid, n.certificate_generation
-            FROM cluster_identity c JOIN cluster_nodes n ON n.node_uuid = c.control_node_uuid
-            WHERE c.singleton = 1 AND c.recovery_hold = 0 AND c.certificate_generation = n.certificate_generation
-              AND n.role = 'control' AND n.revoked_at_ms IS NULL
-            """).first
+        let row = try connection.query(localControlIdentityQuery).first
         guard let row else { return nil }
         guard let id = row[0].flatMap(UUID.init(uuidString:)), let generation = row[1].flatMap(Int64.init) else {
             throw ClusterNodeReportError.invalidReport
@@ -254,7 +303,7 @@ package struct ClusterNodeRepository: Sendable {
     }
 
     private static func status(_ row: [String?], now current: Int64) throws -> ClusterNodeStatusRecord {
-        guard row.count == 14, let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
+        guard [14, 16].contains(row.count), let id = row[0].flatMap(UUID.init(uuidString:)), let name = row[1],
               let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3] else {
             throw ClusterNodeReportError.invalidReport
         }
@@ -270,10 +319,16 @@ package struct ClusterNodeRepository: Sendable {
             guard capacity == nil, receivedAt == nil else { throw ClusterNodeReportError.invalidReport }
             capacityStatus = .unavailable
         }
+        let metadata: ClusterNodeMetadata?
+        if row.count == 16, let labels = row[14], let taints = row[15] {
+            metadata = try ClusterNodeMetadata(labelsJSON: labels, taintsJSON: taints)
+        } else {
+            metadata = nil
+        }
         return ClusterNodeStatusRecord(
             nodeUUID: id, name: name, role: role, condition: condition, cordoned: row[4] == "1",
             lastHeartbeatAtMilliseconds: row[5].flatMap(Int64.init), capacityReceivedAtMilliseconds: receivedAt,
-            capacityStatus: capacityStatus, capacity: capacity
+            capacityStatus: capacityStatus, capacity: capacity, labels: metadata?.labels, taints: metadata?.taints
         )
     }
 

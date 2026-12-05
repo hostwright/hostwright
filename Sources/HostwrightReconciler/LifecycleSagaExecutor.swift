@@ -98,133 +98,6 @@ public enum LifecyclePersistedIntentCodec {
     }
 }
 
-public struct LifecycleSagaContext: Sendable {
-    public let plan: LifecyclePlan
-    public let operationID: String
-    public let groupID: String
-    public let fencingToken: String
-    public let leaseOwner: String?
-    public let attempt: Int
-    public let direction: OperationGroupStepDirection
-
-    public init(
-        plan: LifecyclePlan,
-        operationID: String,
-        groupID: String,
-        fencingToken: String,
-        leaseOwner: String? = nil,
-        attempt: Int,
-        direction: OperationGroupStepDirection = .forward
-    ) {
-        self.plan = plan
-        self.operationID = operationID
-        self.groupID = groupID
-        self.fencingToken = fencingToken
-        self.leaseOwner = leaseOwner
-        self.attempt = attempt
-        self.direction = direction
-    }
-}
-
-public struct LifecycleSagaValidation: Equatable, Sendable {
-    public let providerID: RuntimeProviderID
-    public let providerGeneration: Int
-    public let capabilitySHA256: String
-    public let projectResourceUUID: String
-    public let projectGeneration: Int
-    public let fencingToken: String
-    public let ownershipVerified: Bool
-
-    public init(
-        providerID: RuntimeProviderID,
-        providerGeneration: Int,
-        capabilitySHA256: String,
-        projectResourceUUID: String,
-        projectGeneration: Int,
-        fencingToken: String,
-        ownershipVerified: Bool
-    ) {
-        self.providerID = providerID
-        self.providerGeneration = providerGeneration
-        self.capabilitySHA256 = capabilitySHA256
-        self.projectResourceUUID = projectResourceUUID
-        self.projectGeneration = projectGeneration
-        self.fencingToken = fencingToken
-        self.ownershipVerified = ownershipVerified
-    }
-}
-
-public protocol LifecycleSagaContextValidating: Sendable {
-    func validate(
-        plan: LifecyclePlan,
-        node: LifecyclePlanNode,
-        expectedFencingToken: String
-    ) async -> LifecycleSagaValidation
-}
-
-public struct LifecycleNodeVerification: Codable, Equatable, Sendable {
-    public let observationSHA256: String?
-    public let summaryRedacted: String
-
-    public init(observationSHA256: String? = nil, summaryRedacted: String) {
-        self.observationSHA256 = observationSHA256
-        self.summaryRedacted = summaryRedacted
-    }
-}
-
-public enum LifecycleSagaApplyOutcome: Equatable, Sendable {
-    case accepted
-    case failed(RuntimeNormalizedFailure)
-}
-
-public enum LifecycleSagaObservation: Equatable, Sendable {
-    case satisfied(LifecycleNodeVerification)
-    case noEffect(LifecycleNodeVerification)
-    case effectPresent(LifecycleNodeVerification)
-    case ambiguous(LifecycleNodeVerification)
-}
-
-public enum LifecycleSagaCompensationOutcome: Equatable, Sendable {
-    case compensated(LifecycleNodeVerification)
-    case failed(RuntimeNormalizedFailure)
-}
-
-public protocol LifecycleSagaEffects: Sendable {
-    func apply(
-        node: LifecyclePlanNode,
-        context: LifecycleSagaContext
-    ) async -> LifecycleSagaApplyOutcome
-
-    func observe(
-        node: LifecyclePlanNode,
-        context: LifecycleSagaContext
-    ) async -> LifecycleSagaObservation
-
-    func compensate(
-        compensation: LifecycleCompensation,
-        node: LifecyclePlanNode,
-        context: LifecycleSagaContext
-    ) async -> LifecycleSagaCompensationOutcome
-}
-
-public enum LifecycleSagaCompensationVerification: Equatable, Sendable {
-    case verified(LifecycleNodeVerification)
-    case safeHold(reasonCode: String, hintRedacted: String)
-}
-
-public protocol LifecycleSagaCompensationVerifying: Sendable {
-    func verifyCompensation(
-        plan: LifecyclePlan,
-        context: LifecycleSagaContext
-    ) async -> LifecycleSagaCompensationVerification
-}
-
-public protocol LifecycleSagaFinalizing: Sendable {
-    func finalize(
-        context: LifecycleSagaContext
-    ) async throws
-}
-
 public enum LifecycleMutationCheckpointClass: String, Codable, Equatable, Sendable {
     case intent
     case forwardEffect = "forward-effect"
@@ -304,11 +177,11 @@ public struct LifecycleMutationCheckpointRecord: Codable, Equatable, Sendable {
              "compensation-context-stale",
              "compensation-failed",
              "compensation-record-mismatch",
-             "compensation-unavailable":
+             "compensation-unavailable", "compensation-safe-hold":
             classified = (.compensation, .safeHold)
         case "restored-health-safe-hold":
             classified = (.restoredHealth, .safeHold)
-        case "cancelled-before-effect", "cancelled-no-effect":
+        case "cancelled-before-effect", "cancelled-no-effect", "remote-dependency-wait":
             classified = (.interruption, .resume)
         case "ambiguous-after-resume", "ambiguous-effect",
              "accepted-without-effect", "context-stale",
@@ -417,6 +290,7 @@ public struct LifecycleSagaExecutor: Sendable {
     private let clock: any LifecycleSagaClock
     private let recoveryStateJSONRedacted: String?
     private let finalizer: (any LifecycleSagaFinalizing)?
+    private let assignedAuthority: ClusterAssignedLifecycleAuthority?
 
     public init(
         store: SQLiteStateStore,
@@ -432,6 +306,35 @@ public struct LifecycleSagaExecutor: Sendable {
         self.clock = clock
         self.recoveryStateJSONRedacted = recoveryStateJSONRedacted
         self.finalizer = finalizer
+        self.assignedAuthority = nil
+    }
+
+    private init(copying executor: Self, assignedAuthority: ClusterAssignedLifecycleAuthority) {
+        store = executor.store
+        effects = executor.effects
+        validator = executor.validator
+        clock = executor.clock
+        recoveryStateJSONRedacted = executor.recoveryStateJSONRedacted
+        finalizer = executor.finalizer
+        self.assignedAuthority = assignedAuthority
+    }
+
+    package func executeAssigned(
+        plan: LifecyclePlan, binding: ClusterAssignmentBinding, authority: ClusterWorkerAssignmentAuthority,
+        groupID: String, lockOwner: String
+    ) async throws -> LifecycleSagaExecutionResult {
+        guard let scope = plan.clusterScope else { throw ClusterAssignmentStateError.invalidBinding }
+        return try await ClusterWorkerAssignmentJournal(store: store).withCurrent(
+            binding, operationUUID: scope.operationUUID, authority: authority
+        ) { assignment in
+            let accepted = try ClusterAssignedLifecycleAuthority(
+                assignment: assignment, session: authority, store: store, plan: plan
+            )
+            return try await Self(copying: self, assignedAuthority: accepted).execute(
+                plan: plan, operationID: scope.operationUUID.uuidString.lowercased(), groupID: groupID,
+                fencingToken: scope.fencingToken.uuidString.lowercased(), lockOwner: lockOwner
+            )
+        }
     }
 
     public func execute(
@@ -497,7 +400,8 @@ public struct LifecycleSagaExecutor: Sendable {
         allowFailedSafeHoldResume: Bool = false
     ) async throws -> LifecycleSagaExecutionResult {
         let resolvedGroupIdempotencyKey = groupIdempotencyKey ?? plan.planSHA256
-        guard HostwrightResourceUUID.isValid(operationID),
+        guard (plan.clusterScope == nil) == (assignedAuthority == nil),
+              HostwrightResourceUUID.isValid(operationID),
               HostwrightResourceUUID.isValid(groupID),
               HostwrightResourceUUID.isValid(fencingToken),
               resolvedGroupIdempotencyKey.range(
@@ -506,7 +410,7 @@ public struct LifecycleSagaExecutor: Sendable {
               ) != nil,
               !lockOwner.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw LifecycleSagaError.invalidIdentity(
-                "Lifecycle saga requires canonical operation, group, and fencing UUIDs plus a lock owner."
+                "Lifecycle saga requires authorized plan scope, canonical operation, group, and fencing UUIDs, and a lock owner."
             )
         }
         let normalizedFence = fencingToken.lowercased()
@@ -613,7 +517,31 @@ public struct LifecycleSagaExecutor: Sendable {
                     "Lifecycle DAG has pending nodes but no dependency-ready work."
                 )
             }
-            let wave = Array(ready.prefix(plan.parallelism))
+            let wave: [LifecyclePlanNode]
+            do {
+                let blocked = try assignedAuthority?.blockedNodes(in: ready, plan: plan, now: Date()) ?? []
+                if blocked.isEmpty {
+                    wave = Array(ready.prefix(plan.parallelism))
+                } else {
+                    let blockedKeys = Set(blocked.map(\.key))
+                    let steps = try store.operationGroupSteps.load(groupID: group.id).filter { $0.direction == .forward }
+                    let latest = Dictionary(grouping: steps, by: \.stepKey).compactMapValues(\.last)
+                    // Resolve any effects already in flight before scheduling independent work.
+                    let recovery = ready.filter {
+                        latest[$0.key]?.status == .started || latest[$0.key]?.status == .failed
+                    }
+                    let eligible = ready.filter { !blockedKeys.contains($0.key) }
+                    if !recovery.isEmpty {
+                        wave = Array(recovery.prefix(plan.parallelism))
+                    } else if !eligible.isEmpty {
+                        wave = Array(eligible.prefix(plan.parallelism))
+                    } else {
+                        wave = [blocked[0]]
+                    }
+                }
+            } catch let error as ClusterAssignmentStateError where error == .invalidAuthority || error == .staleAssignment {
+                return try staleAssignmentHold(plan: plan, group: group, completed: completed)
+            }
             switch try await executeWave(
                 plan: plan,
                 group: group,
@@ -633,6 +561,9 @@ public struct LifecycleSagaExecutor: Sendable {
             }
         }
 
+        if let hold = try assignedAuthorityHold(plan: plan, group: group, completed: completed) {
+            return hold
+        }
         if let finalizer,
            group.checkpoint != "finalizer:verified" {
             try finalizerCheckpoint(
@@ -696,6 +627,27 @@ public struct LifecycleSagaExecutor: Sendable {
         )
     }
 
+    private func assignedAuthorityHold(
+        plan: LifecyclePlan, group: OperationGroupRecord, completed: Set<String>
+    ) throws -> LifecycleSagaExecutionResult? {
+        do {
+            try assignedAuthority?.requireCurrent()
+            return nil
+        } catch let error as ClusterAssignmentStateError where error == .invalidAuthority || error == .staleAssignment {
+            return try staleAssignmentHold(plan: plan, group: group, completed: completed)
+        }
+    }
+
+    private func staleAssignmentHold(
+        plan: LifecyclePlan, group: OperationGroupRecord, completed: Set<String>
+    ) throws -> LifecycleSagaExecutionResult {
+        try safeHold(
+            plan: plan, group: group, completed: completed, checkpoint: "cluster:context-stale",
+            hint: "Worker session or assignment authority changed before the next effect.",
+            reasonCode: LifecycleRecoverySafeHoldReason.missingOwnership.rawValue
+        )
+    }
+
     private func finalizerCheckpoint(
         group: OperationGroupRecord,
         checkpoint: String
@@ -726,6 +678,9 @@ public struct LifecycleSagaExecutor: Sendable {
         completed: Set<String>,
         normalizedFence: String
     ) async throws -> LifecycleSagaWaveResult {
+        if let hold = try assignedAuthorityHold(plan: plan, group: group, completed: completed) {
+            return .terminal(hold)
+        }
         let orderedNodes = nodes.sorted { $0.key < $1.key }
         let persistedSteps = try store.operationGroupSteps.load(groupID: group.id)
         let previousStepsByKey = Dictionary(
@@ -893,6 +848,20 @@ public struct LifecycleSagaExecutor: Sendable {
                         )
                     }.value
                 )
+            }
+
+            do {
+                if let blocked = try assignedAuthority?.blockedNodes(
+                    in: activeNodes, plan: plan, now: Date()
+                ).first {
+                    return .terminal(try interrupt(
+                        plan: plan, group: group, completed: completed.union(advanced),
+                        checkpoint: "\(blocked.key):remote-dependency-wait",
+                        hint: "Resume this assignment after the control node reports fresh dependency readiness."
+                    ))
+                }
+            } catch let error as ClusterAssignmentStateError where error == .invalidAuthority || error == .staleAssignment {
+                return .terminal(try staleAssignmentHold(plan: plan, group: group, completed: completed.union(advanced)))
             }
 
             for node in activeNodes {
@@ -1304,50 +1273,10 @@ public struct LifecycleSagaExecutor: Sendable {
             }
         }
 
-        let compensationJSON = try jsonArray(
-            plan.nodes.compactMap { node -> [String: Any]? in
-                guard let compensation = node.compensation else { return nil }
-                return [
-                    "nodeKey": node.key,
-                    "action": compensation.action.rawValue,
-                    "timeoutSeconds": compensation.timeoutSeconds
-                ]
-            }
-        )
-        let record = OperationGroupRecord(
-            id: groupID,
-            operationID: operationID,
-            groupKind: "lifecycle-v1",
-            projectID: plan.projectID,
-            serviceName: nil,
-            plannedActionType: plan.command.rawValue,
-            status: .active,
-            groupIdempotencyKey: groupIdempotencyKey,
-            planHash: plan.planSHA256,
-            checkpoint: "intent-persisted",
-            lockOwner: lockOwner,
-            lockExpiresAt: renewedLease,
-            rollbackAvailable: plan.nodes.contains { $0.compensation != nil },
-            manualRecoveryHintRedacted: "",
-            createdAt: now,
-            updatedAt: now,
-            metadataJSONRedacted: try jsonObject([
-                "lifecyclePlanSchemaVersion": LifecyclePlan.currentSchemaVersion,
-                "providerID": plan.providerID.rawValue,
-                "providerGeneration": plan.providerGeneration,
-                "capabilitySHA256": plan.capabilitySHA256,
-                "parallelism": plan.parallelism
-            ]),
-            fencingToken: fencingToken,
-            intentJSONRedacted: try LifecyclePersistedIntentCodec.encode(
-                plan,
-                recoveryStateJSONRedacted: recoveryStateJSONRedacted
-            ),
-            compensationJSONRedacted: compensationJSON,
-            verificationJSONRedacted: try jsonObject([
-                "checkpoint": "intent-persisted",
-                "completedNodeKeys": []
-            ])
+        let record = try Self.intentRecord(
+            plan: plan, operationID: operationID, groupID: groupID, fencingToken: fencingToken,
+            groupIdempotencyKey: groupIdempotencyKey, lockOwner: lockOwner, lockExpiresAt: renewedLease,
+            recoveryStateJSONRedacted: recoveryStateJSONRedacted, now: now
         )
         let acquired = try store.operationGroups.acquire(record, currentTimestamp: now)
         if let group = acquired.acquired {
@@ -1561,6 +1490,12 @@ public struct LifecycleSagaExecutor: Sendable {
         currentNodes: [LifecyclePlanNode],
         reason: String
     ) async throws -> LifecycleSagaExecutionResult {
+        if plan.clusterScope != nil {
+            return try safeHold(
+                plan: plan, group: group, completed: completed, checkpoint: "cluster:compensation-safe-hold",
+                hint: reason, reasonCode: LifecycleRecoverySafeHoldReason.planningIncomplete.rawValue
+            )
+        }
         let affectedKeys = completed.union(currentNodes.map(\.key))
         let affected = plan.nodes.filter { affectedKeys.contains($0.key) }
         if let irreversible = affected.first(where: { $0.action == .runHook }) {
@@ -1994,21 +1929,7 @@ public struct LifecycleSagaExecutor: Sendable {
     }
 
     private func jsonObject(_ object: [String: Any]) throws -> String {
-        try json(object)
+        try Self.json(object)
     }
 
-    private func jsonArray(_ array: [[String: Any]]) throws -> String {
-        try json(array)
-    }
-
-    private func json(_ value: Any) throws -> String {
-        guard JSONSerialization.isValidJSONObject(value) else {
-            throw LifecycleSagaError.stateFailure("Lifecycle saga metadata was not valid JSON.")
-        }
-        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-        guard let string = String(data: data, encoding: .utf8) else {
-            throw LifecycleSagaError.stateFailure("Lifecycle saga metadata was not UTF-8.")
-        }
-        return string
-    }
 }

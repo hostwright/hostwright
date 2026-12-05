@@ -1,8 +1,10 @@
 import Foundation
 import HostwrightCore
+import HostwrightObservability
 
 package struct ClusterWorkerAssignmentJournal: Sendable {
     package enum Admission: Equatable, Sendable { case accepted, replayed }
+    package static let maximumProjectPageSize = 64
 
     private let store: SQLiteStateStore
 
@@ -10,12 +12,13 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
 
     package func accept(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
-        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord? = nil,
+        requireLiveSession: () throws -> Void = {}
     ) throws -> Admission {
         try inputs.requireMatching(binding)
         return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
             try store.withValidatedConnection { connection in
-                try connection.transaction {
+                try Self.commitAdmission(on: connection, requireLiveSession: requireLiveSession) {
                     try authority.require(on: connection)
                     let project = binding.projectUUID
                     if let previous = try latestBinding(project: project, cluster: authority.clusterUUID, on: connection) {
@@ -30,18 +33,46 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                             return .replayed
                         }
                     }
-                    let assignment = binding.assignmentUUID.uuidString.lowercased()
-                    guard try connection.query(
-                        """
-                        SELECT 1 FROM cluster_accepted_assignments
-                        WHERE assignment_uuid = ? OR (project_uuid = ? AND fencing_token = ?)
-                        """,
-                        bindings: [.text(assignment), .text(project.uuidString.lowercased()), .text(binding.fencingToken.uuidString.lowercased())]
-                    ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
+                    try Self.requireUnusedIdentity(
+                        assignment: binding.assignmentUUID, project: binding.projectUUID, fence: binding.fencingToken,
+                        cluster: authority.clusterUUID, operation: operationUUID, on: connection
+                    )
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
+                    if let intent {
+                        guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
+                              intent.plannedActionType == "up", intent.checkpoint == "intent-persisted", intent.status == .interrupted,
+                              intent.lockOwner == nil, intent.lockExpiresAt == nil, intent.planHash == binding.nodePlanSHA256,
+                              intent.groupIdempotencyKey == binding.nodePlanSHA256, intent.fencingToken == binding.fencingToken.uuidString.lowercased()
+                        else { throw ClusterAssignmentStateError.invalidBinding }
+                        try store.operationGroups.insert(intent.redacted(), on: connection)
+                    }
+                    let event = try EventLedger.clusterRecord(
+                        .assignmentAccepted, operation: ClusterOperationContext(clusterOperationUUID: operationUUID),
+                        nodeUUID: authority.nodeUUID
+                    )
+                    try EventLedger.insert(event.redacted(), on: connection)
                     return .accepted
                 }
             }
+        }
+    }
+
+    private struct HandoffRefused: StateTransactionPreservedError {
+        let cause: any Error
+    }
+
+    private static func commitAdmission(
+        on connection: SQLiteConnection, requireLiveSession: () throws -> Void, _ admit: () throws -> Admission
+    ) throws -> Admission {
+        do {
+            return try connection.transaction {
+                let admission = try admit()
+                do { try requireLiveSession() }
+                catch { throw HandoffRefused(cause: error) }
+                return admission
+            }
+        } catch let failure as HandoffRefused {
+            throw failure.cause
         }
     }
 
@@ -58,6 +89,87 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                 guard let assignment = try load(binding, on: connection) else { throw ClusterAssignmentStateError.invalidBinding }
                 try assignment.requireCurrent(on: connection)
                 return assignment
+            }
+        }
+    }
+
+    package func currentProjects(after project: UUID? = nil) throws -> [UUID] {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            let rows = try connection.query(
+                """
+                SELECT accepted.project_uuid
+                FROM cluster_accepted_assignments AS accepted
+                JOIN cluster_assignment_recovery_inputs AS inputs USING (assignment_uuid, cluster_uuid)
+                JOIN cluster_membership AS membership
+                    ON inputs.cluster_uuid = membership.cluster_uuid AND inputs.node_uuid = membership.node_uuid
+                    AND inputs.control_node_uuid = membership.control_node_uuid
+                    AND inputs.authority_sha256 = membership.ca_certificate_sha256
+                WHERE membership.singleton = 1 AND inputs.accepted_release = ? AND accepted.project_uuid > ?
+                    AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM cluster_accepted_assignments AS newer
+                        WHERE newer.cluster_uuid = accepted.cluster_uuid AND newer.project_uuid = accepted.project_uuid
+                            AND newer.generation > accepted.generation
+                    )
+                ORDER BY accepted.project_uuid LIMIT ?
+                """,
+                bindings: [
+                    .text(HostwrightIdentity.version), .text(project?.uuidString.lowercased() ?? ""),
+                    .int(Self.maximumProjectPageSize)
+                ]
+            )
+            return try rows.map { row in
+                guard let project = row[0].flatMap(UUID.init(uuidString:)) else {
+                    throw ClusterAssignmentStateError.invalidBinding
+                }
+                return project
+            }
+        }
+    }
+
+    package func withPersistedCurrent<Result>(
+        _ expected: ClusterAcceptedAssignment, _ reconcile: (ClusterAcceptedAssignment) async throws -> Result
+    ) async throws -> Result {
+        try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            guard let current = try current(project: expected.binding.projectUUID), current == expected else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            return try await reconcile(current)
+        }
+    }
+
+    package func preview<Result>(
+        _ offer: ClusterAssignmentOffer, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        _ plan: (ClusterAssignmentPlanningInput) throws -> Result
+    ) throws -> Result {
+        func requireFreshOffer() throws {
+            try store.withValidatedConnection(readOnly: true) { connection in
+                try connection.transaction {
+                    try authority.require(on: connection)
+                    if let current = try latestBinding(project: offer.projectUUID, cluster: authority.clusterUUID, on: connection),
+                       current.generation >= offer.generation {
+                        throw ClusterAssignmentStateError.staleAssignment
+                    }
+                    try Self.requireUnusedIdentity(
+                        assignment: offer.assignmentUUID, project: offer.projectUUID, fence: offer.fencingToken,
+                        cluster: authority.clusterUUID, operation: operationUUID, on: connection
+                    )
+                }
+            }
+        }
+        try requireFreshOffer()
+        let result = try plan(ClusterAssignmentPlanningInput(offer: offer, operationUUID: operationUUID, authority: authority))
+        try requireFreshOffer()
+        return result
+    }
+
+    package func requireCurrent(
+        _ assignment: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority
+    ) throws {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                try assignment.requireCurrent(on: connection)
             }
         }
     }
@@ -80,6 +192,25 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             }
             return try await execute(assignment)
         }
+    }
+
+    private static func requireUnusedIdentity(
+        assignment: UUID, project: UUID, fence: UUID, cluster: UUID, operation: UUID, on connection: SQLiteConnection
+    ) throws {
+        guard try connection.query(
+            """
+            SELECT 1 FROM cluster_accepted_assignments
+            WHERE assignment_uuid = ? OR (project_uuid = ? AND fencing_token = ?)
+            UNION ALL
+            SELECT 1 FROM cluster_accepted_assignments AS accepted
+            JOIN cluster_assignment_recovery_inputs AS recovery USING (assignment_uuid)
+            WHERE accepted.cluster_uuid = ? AND recovery.cluster_operation_uuid = ?
+            LIMIT 1
+            """,
+            bindings: [.text(assignment.uuidString.lowercased()), .text(project.uuidString.lowercased()),
+                       .text(fence.uuidString.lowercased()), .text(cluster.uuidString.lowercased()),
+                       .text(operation.uuidString.lowercased())]
+        ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
     }
 
     private func insert(

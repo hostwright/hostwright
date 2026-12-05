@@ -235,7 +235,10 @@ struct LifecycleLiveEffects:
         _ action: PlannedRuntimeAction, confirmation: RuntimeMutationConfirmation,
         node: LifecyclePlanNode
     ) async throws -> RuntimeEvent {
+        try RuntimeActivationAuthority.validate()
+        let inherited = RuntimeActivationAuthority.validator
         let event = try await RuntimeActivationAuthority.$validator.withValue({
+            try inherited?()
             try validateSchedulerActivation(action: action, node: node, fencingToken: confirmation.context?.fencingToken)
         }) {
             try await adapter.execute(action, confirmation: confirmation)

@@ -107,9 +107,14 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
     }
 
     func prepare(options: LifecycleCLIOptions) throws -> LifecycleCommandPreparation {
-        let manifestText = try hostwrightReadManifestText(
-            path: options.manifestPath,
-            environment: environment
+        try prepare(options: options, assignment: nil)
+    }
+
+    func prepare(
+        options: LifecycleCLIOptions, assignment: ClusterAssignmentPlanningInput?
+    ) throws -> LifecycleCommandPreparation {
+        let manifestText = try assignment?.inputs.canonicalManifest ?? hostwrightReadManifestText(
+            path: options.manifestPath, environment: environment
         )
         let validated = try hostwrightValidatedManifest(
             text: manifestText,
@@ -117,7 +122,7 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
             environment: environment
         )
         let manifest = validated.manifest
-        let effectiveManifestSHA256 = try lifecycleManifestSHA256(
+        let effectiveManifestSHA256 = try assignment?.inputs.manifestSHA256 ?? lifecycleManifestSHA256(
             text: manifestText,
             manifest: manifest
         )
@@ -131,32 +136,47 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
                 environment: environment
             )
         )
-        try store.migrate()
+        if assignment == nil { try store.migrate() }
         HostwrightTraceContext.session?.attach(StateTraceSink(store: store))
 
         let projectName = manifest.project ?? ""
         let projectID = "project-\(projectName)"
-        let initialProjectResourceUUID = try currentProjectResourceUUID(
-            store: store,
-            projectID: projectID,
-            fallbackBindings: []
+        let assignmentMap = try assignment.map {
+            try JSONDecoder().decode(ClusterPlacementMap.self, from: Data($0.inputs.canonicalPlacementMapJSON.utf8))
+        }
+        let baseDirectory = assignment == nil ? manifestBaseDirectory(for: options.manifestPath)
+            : URL(fileURLWithPath: store.path).deletingLastPathComponent().path
+        let assignedProject = assignment?.projectUUID.uuidString.lowercased()
+        if let assignedProject, let existing = try? store.desiredStates.loadProject(id: projectID),
+           existing.resourceUUID != assignedProject {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        func mapping(for projectUUID: String) throws -> ManifestRuntimeMappingResult {
+            let volumes = StorageLifecycleCoordinator.namedVolumeSources(
+                manifest: manifest, projectResourceUUID: projectUUID, providerRootURL: environment.storageProviderRootURL()
+            )
+            if let assignment, let assignmentMap {
+                guard assignmentMap.projectUUID == assignment.projectUUID else {
+                    throw ClusterAssignmentStateError.invalidBinding
+                }
+                return try ManifestRuntimeMapper.mapClusterSlice(
+                    manifest, placements: assignmentMap, nodeUUID: assignment.nodeUUID,
+                    controlNodeUUID: assignment.controlNodeUUID, bindMountBaseDirectory: baseDirectory,
+                    namedVolumeSources: volumes, schedulerAdmissionValidated: true
+                ).mapping
+            }
+            return ManifestRuntimeMapper.map(
+                manifest, projectResourceUUID: projectUUID, bindMountBaseDirectory: baseDirectory,
+                namedVolumeSources: volumes, schedulerAdmissionValidated: true
+            )
+        }
+        let initialProjectResourceUUID = try assignedProject ?? currentProjectResourceUUID(
+            store: store, projectID: projectID, fallbackBindings: []
         )
-        var mapping = ManifestRuntimeMapper.map(
-            manifest,
-            projectResourceUUID: initialProjectResourceUUID,
-            bindMountBaseDirectory:
-                manifestBaseDirectory(for: options.manifestPath),
-            namedVolumeSources:
-                StorageLifecycleCoordinator.namedVolumeSources(
-                    manifest: manifest,
-                    projectResourceUUID: initialProjectResourceUUID,
-                    providerRootURL: environment.storageProviderRootURL()
-                ),
-            schedulerAdmissionValidated: true
-        )
+        var mapped = try mapping(for: initialProjectResourceUUID)
         try ServiceTunnelLifecycleCoordinator
             .validateLiveCredentialPrerequisites(
-                mapping.tunnelDeclarations
+                mapped.tunnelDeclarations
             )
         let selectedProvider = try hostwrightSelectRuntimeProvider(
             requested: options.runtimeProvider,
@@ -175,33 +195,18 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
             store: store,
             projectID: projectID,
             providerID: providerID,
-            desiredState: mapping.desiredState
+            desiredState: mapped.desiredState
         )
-        let projectResourceUUID = try currentProjectResourceUUID(
-            store: store,
-            projectID: projectID,
-            fallbackBindings: resourceBindings
+        let projectResourceUUID = try assignedProject ?? currentProjectResourceUUID(
+            store: store, projectID: projectID, fallbackBindings: resourceBindings
         )
         if projectResourceUUID != initialProjectResourceUUID {
-            mapping = ManifestRuntimeMapper.map(
-                manifest,
-                projectResourceUUID: projectResourceUUID,
-                bindMountBaseDirectory:
-                    manifestBaseDirectory(for: options.manifestPath),
-                namedVolumeSources:
-                    StorageLifecycleCoordinator.namedVolumeSources(
-                        manifest: manifest,
-                        projectResourceUUID: projectResourceUUID,
-                        providerRootURL:
-                            environment.storageProviderRootURL()
-                    ),
-                schedulerAdmissionValidated: true
-            )
+            mapped = try mapping(for: projectResourceUUID)
             resourceBindings = try lifecycleBindings(
                 store: store,
                 projectID: projectID,
                 providerID: providerID,
-                desiredState: mapping.desiredState
+                desiredState: mapped.desiredState
             )
         }
         let previousDesiredState = try lifecycleHealthyDesiredState(
@@ -217,7 +222,7 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
         let exposureEnvironment = try NetworkHostEnvironmentProbe.current()
         let plannedDesiredState =
             try NetworkPortLifecycleCoordinator.resolveForPlanning(
-                desiredState: mapping.desiredState,
+                desiredState: mapped.desiredState,
                 projectID: projectID,
                 projectResourceUUID: projectResourceUUID,
                 providerID: providerID,
@@ -276,7 +281,7 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
         let selectedServices = options.serviceNames.isEmpty
             ? plannedDesiredState.services.map(\.logicalServiceName).sorted()
             : options.serviceNames.sorted()
-        let planFence = lifecyclePlanFence(
+        let planFence = assignment?.fencingToken.uuidString.lowercased() ?? lifecyclePlanFence(
             command: options.command,
             manifestSHA256: effectiveManifestSHA256,
             observationSHA256: inventory.semanticSHA256,
@@ -292,12 +297,12 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
 
         return LifecycleCommandPreparation(
             manifestSHA256: effectiveManifestSHA256,
-            manifestBaseDirectory: manifestBaseDirectory(for: options.manifestPath),
-            mappingIssues: mapping.issues,
+            manifestBaseDirectory: baseDirectory,
+            mappingIssues: mapped.issues,
             desiredState: desiredState,
-            certificates: mapping.certificates,
-            ingress: mapping.ingress,
-            tunnelDeclarations: mapping.tunnelDeclarations,
+            certificates: mapped.certificates,
+            ingress: mapped.ingress,
+            tunnelDeclarations: mapped.tunnelDeclarations,
             previousDesiredState: previousDesiredState,
             observedState: observedState,
             observationSHA256: inventory.semanticSHA256,

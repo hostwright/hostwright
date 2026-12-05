@@ -10,6 +10,7 @@ public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equa
     case negotiate
     case observe
     case localImageEvidence
+    case pullPinnedImage
     case resourceUsage
     case logs
     case networkCapabilities

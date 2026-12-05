@@ -539,7 +539,7 @@ public enum RuntimeProviderCapabilityNegotiator {
             findings.append(RuntimeProviderCompatibilityFinding(reason: .architectureUnsupported))
         }
 
-        let knownFeatures = Set(RuntimeProviderFeature.knownValues)
+        let knownFeatures = Set(RuntimeProviderFeature.knownValues + [.pinnedImagePull])
         var featureCounts: [RuntimeProviderFeature: Int] = [:]
         for status in snapshot.features {
             featureCounts[status.feature, default: 0] += 1
@@ -574,7 +574,7 @@ public enum RuntimeProviderCapabilityNegotiator {
             findings.append(RuntimeProviderCompatibilityFinding(reason: .providerMismatch))
         }
 
-        let knownFeatures = Set(RuntimeProviderFeature.knownValues)
+        let knownFeatures = Set(RuntimeProviderFeature.knownValues + [.pinnedImagePull])
         let requiredCounts = Dictionary(grouping: requiredFeatures, by: { $0 }).mapValues(\.count)
         for (feature, count) in requiredCounts where count > 1 {
             findings.append(RuntimeProviderCompatibilityFinding(reason: .featureDuplicate, feature: feature))

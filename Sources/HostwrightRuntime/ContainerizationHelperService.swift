@@ -46,66 +46,6 @@ public struct ContainerizationHelperObservation: Codable, Equatable, Sendable {
     }
 }
 
-public struct ContainerizationHelperImageRequest: Codable, Equatable, Sendable {
-    public let reference: String
-
-    public init(reference: String) {
-        self.reference = reference
-    }
-}
-
-public struct ContainerizationHelperImageEvidence: Codable, Equatable, Sendable {
-    public let reference: String
-    public let descriptorDigest: String
-    public let variantDigest: String
-    public let architecture: String
-    public let operatingSystem: String
-
-    public init(
-        reference: String,
-        descriptorDigest: String,
-        variantDigest: String,
-        architecture: String,
-        operatingSystem: String
-    ) {
-        self.reference = reference
-        self.descriptorDigest = descriptorDigest
-        self.variantDigest = variantDigest
-        self.architecture = architecture
-        self.operatingSystem = operatingSystem
-    }
-
-    public init(_ evidence: RuntimeLocalImageEvidence) {
-        self.init(
-            reference: evidence.reference,
-            descriptorDigest: evidence.descriptorDigest,
-            variantDigest: evidence.variantDigest,
-            architecture: evidence.architecture,
-            operatingSystem: evidence.operatingSystem
-        )
-    }
-
-    public static func verifiedLocalImage(
-        reference: String, storedDescriptorDigest: String, variantDigest: String, architecture: String, operatingSystem: String
-    ) throws -> Self {
-        let reference = try RuntimeImageLifecycleContract.validatedReference(reference)
-        let stored = try RuntimeImageLifecycleContract.validatedDigest(storedDescriptorDigest)
-        let variant = try RuntimeImageLifecycleContract.validatedDigest(variantDigest)
-        let parts = reference.split(separator: "@", omittingEmptySubsequences: false)
-        let descriptor: String
-        if parts.count == 2 {
-            let pinned = try RuntimeImageLifecycleContract.validatedDigest(String(parts[1]))
-            // The SDK wraps a single image manifest in a local index.
-            guard pinned == stored || pinned == variant else { throw RuntimeImageDigestLockError.evidenceMismatch }
-            descriptor = pinned
-        } else {
-            descriptor = stored
-        }
-        return Self(reference: reference, descriptorDigest: descriptor, variantDigest: variant,
-                    architecture: architecture, operatingSystem: operatingSystem)
-    }
-}
-
 public struct ContainerizationHelperResourceRequest: Codable, Equatable, Sendable {
     public let resourceIdentifier: String
 
@@ -454,6 +394,7 @@ public protocol ContainerizationHelperBackend: Sendable {
     func negotiate() async throws -> RuntimeCapabilitySnapshot
     func observe(_ request: ContainerizationHelperObservePayload) async throws -> ContainerizationHelperObservation
     func localImageEvidence(_ request: ContainerizationHelperImageRequest) async throws -> ContainerizationHelperImageEvidence
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult
     func resourceUsage(_ request: ContainerizationHelperResourceRequest) async throws -> ContainerizationHelperResourceUsage
     func logs(_ request: ContainerizationHelperLogsRequest) async throws -> ContainerizationHelperLogs
     func networkCapabilities() async throws -> RuntimeNetworkProviderCapabilities
@@ -504,6 +445,10 @@ public protocol ContainerizationHelperBackend: Sendable {
 }
 
 public extension ContainerizationHelperBackend {
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult {
+        throw ContainerizationHelperBackendError.unavailable("Pinned image pull is unavailable.")
+    }
+
     func shutdownIfIdle() async -> Bool { false }
 
     func networkCapabilities() async throws -> RuntimeNetworkProviderCapabilities {
@@ -650,6 +595,39 @@ public actor ContainerizationHelperDispatcher {
                     try Self.requireText(request.payload.reference)
                 },
                 action: { [backend] request in try await backend.localImageEvidence(request.payload) }
+            )
+        case .pullPinnedImage:
+            return try await execute(
+                payload: payload, operation: operation, nowUnixMilliseconds: nowUnixMilliseconds,
+                payloadType: ContainerizationHelperPinnedImagePull.self,
+                validate: { request in
+                    guard request.mutationContext == nil,
+                          request.deadlineUnixMilliseconds - nowUnixMilliseconds <= 240_000 else {
+                        throw ContainerizationHelperServiceError.invalidPayload
+                    }
+                },
+                action: { [backend] request in
+                    let pin = try request.payload.requireConfirmed(capabilitySHA256: request.capabilityDigest,
+                                                                  idempotencyKey: request.idempotencyKey)
+                    let remaining = request.deadlineUnixMilliseconds - nowUnixMilliseconds
+                    let result = try await withThrowingTaskGroup(of: ContainerizationHelperPinnedImagePullResult.self) { tasks in
+                        tasks.addTask { try await backend.pullPinnedImage(reference: pin.reference, digest: pin.digest) }
+                        tasks.addTask {
+                            try await Task.sleep(for: .milliseconds(remaining))
+                            throw ContainerizationHelperProtocolError.expiredDeadline
+                        }
+                        defer { tasks.cancelAll() }
+                        guard let result = try await tasks.next() else { throw CancellationError() }
+                        return result
+                    }
+                    let evidence = result.evidence
+                    guard evidence.reference == pin.reference, evidence.descriptorDigest == pin.digest,
+                          evidence.operatingSystem == "linux", evidence.architecture == "arm64" else {
+                        throw ContainerizationHelperServiceError.invalidPayload
+                    }
+                    _ = try RuntimeImageLifecycleContract.validatedDigest(evidence.variantDigest)
+                    return result
+                }
             )
         case .resourceUsage:
             return try await execute(

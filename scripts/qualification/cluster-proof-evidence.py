@@ -69,7 +69,11 @@ S2_REPLICAS = {("api", 0), ("db", 0), ("queue", 0), ("web", 0), ("web", 1)}
 S5_CONTROL_SCAN = "control-redaction.json"
 S5_WORKER_SCAN = "worker-redaction.json"
 S5_GRANT = "secret-grant.json"
-S5_RECEIPTS = {S5_CONTROL_SCAN, S5_WORKER_SCAN, S5_GRANT}
+S5_BEFORE = "secret-status-before.json"
+S5_AFTER = "secret-status-after.json"
+S5_SCALE_DOWN = "secret-scale-down.json"
+S5_WORKER_EVENTS = "secret-worker-events.json"
+S5_RECEIPTS = {S5_CONTROL_SCAN, S5_WORKER_SCAN, S5_GRANT, S5_BEFORE, S5_AFTER, S5_SCALE_DOWN, S5_WORKER_EVENTS}
 S5_SURFACES = {"logs": "logs.txt", "events": "events.jsonl", "state": "state.sqlite3", "diagnostics": "diagnostics.txt"}
 S5_SIDECARS = {"stateWAL": "state.sqlite3-wal", "stateJournal": "state.sqlite3-journal"}
 S5_SURFACE_LIMIT = 256 * 1024 * 1024
@@ -511,7 +515,8 @@ def scan_secret_surfaces(directory, raw_node, raw_project, config, canaries):
 
 
 def validate_secret_surface_scans(receipt, documents, config):
-    require(S5_RECEIPTS <= documents.keys() and receipt["checks"]["redacted-surfaces"] == S5_CONTROL_SCAN,
+    require({S5_CONTROL_SCAN, S5_WORKER_SCAN, S5_GRANT} <= documents.keys()
+            and receipt["checks"]["redacted-surfaces"] == S5_CONTROL_SCAN,
             "S5 redaction requires both local surface scans and the exact project grant")
     grant = documents[S5_GRANT]
     require(isinstance(grant, dict) and grant.keys() == {"kind", "allowed", "nodeUUID", "projectUUID"}
@@ -535,6 +540,96 @@ def validate_secret_surface_scans(receipt, documents, config):
                     and type(value["bytes"]) is int and (0 if surface in S5_SIDECARS else 1) <= value["bytes"] <= S5_SURFACE_LIMIT,
                     "S5 malformed surface scan digest or length")
 
+    validate_secret_scale_down(receipt, documents, config, project, worker)
+
+
+def s5_running_status(page, project, nodes):
+    require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
+            and reported_uuid(page.get("projectUUID")) == project and reported_uuid(page.get("operationUUID"))
+            and page.get("nextReplicaOffset") is None
+            and isinstance(page.get("replicas"), list) and 1 <= len(page["replicas"]) <= 4,
+            "S5 needs a complete project status page")
+    replicas = {}
+    for row in page["replicas"]:
+        require(isinstance(row, dict) and isinstance(row.get("service"), str)
+                and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", row["service"])
+                and type(row.get("index")) is int and row["index"] >= 0,
+                "S5 status contains a malformed replica")
+        key = row["service"], row["index"]
+        node, placement = reported_uuid(row.get("nodeUUID")), reported_uuid(row.get("placementID"))
+        generation, observation = row.get("assignmentGeneration"), row.get("observation")
+        require(key not in replicas and node in nodes and placement is not None
+                and type(generation) is int and generation > 0 and row.get("assignmentOutcome") == "executed"
+                and row.get("observationStatus") == "observed" and isinstance(observation, dict)
+                and observation.get("lifecycle") == "running"
+                and reported_uuid(observation.get("resourceUUID")) == placement,
+                "S5 needs exact running assignments")
+        instance = reported_uuid(observation.get("runtimeInstanceUUID"))
+        observed_at = observation.get("observedAtMilliseconds")
+        require(instance is not None and instance != placement and type(observed_at) is int and observed_at > 0,
+                "S5 needs a time and native instance for every observation")
+        replicas[key] = {"node": node, "placement": placement, "instance": instance,
+                         "generation": generation, "observedAt": observed_at}
+    require(len({row["placement"] for row in replicas.values()}) == len(replicas)
+            and len({row["instance"] for row in replicas.values()}) == len(replicas),
+            "S5 needs distinct replicas and native instances")
+    return reported_uuid(page["operationUUID"]), replicas
+
+
+def validate_secret_scale_down(receipt, documents, config, project, worker):
+    checks = receipt["checks"]
+    require({S5_BEFORE, S5_AFTER, S5_SCALE_DOWN, S5_WORKER_EVENTS} <= documents.keys()
+            and checks["delivered-after-grant"] == S5_WORKER_EVENTS and checks["removed-on-scale-down"] == S5_SCALE_DOWN,
+            "S5 needs the worker event page, both status pages, and the confirmed scale-down receipt")
+    nodes = {config["controlNodeUUID"], *config["workerNodeUUIDs"]}
+    before_operation, before = s5_running_status(documents[S5_BEFORE], project, nodes)
+    after_operation, after = s5_running_status(documents[S5_AFTER], project, nodes)
+    removed = before.keys() - after.keys()
+    require(after.keys() < before.keys() and before_operation != after_operation
+            and any(before[key]["node"] == worker for key in removed)
+            and any(row["node"] == worker for row in after.values()),
+            "S5 must remove a granted worker replica on scale-down and retain a running peer")
+    for key, retained in after.items():
+        original = before[key]
+        require(all(retained[field] == original[field] for field in ("node", "placement", "instance"))
+                and retained["observedAt"] > original["observedAt"]
+                and retained["generation"] >= original["generation"] + int(retained["node"] == worker),
+                "S5 scale-down must keep the exact retained replicas and advance the worker assignment")
+
+    confirmation = documents[S5_SCALE_DOWN]
+    outcomes = confirmation.get("nodes") if isinstance(confirmation, dict) else None
+    expected = {row["node"] for row in before.values()}
+    require(isinstance(outcomes, list) and len(outcomes) == len(expected)
+            and reported_uuid(confirmation.get("operationUUID")) == after_operation
+            and reported_uuid(confirmation.get("projectUUID")) == project and digest(confirmation.get("clusterPlanSHA256"))
+            and confirmation.get("retryArguments") is None
+            and all(isinstance(outcome, dict) and isinstance(outcome.get("outcome"), dict)
+                    and outcome["outcome"].get("status") == "executed" for outcome in outcomes)
+            and {reported_uuid(outcome.get("nodeUUID")) for outcome in outcomes} == expected,
+            "S5 scale-down confirmation must complete the exact new operation on all bound nodes")
+
+    page = documents[S5_WORKER_EVENTS]
+    entries = page.get("events") if isinstance(page, dict) else None
+    require(isinstance(entries, list) and 1 <= len(entries) <= 1000 and all(isinstance(entry, dict) for entry in entries)
+            and page.get("kind") == "cluster.events" and page.get("schemaVersion") == 1
+            and page.get("mode") == "cursor-page" and page.get("status") == "ready"
+            and isinstance(page.get("nextCursor"), str) and entries[-1].get("cursor") == page["nextCursor"],
+            "S5 requires a bounded local worker event page")
+    delivered = set()
+    revoked = set()
+    for entry in entries:
+        kind, operation = entry.get("type"), reported_uuid(entry.get("clusterOperationUUID"))
+        if (kind, operation) not in {("cluster.secret.delivered", before_operation), ("cluster.secret.revoked", after_operation)}:
+            continue
+        raw = entry.get("payloadJSONRedacted")
+        require(isinstance(raw, str) and len(raw.encode()) <= 2048, "S5 needs the redacted event payload")
+        event = decode(raw.encode())
+        require(isinstance(event, dict) and reported_uuid(event.get("nodeUUID")) == worker
+                and reported_uuid(event.get("clusterOperationUUID")) == operation
+                and isinstance(event.get("name"), str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", event["name"]),
+                "S5 secret event does not identify the exact worker, operation, and secret name")
+        (delivered if kind == "cluster.secret.delivered" else revoked).add(event["name"])
+    require(delivered & revoked, "S5 needs matching delivery and scale-down revocation events")
 
 def validate_scenario(scenario, receipt, names, config):
     fields = {"receiptBinding", "outcome", "durationMilliseconds", "checks", "nodeEvidence"}

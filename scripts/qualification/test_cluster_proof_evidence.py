@@ -832,6 +832,8 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
     def test_s5_bundle_requires_both_scans_and_exact_node_evidence(self):
         checks = dict.fromkeys(PROOF.CHECKS["S5"], "transcript.txt")
         checks["redacted-surfaces"] = PROOF.S5_CONTROL_SCAN
+        checks["delivered-after-grant"] = PROOF.S5_WORKER_EVENTS
+        checks["removed-on-scale-down"] = PROOF.S5_SCALE_DOWN
         receipt = fixture_receipt("S5", "passed", checks, {
             node: {"auditHeadSHA256": "a" * 64, "eventCursor": 1, "stateSHA256": "b" * 64}
             for node in (CONTROL, WORKER)
@@ -840,6 +842,35 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
             "scenario.json": receipt, PROOF.S5_CONTROL_SCAN: self.scan(CONTROL), PROOF.S5_WORKER_SCAN: self.scan(),
             PROOF.S5_GRANT: {"kind": "cluster.policy.secrets", "allowed": True, "nodeUUID": WORKER, "projectUUID": self.project},
         }
+
+        original, reduced = str(uuid.uuid4()), str(uuid.uuid4())
+        replicas = [str(uuid.uuid4()), str(uuid.uuid4())]
+        instances = [str(uuid.uuid4()), str(uuid.uuid4())]
+
+        def status(operation, generation, count):
+            return {"kind": "status.cluster.project", "projectUUID": self.project, "operationUUID": operation,
+                    "replicas": [
+                        {"service": "api", "index": i, "nodeUUID": WORKER, "placementID": replicas[i],
+                         "assignmentGeneration": generation, "assignmentOutcome": "executed", "observationStatus": "observed",
+                         "observation": {"lifecycle": "running", "resourceUUID": replicas[i],
+                                         "runtimeInstanceUUID": instances[i], "observedAtMilliseconds": generation}}
+                        for i in range(count)
+                    ]}
+
+        def event(kind, operation):
+            return {"type": "cluster.secret." + kind, "clusterOperationUUID": operation, "cursor": kind,
+                    "payloadJSONRedacted": PROOF.encoded({
+                        "nodeUUID": WORKER, "clusterOperationUUID": operation, "name": "API_TEST_VALUE",
+                    }).decode()}
+
+        documents.update({
+            PROOF.S5_BEFORE: status(original, 1, 2), PROOF.S5_AFTER: status(reduced, 2, 1),
+            PROOF.S5_SCALE_DOWN: {"projectUUID": self.project, "operationUUID": reduced,
+                                 "clusterPlanSHA256": "c" * 64, "nodes": [{"nodeUUID": WORKER, "outcome": {"status": "executed"}}]},
+            PROOF.S5_WORKER_EVENTS: {"kind": "cluster.events", "schemaVersion": 1, "status": "ready",
+                                    "mode": "cursor-page", "nextCursor": "revoked",
+                                    "events": [event("delivered", original), event("revoked", reduced)]},
+        })
 
         def collect():
             captures = {name: PROOF.encoded(document) for name, document in documents.items()}
@@ -858,6 +889,23 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(PROOF.Rejected, "control and granted worker"):
             collect()
         documents[PROOF.S5_WORKER_SCAN]["nodeUUID"] = WORKER
+        documents[PROOF.S5_AFTER] = status(reduced, 2, 2)
+        with self.assertRaisesRegex(PROOF.Rejected, "must remove a granted worker replica"):
+            collect()
+        documents[PROOF.S5_AFTER] = status(reduced, 2, 1)
+        documents[PROOF.S5_AFTER]["replicas"][0]["observation"]["runtimeInstanceUUID"] = str(uuid.uuid4())
+        with self.assertRaisesRegex(PROOF.Rejected, "exact retained replicas"):
+            collect()
+        documents[PROOF.S5_AFTER] = status(reduced, 2, 1)
+        documents[PROOF.S5_SCALE_DOWN]["operationUUID"] = original
+        with self.assertRaisesRegex(PROOF.Rejected, "exact new operation"):
+            collect()
+        documents[PROOF.S5_SCALE_DOWN]["operationUUID"] = reduced
+        documents[PROOF.S5_WORKER_EVENTS]["events"][-1] = event("revoked", original)
+        with self.assertRaisesRegex(PROOF.Rejected, "matching delivery and scale-down revocation"):
+            collect()
+        documents[PROOF.S5_WORKER_EVENTS]["events"][-1] = event("revoked", reduced)
+        self.assertEqual(collect()[0], "passed")
         del documents[PROOF.S5_WORKER_SCAN]["surfaces"]["state"]
         with self.assertRaisesRegex(PROOF.Rejected, "must cover logs"):
             collect()

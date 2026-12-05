@@ -157,8 +157,19 @@ canary at the hidden prompt. Save the successful outputs as
 `S5/control-redaction.json` and `S5/worker-redaction.json`. Reference
 `control-redaction.json` for `redacted-surfaces`. The reports contain file
 sizes and SHA-256 digests. The scanner rejects files containing the canary in
-plain text, base64, or UTF-16. Separately capture the pre-grant refusal, actual
-delivery, and removal on scale-down.
+plain text, base64, or UTF-16. Capture the pre-grant refusal separately.
+
+Run the S5 project with two replicas on the granted worker. Save the full
+`hostwright status --cluster --project <project-uuid> --json` result before
+and after reducing the replica count as `secret-status-before.json` and
+`secret-status-after.json`. Save the confirmed `up --confirm-plan <sha256>
+--json` response as `secret-scale-down.json` and reference it for
+`removed-on-scale-down`. Capture a local `hostwright cluster events --json`
+page on the worker as `secret-worker-events.json` for
+`delivered-after-grant`. Include the delivery event for the original
+operation and the revocation event for the scale-down operation. The verifier
+matches the worker and secret name across the two events, confirms that the
+original peer is still running, and checks that the replica count fell.
 
 For S7, save `hostwright logs <service> --cluster --project <project-uuid>
 --replica <index> --tail <count> --json` as `replica-logs.json`. Save the

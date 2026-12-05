@@ -81,16 +81,20 @@ enum DaemonClusterHeartbeats {
            await confirmRotation(candidate, target: target, authority: authority, enrollment: enrollment,
                                  previous: previous, links: links, rotation: rotation) { return }
         let worker: DaemonClusterControlLinks.Link
+        let measuredOnConnect: Bool
         do {
             if let previous, previous.target == target, previous.authority == authority {
                 try authorityRepository.requireActiveWorker(
                     target.nodeUUID, authority: authority, presentedLeaf: .server(target.serverSHA256)
                 )
                 worker = previous
+                measuredOnConnect = false
             } else {
                 worker = try await establish(
-                    target, authority: authority, enrollment: enrollment, repository: authorityRepository, links: links, events: events
+                    target, authority: authority, enrollment: enrollment, repository: authorityRepository, links: links,
+                    roster: roster, events: events
                 )
+                measuredOnConnect = true
             }
         } catch {
             if let previous { links.discard(previous) }
@@ -101,7 +105,9 @@ enum DaemonClusterHeartbeats {
             throw error
         }
         do {
-            _ = try await receiveHeartbeat(worker, roster: roster, links: links, events: events, timeout: exchangeTimeout)
+            if !measuredOnConnect {
+                _ = try await receiveHeartbeat(worker, roster: roster, links: links, events: events, timeout: exchangeTimeout)
+            }
         } catch {
             links.discard(worker)
             throw error
@@ -114,28 +120,56 @@ enum DaemonClusterHeartbeats {
         events: EventLedger, timeout: Duration, sampleAt: ContinuousClock.Instant? = nil
     ) async throws -> ClusterNodeCapacityReport {
         let observation = try await worker.session.readMeasuredCompatibleCapacity(timeout: timeout)
-        let authority = worker.authority
-        let node = worker.target.nodeUUID
         let recorded = try links.recordForCurrent(worker) {
             try Task.checkCancellation()
-            try roster.recordWorkerReport(observation.report, authenticatedWorker: .init(
-                clusterUUID: authority.clusterUUID, nodeUUID: node, certificateGeneration: authority.authorityGeneration,
-                authoritySHA256: worker.session.worker.authorityCertificateSHA256,
-                presentedLeaf: .server(worker.session.worker.certificateSHA256)
-            ), authority: authority)
-            guard let sample = worker.session.sampleAcceptedHeartbeat(observation, at: sampleAt) else { return }
-            let measurement = ClusterLinkMeasurement(
-                roundTripMilliseconds: sample.roundTripMilliseconds, bytesTransferred: sample.bytesTransferred,
-                openStreams: sample.openStreams, heartbeatAgeMilliseconds: sample.heartbeatAgeMilliseconds
-            )
-            if (try? events.appendClusterEvent(
-                .linkHeartbeat, operation: .init(clusterOperationUUID: worker.session.clusterOperationUUID), nodeUUID: node, link: measurement
-            )) != nil {
-                worker.session.recordPublishedHeartbeatSample(sample)
-            }
+            try acceptReport(observation.report, from: worker, roster: roster)
+            sampleHeartbeat(observation, from: worker, events: events, sampleAt: sampleAt)
         }
         guard recorded else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         return observation.report
+    }
+
+    static func registerMeasuredLink(
+        _ worker: DaemonClusterControlLinks.Link, repository: ClusterWorkerRemovalRepository,
+        roster: ClusterNodeRepository, links: DaemonClusterControlLinks, events: EventLedger, timeout: Duration,
+        sampleAt: ContinuousClock.Instant? = nil
+    ) async throws -> ClusterNodeCapacityReport {
+        let observation = try await worker.session.readMeasuredCompatibleCapacity(timeout: timeout)
+        try links.register(worker, repository: repository) {
+            try acceptReport(observation.report, from: worker, roster: roster)
+        }
+        guard links.recordForCurrent(worker, {
+            sampleHeartbeat(observation, from: worker, events: events, sampleAt: sampleAt)
+        }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        return observation.report
+    }
+
+    private static func acceptReport(
+        _ report: ClusterNodeCapacityReport, from worker: DaemonClusterControlLinks.Link, roster: ClusterNodeRepository
+    ) throws {
+        let authority = worker.authority
+        try roster.recordWorkerReport(report, authenticatedWorker: .init(
+            clusterUUID: authority.clusterUUID, nodeUUID: worker.target.nodeUUID, certificateGeneration: authority.authorityGeneration,
+            authoritySHA256: worker.session.worker.authorityCertificateSHA256,
+            presentedLeaf: .server(worker.session.worker.certificateSHA256)
+        ), authority: authority)
+    }
+
+    private static func sampleHeartbeat(
+        _ observation: ClusterEnrolledHeartbeat.ControlSession.CapacityObservation, from worker: DaemonClusterControlLinks.Link,
+        events: EventLedger, sampleAt: ContinuousClock.Instant?
+    ) {
+        guard let sample = worker.session.sampleAcceptedHeartbeat(observation, at: sampleAt) else { return }
+        let measurement = ClusterLinkMeasurement(
+            roundTripMilliseconds: sample.roundTripMilliseconds, bytesTransferred: sample.bytesTransferred,
+            openStreams: sample.openStreams, heartbeatAgeMilliseconds: sample.heartbeatAgeMilliseconds
+        )
+        if (try? events.appendClusterEvent(
+            .linkHeartbeat, operation: .init(clusterOperationUUID: worker.session.clusterOperationUUID),
+            nodeUUID: worker.target.nodeUUID, link: measurement
+        )) != nil {
+            worker.session.recordPublishedHeartbeatSample(sample)
+        }
     }
 
     private static func confirmRotation(
@@ -157,12 +191,13 @@ enum DaemonClusterHeartbeats {
     private static func establish(
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
         enrollment: ClusterEnrollmentAuthority, repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks,
-        events: EventLedger
+        roster: ClusterNodeRepository, events: EventLedger
     ) async throws -> DaemonClusterControlLinks.Link {
         let session = try await connect(target, authority: authority, enrollment: enrollment, authorityRepository: repository)
         let entry = DaemonClusterControlLinks.Link(target: target, authority: authority, session: session, events: events)
         do {
-            try links.register(entry, repository: repository)
+            _ = try await registerMeasuredLink(entry, repository: repository, roster: roster, links: links,
+                                               events: events, timeout: exchangeTimeout)
             return entry
         } catch {
             session.cancel()

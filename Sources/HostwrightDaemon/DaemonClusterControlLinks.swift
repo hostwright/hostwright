@@ -34,12 +34,13 @@ final class DaemonClusterControlLinks: Sendable {
         }
     }
 
-    func register(_ link: Link, repository: ClusterWorkerRemovalRepository) throws {
+    func register(_ link: Link, repository: ClusterWorkerRemovalRepository, acceptReport: () throws -> Void = {}) throws {
         let discarded = try links.withLock { active in
             try Task.checkCancellation()
             try repository.requireActiveWorker(
                 link.target.nodeUUID, authority: link.authority, presentedLeaf: .server(link.session.worker.certificateSHA256)
             )
+            try acceptReport()
             let previous = active.updateValue(link, forKey: link.target.nodeUUID)
             if let previous {
                 previous.session.fence()

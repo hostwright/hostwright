@@ -175,7 +175,6 @@ private struct MeasuredWorkerLink: Sendable {
                 generation: authority.authorityGeneration, after: nil, limit: 1, now: Date()
             ).first)
             let entry = DaemonClusterControlLinks.Link(target: target, authority: authority, session: session, events: controlStore.events)
-            try links.register(entry, repository: repository)
             defer { links.discard(entry) }
             let start = ContinuousClock.now
             func receive(at elapsed: Int) async throws -> ClusterNodeCapacityReport {
@@ -184,7 +183,12 @@ private struct MeasuredWorkerLink: Sendable {
                     sampleAt: start.advanced(by: .seconds(elapsed))
                 )
             }
-            let first = try await receive(at: 0)
+            XCTAssertNil(links.link(for: workerID))
+            let first = try await DaemonClusterHeartbeats.registerMeasuredLink(
+                entry, repository: repository, roster: roster, links: links, events: controlStore.events, timeout: timeout, sampleAt: start
+            )
+            XCTAssertEqual(links.link(for: workerID)?.id, entry.id)
+            XCTAssertEqual(try roster.load(nameOrUUID: workerID.uuidString)?.capacity, first)
             let ongoing = try await session.openStream(priority: .bulk)
             defer { ongoing.cancel() }
             let middle = try await receive(at: 2)

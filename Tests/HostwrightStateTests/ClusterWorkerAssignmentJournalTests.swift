@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCore
+import HostwrightObservability
 @testable import HostwrightState
 import XCTest
 
@@ -53,11 +54,20 @@ extension HostwrightStateTests {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
             }
             let successor = try scope.assignment(project: project, generation: 2)
-            XCTAssertEqual(try reopened.accept(successor.binding, inputs: successor.inputs, operationUUID: UUID(), authority: authority), .accepted)
+            let successorOperation = UUID()
+            XCTAssertEqual(try reopened.accept(
+                successor.binding, inputs: successor.inputs, operationUUID: successorOperation, authority: authority
+            ), .accepted)
             XCTAssertThrowsError(try reopened.accept(first.binding, inputs: first.inputs, operationUUID: operation, authority: authority)) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
             XCTAssertEqual(try reopened.current(project: project)?.binding, successor.binding)
+
+            let events = try SQLiteStateStore(path: database.path).events.streamPage(after: nil).events
+            XCTAssertEqual(events.map(\.event.type), Array(repeating: ClusterEventKind.assignmentAccepted.rawValue, count: 2))
+            let records = try events.map { try XCTUnwrap(ClusterEventPayload.decode($0.event)) }
+            XCTAssertEqual(records.map(\.clusterOperationUUID), [operation, successorOperation])
+            XCTAssertEqual(records.map(\.nodeUUID), [scope.worker, scope.worker])
         }
     }
 

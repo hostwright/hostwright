@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCore
+import HostwrightObservability
 
 package struct ClusterWorkerAssignmentJournal: Sendable {
     package enum Admission: Equatable, Sendable { case accepted, replayed }
@@ -39,6 +40,11 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                         bindings: [.text(assignment), .text(project.uuidString.lowercased()), .text(binding.fencingToken.uuidString.lowercased())]
                     ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
+                    let event = try EventLedger.clusterRecord(
+                        .assignmentAccepted, operation: ClusterOperationContext(clusterOperationUUID: operationUUID),
+                        nodeUUID: authority.nodeUUID
+                    )
+                    try EventLedger.insert(event.redacted(), on: connection)
                     return .accepted
                 }
             }

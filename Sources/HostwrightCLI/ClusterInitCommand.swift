@@ -3,6 +3,15 @@ import HostwrightCore
 import HostwrightState
 
 enum ClusterInitCommand {
+    static func parse(arguments: [String]) throws -> CLICommand {
+        if arguments.count == 2 { return .clusterInit(output: .text) }
+        if Array(arguments.dropFirst(2)) == ["--json"] { return .clusterInit(output: .json) }
+        guard arguments.count == 4, arguments[2] == "--output" else {
+            throw CLIUsageError("cluster init accepts only --json or --output text|json.")
+        }
+        return .clusterInit(output: try CLICommand.parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
+    }
+
     static func run(output: CLIOutputFormat, environment: CLIEnvironment) throws -> CLIRunResult {
         guard let initialize = environment.initializeCluster else {
             throw HostwrightDiagnostic(

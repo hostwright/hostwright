@@ -116,7 +116,7 @@ public enum SchedulerOrdering {
     }
 }
 
-internal enum SchedulerCanonicalization {
+package enum SchedulerCanonicalization {
     static func resourceName(_ value: String) throws -> String {
         guard !value.isEmpty,
               value == value.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -167,7 +167,7 @@ internal enum SchedulerCanonicalization {
         return Array(Set(canonical)).sorted()
     }
 
-    static func labels(
+    package static func labels(
         _ labels: [String: String],
         field: String
     ) throws -> [String: String] {

@@ -242,6 +242,7 @@ public enum CLICommand: Equatable, Sendable {
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeRemove(ClusterNodeRemoveOptions)
     case nodeReset(ClusterWorkerResetOptions)
+    case nodeMetadata(ClusterNodeMetadataOptions)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
@@ -328,7 +329,7 @@ public enum CLICommand: Equatable, Sendable {
         case "cluster":
             switch arguments.dropFirst().first {
             case "init":
-                return try clusterInitCommand(arguments: arguments)
+                return try ClusterInitCommand.parse(arguments: arguments)
             case "events":
                 return try eventsCommand(arguments: Array(arguments.dropFirst()), clusterOnly: true)
             default:
@@ -2614,15 +2615,6 @@ public enum CLICommand: Equatable, Sendable {
         if approvalRequired, approvalRecordPath == nil {
             throw CLIUsageError("\(commandName) requires --approval-record for a profile-aware confirmed mutation.")
         }
-    }
-
-    private static func clusterInitCommand(arguments: [String]) throws -> CLICommand {
-        if arguments.count == 2 { return .clusterInit(output: .text) }
-        if Array(arguments.dropFirst(2)) == ["--json"] { return .clusterInit(output: .json) }
-        guard arguments.count == 4, arguments[2] == "--output" else {
-            throw CLIUsageError("cluster init accepts only --json or --output text|json.")
-        }
-        return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
     }
 
     static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {

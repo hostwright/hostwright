@@ -78,6 +78,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     private struct Pending: Sendable {
         let confirmation: Confirmation
+        let placementPins: [UUID: ClusterNodeRepository.PlacementPin]
         let publishedAt: Date
     }
 
@@ -154,6 +155,14 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let workers = Set(placement.replicas.map(\.nodeUUID)).sorted { $0.uuidString < $1.uuidString }.map { node in
             WorkerOffer(nodeUUID: node, assignmentUUID: UUID(), fence: UUID())
         }
+        let selection = Dictionary(uniqueKeysWithValues: candidates.map { ($0.nodeID, $0) })
+        let placementPins = try Dictionary(uniqueKeysWithValues: workers.map { worker in
+            guard let report = roster.reports[worker.nodeUUID], let metadata = roster.metadataDigests[worker.nodeUUID],
+                  let name = selection[worker.nodeUUID]?.snapshot.labels["hostwright.io/node"] else {
+                throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
+            }
+            return (worker.nodeUUID, ClusterNodeRepository.PlacementPin(name: name, metadataDigest: metadata, report: report))
+        })
         let offers = try Self.makeOffers(workers: workers, placement: placement, canonical: canonical)
         let preview = try await dispatch.preview(
             offers: offers, operationUUID: operation, command: .up,
@@ -172,7 +181,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
             guard entries.count < 16 else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "There are too many pending cluster plans.")
             }
-            entries[digest] = Pending(confirmation: confirmation, publishedAt: now)
+            guard entries[digest] == nil else { throw ClusterPlanCommitmentError.confirmationMismatch }
+            entries[digest] = Pending(confirmation: confirmation, placementPins: placementPins, publishedAt: now)
         }
         return try render(
             digest: digest, operation: operation, status: "planned",
@@ -194,7 +204,9 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let groups = store.operationGroups
         let existing = try groups.latest(groupIdempotencyKey: key)
         let confirmation: Confirmation
+        let placementPins: [UUID: ClusterNodeRepository.PlacementPin]
         if let existing {
+            placementPins = [:]
             guard existing.planHash == digest, existing.groupKind == "cluster-initial-up",
                   existing.status == .active || existing.status == .succeeded else {
                 throw ClusterPlanCommitmentError.confirmationMismatch
@@ -210,6 +222,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 throw ClusterPlanCommitmentError.confirmationMismatch
             }
             confirmation = saved.confirmation
+            placementPins = saved.placementPins
         }
         guard confirmation.subject == subject, confirmation.manifestSHA256 == manifestSHA256,
               confirmation.placement.projectUUID == project, confirmation.commitment.clusterPlanSHA256 == digest,
@@ -250,12 +263,18 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 caller, subject: subject, project: project, digest: digest,
                 timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
             )
-            let entry = try journal.begin(
-                operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
-                options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
-                               parallelism: options.parallelism, recoveryAuthorization: recovery),
-                assignments: assignments, authority: authority
-            )
+            let entry: ClusterInitialUpJournal.Entry
+            do {
+                entry = try journal.begin(
+                    operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
+                    options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
+                                   parallelism: options.parallelism, recoveryAuthorization: recovery),
+                    assignments: assignments, placementPins: placementPins, authority: authority
+                )
+            } catch SchedulerAdmissionError.staleInput(field: "cluster-placement") {
+                _ = pending.withLock { $0.removeValue(forKey: digest) }
+                throw HostwrightDiagnostic(code: .daemonConflict, message: "Worker placement changed. Run a new cluster Up dry run.")
+            }
             _ = pending.withLock { $0.removeValue(forKey: digest) }
             return try await replay(entry, options: options)
         }

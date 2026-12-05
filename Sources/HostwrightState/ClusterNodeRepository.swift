@@ -52,6 +52,22 @@ enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
 }
 
 package struct ClusterNodeRepository: Sendable {
+    package struct PlacementPin: Equatable, Sendable {
+        private let name: String
+        private let metadataDigest: String
+        private let generation: Int64
+        private let capacityDigest: String
+        private let posture: SchedulerHostPosture
+
+        package init(name: String, metadataDigest: String, report: ClusterNodeCapacityReport) {
+            self.name = name
+            self.metadataDigest = metadataDigest
+            generation = report.capacity.generation
+            capacityDigest = report.capacity.capacityDigest
+            posture = report.pressure.posture
+        }
+    }
+
     package struct ControlIdentity: Equatable, Sendable {
         package let nodeUUID: UUID
         package let certificateGeneration: Int64
@@ -119,6 +135,25 @@ package struct ClusterNodeRepository: Sendable {
                 bindings: [.int64(current), optionalText(id), .text(identifier), optionalText(id)]
             ).first.map { try Self.status($0, now: current) }
         }
+    }
+
+    static func requirePlacementPins(_ pins: [UUID: PlacementPin], on connection: SQLiteConnection) throws {
+        guard let now = milliseconds(Date()) else { throw ClusterHeartbeatError.invalidClock }
+        for (node, pin) in pins {
+            let row = try connection.query(
+                rosterWithMetadata + " WHERE node_uuid = ?", bindings: [.int64(now), .text(node.uuidString.lowercased())]
+            ).first
+            guard let row, let current = try eligiblePlacementPin(row, now: now), current == pin else {
+                throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
+            }
+        }
+    }
+
+    private static func eligiblePlacementPin(_ row: [String?], now: Int64) throws -> PlacementPin? {
+        let entry = try status(row, now: now)
+        guard entry.role == .worker, entry.condition == "Ready", !entry.cordoned, entry.capacityStatus == .current,
+              let report = entry.capacity, let metadata = try entry.placementMetadataDigest() else { return nil }
+        return PlacementPin(name: entry.name, metadataDigest: metadata, report: report)
     }
 
     package func localControlIdentity() throws -> ControlIdentity? {

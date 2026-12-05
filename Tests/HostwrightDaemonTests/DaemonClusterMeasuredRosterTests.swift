@@ -514,18 +514,30 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                   limits: {cpus: 1, memory: 256MiB}
             """
 
-        func register(_ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration) async throws {
+        func recordReport(
+            _ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration,
+            advanceCapacity: Bool = false
+        ) async throws {
             let measured = try await session.readCapacity(timeout: timeout)
-            let capacity = try SchedulerNodeCapacitySnapshot(
-                nodeID: worker.workerID, capacity: ResourceVector(["cpu": 1, "memory": 1_073_741_824]),
-                generation: measured.capacity.generation, observedAt: measured.capacity.observedAt
-            )
+            let previous = try roster.load(nameOrUUID: worker.workerID.uuidString)?.capacity?.capacity
+            let capacity = if let previous, !advanceCapacity { previous }
+            else {
+                try SchedulerNodeCapacitySnapshot(
+                    nodeID: worker.workerID, capacity: ResourceVector(["cpu": 1, "memory": 1_073_741_824]),
+                    generation: previous.map { $0.generation + 1 } ?? measured.capacity.generation,
+                    observedAt: measured.capacity.observedAt
+                )
+            }
             let report = try ClusterNodeCapacityReport(capacity: capacity, pressure: measured.pressure)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: worker.authority.clusterUUID, nodeUUID: worker.workerID,
                 certificateGeneration: worker.authority.authorityGeneration,
                 authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
             ), authority: worker.authority)
+        }
+
+        func register(_ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration) async throws {
+            try await recordReport(worker, session: session, timeout: timeout)
             try links.register(.init(
                 target: ClusterWorkerEndpointRepository.Endpoint(
                     nodeUUID: worker.workerID, address: "127.0.0.1:4431", serverSHA256: session.worker.certificateSHA256
@@ -563,10 +575,6 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             }, pressureProbe: NominalWorkerPressure()) { secondSession, secondTimeout in
                 try await register(second, session: secondSession, timeout: secondTimeout)
                 let initial = lifecycle(store)
-                let dryRun = try await initial.run(options(), text: manifest, subject: subjectID)
-                let preview = try JSONDecoder().decode(ClusterUpResult.self, from: Data(dryRun.standardOutput.utf8))
-                XCTAssertEqual(Set(preview.nodeOutcomes.map(\.nodeUUID)), [first.workerID, second.workerID])
-                XCTAssertEqual(preview.status, "planned")
                 func caller(project: UUID, digest: String) throws -> ClusterLifecycleCaller {
                     let route = try CLIControlRoute.classify(arguments: [
                         "up", "two-workers.yaml", "--cluster", "--confirm-plan", digest, "--output", "json"
@@ -576,6 +584,36 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                                        operation: route.operation, timeoutMilliseconds: 30_000, body: route.requestBody()), actor: actor
                     )
                 }
+                func previewUp() async throws -> ClusterUpResult {
+                    let output = try await initial.run(options(), text: manifest, subject: subjectID)
+                    return try JSONDecoder().decode(ClusterUpResult.self, from: Data(output.standardOutput.utf8))
+                }
+                func requireStalePlacementRefusal(_ preview: ClusterUpResult) async throws {
+                    let digest = preview.clusterPlanSHA256
+                    do {
+                        _ = try await initial.run(options(digest), text: manifest, subject: subjectID,
+                                                  caller: caller(project: project, digest: digest))
+                        XCTFail("Changed placement evidence must refuse the confirmation before dispatch.")
+                    } catch let error as HostwrightDiagnostic {
+                        XCTAssertEqual(error.code, .daemonConflict)
+                        XCTAssertTrue(error.message.contains("placement changed"))
+                    }
+                    XCTAssertNil(try ClusterInitialUpJournal(store: store).load(project: project))
+                    XCTAssertTrue(firstRequests.withLock { $0.isEmpty })
+                    XCTAssertTrue(secondRequests.withLock { $0.isEmpty })
+                }
+
+                let beforeLabel = try await previewUp()
+                try roster.metadata.apply(.label(key: "zone", value: "west"), to: first.workerID)
+                try await requireStalePlacementRefusal(beforeLabel)
+                let beforeCapacity = try await previewUp()
+                try await recordReport(second, session: secondSession, timeout: secondTimeout, advanceCapacity: true)
+                try await requireStalePlacementRefusal(beforeCapacity)
+                let preview = try await previewUp()
+                XCTAssertNotEqual(preview.operationUUID, beforeCapacity.operationUUID)
+                XCTAssertEqual(Set(preview.nodeOutcomes.map(\.nodeUUID)), [first.workerID, second.workerID])
+                XCTAssertEqual(preview.status, "planned")
+                try await recordReport(second, session: secondSession, timeout: secondTimeout)
                 let confirmation = options(preview.clusterPlanSHA256)
                 let originalCaller = try caller(project: project, digest: preview.clusterPlanSHA256)
                 let applied = try await initial.run(confirmation, text: manifest, subject: subjectID, caller: originalCaller)
@@ -596,6 +634,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 )
                 XCTAssertEqual(secondApplied.exitCode, 1)
 
+                try roster.metadata.apply(.label(key: "zone", value: "east"), to: first.workerID)
                 links.discardAbsent([second.workerID])
                 let reopened = SQLiteStateStore(configuration: store.configuration)
                 let journal = ClusterInitialUpJournal(store: reopened)

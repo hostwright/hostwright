@@ -77,9 +77,10 @@ package struct ClusterInitialUpJournal: Sendable {
 
     package func begin(
         operation: UUID, project: UUID, planSHA256: String, inputs: ClusterAssignmentRecoveryInputs,
-        options: Options, assignments: [UUID: ClusterAssignmentBinding], authority: ClusterWorkerRemovalAuthority
+        options: Options, assignments: [UUID: ClusterAssignmentBinding],
+        placementPins: [UUID: ClusterNodeRepository.PlacementPin], authority: ClusterWorkerRemovalAuthority
     ) throws -> Entry {
-        guard options.matches(authority), !assignments.isEmpty,
+        guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == Set(assignments.keys),
               assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }),
               assignments[authority.controlNodeUUID] == nil else { throw ClusterAssignmentStateError.invalidBinding }
         let manifestHash = inputs.manifestSHA256
@@ -91,6 +92,7 @@ package struct ClusterInitialUpJournal: Sendable {
         return try store.withValidatedConnection { connection in
             try connection.transaction {
                 try Self.requireAuthority(authority, on: connection)
+                try ClusterNodeRepository.requirePlacementPins(placementPins, on: connection)
                 guard try connection.query(
                     "SELECT 1 FROM cluster_operation_groups WHERE project_uuid = ? LIMIT 1", bindings: [Self.key(project)]
                 ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }

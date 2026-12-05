@@ -86,6 +86,17 @@ enum NodeStatusCommand {
                     let date = Date(timeIntervalSince1970: Double(heartbeat) / 1_000)
                     lines.append("Last heartbeat: \(ISO8601DateFormatter().string(from: date))")
                 }
+                if let labels = node.labels, !labels.isEmpty {
+                    let entries = labels.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+                    lines.append("Labels: \(entries.joined(separator: ", "))")
+                }
+                if let taints = node.taints, !taints.isEmpty {
+                    let entries = taints.map { taint in
+                        let keyValue = taint.value.map { "\(taint.key)=\($0)" } ?? taint.key
+                        return "\(keyValue):\(taint.effect.rawValue)"
+                    }
+                    lines.append("Taints: \(entries.joined(separator: ", "))")
+                }
                 return CLIRunResult(standardOutput: lines.joined(separator: "\n") + "\n")
             }
         } catch let diagnostic as HostwrightDiagnostic {

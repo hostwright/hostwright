@@ -23,6 +23,7 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var clusterNodeRoster: ClusterNodeRepository?
     package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?
+    package var authorizedClusterNodeMetadataTarget: UUID?
     public var interactiveOutputByteLimit: Int? = nil
     public var lifecycleScheduler: LifecycleSchedulerContext? = nil
     public var lifecycleOperationIdempotencyKeySHA256: String? = nil

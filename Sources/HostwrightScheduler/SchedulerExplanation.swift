@@ -545,21 +545,6 @@ public struct SchedulerPreemptionExplanation:
     }
 }
 
-public struct SchedulerNodeAlternative:
-    Codable,
-    Equatable,
-    Hashable,
-    Sendable
-{
-    public let nodeID: UUID
-    public let scoreComponents: SchedulerScoreComponents
-
-    public init(nodeID: UUID, scoreComponents: SchedulerScoreComponents) {
-        self.nodeID = nodeID
-        self.scoreComponents = scoreComponents
-    }
-}
-
 public struct SchedulerWorkloadDecision:
     Codable,
     Equatable,
@@ -610,6 +595,18 @@ public struct SchedulerWorkloadDecision:
         }
         guard Set(feasibleAlternatives.map(\.nodeID)).count == feasibleAlternatives.count else {
             throw SchedulerEngineValidationError.duplicateIdentifier(field: "alternatives")
+        }
+        for alternative in feasibleAlternatives {
+            guard let details = alternative.topologyDetails else { continue }
+            try SchedulerEngineContractValidation.count(
+                details.count, field: "alternative-topology-details", limit: SchedulerEngineLimits.absoluteMaxExplanationDetails
+            )
+            guard Set(details).count == details.count else {
+                throw SchedulerEngineValidationError.duplicateIdentifier(field: "alternative-topology-details")
+            }
+            for detail in details {
+                try SchedulerEngineContractValidation.text(detail, field: "alternative-topology-detail", limit: limits.maxStringBytes)
+            }
         }
         guard Set(filterFailures.map(\.orderingKey)).count == filterFailures.count else {
             throw SchedulerEngineValidationError.duplicateIdentifier(field: "filter-failures")

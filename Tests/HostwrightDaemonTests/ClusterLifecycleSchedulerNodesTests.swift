@@ -1,6 +1,9 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightHealth
+import HostwrightManifest
+import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightScheduler
 import XCTest
@@ -22,10 +25,120 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 let report = try XCTUnwrap(snapshot.reports[node.nodeID])
                 XCTAssertEqual(node.capacity, report.capacity.capacity)
                 XCTAssertEqual(node.posture, report.pressure.posture)
+                XCTAssertEqual(node.topologyDomains["hostwright.io/node"], node.snapshot.labels["hostwright.io/node"])
             }
             XCTAssertEqual(
                 try SchedulerEngine().plan(snapshot.input).workloadDecisions.first?.chosenNodeID, fixture.worker
             )
+        }
+    }
+
+    func testManifestPreferencesRebalanceTheSecondReplicaAcrossMeasuredNodes() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            let roster = ClusterNodeRepository(store: fixture.store)
+            try roster.metadata.apply(.label(key: "zone", value: "east"), to: fixture.identity.nodeUUID)
+            try roster.metadata.apply(.label(key: "zone", value: "west"), to: fixture.worker)
+            try roster.metadata.apply(.label(key: "tier", value: "preferred"), to: fixture.worker)
+            let manifest = try ManifestValidator.validated("""
+                version: 3
+                project: demo
+                services:
+                  web:
+                    image: ghcr.io/example/web:latest
+                    replicas: 2
+                    resources:
+                      requests:
+                        cpus: 1
+                        memory: 512MiB
+                      limits:
+                        cpus: 1
+                        memory: 512MiB
+                    scheduling:
+                      preferredAffinity:
+                        - weight: 10
+                          key: tier
+                          operator: in
+                          values: [preferred]
+                      topologySpread:
+                        - topologyKey: zone
+                          maxSkew: 1
+                          whenUnsatisfiable: schedule-anyway
+                """)
+            let admissions = try ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: "owner")
+            let input = try SchedulerEngineInput(
+                pendingWorkloads: admissions.map(\.workload), nodes: fixture.input(cpu: 1).nodes,
+                scoringWeights: SchedulerScoreWeights(
+                    fragmentation: 0, fairness: 0, topology: 1, locality: 0,
+                    hostPressureEnergy: 0, disruption: 0
+                )
+            )
+            XCTAssertTrue(LocalLifecycleScheduler.supports(input))
+            let snapshot = try fixture.snapshot(input: input, at: fixture.now)
+            let plan = try SchedulerEngine().plan(snapshot.input)
+            let decisions = plan.workloadDecisions
+            XCTAssertEqual(decisions.map(\.chosenNodeID), [fixture.worker, fixture.identity.nodeUUID])
+            let first = try XCTUnwrap(decisions.first)
+            XCTAssertTrue(first.explanation.detailKeys.contains("score:preferred-affinity:reward=2500"))
+            let second = try XCTUnwrap(decisions.dropFirst().first)
+            XCTAssertTrue(second.explanation.detailKeys.contains {
+                $0.hasPrefix("score:schedule-anyway:zone:") && $0.contains("projected-skew=0")
+            })
+            let worker = try XCTUnwrap(second.feasibleAlternatives.first { $0.nodeID == fixture.worker })
+            XCTAssertTrue(worker.topologyDetails?.contains {
+                $0.hasPrefix("score:schedule-anyway:zone:") && $0.contains("projected-skew=2")
+            } == true)
+            XCTAssertTrue(try roster.list(after: nil, now: fixture.now).nodes.allSatisfy { $0.labels == nil && $0.taints == nil })
+
+            try roster.metadata.apply(.setTaint(try NodeTaint(key: "dedicated", effect: .noSchedule)), to: fixture.worker)
+            let tainted = try fixture.snapshot(input: input, at: fixture.now)
+            let revised = try SchedulerEngine().plan(tainted.input)
+            XCTAssertNotEqual(revised.inputDigest, plan.inputDigest)
+            XCTAssertEqual(revised.workloadDecisions.first?.chosenNodeID, fixture.identity.nodeUUID)
+            XCTAssertTrue(revised.workloadDecisions.first?.filterFailures.contains {
+                $0.nodeID == fixture.worker && $0.code == .untoleratedTaint
+            } == true)
+        }
+    }
+
+    func testWorkerAffinityCannotOverrideAControlHostBindMount() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            let preferredWorker = """
+                version: 3
+                project: demo
+                services:
+                  web:
+                    image: ghcr.io/example/web:latest
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                    scheduling:
+                      preferredAffinity:
+                        - {key: hostwright.io/node, operator: in, values: [worker], weight: 100}
+                """
+            func plan(_ text: String) throws -> SchedulerWorkloadDecision {
+                let manifest = try ManifestValidator.validated(text)
+                let admissions = try ManifestSchedulerAdmissionBridge.map(
+                    manifest: manifest, subjectID: "owner", controlHostNodeID: fixture.identity.nodeUUID
+                )
+                try admissions.forEach { try $0.requireRuntimeAdmission() }
+                let input = try SchedulerEngineInput(
+                    pendingWorkloads: admissions.map(\.workload), nodes: fixture.input(cpu: 1).nodes,
+                    scoringWeights: SchedulerScoreWeights(
+                        fragmentation: 0, fairness: 0, topology: 1, locality: 0, hostPressureEnergy: 0, disruption: 0
+                    )
+                )
+                let snapshot = try fixture.snapshot(input: input, at: fixture.now)
+                return try XCTUnwrap(SchedulerEngine().plan(snapshot.input).workloadDecisions.first)
+            }
+            XCTAssertEqual(try plan(preferredWorker).chosenNodeID, fixture.worker)
+            let pinned = try plan(preferredWorker + "\n    volumes: [{type: bind, source: ./data, target: /data, readOnly: true}]")
+            XCTAssertEqual(pinned.chosenNodeID, fixture.identity.nodeUUID)
+            XCTAssertFalse(pinned.feasibleAlternatives.contains { $0.nodeID == fixture.worker })
+            XCTAssertTrue(pinned.filterFailures.contains {
+                $0.nodeID == fixture.worker && $0.message == SchedulerControlHostFeature.bindMount.description
+            })
         }
     }
 
@@ -42,6 +155,19 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             let result = try JSONDecoder().decode(ControlPlaneJSONValue.self, from: data)
             guard case .object(let fields) = result else { return XCTFail("Expected decision object") }
             XCTAssertEqual(fields["excludedNodes"], .object([fixture.worker.uuidString.lowercased(): .string("capacity-stale")]))
+        }
+    }
+
+    func testLivePlacementRequiresTheRosterIdentityForControlHostPins() throws {
+        try withFixture { fixture in
+            try fixture.record(fixture.report())
+            XCTAssertThrowsError(try fixture.snapshot(controlHostNodeID: fixture.worker)) {
+                XCTAssertEqual($0 as? SchedulerAdmissionError, .staleInput(field: "cluster-control-identity"))
+            }
+
+            let valid = try fixture.snapshot(controlHostNodeID: fixture.identity.nodeUUID)
+            let decision = try XCTUnwrap(SchedulerEngine().plan(valid.input).workloadDecisions.first)
+            XCTAssertEqual(decision.chosenNodeID, fixture.identity.nodeUUID)
         }
     }
 
@@ -112,6 +238,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             let binding = try XCTUnwrap(artifact.binding(for: workload.workloadID))
             XCTAssertEqual(binding.capacityGeneration, 1)
             XCTAssertNil(binding.runtimeOwnership)
+            XCTAssertNotNil(binding.nodeMetadataDigest)
 
             let request = ControlRequestEnvelope(
                 protocolRevision: .current, requestID: "cluster-apply", operation: "scheduler.apply",
@@ -131,6 +258,32 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             }
             XCTAssertEqual(try apply().error?.code, "schedulerRemotePlacementRequiresAssignment")
 
+            let roster = ClusterNodeRepository(store: store)
+            let nodeMetadata = roster.metadata
+            let pressure = try fixture.report(cores: cores).pressure
+            let issued = try SchedulerAdmissionCurrentAuthority(
+                nodeCapacityDigest: binding.capacityDigest, nodeCapacityGeneration: binding.capacityGeneration,
+                configDigest: artifact.configDigest, profileDigest: artifact.profileDigest,
+                lifecyclePlanDigest: artifact.lifecyclePlanDigest, expectedNodeEpoch: 1,
+                expectedPressureGeneration: pressure.generation, expectedPressureEvidenceDigest: pressure.evidenceDigest,
+                expectedPressurePosture: pressure.posture.pressure, leaseCreatedAt: timestamp,
+                leaseExpiresAt: ISO8601DateFormatter().string(from: fixture.now.addingTimeInterval(60))
+            )
+            try nodeMetadata.apply(.setTaint(try NodeTaint(key: "dedicated", effect: .noSchedule)), to: fixture.worker)
+            let tainted = try authority(fixture.project, decision, nil)
+            XCTAssertThrowsError(try tainted.currentAuthority(for: binding)) {
+                XCTAssertEqual(($0 as? SchedulerAdmissionError)?.stableKey, "stale-input:node-placement-metadata")
+            }
+            XCTAssertThrowsError(try repository.applyDecision(
+                decisionID: decision.decisionID, projectUUID: fixture.project, workloadID: workload.workloadID,
+                expectedInputDigest: artifact.inputDigest, currentAuthority: issued
+            )) {
+                XCTAssertEqual(($0 as? SchedulerAdmissionError)?.stableKey, "stale-input:node-placement-metadata")
+            }
+            XCTAssertEqual(try apply().error?.code, "schedulerApplyRejected")
+            try nodeMetadata.apply(.removeTaint(key: "dedicated", effect: .noSchedule), to: fixture.worker)
+            XCTAssertEqual(try apply().error?.code, "schedulerRemotePlacementRequiresAssignment")
+
             try fixture.record(fixture.report(generation: 2, cores: cores + 1))
             let current = try authority(fixture.project, decision, nil)
             XCTAssertThrowsError(try current.currentAuthority(for: binding)) {
@@ -141,11 +294,29 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
     }
 
     func testControlOnlyClusterUsesTheControlRosterUUID() throws {
-        try withFixture(enrolled: false) { fixture in
+        try withStore { store, _ in
+            let fixture = try Fixture(store: store, enrolled: false, now: Date().addingTimeInterval(-60))
+            let roster = ClusterNodeRepository(store: fixture.store)
+            let nodeID = fixture.identity.nodeUUID
+            let taint = try NodeTaint(key: "dedicated", effect: .noSchedule)
+            try roster.metadata.apply(.label(key: "zone", value: "east"), to: nodeID)
+            try roster.metadata.apply(.setTaint(taint), to: nodeID)
             let snapshot = try fixture.snapshot()
-            XCTAssertEqual(snapshot.input.nodes.map(\.nodeID), [fixture.identity.nodeUUID])
+            XCTAssertEqual(snapshot.input.nodes.map(\.nodeID), [nodeID])
             XCTAssertTrue(snapshot.exclusions.isEmpty)
             XCTAssertGreaterThan(try XCTUnwrap(snapshot.input.nodes.first).capacity["cpu"], 0)
+
+            let config = URL(fileURLWithPath: fixture.store.path).deletingLastPathComponent().appendingPathComponent("hostwright.yaml")
+            try Data("cluster".utf8).write(to: config)
+            let coordinator = SchedulerPressureAuthorityCoordinator(
+                probe: NominalPressureProbe(), repository: fixture.store.schedulerAdmissions, clock: { Date() }
+            )
+            let local = try LocalLifecycleScheduler.context(
+                subjectID: "owner", store: fixture.store, configPath: config.path, pressure: coordinator
+            ).refresh()
+            XCTAssertEqual(local.labels["zone"], "east")
+            XCTAssertEqual(local.taints, [taint])
+            XCTAssertEqual(try XCTUnwrap(local.nodeMetadataDigest), snapshot.metadataDigests[nodeID])
         }
     }
 
@@ -228,22 +399,33 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             }
         }
 
-        func input(cpu: Int64) throws -> SchedulerEngineInput {
+        func input(cpu: Int64, controlHostNodeID: UUID? = nil) throws -> SchedulerEngineInput {
             let request = try ResourceVector(["cpu": cpu, "memory": 256 * 1_024 * 1_024])
             let callerNode = try SchedulerNode(snapshot: NodePlacementSnapshot(
                 nodeID: UUID(), capacity: request, allocation: .zero, architecture: "arm64",
                 runtime: "1.0.0", provider: "apple-container-cli"
             ))
             return try SchedulerEngineInput(pendingWorkloads: [SchedulerWorkload(
-                requirements: WorkloadPlacementRequirements(workloadID: UUID(), request: request, limit: request),
+                requirements: WorkloadPlacementRequirements(
+                    workloadID: UUID(), request: request, limit: request,
+                    requiredCapabilities: controlHostNodeID == nil ? [] : SchedulerControlHostFeature.allCases.map(\.rawValue),
+                    controlHostNodeID: controlHostNodeID
+                ),
                 priority: 0, subjectID: "owner", projectID: project
             )], nodes: [callerNode])
         }
 
-        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0) throws -> SchedulerPlanningSnapshot {
-            try ClusterLifecycleSchedulerNodes(store: store).snapshot(
-                input: input(cpu: cpu), identity: identity, provider: "apple-container-cli", runtime: "1.0.0",
-                now: now.addingTimeInterval(offset)
+        func snapshot(cpu: Int64 = 1, offset: TimeInterval = 0, controlHostNodeID: UUID? = nil) throws -> SchedulerPlanningSnapshot {
+            try snapshot(input: input(cpu: cpu, controlHostNodeID: controlHostNodeID), at: now.addingTimeInterval(offset))
+        }
+
+        func snapshot(input: SchedulerEngineInput, at time: Date) throws -> SchedulerPlanningSnapshot {
+            let pressure = SchedulerPressureAuthorityCoordinator(
+                probe: NominalPressureProbe(), repository: store.schedulerAdmissions, clock: { time }
+            )
+            return try ClusterLifecycleSchedulerNodes(store: store).snapshot(
+                input: input, identity: identity, provider: "apple-container-cli", runtime: "1.0.0",
+                now: time, pressure: pressure
             )
         }
 
@@ -277,5 +459,11 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 )
             )
         }
+    }
+}
+
+private struct NominalPressureProbe: HostPressureProbe {
+    func sample(at observationTime: Date) -> HostPressureSample {
+        HostPressureSample(observedAt: observationTime)
     }
 }

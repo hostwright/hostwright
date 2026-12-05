@@ -92,6 +92,17 @@ public actor ClusterLinkWorkerSession {
         return handoff
     }
 
+    func handoffValidator(for link: ClusterQUICLink, nowMilliseconds: UInt64) throws -> @Sendable () throws -> Void {
+        let handoff = try verifiedHandoff(nowMilliseconds: nowMilliseconds)
+        guard link.isActive else { throw ClusterQUICLinkError.closed }
+        return { [client, authority, link] in
+            try Task.checkCancellation()
+            guard link.isActive else { throw ClusterQUICLinkError.closed }
+            try client.authorize(handoff, using: authority, nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+            guard link.isActive else { throw ClusterQUICLinkError.closed }
+        }
+    }
+
     package func verifiedControlPeerAndHandoff(
         nowMilliseconds: UInt64
     ) throws -> (peer: ClusterCertificatePeer, handoff: ClusterSessionHandoff) {

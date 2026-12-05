@@ -256,7 +256,9 @@ package enum ClusterEnrolledHeartbeat {
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
         removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
-        executeSlice: (@Sendable (ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        executeSlice: (@Sendable (
+            ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil
     ) async throws {
@@ -321,7 +323,7 @@ package enum ClusterEnrolledHeartbeat {
             )
         case ClusterWorkerExecuteSliceWire.marker where purpose == .heartbeat:
             guard let executeSlice else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerExecuteSliceWire.serve(on: stream, session: session, handler: executeSlice)
+            try await ClusterWorkerExecuteSliceWire.serve(on: stream, link: link, session: session, handler: executeSlice)
         case ClusterWorkerReadinessWire.marker where purpose == .heartbeat:
             guard let deliverReadiness else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerReadinessWire.serve(on: stream, session: session, handler: deliverReadiness)

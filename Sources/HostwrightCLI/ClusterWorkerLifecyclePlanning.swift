@@ -57,7 +57,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
 
     package func executeOffer(
         options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
-        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority
+        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority,
+        requireLiveSession: @escaping @Sendable () throws -> Void = {}
     ) async throws -> LifecycleSagaExecutionResult {
         guard !options.dryRun, let confirmation = options.confirmationPlanSHA256,
               environment.lifecycleScheduler != nil else { throw ClusterAssignmentStateError.invalidAuthority }
@@ -75,10 +76,12 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 throw LifecycleCommandRunnerError.confirmationMismatch(expected: planned.planSHA256, provided: confirmation)
             }
         }
-        _ = try journal.accept(binding, inputs: offer.inputs, operationUUID: operationUUID, authority: authority)
+        _ = try journal.accept(
+            binding, inputs: offer.inputs, operationUUID: operationUUID, authority: authority, requireLiveSession: requireLiveSession
+        )
         return try await executeAccepted(
             options: options, binding: binding, operationUUID: operationUUID,
-            assignmentGenerations: assignmentGenerations, authority: authority
+            assignmentGenerations: assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
         )
     }
 
@@ -93,7 +96,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
 
     package func executeAccepted(
         options: LifecycleCLIOptions, binding: ClusterAssignmentBinding, operationUUID: UUID,
-        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority
+        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority,
+        requireLiveSession: @escaping @Sendable () throws -> Void = {}
     ) async throws -> LifecycleSagaExecutionResult {
         guard !options.dryRun, options.confirmationPlanSHA256 == binding.nodePlanSHA256,
               let scheduler = environment.lifecycleScheduler else {
@@ -105,6 +109,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         return try await ClusterWorkerAssignmentJournal(store: store).withCurrent(
             binding, operationUUID: operationUUID, authority: authority
         ) { assignment in
+            try requireLiveSession()
             let existing = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256)
             if let group = existing, group.status == .succeeded {
                 let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
@@ -160,10 +165,17 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 }
             )
             worker.lifecycleOperationIdempotencyKeySHA256 = nil
-            return try LifecycleLiveDriver(environment: worker, options: options).execute(
-                compiled: compiled, preparation: preparation, options: options,
-                cluster: ClusterLifecycleExecutionContext(assignment: assignment, sessionAuthority: authority)
-            )
+            let inherited = RuntimeActivationAuthority.validator
+            return try RuntimeActivationAuthority.$validator.withValue({
+                try inherited?()
+                do { try requireLiveSession() }
+                catch { throw CancellationError() }
+            }) {
+                try LifecycleLiveDriver(environment: worker, options: options).execute(
+                    compiled: compiled, preparation: preparation, options: options,
+                    cluster: ClusterLifecycleExecutionContext(assignment: assignment, sessionAuthority: authority)
+                )
+            }
         }
     }
 

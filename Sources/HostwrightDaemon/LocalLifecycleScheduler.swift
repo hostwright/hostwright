@@ -52,14 +52,19 @@ enum LocalLifecycleScheduler {
                 Set(workload.request.resourceNames).isSubset(of: ["cpu", "memory"]) &&
                     workload.requirements.acceleratorRequirements == .zero &&
                     workload.preemptionEligibility == .nonPreempting &&
-                    (workload.topology.spreadKey == nil || workload.requirements.affinity.topologySpreads.contains { spread in
-                        spread.whenUnsatisfiable == .scheduleAnyway &&
-                            spread.topologyKey == workload.topology.spreadKey && spread.groupID == workload.topology.groupID
-                    }) &&
+                    supportsSpreadPreference(workload) &&
                     workload.topology.preferredDomainValues.isEmpty &&
                     workload.topology.affinityWorkloadIDs.isEmpty && workload.topology.antiAffinityWorkloadIDs.isEmpty &&
                     workload.locality == .none && workload.disruption == .default
             }
+    }
+
+    private static func supportsSpreadPreference(_ workload: SchedulerWorkload) -> Bool {
+        guard let key = workload.topology.spreadKey else { return true }
+        let spreads = workload.requirements.affinity.topologySpreads
+        return spreads.contains { $0.whenUnsatisfiable == .scheduleAnyway } && spreads.contains {
+            $0.topologyKey == key && $0.groupID == workload.topology.groupID
+        }
     }
 
     static func context(

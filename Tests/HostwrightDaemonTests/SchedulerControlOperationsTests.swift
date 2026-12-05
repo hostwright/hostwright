@@ -47,6 +47,42 @@ final class SchedulerControlOperationsTests: XCTestCase {
     XCTAssertTrue(alternative.topologyDetails?.contains("score:preferred-anti-affinity:penalty=3500") == true)
   }
 
+  func testReleaseKeepsHardFilteringWhenTheFirstSpreadKeyIsHardAndAnotherIsSoft() throws {
+    let capacity = try ResourceVector(["cpu": 4])
+    let charge = try ResourceVector(["cpu": 1])
+    func node(zone: String, rack: String, allocation: ResourceVector) throws -> SchedulerNode {
+      let labels = ["zone": zone, "rack": rack]
+      return try SchedulerNode(snapshot: NodePlacementSnapshot(
+        nodeID: UUID(), capacity: capacity, allocation: allocation, architecture: "arm64",
+        runtime: "linux-vm", provider: "apple-container-cli", labels: labels
+      ), topologyDomains: labels)
+    }
+    let east = try node(zone: "east", rack: "a", allocation: charge)
+    let west = try node(zone: "west", rack: "b", allocation: .zero)
+    let group = "demo/web"
+    let hard = try SchedulerHardTopologySpread(topologyKey: "zone", maxSkew: 1, whenUnsatisfiable: .doNotSchedule, groupID: group)
+    let soft = try SchedulerHardTopologySpread(topologyKey: "rack", maxSkew: 1, whenUnsatisfiable: .scheduleAnyway, groupID: group)
+    let existingID = UUID()
+    let pendingID = UUID()
+    let existing = try SchedulerWorkload(
+      requirements: WorkloadPlacementRequirements(workloadID: existingID, request: charge),
+      priority: 2, subjectID: "owner", projectID: "demo", topology: SchedulerTopologyPreference(groupID: group)
+    )
+    let pending = try SchedulerWorkload(
+      requirements: WorkloadPlacementRequirements(workloadID: pendingID, request: charge, affinity: NodeAffinity(topologySpreads: [hard, soft])),
+      priority: 1, subjectID: "owner", projectID: "demo", topology: SchedulerTopologyPreference(groupID: group, spreadKey: "zone")
+    )
+    let placement = try SchedulerExistingPlacement(workloadID: existingID, nodeID: east.nodeID, allocation: charge, topologyGroupID: group)
+    let input = try SchedulerEngineInput(pendingWorkloads: [pending, existing], nodes: [east, west], existingPlacements: [placement])
+    XCTAssertTrue(LocalLifecycleScheduler.supports(input))
+    let decision = try XCTUnwrap(SchedulerEngine().plan(input).workloadDecisions.first { $0.workloadID == pendingID })
+    XCTAssertEqual(decision.chosenNodeID, west.nodeID)
+    XCTAssertTrue(decision.filterFailures.contains { $0.nodeID == east.nodeID })
+    XCTAssertTrue(decision.explanation.detailKeys.contains {
+      $0.hasPrefix("score:schedule-anyway:rack:") && $0.contains("projected-skew=0")
+    })
+  }
+
   func testReleaseAdmitsMultipleNodesAndRejectsPreemptionBeforePersistence() throws {
     let node = try SchedulerNode(snapshot: NodePlacementSnapshot(
       nodeID: UUID(), capacity: ResourceVector(["cpu": 4, "memory": 4_294_967_296]), allocation: .zero,

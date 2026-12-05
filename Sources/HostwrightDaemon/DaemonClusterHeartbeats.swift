@@ -120,13 +120,21 @@ enum DaemonClusterHeartbeats {
         events: EventLedger, timeout: Duration, sampleAt: ContinuousClock.Instant? = nil
     ) async throws -> ClusterNodeCapacityReport {
         let observation = try await worker.session.readMeasuredCompatibleCapacity(timeout: timeout)
+        try recordCurrentHeartbeat(observation, from: worker, roster: roster, links: links, events: events, sampleAt: sampleAt)
+        return observation.report
+    }
+
+    static func recordCurrentHeartbeat(
+        _ observation: ClusterEnrolledHeartbeat.ControlSession.CapacityObservation, from worker: DaemonClusterControlLinks.Link,
+        roster: ClusterNodeRepository, links: DaemonClusterControlLinks, events: EventLedger,
+        sampleAt: ContinuousClock.Instant? = nil
+    ) throws {
         let recorded = try links.recordForCurrent(worker) {
             try Task.checkCancellation()
             try acceptReport(observation.report, from: worker, roster: roster)
             sampleHeartbeat(observation, from: worker, events: events, sampleAt: sampleAt)
         }
         guard recorded else { throw ClusterEnrolledLinkError.unauthorizedPeer }
-        return observation.report
     }
 
     static func registerMeasuredLink(

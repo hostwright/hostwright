@@ -568,7 +568,7 @@ def s2_placement_id(project, service, index, node, epoch):
     return str(uuid.UUID(bytes=bytes(value)))
 
 
-def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_health=False):
+def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_health=False, require_native_instance=False):
     replicas = {(row["service"], row["replicaIndex"]): row for row in plan["replicas"]}
     generations = {entry["nodeUUID"]: entry["assignmentGeneration"] for entry in plan["nodePlans"]}
     require(isinstance(pages, list) and 1 <= len(pages) <= len(replicas), f"{scenario} status pages are missing")
@@ -598,7 +598,11 @@ def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_he
                         and type(sample.get("observedAtMilliseconds")) is int and 0 < sample["observedAtMilliseconds"] < 2**64
                         and (not require_health or sample.get("health") == {"availability": "available", "state": "healthy"}),
                         f"{scenario} requires a {'healthy ' if require_health else ''}running observation for each confirmed replica")
-                observed[key] = sample["observedAtMilliseconds"]
+                instance = reported_uuid(sample.get("runtimeInstanceUUID"))
+                if require_native_instance:
+                    require(instance is not None and instance != placement_id,
+                            f"{scenario} requires a verified native instance for each running replica")
+                observed[key] = (sample["observedAtMilliseconds"], instance)
             else:
                 require(sample is None and row.get("observationStatus") == "unavailable",
                         f"{scenario} recorded a running observation for an incomplete assignment")
@@ -607,7 +611,9 @@ def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_he
         require((type(next_offset) is int and next_offset == len(observed)) if index + 1 < len(pages) else next_offset is None,
                 f"{scenario} status pagination does not match the captured replicas")
     require(observed.keys() == replicas.keys(), f"{scenario} readiness is incomplete")
-
+    if require_native_instance:
+        instances = [sample[1] for sample in observed.values() if sample is not None]
+        require(len(instances) == len(set(instances)), f"{scenario} has duplicate native instance IDs")
     return observed
 
 
@@ -696,7 +702,7 @@ def validate_restart_observation(report, plan, config, stage, outcomes):
     binding = restart_observation_binding(plan, config, stage)
     require(report.keys() == binding.keys() | {"statusPages"} and all(report[key] == value for key, value in binding.items()),
             "S11 observation does not match the exact operation and restart stage")
-    return validate_replica_status_pages(report["statusPages"], plan, outcomes, "S11")
+    return validate_replica_status_pages(report["statusPages"], plan, outcomes, "S11", require_native_instance=True)
 
 
 def observe_s11(hostwright, capture, config, stage):
@@ -735,8 +741,13 @@ def validate_restart(receipt, documents, config):
             "S11 restart evidence must include an assigned worker")
     old_samples = validate_restart_observation(documents[S11_BEFORE], plan, config, "before", before)
     new_samples = validate_restart_observation(documents[S11_AFTER], plan, config, "after", after)
-    require(all(old is None or new_samples[key] > old for key, old in old_samples.items()),
-            "S11 recovery needs fresh observations of the original running replicas")
+    for key, old in old_samples.items():
+        if old is None:
+            continue
+        recovered = new_samples[key]
+        require(recovered is not None and recovered[0] > old[0],
+                "S11 recovery needs fresh observations of the original running replicas")
+        require(recovered[1] == old[1], "S11 replaced a replica that had already started before restart")
 
 
 def validate_removal_and_reset(receipt, documents, config):

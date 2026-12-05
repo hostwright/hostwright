@@ -207,8 +207,11 @@ the original confirmed operation. Save the completed deploy result as
 `S11/restart-recovered.json` and the output of `observe-s11 --capture
 <capture-root> --restart-stage after` as `S11/restart-after.json`. Use those two
 files for `exact-operation-resumed` and `no-duplicates`, respectively. Sealing
-checks the exact operation, plan, assignment generations, and placement IDs,
-and requires fresh running observations for the original replica set.
+checks the exact operation, plan, assignment generations, and placement IDs.
+Use the native `containerization` provider for S11. The verifier requires a
+live `runtimeInstanceUUID` from cluster status for every running replica. Each
+replica already running before the restart must report the same native
+instance afterward with a newer observation timestamp.
 
 S14 uses the direct and relayed measurement report as `S14/measurement.json`.
 With one worker, S15 is recorded as unproved.

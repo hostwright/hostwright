@@ -11,6 +11,7 @@ import tempfile
 import time
 from types import SimpleNamespace
 import unittest
+import uuid
 import zipfile
 from unittest.mock import patch
 
@@ -245,7 +246,7 @@ class RestartEvidenceTests(unittest.TestCase):
             outcomes = {CONTROL: "executed", WORKER: worker_status}
             status = []
             generations = {node["nodeUUID"]: node["assignmentGeneration"] for node in plan["nodePlans"]}
-            for replica in plan["replicas"]:
+            for sequence, replica in enumerate(plan["replicas"], start=1):
                 service, index, node, epoch = (replica[field] for field in ("service", "replicaIndex", "nodeUUID", "epoch"))
                 identity = PROOF.s2_placement_id(plan["projectUUID"], service, index, node, epoch)
                 row = {"service": service, "index": index, "nodeUUID": node, "placementID": identity,
@@ -254,6 +255,7 @@ class RestartEvidenceTests(unittest.TestCase):
                 if outcomes[node] == "executed":
                     row.update(observationStatus="observed", observation={
                         "lifecycle": "running", "resourceUUID": identity, "observedAtMilliseconds": stamp,
+                        "runtimeInstanceUUID": str(uuid.UUID(int=sequence)),
                     })
                 status.append(row)
             return {**PROOF.restart_observation_binding(plan, CONFIG, stage), "statusPages": [{
@@ -300,6 +302,25 @@ class RestartEvidenceTests(unittest.TestCase):
                     PROOF.validate_restart(receipt, changed, CONFIG)
         with self.assertRaisesRegex(PROOF.Rejected, "requires the preview"):
             PROOF.validate_restart(receipt, {key: value for key, value in docs.items() if key != PROOF.S11_BEFORE}, CONFIG)
+
+    def test_restart_capture_requires_the_same_native_instance_for_an_already_running_replica(self):
+        receipt, docs = self.restart_fixture()
+        prior = docs[PROOF.S11_BEFORE]["statusPages"][0]["replicas"][0]["observation"]
+        for instance, message in [
+            (None, "verified native instance"),
+            (prior["resourceUUID"], "verified native instance"),
+            (str(uuid.UUID(int=999)), "replaced a replica"),
+        ]:
+            with self.subTest(instance=instance):
+                changed = copy.deepcopy(docs)
+                changed[PROOF.S11_AFTER]["statusPages"][0]["replicas"][0]["observation"]["runtimeInstanceUUID"] = instance
+                with self.assertRaisesRegex(PROOF.Rejected, message):
+                    PROOF.validate_restart(receipt, changed, CONFIG)
+        duplicate = copy.deepcopy(docs)
+        rows = duplicate[PROOF.S11_AFTER]["statusPages"][0]["replicas"]
+        rows[1]["observation"]["runtimeInstanceUUID"] = rows[0]["observation"]["runtimeInstanceUUID"]
+        with self.assertRaisesRegex(PROOF.Rejected, "duplicate native instance"):
+            PROOF.validate_restart(receipt, duplicate, CONFIG)
 
     def test_observe_s11_reads_only_authenticated_project_status_for_each_stage(self):
         _, docs = self.restart_fixture()

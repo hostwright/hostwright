@@ -271,6 +271,13 @@ extension HostwrightStateTests {
             let reopenedStore = SQLiteStateStore(configuration: store.configuration)
             let reopened = ClusterWorkerAssignmentJournal(store: reopenedStore)
             let before = try reopenedStore.events.loadAll()
+            let offer = try ClusterAssignmentOffer(
+                assignmentUUID: other.binding.assignmentUUID, projectUUID: other.binding.projectUUID,
+                generation: other.binding.generation, fencingToken: other.binding.fencingToken, inputs: other.inputs
+            )
+            XCTAssertThrowsError(try reopened.preview(offer, operationUUID: operation, authority: authority) { _ in
+                XCTFail("Reusing another project's operation must not reach the planner")
+            }) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay) }
             XCTAssertThrowsError(try reopened.accept(
                 other.binding, inputs: other.inputs, operationUUID: operation, authority: authority
             )) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay) }
@@ -281,8 +288,12 @@ extension HostwrightStateTests {
                 original.binding, inputs: original.inputs, operationUUID: operation, authority: authority
             ), .replayed)
             XCTAssertEqual(try reopenedStore.events.loadAll(), before)
+            let distinctOperation = UUID()
+            XCTAssertEqual(try reopened.preview(offer, operationUUID: distinctOperation, authority: authority) {
+                $0.operationUUID
+            }, distinctOperation)
             XCTAssertEqual(try reopened.accept(
-                other.binding, inputs: other.inputs, operationUUID: UUID(), authority: authority
+                other.binding, inputs: other.inputs, operationUUID: distinctOperation, authority: authority
             ), .accepted)
         }
     }

@@ -32,23 +32,10 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                             return .replayed
                         }
                     }
-                    let assignment = binding.assignmentUUID.uuidString.lowercased()
-                    guard try connection.query(
-                        """
-                        SELECT 1 FROM cluster_accepted_assignments
-                        WHERE assignment_uuid = ? OR (project_uuid = ? AND fencing_token = ?)
-                        UNION ALL
-                        SELECT 1 FROM cluster_accepted_assignments AS accepted
-                        JOIN cluster_assignment_recovery_inputs AS recovery USING (assignment_uuid)
-                        WHERE accepted.cluster_uuid = ? AND recovery.cluster_operation_uuid = ?
-                        LIMIT 1
-                        """,
-                        bindings: [
-                            .text(assignment), .text(project.uuidString.lowercased()), .text(binding.fencingToken.uuidString.lowercased()),
-                            .text(authority.clusterUUID.uuidString.lowercased()),
-                            .text(operationUUID.uuidString.lowercased())
-                        ]
-                    ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
+                    try Self.requireUnusedIdentity(
+                        assignment: binding.assignmentUUID, project: binding.projectUUID, fence: binding.fencingToken,
+                        cluster: authority.clusterUUID, operation: operationUUID, on: connection
+                    )
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
                     let event = try EventLedger.clusterRecord(
                         .assignmentAccepted, operation: ClusterOperationContext(clusterOperationUUID: operationUUID),
@@ -142,6 +129,42 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         }
     }
 
+    package func preview<Result>(
+        _ offer: ClusterAssignmentOffer, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        _ plan: (ClusterAssignmentPlanningInput) throws -> Result
+    ) throws -> Result {
+        func requireFreshOffer() throws {
+            try store.withValidatedConnection(readOnly: true) { connection in
+                try connection.transaction {
+                    try authority.require(on: connection)
+                    if let current = try latestBinding(project: offer.projectUUID, cluster: authority.clusterUUID, on: connection),
+                       current.generation >= offer.generation {
+                        throw ClusterAssignmentStateError.staleAssignment
+                    }
+                    try Self.requireUnusedIdentity(
+                        assignment: offer.assignmentUUID, project: offer.projectUUID, fence: offer.fencingToken,
+                        cluster: authority.clusterUUID, operation: operationUUID, on: connection
+                    )
+                }
+            }
+        }
+        try requireFreshOffer()
+        let result = try plan(ClusterAssignmentPlanningInput(offer: offer, operationUUID: operationUUID, authority: authority))
+        try requireFreshOffer()
+        return result
+    }
+
+    package func requireCurrent(
+        _ assignment: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority
+    ) throws {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                try assignment.requireCurrent(on: connection)
+            }
+        }
+    }
+
     package func withCurrent<Result>(
         _ expected: ClusterAssignmentBinding, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
         _ execute: (ClusterAcceptedAssignment) async throws -> Result
@@ -160,6 +183,25 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             }
             return try await execute(assignment)
         }
+    }
+
+    private static func requireUnusedIdentity(
+        assignment: UUID, project: UUID, fence: UUID, cluster: UUID, operation: UUID, on connection: SQLiteConnection
+    ) throws {
+        guard try connection.query(
+            """
+            SELECT 1 FROM cluster_accepted_assignments
+            WHERE assignment_uuid = ? OR (project_uuid = ? AND fencing_token = ?)
+            UNION ALL
+            SELECT 1 FROM cluster_accepted_assignments AS accepted
+            JOIN cluster_assignment_recovery_inputs AS recovery USING (assignment_uuid)
+            WHERE accepted.cluster_uuid = ? AND recovery.cluster_operation_uuid = ?
+            LIMIT 1
+            """,
+            bindings: [.text(assignment.uuidString.lowercased()), .text(project.uuidString.lowercased()),
+                       .text(fence.uuidString.lowercased()), .text(cluster.uuidString.lowercased()),
+                       .text(operation.uuidString.lowercased())]
+        ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
     }
 
     private func insert(

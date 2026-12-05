@@ -121,6 +121,32 @@ final class RuntimeImageLifecycleTests: XCTestCase {
         )
     }
 
+    func testDecodedDigestLockRejectsInvalidSavedFields() throws {
+        let digest = "sha256:\(digestBody("c"))"
+        let reference = "registry.example/team/app@\(digest)"
+        let lock = try RuntimeImageDigestLock(
+            requestedReference: reference, resolvedReference: reference, descriptorDigest: digest,
+            variantDigest: "sha256:\(digestBody("d"))", operatingSystem: "linux", architecture: "arm64",
+            providerID: .appleContainerCLI, capabilitySHA256: capabilitySHA256
+        )
+        let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(lock)) as? [String: Any])
+        let invalid: [(String, Any, RuntimeImageDigestLockError)] = [
+            ("resolvedReference", "registry.example/team/app:stable", .invalidReference),
+            ("variantDigest", "not-a-digest", .invalidDigest),
+            ("architecture", "unknown", .invalidPlatform),
+            ("capabilitySHA256", "not-a-capability", .invalidCapability),
+            ("schemaVersion", 2, .unsupportedSchemaVersion(2)),
+        ]
+        for (field, value, expected) in invalid {
+            var document = valid
+            document[field] = value
+            let bytes = try JSONSerialization.data(withJSONObject: document)
+            XCTAssertThrowsError(try JSONDecoder().decode(RuntimeImageDigestLock.self, from: bytes), field) {
+                XCTAssertEqual($0 as? RuntimeImageDigestLockError, expected, field)
+            }
+        }
+    }
+
     func testEveryOperationHasOneStrictValidRequestShape() throws {
         let requests = try [
             makeRequest(operation: .pull, source: "registry.example/app:v1"),

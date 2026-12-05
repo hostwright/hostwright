@@ -15,19 +15,25 @@ enum DaemonClusterHeartbeats {
         let authorityRepository = ClusterWorkerRemovalRepository(store: store)
         let endpoints = ClusterWorkerEndpointRepository(store: store)
         let roster = ClusterNodeRepository(store: store)
+        let restoreInventory = DaemonClusterRestoreInventory(store: store)
         let rotation = DaemonClusterCertificateRotation(
             authority: rotationAuthority, repository: ClusterCertificateRotationRepository(store: store)
         )
         let clock = ContinuousClock()
+        var inventoryCursor: UUID?
         defer { links.discardAbsent([]) }
         while !Task.isCancelled {
             let nextTick = clock.now + interval
             do {
                 if let authority = try authorityRepository.controlAuthority() {
+                    inventoryCursor = nil
                     try await sweep(authority: authority, enrollment: enrollment, endpoints: endpoints,
                                     authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation)
                 } else {
                     links.discardAbsent([])
+                    inventoryCursor = try await restoreInventory.sweep(after: inventoryCursor) {
+                        try enrollment.restoreInventoryTransportMaterial(for: $0)
+                    }
                 }
             } catch {
                 links.discardAbsent([])
@@ -237,6 +243,7 @@ enum DaemonClusterHeartbeats {
     ) async {
         let membership = ClusterWorkerMembershipRepository(store: store)
         let sampler = ClusterControlCapacitySampler(store: store)
+        let restoreInventory = DaemonClusterRestoreInventory(store: store)
         while !Task.isCancelled {
             do {
                 try await removal.resumePending()
@@ -246,7 +253,7 @@ enum DaemonClusterHeartbeats {
                     let transport = try WorkerTransport(credential, installation: enrollment.installation, rotation: rotation)
                     let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: transport.adapter)
                     await supervise(listener, membership: membership, transport: transport,
-                                    sampler: sampler, removal: removal, rotation: rotation)
+                                    sampler: sampler, removal: removal, rotation: rotation, restoreInventory: restoreInventory)
                 }
             } catch {}
             do { try await Task.sleep(for: interval) }
@@ -304,7 +311,8 @@ enum DaemonClusterHeartbeats {
 
     private static func supervise(
         _ listener: ClusterQUICListener, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
-        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation
+        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
+        restoreInventory: DaemonClusterRestoreInventory
     ) async {
         await withTaskGroup(of: Void.self) { tasks in
             tasks.addTask {
@@ -312,7 +320,7 @@ enum DaemonClusterHeartbeats {
                     for await link in listener.links {
                         peers.addTask {
                             await serve(link, membership: membership, transport: transport, sampler: sampler,
-                                        removal: removal, rotation: rotation)
+                                        removal: removal, rotation: rotation, restoreInventory: restoreInventory)
                         }
                     }
                     peers.cancelAll()
@@ -348,31 +356,42 @@ enum DaemonClusterHeartbeats {
 
     private static func serve(
         _ link: ClusterQUICLink, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
-        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation
+        sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
+        restoreInventory: DaemonClusterRestoreInventory
     ) async {
         defer { link.cancel() }
         let credential = transport.credential
         guard case .client(let control) = link.authenticatedPeer,
               let minimumEpoch = UInt64(exactly: credential.membershipEpoch) else { return }
+        let authorize: @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority = { epoch in
+            guard try transport.isCurrent(membership: membership, rotation: rotation) else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+            return try ClusterSessionAuthority(
+                clusterID: control.peer.identity.clusterID, nodeID: control.peer.identity.nodeID,
+                membershipEpoch: epoch, credentials: ClusterSessionCredentialCatalog([control.sessionCredential]),
+                credentialGenerationAuthorizer: WorkerGate(membership: membership, transport: transport, rotation: rotation)
+            )
+        }
         do {
             try await ClusterEnrolledHeartbeat.serve(
                 on: link, timeout: exchangeTimeout,
                 authorityForEpoch: { epoch in
                     // A higher control epoch is scoped to this session. It is not a local membership update.
-                    guard epoch.value >= minimumEpoch, try transport.isCurrent(membership: membership, rotation: rotation) else {
-                        throw ClusterEnrolledLinkError.unauthorizedPeer
-                    }
-                    return try ClusterSessionAuthority(
-                        clusterID: control.peer.identity.clusterID, nodeID: control.peer.identity.nodeID,
-                        membershipEpoch: epoch, credentials: ClusterSessionCredentialCatalog([control.sessionCredential]),
-                        credentialGenerationAuthorizer: WorkerGate(membership: membership, transport: transport, rotation: rotation)
-                    )
+                    guard epoch.value >= minimumEpoch else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                    return try authorize(epoch)
                 },
                 sample: { try sampler.measure(nodeID: credential.nodeUUID) }, removal: removal,
                 rotation: .init(
                     service: rotation, localMembershipEpoch: credential.membershipEpoch,
                     localServerSHA256: transport.adapter.localIdentity.certificateSHA256, proofOnly: transport.proofRotation != nil
-                )
+                ), restoreInventoryAuthority: { epoch in
+                    guard transport.proofRotation == nil, !removal.isAcknowledging,
+                          Int64(exactly: epoch.value) != nil else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                    return try authorize(epoch)
+                }, restoreInventory: { bytes, session in
+                    try await restoreInventory.reply(to: bytes, on: session, credential: credential)
+                }
             )
         } catch {}
     }

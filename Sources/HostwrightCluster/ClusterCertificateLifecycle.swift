@@ -1109,9 +1109,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
         }
     }
 
-    func validateGeneration(
-        _ record: ClusterCertificateGenerationCredential
-    ) throws {
+    func validateGeneration(_ record: ClusterCertificateGenerationCredential, authorityOnly: Bool = false) throws {
         try withUnlockedKeychain {
         let authorityCertificate = try resolveCertificate(
             reference: record.authority.references.certificatePersistentReference,
@@ -1131,6 +1129,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             role: .authority
         )
         try requirePair(certificate: authorityCertificate, key: authorityKey)
+        if authorityOnly { return }
         let trustBundle = try ClusterCertificateTrustBundle(
             clusterID: record.clusterID,
             activeGeneration: record.generation,

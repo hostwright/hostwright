@@ -16,7 +16,7 @@ final class ClusterCertificateLifecycleFileStore: @unchecked Sendable {
     private let rootDevice: dev_t
     private let rootInode: ino_t
 
-    init(rootURL: URL) throws {
+    init(rootURL: URL, createIfMissing: Bool = true) throws {
         guard rootURL.path.hasPrefix("/") else {
             throw ClusterCertificateLifecycleError.invalidConfiguration(
                 "metadata root must be absolute"
@@ -28,6 +28,7 @@ final class ClusterCertificateLifecycleFileStore: @unchecked Sendable {
             guard errno == ENOENT else {
                 throw Self.persistence("metadata root could not be inspected")
             }
+            guard createIfMissing else { throw ClusterCertificateLifecycleError.notBootstrapped }
             do {
                 try FileManager.default.createDirectory(
                     at: standardized,
@@ -52,13 +53,13 @@ final class ClusterCertificateLifecycleFileStore: @unchecked Sendable {
         self.rootInode = metadata.st_ino
     }
 
-    func withLock<T>(_ body: () throws -> T) throws -> T {
+    func withLock<T>(createIfMissing: Bool = true, _ body: () throws -> T) throws -> T {
         let root = try openRoot()
         defer { close(root) }
         let lock = openat(
             root,
             Self.lockName,
-            O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC,
+            O_RDWR | (createIfMissing ? O_CREAT : 0) | O_NOFOLLOW | O_CLOEXEC,
             mode_t(0o600)
         )
         guard lock >= 0 else {

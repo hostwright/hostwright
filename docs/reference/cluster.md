@@ -115,8 +115,11 @@ and the pre-restore backup ID reported after confirmation.
 
 A restored control store enters recovery hold. Stored join tokens and cluster
 secret grants are cleared, workers require explicit reauthorization, and
-uncertain dispatches are fenced. Check the state report and reconcile affected
-resources before admitting new work.
+uncertain dispatches are fenced. When the control daemon starts with the
+original credentials, it contacts reachable workers over a read-only recovery
+connection and records their accepted assignment generations. The recovery hold
+remains in place during collection. Check the state report and reconcile
+affected resources before admitting new work.
 
 ## Re-enroll after loss of the control CA key
 

@@ -122,6 +122,9 @@ package enum ClusterEnrolledHeartbeat {
     }
 
     private static let capacityRequest = Data([2])
+    private static let restoreInventoryRequest = Data([54])
+    private static let maximumRestoreRequestBytes = 4_096
+    package static let maximumRestoreReplyBytes = 32_768
     private static let maximumReportBytes = ClusterNodeCapacityReport.maximumEncodedBytes
 
     package static func establishControl(
@@ -195,18 +198,46 @@ package enum ClusterEnrolledHeartbeat {
         }
     }
 
+    package static func readRestoreInventory(
+        _ request: Data, on link: ClusterQUICLink, controlIdentity: ClusterNodeAgentTransportIdentity,
+        restoredEpoch: ClusterMembershipEpoch, timeout: Duration
+    ) async throws -> Data {
+        defer { link.cancel() }
+        guard (1...maximumRestoreRequestBytes).contains(request.count) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        return try await withQUICTimeout(timeout) {
+            try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+                on: link, identity: controlIdentity, membershipEpoch: restoredEpoch, purpose: .restoreInventory, timeout: timeout
+            )
+            let stream = try await link.openStream()
+            defer { stream.cancel() }
+            try await stream.sendFrame(restoreInventoryRequest, maximumPayloadBytes: 1)
+            try await stream.sendFrame(request, maximumPayloadBytes: maximumRestoreRequestBytes)
+            try await stream.finishSending()
+            guard let reply = try await stream.receiveFrame(maximumPayloadBytes: maximumRestoreReplyBytes),
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            return reply
+        }
+    }
+
     package static func serve(
         on link: ClusterQUICLink, timeout: Duration,
         authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
-        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil
+        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil,
+        restoreInventoryAuthority: (@Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority)? = nil,
+        restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)? = nil
     ) async throws {
         do {
             let (session, purpose) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
                 on: link, timeout: timeout, authorityForEpoch: authorityForEpoch,
+                restoreInventoryAuthority: restoreInventoryAuthority,
                 authorizePurpose: { purpose in
                     switch purpose {
                     case .heartbeat where rotation?.proofOnly == true, .rotation where rotation == nil:
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    case .restoreInventory where restoreInventory == nil || rotation?.proofOnly == true:
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     default: break
                     }
@@ -220,7 +251,7 @@ package enum ClusterEnrolledHeartbeat {
                             try await withQUICTimeout(timeout) {
                                 try await serveRequest(
                                     on: stream, link: link, session: session, purpose: purpose, sample: sample,
-                                    removal: removal, rotation: rotation
+                                    removal: removal, rotation: rotation, restoreInventory: restoreInventory
                                 )
                             }
                         } catch {}
@@ -238,9 +269,22 @@ package enum ClusterEnrolledHeartbeat {
     private static func serveRequest(
         on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
-        removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?
+        removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?,
+        restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)?
     ) async throws {
-        switch try await stream.receiveFrame(maximumPayloadBytes: 1) {
+        let marker = try await stream.receiveFrame(maximumPayloadBytes: 1)
+        if purpose == .restoreInventory {
+            guard marker == restoreInventoryRequest, let restoreInventory,
+                  let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRestoreRequestBytes),
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+            let reply = try await restoreInventory(bytes, session)
+            try await stream.sendFrame(reply, maximumPayloadBytes: maximumRestoreReplyBytes)
+            try await stream.finishSending()
+            return
+        }
+        switch marker {
         case capacityRequest where purpose == .heartbeat:
             try await serveReport(on: stream, session: session, sample: sample)
         case ClusterWorkerRotationWire.marker:

@@ -110,6 +110,130 @@ and the source, artifact, and cleanup bindings. Promotion publishes the accepted
 signed bytes without rebuilding. Reuse results for unchanged inputs with their
 original bindings and a recorded comparison.
 
+## Cluster Proof Bundle
+
+Use the [cluster proof scenarios](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#proof-scenarios-v3-80)
+for operator-run checks. `python3 scripts/qualification/cluster-proof-evidence.py
+preflight --tier T3` lists the release and topology inputs and reports the
+conditions that block the rehearsal. The script accepts T2b and T3 rehearsals and
+T4 live evidence. Supply the exact signed artifact and digest, release directory,
+signing team, control node UUID, and one or two worker UUIDs. The verifier checks
+the artifact against `hostwright-dist verify-release`.
+
+Keep the captures in a private directory with one `S1` through `S15` subdirectory
+per applicable scenario. Each directory contains a `transcript.txt` and
+`scenario.json`. At capture time, copy `receiptBinding` from preflight after it
+verifies the release. Add the scenario's ID as `scenarioID` inside that object.
+The binding records the tier, rehearsal or live mode, artifact SHA-256, release
+identity, and exact control and worker UUIDs. The receipt also records an
+`outcome`, `durationMilliseconds`, `checks` mapping the required check names
+from preflight to attachment filenames, and `nodeEvidence` keyed by node UUID
+with `stateSHA256`, `auditHeadSHA256`, and `eventCursor`. A passing capture
+includes a reviewed `screen.mp4` or `screen.mov`.
+S1 also requires the `observe-s1` output saved as `S1/node-readiness.json` and linked
+from the readiness and version checks. For S12, save the control's
+`node remove <worker> --json` output as `node-remove.json` for
+`credentials-revoked`. Save the worker's `node reset --dry-run --json` and
+`node reset --confirm-plan <sha256> --json` outputs as `node-reset-preview.json`
+and `node-reset-completion.json`. Capture the control and worker ledger
+evidence, stream closure, reconnect refusal, and scoped cleanup observations
+separately from those CLI receipts.
+
+For S8, use a fresh project with two `web` replicas on distinct nodes.
+Configure an exec readiness probe that tests the workload inside each
+container and set the rollout to allow at most one unavailable replica.
+Save the deploy preview, completed deploy receipt, and baseline project
+status as `deployment-preview.json`, `deployment-completed.json`, and
+`before.json` in a raw capture directory outside the evidence bundle.
+Save each dry run, completed confirmation, and post-wave project status
+as `wave-1-preview.json`, `wave-1-confirmation.json`, and `wave-1-after.json`.
+Use the same filenames with the `wave-2-` prefix for the second wave.
+Capture project status with
+`hostwright status --cluster --project <project-uuid> --json`. Save each
+status sample taken while confirmation is in progress as one compact JSON
+object per line in `wave-1-during.jsonl` or `wave-2-during.jsonl`, in the
+order observed. Keep 1 through 256 samples per wave and use one replica
+per approval.
+
+Include ledger evidence for both assigned nodes in `S8/scenario.json`,
+reference `rollout-observation.json` from both S8 checks, and copy
+`scenario.json` into the raw capture directory. Assemble the attachment
+from those captured files using the tier from the deployment receipt.
+
+```sh
+python3 scripts/qualification/cluster-proof-evidence.py assemble-s8 \
+  --tier T3 --capture "$raw_s8" > "$capture_root/S8/rollout-observation.json"
+```
+
+The assembler validates the receipts and observations offline. Sealing
+still verifies the signed release and the complete evidence bundle.
+Each wave needs a sample showing the original target stopped, and every
+sample needs a fresh healthy observation of the untouched replica. After
+each wave, both replicas must be healthy with only the approved target
+replaced. The final completion and status must agree on the committed
+revision. Retain the screen recording and transcript for review of the
+sampling interval and workload availability between samples.
+
+For a two-Mac topology, include the control and worker names in the
+`hostwright.io/node` required affinity for `web`. Check that the deploy
+preview assigns one replica to each node before confirming it. Record an
+observed failure if the release cannot provide the required health evidence.
+The verifier also accepts a placement across two distinct enrolled workers.
+
+For S11, save the original deploy preview as `S11/restart-preview.json`.
+Interrupt the confirmed operation while at least one node has already completed
+it. Save the incomplete deploy result as `S11/restart-interrupted.json`. Run
+`observe-s11 --capture <capture-root> --restart-stage before` with the same
+release and topology inputs, then save the output as `S11/restart-before.json`.
+
+Record the worker and control daemon restarts separately, with state digests,
+audit heads, and event cursors for the control and an assigned worker. Resume
+the original confirmed operation. Save the completed deploy result as
+`S11/restart-recovered.json` and the output of `observe-s11 --capture
+<capture-root> --restart-stage after` as `S11/restart-after.json`. Use those two
+files for `exact-operation-resumed` and `no-duplicates`, respectively. Sealing
+checks the exact operation, plan, assignment generations, and placement IDs,
+and requires fresh running observations for the original replica set.
+
+S14 uses the direct and relayed measurement report as `S14/measurement.json`.
+With one worker, S15 is recorded as unproved.
+
+For S2, `rehearse --probe --manifest <path>` runs the control CLI's plain
+`hostwright up <path> --dry-run --json`. It records the returned
+`clusterPlanSHA256`, worker plans, and replica placements against the verified
+release and topology. Use its project UUID with `deploy --manifest <path>
+--project <project-uuid>` and the same release and topology inputs. Review the
+Up preview, then repeat `deploy` with `--operation <operation-uuid>` and
+`--confirm-plan <sha256>`. Save the preview as `S2/deployment-preview.json`
+and the completed receipt as `S2/deployment.json`. Reference `deployment.json`
+from the S2 `confirmed-plan` check. Sealing verifies the same project, operation,
+plan digest, and executed nodes, along with the prescribed replica layout. If a
+worker is unavailable or held, retain the incomplete receipt and repeat the
+same confirmed command after the worker or dependency is ready. Use
+`observe-s2 --capture <capture-root> --manifest <path>` with the same release
+and topology inputs, then save the output as `S2/deployment-observation.json`.
+Reference it from both `all-replicas-ready` and `placement-explanations`. The
+capture requires a healthy running observation for each exact replica and a
+confirmed placement explanation for every service.
+
+After the proof, run `teardown --manifest <path> --project <project-uuid>` with
+the same tier, release, and topology inputs. Use the S2 project UUID and the
+original manifest. Review the Down operation and plan in the preview, then
+repeat the command with `--operation <operation-uuid> --confirm-plan <sha256>`.
+The script prints the exact worker outcomes. If a result is incomplete, keep
+the receipt and repeat the same confirmed command after the required workers
+are reachable. Teardown receipts record cleanup separately from scenario results.
+
+Use `rehearse --capture` to check partial captures, `seal --capture --bundle` to
+write the archive, and `verify --bundle --prompt-canary` to recheck it on the
+control Mac. Pass the same tier, release, and topology inputs to each command.
+Sealing prompts for the disposable S5 canary, hashes each member, and rejects
+known credential markers and the canary. Pause capture for token issuance and
+handoff, and review recordings for visible secrets before sealing. The script
+checks evidence files and records outcomes. Operators run the scenarios and
+review the observations. Synthetic fixtures exercise the verifier and are
+ineligible for rehearsal or live qualification.
+
 ## Evidence Storage
 
 Schemas, runners, and sanitized reviewed evidence may be committed. Machine-local paths, hostnames, account names, credentials, raw secrets, and unrelated resource identifiers must not be committed. CI or release artifacts retain full command logs after redaction; public docs summarize only evidence that passed for the exact reviewed commit.

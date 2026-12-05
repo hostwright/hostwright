@@ -510,11 +510,40 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
             XCTAssertEqual(try reopened.operationGroups.load(id: originalGroup.id), originalGroup)
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
-            let waiting = try XCTUnwrap(fixture.wait {
-                try await engine.resumePersistedUp(accepted: accepted, credential: credential) {}
-            })
+            let poisoned = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
+            let poisonedBinding = try ClusterAssignmentBinding(
+                assignmentUUID: UUID(), projectUUID: poisoned, generation: 1, fencingToken: UUID(),
+                manifestSHA256: accepted.binding.manifestSHA256, placementMapSHA256: accepted.binding.placementMapSHA256,
+                nodePlanSHA256: String(repeating: "f", count: 64)
+            )
+            _ = try journal.accept(poisonedBinding, inputs: accepted.inputs, operationUUID: UUID(), authority: authority)
+            try reopened.withValidatedConnection {
+                try $0.run("UPDATE cluster_assignment_recovery_inputs SET canonical_manifest = 'corrupt' WHERE assignment_uuid = ?",
+                           bindings: [.text(poisonedBinding.assignmentUUID.uuidString.lowercased())])
+            }
+            let reopenedJournal = ClusterWorkerAssignmentJournal(store: reopened)
+            XCTAssertThrowsError(try reopenedJournal.current(project: poisoned))
+            XCTAssertEqual(try reopenedJournal.currentProjects(), [poisoned, worker.project])
+            let next = try fixture.wait {
+                try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                    store: reopened, after: nil, credential: credential, requireOrdinaryMode: {}
+                ) { digest in
+                    XCTAssertEqual(digest, binding.nodePlanSHA256)
+                    return engine
+                }
+            }
+            XCTAssertEqual(next, worker.project)
+            let waiting = try XCTUnwrap(reopened.operationGroups.load(id: originalGroup.id))
             XCTAssertEqual(waiting.status, .interrupted)
-            XCTAssertEqual(waiting.groupID, interrupted.groupID)
+            XCTAssertTrue(waiting.checkpoint.hasSuffix(":remote-dependency-wait"))
+            XCTAssertNil(try fixture.wait {
+                try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                    store: reopened, after: next, credential: credential, requireOrdinaryMode: {}
+                ) { _ in
+                    XCTFail("The continuation should skip both earlier projects.")
+                    return engine
+                }
+            })
             let beforeGate = try fixture.adapterSnapshot()
             XCTAssertEqual(beforeGate.mutations, [.create, .start])
             XCTAssertEqual(beforeGate.completionRequirements, [false, true])
@@ -550,7 +579,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 )
             }
             XCTAssertEqual(first.status, .succeeded, first.recoveryHintRedacted)
-            XCTAssertEqual(first.groupID, waiting.groupID)
+            XCTAssertEqual(first.groupID, waiting.id)
             let runtime = try fixture.adapterSnapshot()
             XCTAssertEqual(runtime.mutations, [.create, .start, .create, .start])
             let ownership = try worker.store.ownership.clusterContainers(projectUUID: worker.project, nodeUUID: worker.worker)

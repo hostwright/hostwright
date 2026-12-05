@@ -68,36 +68,16 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             let credential = try membership.workerCredential()
             let after = lastCredential == credential ? cursor : nil
             lastCredential = credential
-            return try await recover(after: after, credential: credential) {
-                guard !removal.isAcknowledging, try !rotation.isAwaitingProof(credential: credential) else {
-                    throw ClusterAssignmentStateError.invalidAuthority
+            return try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                store: store, after: after, credential: credential, requireOrdinaryMode: {
+                    guard !removal.isAcknowledging, try !rotation.isAwaitingProof(credential: credential) else {
+                        throw ClusterAssignmentStateError.invalidAuthority
+                    }
                 }
+            ) { confirmation in
+                try planner(target: credential.nodeUUID, confirmation: confirmation)
             }
         }
-    }
-
-    func recover(
-        after cursor: UUID?, credential: ClusterWorkerMembershipRepository.Credential,
-        requireOrdinaryMode: @escaping @Sendable () throws -> Void
-    ) async throws -> UUID? {
-        try requireOrdinaryMode()
-        let journal = ClusterWorkerAssignmentJournal(store: store)
-        let projects = try journal.currentProjects(after: cursor)
-        for project in projects {
-            try Task.checkCancellation()
-            try requireOrdinaryMode()
-            do {
-                guard let assignment = try journal.current(project: project) else { continue }
-                let lifecycle = try planner(target: credential.nodeUUID, confirmation: assignment.binding.nodePlanSHA256)
-                if try await lifecycle.resumePersistedUp(
-                    accepted: assignment, credential: credential, requireOrdinaryMode: requireOrdinaryMode
-                ) != nil { return project }
-            } catch {
-                try Task.checkCancellation()
-                try requireOrdinaryMode()
-            }
-        }
-        return projects.count == ClusterWorkerAssignmentJournal.maximumProjectPageSize ? projects.last : nil
     }
 
     private func planner(target: UUID, confirmation: String) throws -> ClusterWorkerLifecyclePlanning {

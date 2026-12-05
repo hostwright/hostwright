@@ -167,6 +167,31 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         }
     }
 
+    package static func resumePersistedProjects(
+        store: SQLiteStateStore, after cursor: UUID?, credential: ClusterWorkerMembershipRepository.Credential,
+        requireOrdinaryMode: @escaping @Sendable () throws -> Void,
+        planner: (String) throws -> ClusterWorkerLifecyclePlanning
+    ) async throws -> UUID? {
+        try requireOrdinaryMode()
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        let projects = try journal.currentProjects(after: cursor)
+        for project in projects {
+            try Task.checkCancellation()
+            try requireOrdinaryMode()
+            do {
+                guard let assignment = try journal.current(project: project) else { continue }
+                let lifecycle = try planner(assignment.binding.nodePlanSHA256)
+                if try await lifecycle.resumePersistedUp(
+                    accepted: assignment, credential: credential, requireOrdinaryMode: requireOrdinaryMode
+                ) != nil { return project }
+            } catch {
+                try Task.checkCancellation()
+                try requireOrdinaryMode()
+            }
+        }
+        return projects.count == ClusterWorkerAssignmentJournal.maximumProjectPageSize ? projects.last : nil
+    }
+
     package func resumePersistedUp(
         accepted: ClusterAcceptedAssignment, credential: ClusterWorkerMembershipRepository.Credential,
         requireOrdinaryMode: @escaping @Sendable () throws -> Void

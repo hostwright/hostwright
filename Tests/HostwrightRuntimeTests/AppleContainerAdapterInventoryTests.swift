@@ -53,6 +53,7 @@ final class AppleContainerAdapterInventoryTests: XCTestCase {
         XCTAssertEqual(service.resourceIdentifier, identity.managedResourceIdentifier)
         XCTAssertEqual(service.lifecycleState, .running)
         XCTAssertEqual(service.healthState, .unknown)
+        XCTAssertEqual(service.ownership, ownership)
         XCTAssertEqual(service.allocation, RuntimeInventoryAllocation(cpuCount: 4, memoryBytes: 8_589_934_592, storageBytes: 68_719_476_736))
         XCTAssertEqual(service.ports.map(\.hostPort), [8080, 8081])
         XCTAssertEqual(service.mounts.map(\.target), ["/cache", "/srv/data"])
@@ -170,6 +171,10 @@ final class AppleContainerAdapterInventoryTests: XCTestCase {
         XCTAssertEqual(
             observed.services.map(\.resourceIdentifier),
             [identity.managedResourceIdentifier]
+        )
+        XCTAssertEqual(
+            observed.services.first?.ownership?.fencingToken,
+            "33333333-3333-4333-8333-333333333333"
         )
     }
 

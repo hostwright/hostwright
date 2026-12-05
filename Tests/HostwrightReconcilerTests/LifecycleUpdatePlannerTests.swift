@@ -390,6 +390,27 @@ final class LifecycleUpdatePlannerTests: XCTestCase {
         )
     }
 
+    func testRevisionCodecReadsRedactedReferencesFromEverySecretProvider() throws {
+        for rawReference in [
+            "keychain://database/password", "local-file:///var/db/hostwright/password",
+            "env-file:///var/db/hostwright/project.env#PASSWORD", "external://vault/password",
+            "plugin://provider/password",
+        ] {
+            let reference = try HostwrightSecretReference.parse(rawReference)
+            let desired = service("web", image: "local/web@sha256:current", environment: [
+                RuntimeEnvironmentValue(name: "PASSWORD", value: "example-secret", isSensitive: true, secretReference: reference),
+            ])
+            let encoded = try LifecycleRevisionCodec.redactedDesiredJSON(for: desired)
+            XCTAssertFalse(encoded.contains(rawReference))
+            XCTAssertFalse(encoded.contains("example-secret"))
+            let restored = try LifecycleRevisionCodec.decodeRedactedDesiredJSON(encoded)
+            let entry = try XCTUnwrap(restored.environment.first)
+            XCTAssertTrue(entry.isSensitive)
+            XCTAssertEqual(entry.value, RuntimeRedactionPolicy.default.replacement)
+            XCTAssertNil(entry.secretReference)
+        }
+    }
+
     func testRevisionRecordRedactsResolvedSecretValuesDeterministically() throws {
         let reference = try HostwrightSecretReference(
             service: "hostwright",

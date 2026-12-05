@@ -417,6 +417,7 @@ public struct AppleContainerReadOnlyAdapter: RuntimeAdapter {
                     },
                     mounts: container.mounts.map(runtimeMount),
                     allocation: container.allocation,
+                    ownership: observedOwnership,
                     observedAt: nil
                 )
             )

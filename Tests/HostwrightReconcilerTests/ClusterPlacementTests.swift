@@ -106,18 +106,21 @@ final class ClusterPlacementTests: XCTestCase {
         let local = ManifestRuntimeMapper.map(manifest)
         let planner = try MultiServiceReconciliationPlanner()
         let primary = try XCTUnwrap(local.desiredState.services.first)
-        let resource = ObservedRuntimeService(
-            identity: primary.identity, resourceIdentifier: primary.identity.managedResourceIdentifier, image: primary.image,
-            lifecycleState: .running, healthState: .notConfigured, ports: primary.ports, mounts: primary.mounts
+        let evidence = RuntimeInventoryOwnershipEvidence(
+            resourceUUID: formerPrimary.placementID(projectUUID: project), projectUUID: project.uuidString.lowercased(),
+            resourceGeneration: 1, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+            fencingToken: UUID().uuidString.lowercased()
         )
+        func observation(ownership: RuntimeInventoryOwnershipEvidence?) -> ObservedRuntimeService {
+            ObservedRuntimeService(
+                identity: primary.identity, resourceIdentifier: primary.identity.managedResourceIdentifier, image: primary.image,
+                lifecycleState: .running, healthState: .notConfigured, ports: primary.ports, mounts: primary.mounts, ownership: ownership
+            )
+        }
+        let resource = observation(ownership: evidence)
         let oldOwnership = RuntimeOwnedResourceHint(
             resourceIdentifier: resource.resourceIdentifier, identity: resource.identity,
-            identityVersion: RuntimeManagedResourceIdentity.currentVersion,
-            ownership: RuntimeInventoryOwnershipEvidence(
-                resourceUUID: formerPrimary.placementID(projectUUID: project), projectUUID: project.uuidString.lowercased(),
-                resourceGeneration: 1, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
-                fencingToken: UUID().uuidString.lowercased()
-            )
+            identityVersion: RuntimeManagedResourceIdentity.currentVersion, ownership: evidence
         )
         let desired = workerSlice.mapping.desiredState
         let current = workerSlice.projecting(DesiredRuntimeState(
@@ -136,6 +139,68 @@ final class ClusterPlacementTests: XCTestCase {
         let removed = try XCTUnwrap(explicit.nodes.first { $0.identity == resource.identity && $0.action == .delete })
         XCTAssertEqual(removed.clusterPlacement?.placementID.uuidString.lowercased(), formerPrimary.placementID(projectUUID: project))
         XCTAssertEqual(removed.clusterPlacement?.epoch, 1)
+
+        let replacement = RuntimeInventoryOwnershipEvidence(
+            resourceUUID: movedPrimary.placementID(projectUUID: project), projectUUID: evidence.projectUUID,
+            resourceGeneration: evidence.resourceGeneration, projectGeneration: evidence.projectGeneration,
+            providerID: evidence.providerID, providerGeneration: evidence.providerGeneration, fencingToken: evidence.fencingToken
+        )
+        let refenced = RuntimeInventoryOwnershipEvidence(
+            resourceUUID: evidence.resourceUUID, projectUUID: evidence.projectUUID,
+            resourceGeneration: evidence.resourceGeneration + 1, projectGeneration: evidence.projectGeneration,
+            providerID: evidence.providerID, providerGeneration: evidence.providerGeneration, fencingToken: evidence.fencingToken
+        )
+        for mismatch in [nil, replacement, refenced] {
+            let mismatched = ObservedRuntimeState(projectName: "demo", services: [observation(ownership: mismatch)])
+            XCTAssertThrowsError(try planner.plan(placement: current, observed: mismatched, previousPlacement: previous)) {
+                XCTAssertEqual($0 as? MultiServiceReconciliationError, .ownershipRequired(resource.resourceIdentifier))
+            }
+        }
+    }
+
+    func testClusterScaleDownRetirementLeavesTheOtherReplicaRunning() throws {
+        let before = try replicatedWebManifest()
+        var smaller = before
+        smaller.services[0].replicas = 2
+        let original = webAssignments.map {
+            ClusterReplicaPlacement(serviceName: $0.serviceName, replicaIndex: $0.replicaIndex, nodeUUID: worker, epoch: $0.epoch)
+        }
+        let beforeSlice = try ManifestRuntimeMapper.mapClusterSlice(
+            before, placements: ClusterPlacementMap(projectUUID: project, replicas: original), nodeUUID: worker
+        )
+        let afterSlice = try ManifestRuntimeMapper.mapClusterSlice(
+            smaller, placements: ClusterPlacementMap(projectUUID: project, replicas: original.filter { $0.replicaIndex < 2 }), nodeUUID: worker
+        )
+        let services = beforeSlice.mapping.desiredState.services
+        let hints = try services.map { service in
+            let replica = try XCTUnwrap(original.first { $0.replicaIndex == service.replicaIndex })
+            return RuntimeOwnedResourceHint(
+                resourceIdentifier: service.identity.managedResourceIdentifier, identity: service.identity,
+                identityVersion: RuntimeManagedResourceIdentity.currentVersion, ownership: RuntimeInventoryOwnershipEvidence(
+                    resourceUUID: replica.placementID(projectUUID: project), projectUUID: project.uuidString.lowercased(),
+                    resourceGeneration: 1, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+                    fencingToken: UUID().uuidString.lowercased()
+                )
+            )
+        }
+        let inventory = zip(services, hints).map { service, hint in
+            ObservedRuntimeService(
+                identity: service.identity, resourceIdentifier: hint.resourceIdentifier, image: service.image,
+                lifecycleState: .running, healthState: .notConfigured, ports: service.ports, mounts: service.mounts, ownership: hint.ownership
+            )
+        }
+        let current = afterSlice.projecting(DesiredRuntimeState(
+            projectName: "demo", services: afterSlice.mapping.desiredState.services, ownedResourceHints: hints
+        ))
+        let plan = try MultiServiceReconciliationPlanner().plan(
+            placement: current, observed: ObservedRuntimeState(projectName: "demo", services: inventory), previousPlacement: beforeSlice
+        )
+
+        let retiring = try XCTUnwrap(original.first { $0.replicaIndex == 2 })
+        XCTAssertEqual(plan.nodes.map(\.action), [.stop, .delete])
+        XCTAssertTrue(plan.nodes.allSatisfy {
+            $0.clusterPlacement?.placementID.uuidString.lowercased() == retiring.placementID(projectUUID: project)
+        })
     }
 
     func testRemoteDependenciesBindPlacementAndCondition() throws {

@@ -7,6 +7,46 @@ import XCTest
 @testable import HostwrightState
 
 final class SchedulerControlOperationsTests: XCTestCase {
+  func testReleaseAdmitsAndExplainsSoftPlacementPreferences() throws {
+    let capacity = try ResourceVector(["cpu": 4])
+    func node(_ name: String) throws -> SchedulerNode {
+      let labels = ["hostwright.io/node": name]
+      return try SchedulerNode(snapshot: NodePlacementSnapshot(
+        nodeID: UUID(), capacity: capacity, allocation: .zero, architecture: "arm64",
+        runtime: "linux-vm", provider: "apple-container-cli", labels: labels
+      ), topologyDomains: labels)
+    }
+    let control = try node("control")
+    let worker = try node("worker")
+    let group = "demo/web"
+    let key = "hostwright.io/node"
+    let preference = try SchedulerTopologyPreference(
+      groupID: group, spreadKey: key,
+      preferredAffinity: [SchedulerWeightedLabelSelectorPreference(
+        weight: 10, selector: SchedulerLabelSelector(key: key, operator: .equals, values: ["worker"])
+      )], preferredAntiAffinity: [SchedulerWeightedLabelSelectorPreference(
+        weight: 10, selector: SchedulerLabelSelector(key: key, operator: .equals, values: ["control"])
+      )]
+    )
+    func input(_ policy: SchedulerTopologyUnsatisfiablePolicy) throws -> SchedulerEngineInput {
+      try SchedulerEngineInput(pendingWorkloads: [SchedulerWorkload(
+        requirements: WorkloadPlacementRequirements(workloadID: UUID(), request: ResourceVector(["cpu": 1]),
+          affinity: NodeAffinity(topologySpreads: [SchedulerHardTopologySpread(
+            topologyKey: key, maxSkew: 1, whenUnsatisfiable: policy, groupID: group
+          )])),
+        priority: 0, subjectID: "owner", projectID: "demo", topology: preference
+      )], nodes: [control, worker])
+    }
+    let soft = try input(.scheduleAnyway)
+    XCTAssertTrue(LocalLifecycleScheduler.supports(soft))
+    XCTAssertFalse(try LocalLifecycleScheduler.supports(input(.doNotSchedule)))
+    let decision = try XCTUnwrap(SchedulerEngine().plan(soft).workloadDecisions.first)
+    XCTAssertEqual(decision.chosenNodeID, worker.nodeID)
+    XCTAssertTrue(decision.explanation.detailKeys.contains { $0.hasPrefix("score:schedule-anyway:hostwright.io/node:") })
+    let alternative = try XCTUnwrap(decision.feasibleAlternatives.first { $0.nodeID == control.nodeID })
+    XCTAssertTrue(alternative.topologyDetails?.contains("score:preferred-anti-affinity:penalty=3500") == true)
+  }
+
   func testReleaseAdmitsMultipleNodesAndRejectsPreemptionBeforePersistence() throws {
     let node = try SchedulerNode(snapshot: NodePlacementSnapshot(
       nodeID: UUID(), capacity: ResourceVector(["cpu": 4, "memory": 4_294_967_296]), allocation: .zero,

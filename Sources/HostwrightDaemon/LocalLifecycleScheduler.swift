@@ -52,10 +52,12 @@ enum LocalLifecycleScheduler {
                 Set(workload.request.resourceNames).isSubset(of: ["cpu", "memory"]) &&
                     workload.requirements.acceleratorRequirements == .zero &&
                     workload.preemptionEligibility == .nonPreempting &&
-                    workload.topology.spreadKey == nil &&
+                    (workload.topology.spreadKey == nil || workload.requirements.affinity.topologySpreads.contains { spread in
+                        spread.whenUnsatisfiable == .scheduleAnyway &&
+                            spread.topologyKey == workload.topology.spreadKey && spread.groupID == workload.topology.groupID
+                    }) &&
                     workload.topology.preferredDomainValues.isEmpty &&
                     workload.topology.affinityWorkloadIDs.isEmpty && workload.topology.antiAffinityWorkloadIDs.isEmpty &&
-                    workload.topology.preferredAffinity.isEmpty && workload.topology.preferredAntiAffinity.isEmpty &&
                     workload.locality == .none && workload.disruption == .default
             }
     }

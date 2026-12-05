@@ -22,6 +22,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 let report = try XCTUnwrap(snapshot.reports[node.nodeID])
                 XCTAssertEqual(node.capacity, report.capacity.capacity)
                 XCTAssertEqual(node.posture, report.pressure.posture)
+                XCTAssertEqual(node.topologyDomains["hostwright.io/node"], node.snapshot.labels["hostwright.io/node"])
             }
             XCTAssertEqual(
                 try SchedulerEngine().plan(snapshot.input).workloadDecisions.first?.chosenNodeID, fixture.worker

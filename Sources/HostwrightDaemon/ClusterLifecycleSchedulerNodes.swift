@@ -44,7 +44,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                     provider: isControl ? provider : "unreported",
                     labels: ["hostwright.io/node": entry.name, "hostwright.io/architecture": "arm64"]
                 )
-                nodes.append(try SchedulerNode(snapshot: placement, posture: report.pressure.posture))
+                nodes.append(try SchedulerNode(snapshot: placement, topologyDomains: placement.labels, posture: report.pressure.posture))
                 reports[entry.nodeUUID] = report
             }
         } while cursor != nil

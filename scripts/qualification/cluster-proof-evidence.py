@@ -839,6 +839,7 @@ def validate_rolling_update(receipt, report, config):
     used_resources = {sample[0] for sample in before.values()}
     promoted = set()
     desired = None
+    minimum_available = None
     for ordinal, captured in enumerate(waves):
         require(isinstance(captured, dict) and captured.keys() == {"preview", "confirmation", "during", "after"},
                 "S8 wave needs its preview, confirmation, and runtime observations")
@@ -869,6 +870,11 @@ def validate_rolling_update(receipt, report, config):
         require(isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict),
                 "S8 each wave must target exactly one replica")
         target = targets[0]
+        reported_floor = target.get("minimumAvailable")
+        require(type(reported_floor) is int and 1 <= reported_floor <= len(placements)
+                and (minimum_available is None or reported_floor == minimum_available),
+                "S8 preview requires the same positive availability floor in every wave")
+        minimum_available = reported_floor
         placement = target.get("placement")
         require(isinstance(placement, dict) and type(placement.get("replicaIndex")) is int
                 and placement["replicaIndex"] in placements and placement["replicaIndex"] not in promoted,
@@ -899,6 +905,8 @@ def validate_rolling_update(receipt, report, config):
             resource, observed_at, healthy, _ = current[peer]
             require(healthy and resource == before[peer][0] and observed_at > peer_time,
                     "S8 disruption budget requires a fresh healthy observation of the untouched replica in every sample")
+            require(sum(sample[2] for sample in current.values()) >= minimum_available,
+                    "S8 observations cross the preview's availability floor")
             peer_time = observed_at
             resource, observed_at, _, lifecycle = current[index]
             if resource == before[index][0] and lifecycle == "stopped":

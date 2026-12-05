@@ -153,7 +153,10 @@ before capture.
 
 For S8, use a fresh project with two `web` replicas on distinct nodes.
 Configure an exec readiness probe that tests the workload inside each
-container and set the rollout to allow at most one unavailable replica.
+container. Set `scheduling.disruption.minAvailable: 1` for the service
+and configure rolling update with `maxSurge: 0` and `maxUnavailable: 1`.
+Every wave preview reports its effective `minimumAvailable` floor. The
+verifier checks that all in-wave observations meet that floor.
 Save the deploy preview, completed deploy receipt, and baseline project
 status as `deployment-preview.json`, `deployment-completed.json`, and
 `before.json` in a raw capture directory outside the evidence bundle.

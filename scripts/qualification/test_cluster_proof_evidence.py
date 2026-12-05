@@ -384,7 +384,7 @@ class RollingUpdateEvidenceTests(unittest.TestCase):
                             "baseOperationUUID": ids["operationUUID"].upper(), "baseClusterPlanSHA256": ids["clusterPlanSHA256"],
                             "approvalSHA256": approve, "waveEvidenceSHA256": "e" * 64, "desiredManifestSHA256": desired,
                             "assignmentGenerations": generations, "wave": {"status": "planned", "workers": [
-                                {"nodeUUID": node.upper(), "replicas": [{"placement": placement, "workerPlanSHA256": "c" * 64,
+                                {"nodeUUID": node.upper(), "replicas": [{"placement": placement, "workerPlanSHA256": "c" * 64, "minimumAvailable": 1,
                                                                          "observedResourceUUID": originals[index].upper()}]},
                             ]}}
             confirmed = {"kind": "cluster.update.wave-confirmation", "projectUUID": ids["projectUUID"].upper(),
@@ -401,6 +401,29 @@ class RollingUpdateEvidenceTests(unittest.TestCase):
         report = {"schemaVersion": 1, "receiptBinding": CONFIG, "deploymentPreview": preview,
                   "deployment": completion, "before": status(originals, 10), "waves": waves}
         return receipt, report
+
+    def test_rollout_verifies_the_availability_floor_in_the_wave_preview(self):
+        receipt, report = self.fixture()
+
+        def target(report, index):
+            return report["waves"][index]["preview"]["wave"]["workers"][0]["replicas"][0]
+
+        for invalid in (None, False, 0, 3):
+            changed = copy.deepcopy(report)
+            target(changed, 0)["minimumAvailable"] = invalid
+            with self.subTest(floor=invalid), self.assertRaisesRegex(PROOF.Rejected, "same positive availability floor"):
+                PROOF.validate_rolling_update(receipt, changed, CONFIG)
+
+        changed = copy.deepcopy(report)
+        target(changed, 1)["minimumAvailable"] = 2
+        with self.assertRaisesRegex(PROOF.Rejected, "same positive availability floor"):
+            PROOF.validate_rolling_update(receipt, changed, CONFIG)
+
+        changed = copy.deepcopy(report)
+        for index in range(2):
+            target(changed, index)["minimumAvailable"] = 2
+        with self.assertRaisesRegex(PROOF.Rejected, "observations cross"):
+            PROOF.validate_rolling_update(receipt, changed, CONFIG)
 
     def test_passing_rollout_requires_typed_attachment_and_two_exact_completed_waves(self):
         receipt, report = self.fixture()

@@ -4,6 +4,7 @@ import HostwrightCLI
 import HostwrightControlPlane
 import HostwrightControlTransport
 import HostwrightCore
+import HostwrightState
 
 public struct HostwrightCommandTransportEnvironment: @unchecked Sendable {
     public typealias BoundedRequestFileRead = @Sendable (String, Int) throws -> Data
@@ -202,6 +203,9 @@ public enum HostwrightCommandRunner {
                             environment: environment
                         )
                     )
+                    if route.operation == "audit.export", response.status == .completed, response.reasonCode == .completed {
+                        return try auditExportResult(response)
+                    }
                     if case .scheduler(let options) = command {
                         return try schedulerResult(
                             response: response,
@@ -233,12 +237,34 @@ public enum HostwrightCommandRunner {
         }
     }
 
+    private static func auditExportResult(_ response: ControlResponseEnvelope) throws -> CLIRunResult {
+        guard case .object(let fields)? = response.result,
+              case .string("base64")? = fields["encoding"],
+              case .string(let payload)? = fields["payload"],
+              let bytes = Data(base64Encoded: payload),
+              let report = try? TamperEvidentAuditTrail.verifyExport(bytes),
+              report.health == .healthy else {
+            throw HostwrightDiagnostic(
+                code: .controlAPIExecutionFailed,
+                message: "The daemon audit export failed verification."
+            )
+        }
+        return CLIRunResult(standardOutput: String(decoding: bytes, as: UTF8.self))
+    }
+
     private static func request(
         route: CLIControlRoute,
         requestID: String,
         environment: HostwrightCommandTransportEnvironment
     ) throws -> ControlRequestEnvelope {
         let command = try CLICommand.parse(arguments: route.arguments)
+        if route.operation == "audit.export" {
+            return ControlRequestEnvelope(
+                requestID: requestID,
+                operation: route.operation,
+                timeoutMilliseconds: ControlPlaneContract.maximumUnaryDeadlineMilliseconds
+            )
+        }
         if case .scheduler(let options) = command {
             return ControlRequestEnvelope(
                 protocolRevision: .scheduler,

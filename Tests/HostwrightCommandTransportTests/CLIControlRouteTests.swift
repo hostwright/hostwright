@@ -49,6 +49,62 @@ final class CLIControlRouteTests: XCTestCase {
         }
     }
 
+    func testAuditExportUsesAuthenticatedReadAndWritesOnlyVerifiedBytes() throws {
+        let arguments = ["daemon", "audit-export"]
+        let route = try CLIControlRoute.classify(arguments: arguments)
+        XCTAssertEqual(route.operation, "audit.export")
+        XCTAssertEqual(route.transport, .persistentControlAPI)
+        XCTAssertEqual(route.execution, .unary)
+        XCTAssertEqual(route.output, .json)
+        XCTAssertFalse(route.mutating)
+        XCTAssertThrowsError(try CLIControlRoute.classify(arguments: arguments + ["--output", "text"]))
+        XCTAssertThrowsError(try CLIControlRoute.classify(arguments: arguments + ["--config", "/tmp/other.yml"]))
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-audit-export-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
+        try store.migrate()
+        let trail = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        _ = try trail.append(.init(
+            subjectID: "operator", requestID: "relay", target: "cluster", action: .operation,
+            outcome: "issued", reasonCode: "cluster.service-open.control.issued",
+            payloadDigest: "sha256:" + String(repeating: "a", count: 64)
+        ))
+        let valid = try trail.exportVerified()
+        let altered = Data(String(decoding: valid, as: UTF8.self)
+            .replacingOccurrences(of: "cluster.service-open.control.issued", with: "changed").utf8)
+
+        for bytes in [valid, altered] {
+            let environment = HostwrightCommandTransportEnvironment(
+                socketPath: { "/tmp/hostwright-audit.sock" },
+                persistentSend: { socket, request in
+                    XCTAssertEqual(socket, "/tmp/hostwright-audit.sock")
+                    XCTAssertNil(request.body)
+                    XCTAssertNil(request.idempotencyKey)
+                    let target = try RBACAuthorizationEngine.target(for: request)
+                    XCTAssertEqual(target.resource, .audit)
+                    XCTAssertEqual(target.verb, .get)
+                    return .init(requestID: request.requestID, status: .completed, reasonCode: .completed, result: .object([
+                        "encoding": .string("base64"), "payload": .string(bytes.base64EncodedString())
+                    ]))
+                },
+                bootstrapSend: { _ in throw CLIUsageError("Unexpected bootstrap audit route.") },
+                streamRun: { _, _, _ in throw CLIUsageError("Unexpected streaming audit route.") },
+                requestID: { "audit-export" }
+            )
+            let result = HostwrightCommandRunner.run(arguments: arguments, environment: environment)
+            if bytes == valid {
+                XCTAssertEqual(result.exitCode, 0, result.standardError)
+                XCTAssertEqual(Data(result.standardOutput.utf8), valid)
+            } else {
+                XCTAssertNotEqual(result.exitCode, 0)
+                XCTAssertTrue(result.standardOutput.isEmpty)
+                XCTAssertTrue(result.standardError.contains("audit export failed verification"))
+            }
+        }
+    }
+
     func testIdentityBootstrapUsesOnlyTheLocalBootstrapTransport() throws {
         let route = try CLIControlRoute.classify(arguments: [
             "daemon", "bootstrap-identities", "--json",

@@ -143,8 +143,9 @@ For S7, save `hostwright logs <service> --cluster --project <project-uuid>
 --replica <index> --tail <count> --json` as `replica-logs.json`. Save the
 control daemon's retained `hostwright cluster events --node <worker-uuid>
 --json` page containing that assignment's acceptance event as
-`worker-events.json`. Keep the verified audit exports as `control-audit.json`
-and `worker-audit.json`. Set the logs, events, and correlated audit check
+`worker-events.json`. Run `hostwright daemon audit-export` on the control and
+worker and save their outputs as `control-audit.json` and `worker-audit.json`.
+Set the logs, events, and correlated audit check
 references to `replica-logs.json`, `worker-events.json`, and `control-audit.json`,
 respectively. Attach the remote exec observation separately. The bundle
 cross-checks the log request UUID across both audit exports and its assignment
@@ -223,8 +224,10 @@ use `S15/relay-observation.json` for `worker-to-worker-via-control`. Its
 of `S15/relay-response.txt` in `responseSHA256`. Use a nonsecret challenge
 and retain the returned bytes in that response file.
 
-Collect the verified audit exports as `S15/control-audit.json` and
-`S15/worker-audit.json` from the controller and destination worker. Sealing
+Run `hostwright daemon audit-export > control-audit.json` on the controller
+and `hostwright daemon audit-export > worker-audit.json` on the destination
+worker. Place both files in `S15/`. The CLI verifies the signed audit export
+before writing it. Sealing
 checks the exported heads and correlates the controller's issued and verified
 records with the destination worker's accepted and prepared records for the
 same request, operation, request digest, and plan digest. Use the transcript

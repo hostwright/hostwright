@@ -642,10 +642,7 @@ public enum HostwrightCLI {
       hostwright volume prune (--dry-run|--confirm-plan <sha256>) [--state-db <path>] [--json|--output text|json]
       hostwright volume snapshot create|list|inspect|retain|export|restore|delete ...
       hostwright volume backup create|list|inspect|verify|retain|restore|delete ...
-      hostwright daemon status [--json|--output text|json]
-      hostwright daemon install --daemon-executable <absolute-hostwrightd> --config <absolute-hostwright.yaml> [--json|--output text|json]
-      hostwright daemon validate|bootstrap|bootstrap-identities|start|stop|kickstart|rollback|disable|repair|uninstall [--json|--output text|json]
-      hostwright daemon upgrade --daemon-executable <absolute-hostwrightd> --config <absolute-hostwright.yaml> [--json|--output text|json]
+      \(DaemonLifecycleCommandRunner.helpText)
       hostwright restart-budget status [--project <project-id>] [--state-db <path>] [--json|--output text|json]
       hostwright restart-budget release --project <project-id> --service <name> --confirm-hold <sha256> [--state-db <path>] [--json|--output text|json]
       hostwright maintenance preview <manifest> --action <create|start|restart|update|remove>... [--at <RFC3339-UTC>] [--json|--output text|json]

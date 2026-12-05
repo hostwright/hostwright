@@ -34,9 +34,15 @@ public struct CLIControlRoute: Equatable, Sendable {
     public static func classify(arguments: [String]) throws -> CLIControlRoute {
         try validateArguments(arguments)
         let command = try CLICommand.parse(arguments: arguments)
-        let output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
-        let operation = normalizedOperation(arguments)
-        let subcommand = semanticSubcommand(arguments)
+        let auditExport: Bool
+        if case .daemon(let options) = command {
+            auditExport = options.action == .auditExport
+        } else {
+            auditExport = false
+        }
+        let output = auditExport ? .json : CLICommand.outputFormatHint(arguments: arguments) ?? .text
+        let operation = auditExport ? "audit.export" : normalizedOperation(arguments)
+        let subcommand = auditExport ? "export" : semanticSubcommand(arguments)
         let transport: CLIControlTransportKind
         let execution: CLIControlExecutionKind
 
@@ -44,7 +50,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         case .help, .version:
             transport = .localPresentation
             execution = .unary
-        case .daemon:
+        case .daemon where !auditExport:
             transport = .bootstrapAPI
             execution = .unary
         case .state(let action, _, _) where action.requiresOfflineRecovery:
@@ -517,7 +523,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             }
         case .daemon(let options):
             switch options.action {
-            case .status, .lifecycle(.validate): return false
+            case .status, .auditExport, .lifecycle(.validate): return false
             case .bootstrapIdentities, .lifecycle: return true
             }
         case .restartBudget(let options):

@@ -102,6 +102,56 @@ extension StorageLifecycleCoordinatorTests {
         XCTAssertTrue(try StorageStateRepository(store: store).loadVolumes(projectID: first.preparation.projectID).isEmpty)
     }
 
+    func testVolumeBindingRejectsExpiredAndStaleEnrollmentWithoutMovingExistingOwnership() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite3").path)
+        let worker = UUID()
+        let control = try enrollStorageControl(store: store, worker: worker)
+        let project = UUID()
+        let projectID = "project-topology"
+        let now = Date()
+        let expiry = try XCTUnwrap(ClusterNodeRepository.milliseconds(now.addingTimeInterval(60)))
+        try store.withValidatedConnection { connection in
+            try connection.run(
+                "UPDATE cluster_nodes SET leaf_expires_at_ms = ? WHERE node_uuid = ?",
+                bindings: [.int64(expiry), .text(worker.uuidString.lowercased())]
+            )
+            try connection.transaction {
+                try ClusterVolumeTopologyRepository.bind(
+                    ["data": worker], projectUUID: project, localProjectID: projectID, on: connection, now: now
+                )
+            }
+            XCTAssertThrowsError(try connection.transaction {
+                try ClusterVolumeTopologyRepository.bind(
+                    ["expired": worker], projectUUID: project, localProjectID: projectID, on: connection,
+                    now: now.addingTimeInterval(61)
+                )
+            }) {
+                XCTAssertEqual($0 as? ClusterVolumeTopologyError, .invalidBinding)
+            }
+            try connection.run("UPDATE cluster_identity SET certificate_generation = 2 WHERE singleton = 1")
+            try connection.run("UPDATE cluster_nodes SET certificate_generation = 2 WHERE role = 'control'")
+            XCTAssertThrowsError(try connection.transaction {
+                try ClusterVolumeTopologyRepository.bind(
+                    ["cache": control, "stale": worker], projectUUID: project, localProjectID: projectID, on: connection, now: now
+                )
+            }) {
+                XCTAssertEqual($0 as? ClusterVolumeTopologyError, .invalidBinding)
+            }
+            XCTAssertThrowsError(try connection.transaction {
+                try ClusterVolumeTopologyRepository.bind(
+                    ["data": control], projectUUID: project, localProjectID: projectID, on: connection, now: now
+                )
+            }) {
+                XCTAssertEqual($0 as? ClusterVolumeTopologyError, .conflictingBinding(volume: "data"))
+            }
+        }
+        XCTAssertEqual(try ClusterVolumeTopologyRepository(store: store).owners(
+            projectUUID: project, localProjectID: projectID, volumes: ["data", "cache", "expired", "stale"]
+        ), ["data": worker])
+    }
+
     private func enrollStorageControl(store: SQLiteStateStore, worker: UUID? = nil) throws -> UUID {
         let control = UUID()
         try store.migrate()
@@ -127,10 +177,13 @@ extension StorageLifecycleCoordinatorTests {
                 if let worker {
                     try connection.run(
                         """
-                        INSERT INTO cluster_nodes (node_uuid, name, address, condition, versions_json, certificate_generation)
-                        VALUES (?, 'worker', 'worker.local:8443', 'Ready', '{}', 1)
+                        INSERT INTO cluster_nodes (node_uuid, name, address, condition, versions_json, certificate_generation,
+                            leaf_expires_at_ms, server_certificate_sha256, client_certificate_sha256)
+                        VALUES (?, 'worker', 'worker.local:8443', 'Ready', '{}', 1, ?, ?, ?)
                         """,
-                        bindings: [.text(worker.uuidString.lowercased())]
+                        bindings: [.text(worker.uuidString.lowercased()),
+                                   .int64(try XCTUnwrap(ClusterNodeRepository.milliseconds(Date().addingTimeInterval(300)))),
+                                   .text(String(repeating: "b", count: 64)), .text(String(repeating: "c", count: 64))]
                     )
                 }
             }

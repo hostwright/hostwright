@@ -29,17 +29,31 @@ package struct ClusterVolumeTopologyRepository: Sendable {
     }
 
     static func bind(
-        _ bindings: [String: UUID], projectUUID: UUID, localProjectID: String, on connection: SQLiteConnection
+        _ bindings: [String: UUID], projectUUID: UUID, localProjectID: String, on connection: SQLiteConnection,
+        now: Date = Date()
     ) throws {
         guard bindings.count <= maximumVolumes else { throw ClusterVolumeTopologyError.invalidBinding }
+        guard !bindings.isEmpty else { return }
+        guard let control = try ClusterNodeRepository.localControlIdentity(connection),
+              let timestamp = ClusterNodeRepository.milliseconds(now) else {
+            throw ClusterVolumeTopologyError.invalidBinding
+        }
         let prior = try owners(projectUUID: projectUUID, localProjectID: localProjectID, volumes: Set(bindings.keys), on: connection)
         for (volume, node) in bindings.sorted(by: { $0.key < $1.key }) {
             if let owner = prior[volume] {
                 guard owner == node else { throw ClusterVolumeTopologyError.conflictingBinding(volume: volume) }
             }
             let enrolled = try connection.query(
-                "SELECT 1 FROM cluster_nodes WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0",
-                bindings: [.text(node.uuidString.lowercased())]
+                """
+                SELECT 1 FROM cluster_nodes
+                WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0 AND certificate_generation = ?
+                  AND (node_uuid = ? OR (
+                    role = 'worker' AND leaf_expires_at_ms > ?
+                    AND server_certificate_sha256 IS NOT NULL AND client_certificate_sha256 IS NOT NULL
+                  ))
+                """,
+                bindings: [.text(node.uuidString.lowercased()), .int64(control.certificateGeneration),
+                           .text(control.nodeUUID.uuidString.lowercased()), .int64(timestamp)]
             )
             guard enrolled == [["1"]] else { throw ClusterVolumeTopologyError.invalidBinding }
             try connection.run(

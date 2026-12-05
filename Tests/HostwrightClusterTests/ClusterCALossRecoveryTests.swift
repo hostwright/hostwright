@@ -124,6 +124,46 @@ final class ClusterCALossRecoveryTests: XCTestCase {
         let current = try XCTUnwrap(resumedWorker.current(project: project))
         XCTAssertEqual(current.binding, newerBinding)
         XCTAssertEqual(current.clusterOperationUUID, newerOperation)
+
+        let inventory = ClusterRestoreInventoryRepository(store: reopened)
+        let requests = try inventory.pendingRequests(now: now)
+        XCTAssertEqual(Set(requests.map(\.workerNodeUUID)), [ahead.id, offline.id])
+        let request = try XCTUnwrap(requests.first { $0.workerNodeUUID == ahead.id })
+        let credential = try membership.workerCredential()
+        let page = try ClusterWorkerRestoreInventoryRepository(store: worker).page(
+            for: request, credential: credential, now: now
+        )
+        XCTAssertEqual(page.entries, [newerBinding])
+        XCTAssertNil(page.nextProjectUUID)
+        let peer = ClusterNodeRepository.AuthenticatedWorker(
+            clusterUUID: credential.clusterUUID, nodeUUID: ahead.id,
+            certificateGeneration: credential.generation, authoritySHA256: credential.authoritySHA256,
+            presentedLeaf: .server(ahead.server)
+        )
+        try inventory.record(page, expected: request, authenticatedWorker: peer, now: now)
+
+        let release = ClusterRestoreReleaseRepository(store: reopened)
+        let proof = try release.authority(recovery: request.recoveryUUID)
+        XCTAssertThrowsError(try release.release(proof: proof, acknowledgeOffline: [])) {
+            XCTAssertEqual($0 as? ClusterRestoreReleaseError, .incompleteInventory)
+        }
+        _ = try release.release(proof: proof, acknowledgeOffline: [offline.id])
+        let heldAuthority = try XCTUnwrap(restored.controlAuthority())
+        XCTAssertThrowsError(try restored.requireActiveWorker(
+            ahead.id, authority: heldAuthority, presentedLeaf: .server(ahead.server), now: now
+        )) { XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied) }
+        XCTAssertThrowsError(try release.reauthorize(node: offline.id, expectedServerSHA256: offline.server, proof: proof, now: now)) {
+            XCTAssertEqual($0 as? ClusterRestoreReleaseError, .unavailableWorker)
+        }
+        _ = try release.reauthorize(node: ahead.id, expectedServerSHA256: ahead.server, proof: proof, now: now)
+        let resumedAuthority = try XCTUnwrap(restored.controlAuthority())
+        try restored.requireActiveWorker(ahead.id, authority: resumedAuthority, presentedLeaf: .server(ahead.server), now: now)
+        XCTAssertThrowsError(try restored.requireActiveWorker(
+            offline.id, authority: resumedAuthority, presentedLeaf: .server(offline.server), now: now
+        )) { XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied) }
+        XCTAssertTrue(try reopened.withValidatedConnection(readOnly: true) {
+            try $0.query("SELECT 1 FROM cluster_secret_policy")
+        }.isEmpty)
     }
 
     func testReplacementCARequiresResetAndFencesRetainedAssignmentsForTheSameProject() async throws {

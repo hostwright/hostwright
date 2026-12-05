@@ -134,6 +134,8 @@ flag once per worker with no inventory. A partially collected inventory must
 finish before release. Release advances the membership epoch and keeps
 every worker fenced. Reauthorize workers individually after reviewing their
 completed inventory. Workers without completed inventory stay fenced.
+Reauthorizing a worker leaves its secret grants cleared. Grant secret access
+separately for the intended worker and project.
 
 ## Re-enroll after loss of the control CA key
 

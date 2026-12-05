@@ -33,6 +33,59 @@ extension HostwrightStateTests {
         }
     }
 
+    func testWorkerReconciliationEnumeratesOnlyCurrentProjectsAndFencesSupersededIntent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-reconcile-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
+        try store.migrate()
+        let former = AssignmentMember()
+        let member = AssignmentMember()
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        let pageSize = ClusterWorkerAssignmentJournal.maximumProjectPageSize
+        let projects = try (0...pageSize + 1).map { index in
+            try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-" + String(format: "%012x", index)))
+        }
+        XCTAssertEqual(try journal.currentProjects(), [])
+        try former.install(in: store)
+        let historical = try former.assignment(project: projects[0], generation: 42)
+        XCTAssertEqual(try journal.accept(
+            historical.binding, inputs: historical.inputs, operationUUID: UUID(), authority: former.authority()
+        ), .accepted)
+
+        try member.install(in: store)
+        let authority = try member.authority()
+        for project in projects.dropFirst() {
+            let assignment = try member.assignment(project: project, generation: 1)
+            XCTAssertEqual(try journal.accept(
+                assignment.binding, inputs: assignment.inputs, operationUUID: UUID(), authority: authority
+            ), .accepted)
+        }
+        let reopened = ClusterWorkerAssignmentJournal(store: SQLiteStateStore(configuration: store.configuration))
+        let firstPage = Array(projects[1...pageSize])
+        let finalProject = try XCTUnwrap(projects.last)
+        XCTAssertEqual(try reopened.currentProjects(), firstPage)
+        XCTAssertEqual(try reopened.currentProjects(after: projects[pageSize]), [finalProject])
+        XCTAssertEqual(try reopened.currentProjects(after: finalProject), [])
+
+        let first = try XCTUnwrap(reopened.current(project: projects[1]))
+        let retained = try await reopened.withPersistedCurrent(first) { $0.binding }
+        XCTAssertEqual(retained, first.binding)
+        let successor = try member.assignment(project: projects[1], generation: 2)
+        XCTAssertEqual(try journal.accept(
+            successor.binding, inputs: successor.inputs, operationUUID: UUID(), authority: authority
+        ), .accepted)
+        XCTAssertEqual(try reopened.currentProjects(), firstPage)
+        do {
+            try await reopened.withPersistedCurrent(first) { _ in
+                XCTFail("A superseded assignment reached the reconciler")
+            }
+            XCTFail("Recovery must refuse a superseded assignment")
+        } catch {
+            XCTAssertEqual(error as? ClusterAssignmentStateError, .staleAssignment)
+        }
+    }
+
     func testWorkerAssignmentJournalFencesGenerationAndExactReplayAcrossReopen() throws {
         try withTemporaryStore { store, database in
             let scope = AssignmentMember()

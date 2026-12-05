@@ -59,6 +59,36 @@ final class StateMetricsTests: XCTestCase {
         }
     }
 
+    func testNewControlObservationClearsOrphanedStreamsWithoutDiscardingHistory() throws {
+        try withStore { store in
+            let oldLink = ClusterOperationContext()
+            let oldNode = UUID()
+            try store.events.appendClusterEvent(
+                .linkHeartbeat, operation: oldLink, nodeUUID: oldNode,
+                link: .init(roundTripMilliseconds: 20, bytesTransferred: 128, openStreams: 4)
+            )
+            let reopened = SQLiteStateStore(path: store.path)
+            try reopened.events.recordClusterLinkObservationStart()
+            let service = StateMetricsService(store: reopened)
+            let restarted = try service.snapshot()
+            XCTAssertEqual(restarted.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+            XCTAssertEqual(restarted.series.first { $0.name == ClusterMetric.transferredBytes }?.value, 128)
+            XCTAssertEqual(restarted.series.first { $0.name == ClusterMetric.roundTrip }?.summary?.count, 1)
+
+            let replacement = ClusterOperationContext()
+            let newNode = UUID()
+            try reopened.events.appendClusterEvent(.linkConnected, operation: replacement, nodeUUID: newNode)
+            try reopened.events.appendClusterEvent(
+                .linkHeartbeat, operation: replacement, nodeUUID: newNode,
+                link: .init(roundTripMilliseconds: 40, bytesTransferred: 32, openStreams: 2)
+            )
+            let live = try service.snapshot()
+            XCTAssertEqual(live.series.first { $0.name == ClusterMetric.openStreams }?.value, 2)
+            XCTAssertEqual(live.series.first { $0.name == ClusterMetric.transferredBytes }?.value, 160)
+            XCTAssertEqual(live.series.first { $0.name == ClusterMetric.roundTrip }?.summary?.count, 2)
+        }
+    }
+
     func testProjectionIsFixedDeterministicAndCalculatesDeclaredSLOsAcrossTenThousandCycles() throws {
         try withStore { store in
             try insertReconciliationCycles(count: 10_000, store: store)

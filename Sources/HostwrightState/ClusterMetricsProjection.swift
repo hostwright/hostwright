@@ -16,7 +16,7 @@ func clusterMetricSeries(
         """
         SELECT type, substr(payload_json_redacted, 1, 2049)
         FROM event_ledger
-        WHERE source = ? AND type IN (?, ?, ?, ?)
+        WHERE (source = ? AND type IN (?, ?, ?, ?)) OR (source = ? AND type = ?)
         ORDER BY rowid
         """,
         bindings: [
@@ -24,9 +24,15 @@ func clusterMetricSeries(
             .text(ClusterEventKind.linkConnected.rawValue),
             .text(ClusterEventKind.linkHeartbeat.rawValue),
             .text(ClusterEventKind.linkDisconnected.rawValue),
-            .text(ClusterEventKind.assignmentCompleted.rawValue)
+            .text(ClusterEventKind.assignmentCompleted.rawValue),
+            .text(EventLedger.clusterLinkObservationSource),
+            .text(EventLedger.clusterLinkObservationStart)
         ]
     ) { row in
+        if row[0] == EventLedger.clusterLinkObservationStart {
+            openStreamsByNode.removeAll(keepingCapacity: true)
+            return
+        }
         guard let type = row[0], let kind = ClusterEventKind(rawValue: type),
               let json = row[1], let payload = ClusterEventPayload.decode(json) else {
             dropped["invalid-record", default: 0] += 1

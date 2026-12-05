@@ -61,4 +61,6 @@ The same UUID identifies that link's events in the controller and worker ledgers
 When the controller retires a link, its disconnect record includes any payload
 bytes exchanged since the last sample. A new connection clears the previous
 link's open-stream sample, even if the previous link has no disconnect record.
+Restarting the control daemon clears all previous open-stream samples and keeps
+the retained byte totals and timing history.
 The metrics omit node and operation labels.

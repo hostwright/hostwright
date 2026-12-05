@@ -22,8 +22,12 @@ enum DaemonClusterHeartbeats {
         )
         let clock = ContinuousClock()
         defer { links.discardAbsent([]) }
+        var recordedObservationStart = false
         while !Task.isCancelled {
             let nextTick = clock.now + interval
+            if !recordedObservationStart {
+                recordedObservationStart = (try? events.recordClusterLinkObservationStart()) != nil
+            }
             do {
                 if let authority = try authorityRepository.controlAuthority() {
                     try await sweep(authority: authority, enrollment: enrollment, endpoints: endpoints,

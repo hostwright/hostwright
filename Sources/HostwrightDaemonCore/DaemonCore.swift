@@ -83,7 +83,7 @@ public struct DaemonLoopRunner {
     public var idGenerator: (String) -> String
     public var jitterProvider: (Int, Int) -> Int
     var schedulerAuthorityValidationHook: (() throws -> Void)?
-
+    package var startsWorkerNetworkHelper = true
     private let configuration: DaemonConfiguration
     private let runtimeAdapter: any RuntimeAdapter
     private let reconciliationDriver: any DaemonReconciliationDriving
@@ -172,7 +172,7 @@ public struct DaemonLoopRunner {
     }
 
     private func runStatefulLoop(store: SQLiteStateStore) async throws -> DaemonRunSummary {
-        let workerHelper = try WorkerDaemonStartup.networkHelper(for: configuration)
+        let workerHelper = try startsWorkerNetworkHelper ? WorkerDaemonStartup.networkHelper(for: configuration) : nil
         try controlService?.start()
         defer { controlService?.stop() }
         try recordLifecycleEvent(

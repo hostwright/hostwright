@@ -860,6 +860,21 @@ public struct RuntimeImageDigestLock: Codable, Equatable, Sendable {
         self.capabilitySHA256 = capabilitySHA256
     }
 
+    public init(from decoder: any Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            schemaVersion: values.decode(Int.self, forKey: .schemaVersion),
+            requestedReference: values.decode(String.self, forKey: .requestedReference),
+            resolvedReference: values.decode(String.self, forKey: .resolvedReference),
+            descriptorDigest: values.decode(String.self, forKey: .descriptorDigest),
+            variantDigest: values.decode(String.self, forKey: .variantDigest),
+            operatingSystem: values.decode(String.self, forKey: .operatingSystem),
+            architecture: values.decode(String.self, forKey: .architecture),
+            providerID: values.decode(RuntimeProviderID.self, forKey: .providerID),
+            capabilitySHA256: values.decode(String.self, forKey: .capabilitySHA256)
+        )
+    }
+
     public static func resolve(
         requestedReference: String,
         evidence: RuntimeLocalImageEvidence,

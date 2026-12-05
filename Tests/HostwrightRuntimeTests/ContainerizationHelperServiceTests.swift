@@ -89,6 +89,38 @@ final class ContainerizationHelperServiceTests: XCTestCase {
         )
     }
 
+    func testPinnedImagePullRejectsAlteredPlanAndTagBeforeBackendDispatch() async throws {
+        let backend = try TestBackend(snapshot: snapshot(), inventory: inventory())
+        let dispatcher = ContainerizationHelperDispatcher(backend: backend, expectedCapabilityDigest: digest)
+        let pin = "sha256:" + String(repeating: "c", count: 64)
+        let operationID = UUID().uuidString.lowercased()
+        let key = String(repeating: "b", count: 64)
+        let reference = "registry.example/team/image@\(pin)"
+        let request = try RuntimeImageLifecycleRequest(operation: .pull, operationID: operationID,
+            idempotencyKey: key, capabilitySHA256: digest, sourceReferences: [reference])
+        let tagged = try RuntimeImageLifecycleRequest(operation: .pull, operationID: operationID,
+            idempotencyKey: key, capabilitySHA256: digest, sourceReferences: ["registry.example/team/image:latest@\(pin)"])
+        let altered = ContainerizationHelperPinnedImagePull(request: request, planSHA256: digest)
+        let unpinned = ContainerizationHelperPinnedImagePull(request: tagged, planSHA256: try tagged.planSHA256())
+        for payload in [altered, unpinned] {
+            let frame = try requestFrame(operation: .pullPinnedImage, payload: payload, idempotencyKey: key)
+            let response = try await dispatcher.dispatch(frame: frame, nowUnixMilliseconds: 1_000)
+            let failure = try ContainerizationHelperCanonicalJSON.decodeError(
+                from: ContainerizationHelperFraming.decodeSingleFrame(response))
+            XCTAssertEqual(failure.error.code, .invalidRequest)
+        }
+        let payload = ContainerizationHelperPinnedImagePull(request: request, planSHA256: try request.planSHA256())
+        let frame = try requestFrame(operation: .pullPinnedImage, payload: payload, idempotencyKey: key)
+        let response = try await dispatcher.dispatch(frame: frame, nowUnixMilliseconds: 1_000)
+        let result = try ContainerizationHelperCanonicalJSON.decodeResult(ContainerizationHelperPinnedImagePullResult.self,
+            from: ContainerizationHelperFraming.decodeSingleFrame(response)).result
+        XCTAssertEqual(result.evidence.reference, reference)
+        XCTAssertEqual(result.evidence.descriptorDigest, pin)
+        XCTAssertTrue(result.inserted)
+        let operations = await backend.recordedOperations()
+        XCTAssertEqual(operations, [.pullPinnedImage])
+    }
+
     func testCreateRequiresMatchingLocalImageEvidenceBeforeMutation() async throws {
         let backend = try TestBackend(snapshot: snapshot(), inventory: inventory())
         let dispatcher = ContainerizationHelperDispatcher(
@@ -691,7 +723,8 @@ final class ContainerizationHelperServiceTests: XCTestCase {
         payload: Payload,
         context: RuntimeMutationContext? = nil,
         capabilityDigest: String? = nil,
-        deadlineUnixMilliseconds: Int64 = 2_000
+        deadlineUnixMilliseconds: Int64 = 2_000,
+        idempotencyKey: String? = nil
     ) throws -> Data {
         let request = ContainerizationHelperRequest(
             requestID: requestID,
@@ -699,7 +732,7 @@ final class ContainerizationHelperServiceTests: XCTestCase {
             deadlineUnixMilliseconds: deadlineUnixMilliseconds,
             capabilityDigest: capabilityDigest ?? digest,
             mutationContext: context,
-            idempotencyKey: "request-\(requestID.uuidString.lowercased())",
+            idempotencyKey: idempotencyKey ?? "request-\(requestID.uuidString.lowercased())",
             payload: payload
         )
         return try ContainerizationHelperFraming.frame(
@@ -905,6 +938,15 @@ private actor TestBackend: ContainerizationHelperBackend {
     func localImageEvidence(_ request: ContainerizationHelperImageRequest) async throws -> ContainerizationHelperImageEvidence {
         operations.append(.localImageEvidence)
         return Self.imageEvidence
+    }
+
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult {
+        operations.append(.pullPinnedImage)
+        return ContainerizationHelperPinnedImagePullResult(
+            evidence: .init(reference: reference, descriptorDigest: digest, variantDigest: digest,
+                            architecture: "arm64", operatingSystem: "linux"),
+            inserted: true
+        )
     }
 
     func resourceUsage(_ request: ContainerizationHelperResourceRequest) async throws -> ContainerizationHelperResourceUsage {

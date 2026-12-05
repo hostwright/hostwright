@@ -1225,6 +1225,66 @@ final class ContainerizationHelperClientTests: XCTestCase {
         }
     }
 
+    func testNativePinnedImagePullRequiresExactConfirmationAndDispatchAuthority() async throws {
+        let fixture = try ClientFixture()
+        let helper = ScriptedHelper(snapshot: snapshot(pinnedImagePull: true))
+        let adapter = AppleContainerizationRuntimeAdapter(client: directClient(fixture: fixture, helper: helper))
+        let capability = try await adapter.imageOperationCapabilities()
+        try capability.requireAvailable(.pull)
+        let digest = "sha256:" + String(repeating: "c", count: 64)
+        let reference = "registry.example:443/team/image@\(digest)"
+        let request = try RuntimeImageLifecycleRequest(
+            operation: .pull, operationID: UUID().uuidString.lowercased(),
+            idempotencyKey: String(repeating: "a", count: 64), capabilitySHA256: capability.capabilitySHA256,
+            sourceReferences: [reference],
+            platformOS: "linux", platformArchitecture: "arm64"
+        )
+        await XCTAssertThrowsErrorAsync(try await adapter.performImageOperation(request, confirmation: nil, progress: { _ in }))
+        let confirmation = RuntimeMutationConfirmation(confirmed: true, reason: "test", planHash: try request.planSHA256())
+        try await RuntimeActivationAuthority.$validator.withValue({
+            throw CancellationError()
+        }) {
+            await XCTAssertThrowsErrorAsync(try await adapter.performImageOperation(request, confirmation: confirmation, progress: { _ in }))
+        }
+        let rejectedOperations = await helper.operations()
+        XCTAssertEqual(rejectedOperations.filter { $0 == .pullPinnedImage }.count, 0)
+
+        let result = try await adapter.performImageOperation(request, confirmation: confirmation, progress: { _ in })
+        XCTAssertEqual(result.disposition, .succeeded)
+        XCTAssertEqual(result.images.map(\.digest), [digest])
+        let acceptedOperations = await helper.operations()
+        XCTAssertEqual(acceptedOperations.filter { $0 == .pullPinnedImage }.count, 1)
+
+        let worker = UUID()
+        let evidence = try await adapter.localImageEvidence(for: reference)
+        let lock = try RuntimeImageDigestLock.resolve(
+            requestedReference: reference, evidence: evidence, providerID: .appleContainerization,
+            capabilitySHA256: capability.capabilitySHA256, nodeUUID: worker
+        )
+        let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "api")
+        let action = PlannedRuntimeAction(
+            kind: .create, identity: identity, resourceIdentifier: identity.managedResourceIdentifier,
+            isDestructive: false, summary: "create with prepared image",
+            desiredService: DesiredRuntimeService(identity: identity, image: reference, imageLock: lock,
+                cpuCount: 1, memoryBytes: 536_870_912)
+        )
+        let nodeContext = mutationContext(digest: capability.capabilitySHA256, clusterNodeUUID: worker)
+        _ = try await adapter.execute(action, confirmation: RuntimeMutationConfirmation(
+            confirmed: true, reason: "test", planHash: String(repeating: "9", count: 64), context: nodeContext
+        ))
+        let createPayload = await helper.lastCreatePayload()
+        let allOperations = await helper.operations()
+        XCTAssertEqual(createPayload?.image.reference, reference)
+        XCTAssertEqual(allOperations.filter { $0 != .negotiate }, [
+            .pullPinnedImage, .localImageEvidence, .localImageEvidence, .create
+        ])
+
+        let legacy = ScriptedHelper(snapshot: snapshot())
+        let legacyAdapter = AppleContainerizationRuntimeAdapter(client: directClient(fixture: fixture, helper: legacy))
+        let legacyCapability = try await legacyAdapter.imageOperationCapabilities()
+        XCTAssertThrowsError(try legacyCapability.requireAvailable(.pull))
+    }
+
     private func directClient(
         fixture: ClientFixture,
         helper: ScriptedHelper
@@ -1238,7 +1298,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
         )
     }
 
-    private func snapshot() -> RuntimeCapabilitySnapshot {
+    private func snapshot(pinnedImagePull: Bool = false) -> RuntimeCapabilitySnapshot {
         let implemented: Set<RuntimeProviderFeature> = [
             .observation, .lifecycle, .processControl, .images, .cancellation,
             .timeouts, .errors, .cleanup
@@ -1286,7 +1346,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
                         state: .unavailable,
                         reason: .notImplemented
                     )
-            }
+            } + (pinnedImagePull ? [.init(feature: .pinnedImagePull, state: .available, reason: .implemented)] : [])
         )
     }
 
@@ -1609,6 +1669,7 @@ private actor ScriptedHelper {
 
     private let snapshot: RuntimeCapabilitySnapshot
     private var observationInventory: RuntimeInventory?
+    private var pulledImageEvidence: ContainerizationHelperImageEvidence?
     private var recordedOperations: [ContainerizationHelperOperation] = []
     private var recordedIDs: [UUID] = []
     private var recordedDigests: [String] = []
@@ -1674,7 +1735,7 @@ private actor ScriptedHelper {
             let request = try request(ContainerizationHelperImageRequest.self, payload)
             return try await respond(
                 request,
-                result: ContainerizationHelperImageEvidence(
+                result: pulledImageEvidence ?? ContainerizationHelperImageEvidence(
                     reference: request.payload.reference,
                     descriptorDigest: "sha256:\(String(repeating: "a", count: 64))",
                     variantDigest: "sha256:\(String(repeating: "b", count: 64))",
@@ -1684,6 +1745,14 @@ private actor ScriptedHelper {
                 peerPID: peerProcessID,
                 responseID: responseRequestID
             )
+        case .pullPinnedImage:
+            let request = try request(ContainerizationHelperPinnedImagePull.self, payload)
+            let pin = try request.payload.requireConfirmed(capabilitySHA256: request.capabilityDigest, idempotencyKey: request.idempotencyKey)
+            let evidence = ContainerizationHelperImageEvidence(reference: pin.reference, descriptorDigest: pin.digest,
+                variantDigest: pin.digest, architecture: "arm64", operatingSystem: "linux")
+            pulledImageEvidence = evidence
+            return try await respond(request, result: ContainerizationHelperPinnedImagePullResult(evidence: evidence, inserted: true),
+                peerPID: peerProcessID, responseID: responseRequestID)
         case .resourceUsage:
             let request = try request(ContainerizationHelperResourceRequest.self, payload)
             return try await respond(

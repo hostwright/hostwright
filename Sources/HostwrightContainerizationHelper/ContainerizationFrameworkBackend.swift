@@ -2,7 +2,6 @@ import Containerization
 import ContainerizationError
 import ContainerizationExtras
 import ContainerizationOCI
-import CryptoKit
 import Darwin
 import Foundation
 import HostwrightCore
@@ -131,6 +130,7 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
         for request: ContainerizationHelperCreatePayload
     ) async throws -> ContainerizationHelperResolvedProcess
     func localImageEvidence(reference: String) async throws -> ContainerizationHelperImageEvidence
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult
     func listImages() async throws -> [ContainerizationHelperImageRecord]
     func listNetworks() async throws -> [ContainerizationHelperRuntimeNetworkRecord]
     func inspectNetwork(
@@ -164,6 +164,10 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
 }
 
 extension ContainerizationHelperRuntimeDriving {
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult {
+        throw ContainerizationHelperBackendError.unavailable("Pinned image pull is unavailable.")
+    }
+
     func shutdownIfIdle() async -> Bool { false }
 
     func networkPolicyCapabilities()
@@ -735,6 +739,16 @@ extension ContainerizationFrameworkBackend {
         } catch let error as ContainerizationError where error.isCode(.notFound) {
             throw ContainerizationHelperBackendError.rejected("image is not available locally")
         }
+    }
+
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult {
+        let operation = "image-pull/\(reference)"
+        guard !idleShutdownAccepted, inFlightMutations.insert(operation).inserted else {
+            throw ContainerizationHelperBackendError.conflict("The exact image pull is already in progress or the helper is shutting down.")
+        }
+        defer { inFlightMutations.remove(operation) }
+        try Task.checkCancellation()
+        return try await driver.pullPinnedImage(reference: reference, digest: digest)
     }
 
     func resourceUsage(
@@ -1694,6 +1708,7 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
     private let configuration: ContainerizationHelperConfiguration
     private let stateStore: ContainerizationHelperStateStore
     private let imageStore: ImageStore
+    private let imageContent: LocalContentStore
     private let guestPolicyStore: ContainerizationGuestPolicyStore?
     private var manager: ContainerManager
     private var containers: [String: LinuxContainer] = [:]
@@ -1717,7 +1732,9 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
 
         let imageStoreURL = configuration.dataRootURL.appendingPathComponent("images", isDirectory: true)
         try ContainerizationHelperStateStore.preparePrivateDirectory(imageStoreURL)
-        let imageStore = try ImageStore(path: imageStoreURL)
+        let imageContent = try LocalContentStore(path: imageStoreURL.appendingPathComponent("content"))
+        let imageStore = try ImageStore(path: imageStoreURL, contentStore: imageContent)
+        self.imageContent = imageContent
         self.imageStore = imageStore
         if let asset = try ContainerizationGuestPolicyAsset(
             configuration: configuration
@@ -1792,10 +1809,40 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
 
     func localImageEvidence(reference: String) async throws -> ContainerizationHelperImageEvidence {
         let image = try await imageStore.get(reference: reference, pull: false)
+        return try await localImageEvidence(for: image)
+    }
+
+    func pullPinnedImage(reference: String, digest: String) async throws -> ContainerizationHelperPinnedImagePullResult {
+        let evidence: ContainerizationHelperImageEvidence
+        let inserted: Bool
+        do {
+            evidence = try await localImageEvidence(reference: reference)
+            inserted = false
+        } catch let error as ContainerizationError where error.isCode(.notFound) || error.isCode(.unsupported) {
+            try Task.checkCancellation()
+            let image = try await imageStore.pull(reference: reference, platform: .current)
+            evidence = try await localImageEvidence(for: image)
+            inserted = true
+        }
+        guard evidence.reference == reference, evidence.descriptorDigest == digest else {
+            throw ContainerizationHelperBackendError.rejected("The native image store could not verify the registry pin.")
+        }
+        return ContainerizationHelperPinnedImagePullResult(evidence: evidence, inserted: inserted)
+    }
+
+    private func localImageEvidence(for image: Containerization.Image) async throws -> ContainerizationHelperImageEvidence {
+        let manifest = try await image.manifest(for: .current)
         let variant = try await image.descriptor(for: .current)
-        return ContainerizationHelperImageEvidence(
+        for blob in manifest.layers + [manifest.config] {
+            try Task.checkCancellation()
+            let digest = try RuntimeImageLifecycleContract.validatedDigest(blob.digest)
+            guard try await imageContent.get(digest: digest) != nil else {
+                throw ContainerizationError(.notFound, message: "The requested image platform is missing local content.")
+            }
+        }
+        return try ContainerizationHelperImageEvidence.verifiedLocalImage(
             reference: image.reference,
-            descriptorDigest: image.descriptor.digest,
+            storedDescriptorDigest: image.descriptor.digest,
             variantDigest: variant.digest,
             architecture: Platform.current.architecture,
             operatingSystem: Platform.current.os
@@ -1807,21 +1854,14 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         var byDigest: [String: ContainerizationHelperImageRecord] = [:]
         for image in images.sorted(by: { $0.reference < $1.reference }) {
             try Task.checkCancellation()
-            guard let variant = try? await image.descriptor(for: .current) else { continue }
-            let evidence = ContainerizationHelperImageEvidence(
-                reference: image.reference,
-                descriptorDigest: image.descriptor.digest,
-                variantDigest: variant.digest,
-                architecture: Platform.current.architecture,
-                operatingSystem: Platform.current.os
-            )
-            if let current = byDigest[image.descriptor.digest] {
-                byDigest[image.descriptor.digest] = ContainerizationHelperImageRecord(
+            guard let evidence = try? await localImageEvidence(for: image) else { continue }
+            if let current = byDigest[evidence.descriptorDigest] {
+                byDigest[evidence.descriptorDigest] = ContainerizationHelperImageRecord(
                     evidence: current.evidence,
                     references: (current.references + [image.reference]).sorted()
                 )
             } else {
-                byDigest[image.descriptor.digest] = ContainerizationHelperImageRecord(
+                byDigest[evidence.descriptorDigest] = ContainerizationHelperImageRecord(
                     evidence: evidence,
                     references: [image.reference]
                 )
@@ -2596,99 +2636,5 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
             let (result, overflow) = partial.addingReportingOverflow(value)
             return overflow ? UInt64.max : result
         }
-    }
-}
-
-enum ContainerizationHelperCapabilitySnapshot {
-    static func make() throws -> RuntimeCapabilitySnapshot {
-        let helperFingerprint = try executableFingerprint()
-        let protocolFingerprint = SHA256.hash(data: Data("hostwright.containerization-helper.protocol.v1".utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
-        let version = ProcessInfo.processInfo.operatingSystemVersion
-        return RuntimeCapabilitySnapshot(
-            descriptor: RuntimeProviderDescriptor(
-                providerID: .appleContainerization,
-                components: [
-                    RuntimeProviderComponent(
-                        identifier: .appleContainerizationHelper,
-                        version: HostwrightIdentity.version,
-                        build: "runtime-provider-v2",
-                        fingerprint: helperFingerprint
-                    ),
-                    RuntimeProviderComponent(
-                        identifier: .containerizationHelperProtocolV1,
-                        version: RuntimeProviderCapabilityContract.helperProtocolVersion,
-                        build: "canonical-json-v1",
-                        fingerprint: protocolFingerprint
-                    ),
-                    RuntimeProviderComponent(
-                        identifier: .appleContainerizationFramework,
-                        version: ContainerizationHelperConfiguration.frameworkVersion,
-                        build: ContainerizationRuntimeAssetContract.frameworkRevision,
-                        fingerprint: ContainerizationRuntimeAssetContract.frameworkRevision
-                    )
-                ],
-                minimumMacOSVersion: RuntimeProviderCapabilityContract.minimumMacOSVersion,
-                supportedArchitectures: [.arm64]
-            ),
-            host: RuntimeProviderHostPlatform(
-                macOSVersion: RuntimeProviderMacOSVersion(
-                    major: version.majorVersion,
-                    minor: version.minorVersion,
-                    patch: version.patchVersion
-                ),
-                macOSBuild: operatingSystemBuild(),
-                architecture: .arm64
-            ),
-            features: RuntimeProviderFeature.knownValues.map { feature in
-                let implemented: Set<RuntimeProviderFeature> = [
-                    .observation,
-                    .lifecycle,
-                    .processControl,
-                    .streaming,
-                    .images,
-                    .networks,
-                    .cancellation,
-                    .timeouts,
-                    .errors,
-                    .cleanup
-                ]
-                return implemented.contains(feature)
-                    ? RuntimeProviderFeatureStatus(
-                        feature: feature,
-                        state: .available,
-                        reason: .implemented
-                    )
-                    : RuntimeProviderFeatureStatus(
-                        feature: feature,
-                        state: .unavailable,
-                        reason: .notImplemented
-                    )
-            }
-        )
-    }
-
-    private static func executableFingerprint() throws -> String {
-        guard let executableURL = Bundle.main.executableURL else {
-            throw ContainerizationHelperConfigurationError.unsafeAsset
-        }
-        let data = try Data(contentsOf: executableURL, options: [.mappedIfSafe])
-        return SHA256.hash(data: data)
-            .map { String(format: "%02x", $0) }
-            .joined()
-    }
-
-    private static func operatingSystemBuild() -> String {
-        var size = 0
-        guard sysctlbyname("kern.osversion", nil, &size, nil, 0) == 0, size > 1 else {
-            return "unknown"
-        }
-        var buffer = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("kern.osversion", &buffer, &size, nil, 0) == 0 else {
-            return "unknown"
-        }
-        let bytes = buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-        return String(decoding: bytes, as: UTF8.self)
     }
 }

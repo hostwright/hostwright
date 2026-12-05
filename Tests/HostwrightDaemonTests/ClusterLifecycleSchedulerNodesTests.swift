@@ -3,6 +3,7 @@ import HostwrightCLI
 import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightHealth
 import HostwrightManifest
 import HostwrightRuntime
 import HostwrightScheduler
@@ -13,7 +14,15 @@ import XCTest
 final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
     func testPlacementExplanationUsesReportsWithoutWritingADecisionOrRefreshingCapacity() throws {
         try withFixture { fixture in
-            let control = try XCTUnwrap(fixture.snapshot().reports[fixture.identity.nodeUUID])
+            let store = fixture.store
+            let now = fixture.now
+            let pressure = SchedulerPressureAuthorityCoordinator(
+                probe: NominalPlacementPressure(), repository: store.schedulerAdmissions, clock: { now }
+            )
+            let control = try ClusterControlCapacitySampler(store: store).measure(
+                nodeID: fixture.identity.nodeUUID, now: now, pressure: pressure
+            )
+            try ClusterNodeRepository(store: store).recordLocalControlReport(control, identity: fixture.identity, now: now)
             let workerCPU = control.capacity.capacity["cpu"] + 1
             try fixture.record(fixture.report(cores: workerCPU))
             let resources = HostwrightResourceSet(cpus: Int(workerCPU), memory: "512MiB")
@@ -45,13 +54,8 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
             environment.fileExists = { _ in false }
             environment.readBoundedTextFile = { _, _ in text }
             environment.lifecycleScheduler = LocalLifecycleScheduler.context(
-                subjectID: "owner", store: fixture.store, configPath: "/unused",
-                pressure: SchedulerPressureAuthorityCoordinator(
-                    probe: SchedulerMacOSHostPressureProbe(), repository: fixture.store.schedulerAdmissions, clock: { Date() }
-                )
+                subjectID: "owner", store: store, configPath: "/unused", pressure: pressure
             )
-            let store = fixture.store
-            let now = fixture.now
             environment.explainClusterPlacement = { manifest, subjectID in
                 try ClusterPlacementAdvisor(store: store).explain(manifest: manifest, subjectID: subjectID,
                                                                  provider: .appleContainerCLI, runtime: "1.0.0", now: now)
@@ -381,5 +385,11 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 )
             )
         }
+    }
+}
+
+private struct NominalPlacementPressure: HostPressureProbe {
+    func sample(at observationTime: Date) -> HostPressureSample {
+        HostPressureSample(observedAt: observationTime)
     }
 }

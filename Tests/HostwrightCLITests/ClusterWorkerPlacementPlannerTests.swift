@@ -1,0 +1,775 @@
+import Foundation
+@testable import HostwrightCLI
+import HostwrightCore
+import HostwrightManifest
+import HostwrightReconciler
+import HostwrightRuntime
+@testable import HostwrightState
+import XCTest
+
+final class ClusterWorkerPlacementPlannerTests: XCTestCase {
+    func testAcceptedFullManifestProducesOnlyAssignedReplicasAndExactRemoteGates() throws {
+        try withWorker { fixture in
+            let binding = try fixture.accept(generation: 1)
+            let planned = try fixture.plan(binding)
+            XCTAssertEqual(planned.binding, binding)
+            XCTAssertEqual(planned.operationUUID, fixture.operation)
+            XCTAssertEqual(planned.slice.mapping.desiredState.services.map(\.replicaIndex), [1])
+
+            let create = try XCTUnwrap(planned.localPlan.nodes.first { $0.action == .create })
+            XCTAssertEqual(planned.localPlan.nodes.filter { $0.action == .create }.count, 1)
+            XCTAssertEqual(create.desiredService?.logicalServiceName, "web")
+            let ownership = try XCTUnwrap(create.clusterPlacement)
+            XCTAssertEqual(ownership.nodeUUID, fixture.worker)
+            XCTAssertEqual(ownership.epoch, 3)
+            XCTAssertEqual(planned.remoteGates.count, 1)
+            let gate = try XCTUnwrap(planned.remoteGates.first)
+            XCTAssertEqual(gate.waitingPlacementID, ownership.placementID)
+            XCTAssertEqual(gate.required.projectUUID, fixture.project)
+            XCTAssertEqual(gate.required.nodeUUID, fixture.control)
+            XCTAssertEqual(gate.required.placementEpoch, 2)
+            XCTAssertEqual(gate.required.assignmentGeneration, 7)
+            XCTAssertEqual(gate.condition, .ready)
+        }
+    }
+
+    func testLifecycleCompilerUsesThePlacementIDForTheFirstRevisionAndBindsRemoteGates() throws {
+        try withWorker { fixture in
+            let binding = try fixture.accept(generation: 1)
+            let first = try fixture.compile(binding, remoteGeneration: 7)
+            let scope = try XCTUnwrap(first.clusterScope)
+            let create = try XCTUnwrap(first.nodes.first { $0.action == .create })
+            let placement = try XCTUnwrap(create.clusterPlacement)
+            XCTAssertEqual(scope.nodeUUID, fixture.worker)
+            XCTAssertEqual(scope.fencingToken, binding.fencingToken)
+            XCTAssertEqual(scope.placementMapSHA256, binding.placementMapSHA256)
+            XCTAssertEqual(create.resourceUUID, placement.placementID.uuidString.lowercased())
+            XCTAssertEqual(scope.remoteGates.first?.waitingPlacementID, placement.placementID)
+            XCTAssertEqual(try fixture.compile(binding, remoteGeneration: 7).planSHA256, first.planSHA256)
+            XCTAssertNotEqual(try fixture.compile(binding, remoteGeneration: 8).planSHA256, first.planSHA256)
+            XCTAssertEqual(try JSONDecoder().decode(LifecyclePlan.self, from: Data(first.canonicalJSON().utf8)), first)
+        }
+    }
+
+    func testResumedPlacementUsesStoredRevisionUUIDAndPlacementEpoch() throws {
+        try withWorker { fixture in
+            let binding = try fixture.accept(generation: 1)
+            let first = try fixture.compile(binding, remoteGeneration: 7)
+            let create = try XCTUnwrap(first.nodes.first { $0.action == .create })
+            let placement = try XCTUnwrap(create.clusterPlacement)
+            let resource = try fixture.storeStoppedRevision(placement: placement)
+            let resumed = try fixture.compile(binding, remoteGeneration: 7, stoppedRevision: resource)
+            let start = try XCTUnwrap(resumed.nodes.first { $0.action == .start })
+            XCTAssertFalse(resumed.nodes.contains { $0.action == .create })
+            XCTAssertEqual(start.clusterPlacement, placement)
+            XCTAssertEqual(start.resourceUUID, resource.resourceUUID)
+            XCTAssertNotEqual(start.resourceUUID, create.resourceUUID)
+            XCTAssertEqual(start.resourceGeneration, 2)
+        }
+    }
+
+    func testAssignedUpdateBindsCandidateAndRetiredRevisionsToTheSamePlacement() throws {
+        try withWorker { fixture in
+            let first = try fixture.accept(generation: 1)
+            let previous = try fixture.plan(first).slice.mapping.desiredState
+            let placement = try XCTUnwrap(fixture.plan(first).localPlan.nodes.first { $0.action == .create }?.clusterPlacement)
+            let current = try fixture.storeStoppedRevision(placement: placement)
+            let updated = try fixture.accept(generation: 2, webTag: "next")
+            let plan = try fixture.compile(updated, remoteGeneration: 7, stoppedRevision: current, previous: previous)
+            let scope = try XCTUnwrap(plan.clusterScope)
+            let candidate = try XCTUnwrap(plan.nodes.first { $0.action == .create })
+            let retired = try XCTUnwrap(plan.nodes.first { $0.action == .retire })
+
+            XCTAssertEqual(plan.command, .update)
+            XCTAssertEqual(scope.assignmentGeneration, 2)
+            XCTAssertEqual(scope.remoteGates.first?.required.nodeUUID, fixture.control)
+            XCTAssertEqual(scope.remoteGates.first?.waitingPlacementID, placement.placementID)
+            XCTAssertTrue(plan.nodes.allSatisfy { $0.clusterPlacement == placement })
+            XCTAssertEqual(retired.resourceUUID, current.resourceUUID)
+            XCTAssertNotEqual(candidate.resourceUUID, current.resourceUUID)
+            XCTAssertEqual(candidate.resourceGeneration, current.resourceGeneration + 1)
+            XCTAssertFalse(plan.nodes.flatMap(\.preconditions).contains { $0.subject == "demo/db" })
+        }
+    }
+
+    func testAssignedConfirmationRequiresBothTheAcceptedAndRecompiledPlanHash() throws {
+        try withWorker { preview in
+            let unsigned = try preview.accept(generation: 1)
+            let hash = try preview.compile(unsigned, remoteGeneration: 7).planSHA256
+
+            let confirmedStore = SQLiteStateStore(path: URL(fileURLWithPath: preview.store.path)
+                .deletingLastPathComponent().appendingPathComponent("confirmed.sqlite").path)
+            let worker = try Worker(store: confirmedStore, matching: preview)
+            let accepted = try worker.accept(generation: 1, fence: unsigned.fencingToken, nodePlanSHA256: hash)
+
+            XCTAssertEqual(try worker.compile(accepted, remoteGeneration: 7, confirmation: hash).planSHA256, hash)
+            let wrong = String(repeating: "e", count: 64)
+            XCTAssertThrowsError(try worker.compile(accepted, remoteGeneration: 7, confirmation: wrong)) {
+                XCTAssertEqual($0 as? LifecycleCommandRunnerError, .confirmationMismatch(expected: hash, provided: wrong))
+            }
+            let drifted = try worker.compile(accepted, remoteGeneration: 8).planSHA256
+            XCTAssertNotEqual(drifted, hash)
+            XCTAssertThrowsError(try worker.compile(accepted, remoteGeneration: 8, confirmation: hash)) {
+                XCTAssertEqual($0 as? LifecycleCommandRunnerError, .confirmationMismatch(expected: drifted, provided: hash))
+            }
+        }
+    }
+
+    func testAssignedSagaWaitsAtTheGateAndResumesTheSameOperation() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("v385-gated-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preview = try Worker(store: SQLiteStateStore(path: root.appendingPathComponent("preview.sqlite").path))
+        let offered = try preview.accept(generation: 1, configureReadiness: true)
+        let previewPlan = try preview.compile(offered, remoteGeneration: 7)
+        let worker = try Worker(store: SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path), matching: preview)
+        let accepted = try worker.accept(
+            generation: 1, fence: offered.fencingToken, nodePlanSHA256: previewPlan.planSHA256, configureReadiness: true
+        )
+        let plan = try worker.compile(accepted, remoteGeneration: 7, confirmation: accepted.nodePlanSHA256)
+        try worker.registerProject()
+        let gate = try XCTUnwrap(plan.clusterScope?.remoteGates.first)
+        let delivery = ClusterAssignedReadinessDelivery(store: worker.store)
+        let authority = try worker.sessionAuthority()
+        let effects = RecordingGateEffects()
+        let saga = LifecycleSagaExecutor(store: worker.store, effects: effects, validator: effects)
+        let groupID = UUID().uuidString.lowercased()
+
+        func publish(
+            _ state: ClusterDependencyState, sequence: Int64, at now: Date, target: ClusterDependencyTarget? = nil
+        ) throws {
+            let fact = ClusterDependencyFact(
+                clusterOperationUUID: worker.operation, target: target ?? gate.required, sequence: sequence, state: state,
+                observedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000),
+                resourceUUID: state == .unavailable ? nil : gate.required.placementID, restartVerified: nil
+            )
+            try delivery.receive([fact], binding: accepted, operationUUID: worker.operation, authority: authority, now: now)
+        }
+        func execute() async throws -> LifecycleSagaExecutionResult {
+            try await saga.executeAssigned(
+                plan: plan, binding: accepted, authority: authority, groupID: groupID, lockOwner: "worker-test"
+            )
+        }
+        XCTAssertThrowsError(try publish(.ready, sequence: 1, at: Date())) {
+            XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+        }
+        let held = try await execute()
+        XCTAssertEqual(held.status, .interrupted)
+        XCTAssertTrue(held.checkpoint.hasSuffix(":remote-dependency-wait"))
+        let firstEffects = await effects.applied
+        XCTAssertTrue(firstEffects.isEmpty)
+
+        let now = Date()
+        let wrongGeneration = try ClusterDependencyTarget(
+            projectUUID: gate.required.projectUUID, nodeUUID: gate.required.nodeUUID,
+            placementID: gate.required.placementID, placementEpoch: gate.required.placementEpoch,
+            assignmentGeneration: gate.required.assignmentGeneration + 1
+        )
+        XCTAssertThrowsError(try publish(.ready, sequence: 1, at: now, target: wrongGeneration)) {
+            XCTAssertEqual($0 as? ClusterDependencyFactError, .unauthorizedSource)
+        }
+        try publish(.ready, sequence: 1, at: now.addingTimeInterval(-1))
+        try publish(.unavailable, sequence: 3, at: now)
+        try publish(.ready, sequence: 2, at: now)
+        let stillHeld = try await execute()
+        XCTAssertEqual(stillHeld.status, .interrupted)
+        XCTAssertEqual(stillHeld.groupID, held.groupID)
+        let heldEffects = await effects.applied
+        XCTAssertTrue(heldEffects.isEmpty)
+
+        try publish(.ready, sequence: 4, at: Date())
+        let finished = try await execute()
+        XCTAssertEqual(finished.status, .succeeded)
+        XCTAssertEqual(finished.groupID, held.groupID)
+        let applied = await effects.applied
+        XCTAssertEqual(Set(applied), Set(plan.nodes.map(\.key)))
+        XCTAssertEqual(applied.count, plan.nodes.count)
+
+        let created = try XCTUnwrap(plan.nodes.first { $0.action == .create })
+        let placement = try XCTUnwrap(created.clusterPlacement)
+        let resource = try XCTUnwrap(UUID(uuidString: created.resourceUUID))
+        let identifier = try XCTUnwrap(created.resourceIdentifier)
+        let target = try ClusterDependencyTarget(
+            projectUUID: worker.project, nodeUUID: worker.worker, placementID: placement.placementID,
+            placementEpoch: placement.epoch, assignmentGeneration: accepted.generation
+        )
+        let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "web", instanceName: "replica-1")
+        let owner = OwnershipRecord(
+            id: created.resourceUUID, resourceIdentifier: identifier, resourceType: "container",
+            projectID: "project-demo", serviceName: "web", runtimeAdapter: plan.providerID.rawValue,
+            createdAt: "2026-12-02T12:00:00Z", observedAt: "2026-12-02T12:00:00Z",
+            cleanupEligible: true, metadataJSONRedacted: "{}", identityVersion: RuntimeManagedResourceIdentity.currentVersion,
+            resourceUUID: created.resourceUUID, resourceGeneration: created.resourceGeneration,
+            projectResourceUUID: plan.projectResourceUUID, projectGeneration: plan.projectGeneration,
+            providerGeneration: plan.providerGeneration, fencingToken: created.fencingToken, clusterPlacement: placement
+        )
+        try worker.store.ownership.upsert(owner)
+        let localBinding = try LifecycleResourceBinding(record: owner, identity: identity, providerID: plan.providerID)
+        let image = RuntimeLocalImageEvidence(
+            reference: "local/web:latest", descriptorDigest: "sha256:" + String(repeating: "a", count: 64),
+            variantDigest: "sha256:" + String(repeating: "c", count: 64), architecture: "arm64", operatingSystem: "linux"
+        )
+        func collect(
+            lifecycle: RuntimeInventoryLifecycleState, exactOwner: Bool, health: RuntimeInventoryHealth, probeReady: Bool = true
+        ) async throws -> ClusterDependencyFact {
+            let adapter = LifecycleLiveTestAdapter(
+                capability: lifecycleLiveCapability(build: "25F90"),
+                resources: [LifecycleLiveTestResource(
+                    desired: DesiredRuntimeService(identity: identity, image: image.reference), resourceIdentifier: identifier,
+                    runtimeID: identifier, lifecycle: lifecycle, ownership: exactOwner ? localBinding.ownershipEvidence : nil
+                )], imageEvidence: image, stateDatabasePath: worker.store.path, projectID: "project-demo"
+            )
+            await adapter.useAuthoritativeInventory()
+            await adapter.setInventoryHealth(health)
+            let collector = ClusterAssignedReadinessCollection(store: worker.store, runtime: { _ in adapter }, probe: { context in
+                XCTAssertEqual(context.owner.resourceUUID, created.resourceUUID)
+                XCTAssertNotNil(context.desired.probes.readiness)
+                return probeReady
+            })
+            let facts = try await collector.collect([target], binding: accepted, operationUUID: worker.operation, authority: authority)
+            return try XCTUnwrap(facts.first)
+        }
+        let noNativeProbes = RuntimeInventoryHealth(availability: .unsupported)
+        let ready = try await collect(lifecycle: .running, exactOwner: true, health: noNativeProbes)
+        XCTAssertEqual(ready.state, .ready)
+        XCTAssertEqual(ready.resourceUUID, resource)
+        let failedProbe = try await collect(lifecycle: .running, exactOwner: true, health: noNativeProbes, probeReady: false)
+        XCTAssertEqual(failedProbe.state, .started)
+        XCTAssertGreaterThan(failedProbe.sequence, ready.sequence)
+        let unhealthy = try await collect(
+            lifecycle: .running, exactOwner: true, health: RuntimeInventoryHealth(availability: .available, state: .unhealthy)
+        )
+        XCTAssertEqual(unhealthy.state, .started)
+        XCTAssertGreaterThan(unhealthy.sequence, ready.sequence)
+        let unowned = try await collect(lifecycle: .running, exactOwner: false, health: noNativeProbes)
+        XCTAssertEqual(unowned.state, .unavailable)
+        XCTAssertNil(unowned.resourceUUID)
+        XCTAssertGreaterThan(unowned.sequence, unhealthy.sequence)
+        let unverifiedExit = try await collect(lifecycle: .exited, exactOwner: true, health: noNativeProbes)
+        XCTAssertEqual(unverifiedExit.state, .unavailable)
+        XCTAssertNil(unverifiedExit.resourceUUID)
+    }
+
+    func testRemoteGateDoesNotHoldIndependentWorkInTheSameWorkerSlice() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("v385-independent-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preview = try Worker(store: SQLiteStateStore(path: root.appendingPathComponent("preview.sqlite").path))
+        let offered = try preview.accept(generation: 1, includeIndependentService: true)
+        let previewPlan = try preview.compile(offered, remoteGeneration: 7, parallelism: 4)
+        let worker = try Worker(store: SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path), matching: preview)
+        let accepted = try worker.accept(
+            generation: 1, fence: offered.fencingToken, nodePlanSHA256: previewPlan.planSHA256, includeIndependentService: true
+        )
+        let plan = try worker.compile(accepted, remoteGeneration: 7, confirmation: accepted.nodePlanSHA256, parallelism: 4)
+        try worker.registerProject()
+        let effects = RecordingGateEffects()
+        let result = try await LifecycleSagaExecutor(store: worker.store, effects: effects, validator: effects).executeAssigned(
+            plan: plan, binding: accepted, authority: worker.sessionAuthority(),
+            groupID: UUID().uuidString.lowercased(), lockOwner: "worker-test"
+        )
+        XCTAssertEqual(result.status, .interrupted)
+        XCTAssertTrue(result.checkpoint.hasSuffix(":remote-dependency-wait"))
+        let auditPlacement = ClusterOwnershipPlacement.identifier(
+            projectUUID: worker.project, service: "audit", replicaIndex: 0, nodeUUID: worker.worker, epoch: 1
+        )
+        let independent = plan.nodes.filter {
+            $0.clusterPlacement?.placementID.uuidString.lowercased() == auditPlacement
+        }.map(\.key)
+        XCTAssertFalse(independent.isEmpty)
+        let applied = await effects.applied
+        XCTAssertEqual(Set(applied), Set(independent))
+    }
+
+    func testWorkerMembershipChangeStopsTheNextEffect() async throws {
+        try await assertWorkerMembershipChangeHolds(beforeFinalizer: false)
+    }
+
+    func testWorkerMembershipChangeBeforeFinalizationCannotReportSuccess() async throws {
+        try await assertWorkerMembershipChangeHolds(beforeFinalizer: true)
+    }
+
+    private func assertWorkerMembershipChangeHolds(beforeFinalizer: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("v385-epoch-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let preview = try Worker(store: SQLiteStateStore(path: root.appendingPathComponent("preview.sqlite").path))
+        let offered = try preview.accept(generation: 1)
+        let previewPlan = try preview.compile(offered, remoteGeneration: 7)
+        let worker = try Worker(store: SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path), matching: preview)
+        let accepted = try worker.accept(generation: 1, fence: offered.fencingToken, nodePlanSHA256: previewPlan.planSHA256)
+        let plan = try worker.compile(accepted, remoteGeneration: 7, confirmation: accepted.nodePlanSHA256)
+        try worker.registerProject()
+        let gate = try XCTUnwrap(plan.clusterScope?.remoteGates.first)
+        let assignment = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: worker.store).current(project: worker.project))
+        let now = Date()
+        try ClusterDependencyFactRepository(store: worker.store).receiveFromControl([
+            ClusterDependencyFact(
+                clusterOperationUUID: worker.operation, target: gate.required, sequence: 1, state: .ready,
+                observedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000), resourceUUID: gate.required.placementID,
+                restartVerified: nil
+            )
+        ], scope: ClusterDependencyFactScope(assignment: assignment, targets: [gate.required]), now: now)
+        let effectCount = beforeFinalizer ? plan.nodes.count : 1
+        let effects = RecordingGateEffects(afterApply: { count in
+            guard count == effectCount else { return }
+            do {
+                try worker.store.withValidatedConnection {
+                    try $0.run("UPDATE cluster_membership SET membership_epoch = 2 WHERE singleton = 1")
+                }
+            } catch {
+                XCTFail("Fixture could not advance worker membership: \(error)")
+            }
+        })
+        let saga = LifecycleSagaExecutor(store: worker.store, effects: effects, validator: effects, finalizer: effects)
+        let outcome = try await saga.executeAssigned(
+            plan: plan, binding: accepted, authority: worker.sessionAuthority(),
+            groupID: UUID().uuidString.lowercased(), lockOwner: "worker-test"
+        )
+        XCTAssertEqual(outcome.status, .safeHold)
+        XCTAssertEqual(outcome.checkpoint, "cluster:context-stale")
+        let applied = await effects.applied
+        let finalized = await effects.finalized
+        XCTAssertFalse(finalized)
+        XCTAssertEqual(applied.count, effectCount)
+        XCTAssertEqual(outcome.completedNodeKeys, applied)
+    }
+
+    func testWorkerLivePlanningObservesOnlyTheAcceptedSliceAndIgnoresTheLocalManifest() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store)
+            let image = "registry.example/api@sha256:" + String(repeating: "a", count: 64)
+            let binding = try worker.accept(generation: 1, webImage: image)
+            var environment = fixture.environment
+            environment.readTextFile = { _ in
+                XCTFail("Worker planning must read the accepted manifest from the journal.")
+                throw CocoaError(.fileReadNoSuchFile)
+            }
+            let planner = ClusterWorkerLifecyclePlanning(environment: environment)
+            let options = fixture.options(command: .up, dryRun: true)
+            let generations: [UUID: Int64] = [worker.worker: binding.generation, worker.control: 7]
+            XCTAssertThrowsError(try planner.plan(
+                options: options, binding: binding, operationUUID: UUID(), assignmentGenerations: generations
+            )) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertTrue(try fixture.adapterSnapshot().observationDesiredStates.isEmpty)
+
+            let plan = try planner.plan(
+                options: options, binding: binding, operationUUID: worker.operation, assignmentGenerations: generations
+            )
+            let runtime = try fixture.adapterSnapshot()
+            let observed = try XCTUnwrap(runtime.observationDesiredStates.last)
+            XCTAssertEqual(observed.services.map(\.logicalServiceName), ["web"])
+            XCTAssertEqual(observed.services.map(\.replicaIndex), [1])
+            XCTAssertEqual(plan.clusterScope?.nodeUUID, worker.worker)
+            XCTAssertEqual(plan.clusterScope?.remoteGates.first?.required.nodeUUID, worker.control)
+            let create = try XCTUnwrap(plan.nodes.first { $0.action == .create })
+            XCTAssertTrue(create.desiredSpecificationJSONRedacted.contains(image))
+            XCTAssertTrue(runtime.mutations.isEmpty)
+        }
+    }
+
+    func testInitialOfferIsReadOnlyAndMatchesThePlanAfterAcceptance() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store)
+            let offer = try worker.offer(
+                generation: 1, webImage: "registry.example/api@sha256:" + String(repeating: "a", count: 64)
+            )
+            let planner = ClusterWorkerLifecyclePlanning(environment: fixture.environment)
+            let options = fixture.options(command: .up, dryRun: true)
+            let generations: [UUID: Int64] = [worker.worker: 1, worker.control: 7]
+            let journal = ClusterWorkerAssignmentJournal(store: worker.store)
+            let authority = try worker.sessionAuthority()
+
+            let preview = try planner.preview(
+                options: options, offer: offer, operationUUID: worker.operation,
+                assignmentGenerations: generations, authority: authority
+            )
+            XCTAssertNil(try journal.current(project: worker.project))
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let binding = try offer.confirmed(nodePlanSHA256: preview.planSHA256)
+            XCTAssertEqual(try journal.accept(binding, inputs: offer.inputs, operationUUID: worker.operation, authority: authority), .accepted)
+            let accepted = try planner.plan(
+                options: options, binding: binding, operationUUID: worker.operation, assignmentGenerations: generations
+            )
+            XCTAssertEqual(accepted, preview)
+            XCTAssertThrowsError(try planner.preview(
+                options: options, offer: offer, operationUUID: worker.operation,
+                assignmentGenerations: generations, authority: authority
+            )) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+        }
+    }
+
+    func testConfirmedAssignmentExecutesThroughWorkerRuntimeOnlyOnce() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store)
+            try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
+            let environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
+            let engine = ClusterWorkerLifecyclePlanning(environment: environment)
+            let offer = try worker.offer(
+                generation: 1, webImage: "registry.example/api@sha256:" + String(repeating: "a", count: 64),
+                includeIndependentService: true, independentJob: true
+            )
+            let authority = try worker.sessionAuthority()
+            let generations: [UUID: Int64] = [worker.worker: 1, worker.control: 7]
+            let preview = try engine.preview(
+                options: fixture.options(command: .up, dryRun: true), offer: offer, operationUUID: worker.operation,
+                assignmentGenerations: generations, authority: authority
+            )
+            let binding = try offer.confirmed(nodePlanSHA256: preview.planSHA256)
+            let journal = ClusterWorkerAssignmentJournal(store: worker.store)
+            let wrong = String(repeating: "e", count: 64)
+            let wrongOptions = fixture.options(command: .up, dryRun: false, confirmation: wrong)
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.executeOffer(
+                    options: wrongOptions, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority
+                )
+            }) {
+                XCTAssertEqual($0 as? LifecycleCommandRunnerError, .confirmationMismatch(expected: preview.planSHA256, provided: wrong))
+            }
+            XCTAssertNil(try journal.current(project: worker.project))
+
+            let options = fixture.options(command: .up, dryRun: false, confirmation: preview.planSHA256)
+            let waiting = try fixture.wait {
+                try await engine.executeOffer(
+                    options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority
+                )
+            }
+            XCTAssertEqual(waiting.status, .interrupted)
+            let beforeGate = try fixture.adapterSnapshot()
+            XCTAssertEqual(beforeGate.mutations, [.create, .start])
+            XCTAssertEqual(beforeGate.completionRequirements, [false, true])
+            let completionNode = try XCTUnwrap(preview.nodes.first(where: \.requiresVerifiedCompletion))
+            let audit = try XCTUnwrap(completionNode.clusterPlacement)
+            let completedTarget = try ClusterDependencyTarget(
+                projectUUID: worker.project, nodeUUID: worker.worker, placementID: audit.placementID,
+                placementEpoch: audit.epoch, assignmentGeneration: binding.generation
+            )
+            let adapter = fixture.adapter
+            let collection = ClusterAssignedReadinessCollection(store: worker.store, runtime: { _ in adapter })
+            let facts = try fixture.wait {
+                try await collection.collect([completedTarget], binding: binding, operationUUID: worker.operation, authority: authority)
+            }
+            let completed = try XCTUnwrap(facts.first)
+            XCTAssertEqual(completed.state, .completed)
+            XCTAssertEqual(completed.resourceUUID, audit.placementID)
+            let assignment = try XCTUnwrap(journal.current(project: worker.project))
+            let gate = try XCTUnwrap(preview.clusterScope?.remoteGates.first)
+            let now = Date()
+            try ClusterDependencyFactRepository(store: worker.store).receiveFromControl([
+                ClusterDependencyFact(
+                    clusterOperationUUID: worker.operation, target: gate.required, sequence: 1, state: .ready,
+                    observedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000), resourceUUID: gate.required.placementID,
+                    restartVerified: nil
+                )
+            ], scope: ClusterDependencyFactScope(assignment: assignment, targets: [gate.required]), now: now)
+
+            let first = try fixture.wait {
+                try await engine.executeAccepted(
+                    options: options, binding: binding, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority
+                )
+            }
+            XCTAssertEqual(first.status, .succeeded, first.recoveryHintRedacted)
+            XCTAssertEqual(first.groupID, waiting.groupID)
+            let runtime = try fixture.adapterSnapshot()
+            XCTAssertEqual(runtime.mutations, [.create, .start, .create, .start])
+            let ownership = try worker.store.ownership.clusterContainers(projectUUID: worker.project, nodeUUID: worker.worker)
+            XCTAssertEqual(ownership.count, 2)
+            let dependent = try XCTUnwrap(ownership.first { $0.clusterPlacement?.placementID == gate.waitingPlacementID })
+            XCTAssertEqual(dependent.resourceUUID, gate.waitingPlacementID.uuidString.lowercased())
+
+            let replay = try fixture.wait {
+                try await engine.executeAccepted(
+                    options: options, binding: binding, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority
+                )
+            }
+            XCTAssertEqual(replay.status, .alreadySucceeded)
+            XCTAssertEqual(replay.groupID, first.groupID)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, runtime.mutations)
+        }
+    }
+
+    func testRejectsMissingRemoteGenerationAndWrongLocalGeneration() throws {
+        try withWorker { fixture in
+            let binding = try fixture.accept(generation: 1)
+            for generations in [[fixture.worker: Int64(1)], [fixture.worker: 2, fixture.control: 7]] {
+                XCTAssertThrowsError(try fixture.plan(binding, generations: generations)) {
+                    XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding)
+                }
+            }
+        }
+    }
+
+    func testRejectsWrongOperationAndSupersededAssignment() throws {
+        try withWorker { fixture in
+            let binding = try fixture.accept(generation: 1)
+            XCTAssertThrowsError(try fixture.plan(binding, operation: UUID())) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            _ = try fixture.accept(generation: 2)
+            XCTAssertThrowsError(try fixture.plan(binding)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+        }
+    }
+
+    func testValidatesCompletePlacementMapBeforePlanningWorkerSlice() throws {
+        try withWorker { fixture in
+            let binding = try fixture.accept(generation: 1, includeRemoteService: false)
+            XCTAssertThrowsError(try fixture.plan(binding)) {
+                XCTAssertEqual($0 as? ClusterPlacementError, .invalidReplicaSet("db"))
+            }
+        }
+    }
+
+    private func withWorker(_ body: (Worker) throws -> Void) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("v385-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        try body(Worker(store: SQLiteStateStore(path: root.appendingPathComponent("state.sqlite").path)))
+    }
+
+    private struct Worker {
+        let store: SQLiteStateStore
+        let project: UUID
+        let cluster: UUID
+        let worker: UUID
+        let control: UUID
+        let operation: UUID
+        let ca = String(repeating: "a", count: 64)
+
+        init(store: SQLiteStateStore, matching source: Worker? = nil) throws {
+            self.store = store
+            project = source?.project ?? UUID()
+            cluster = source?.cluster ?? UUID()
+            worker = source?.worker ?? UUID()
+            control = source?.control ?? UUID()
+            operation = source?.operation ?? UUID()
+            try store.migrate()
+            try store.withValidatedConnection { connection in
+                try connection.run("""
+                    INSERT INTO cluster_membership (
+                        singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                        certificate_generation, membership_epoch
+                    ) VALUES (1, ?, ?, ?, ?, 1, 1)
+                    """, bindings: [
+                        .text(cluster.uuidString.lowercased()), .text(worker.uuidString.lowercased()),
+                        .text(control.uuidString.lowercased()), .text(ca)
+                    ])
+            }
+        }
+
+        func accept(
+            generation: Int64, includeRemoteService: Bool = true, webTag: String = "latest",
+            fence: UUID = UUID(), nodePlanSHA256: String = String(repeating: "b", count: 64), webImage: String? = nil,
+            includeIndependentService: Bool = false, configureReadiness: Bool = false
+        ) throws -> ClusterAssignmentBinding {
+            let offer = try offer(generation: generation, includeRemoteService: includeRemoteService, webTag: webTag,
+                                  fence: fence, webImage: webImage, includeIndependentService: includeIndependentService,
+                                  configureReadiness: configureReadiness)
+            let binding = try offer.confirmed(nodePlanSHA256: nodePlanSHA256)
+            _ = try ClusterWorkerAssignmentJournal(store: store).accept(
+                binding, inputs: offer.inputs, operationUUID: operation, authority: sessionAuthority()
+            )
+            return binding
+        }
+
+        func offer(
+            generation: Int64, includeRemoteService: Bool = true, webTag: String = "latest",
+            fence: UUID = UUID(), webImage: String? = nil, includeIndependentService: Bool = false,
+            configureReadiness: Bool = false, independentJob: Bool = false
+        ) throws -> ClusterAssignmentOffer {
+            let baseManifest = """
+                version: 3
+                project: demo
+                services:
+                  db:
+                    image: local/db:latest
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                  web:
+                    image: \(webImage ?? "local/web:\(webTag)")
+                    replicas: 2
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                    dependsOn:
+                      db: ready
+                """
+            let independentDependency = """
+
+                      audit: completed
+                """
+            let readinessProbe = """
+
+                    probes:
+                      readiness:
+                        exec: ["/bin/check-ready"]
+                """
+            let independentService = """
+
+                  audit:
+                    image: \(webImage ?? "local/audit:latest")
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                """
+            let manifest = try ManifestCanonicalEncoder.encode(
+                ManifestValidator.validated(
+                    baseManifest + (independentJob ? independentDependency : "") +
+                        (configureReadiness ? readinessProbe : "") + (includeIndependentService ? independentService : "")
+                )
+            )
+            var replicas = [
+                ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: control, epoch: 1),
+                ClusterReplicaPlacement(serviceName: "web", replicaIndex: 1, nodeUUID: worker, epoch: 3)
+            ]
+            if includeIndependentService {
+                replicas.append(ClusterReplicaPlacement(serviceName: "audit", replicaIndex: 0, nodeUUID: worker, epoch: 1))
+            }
+            if includeRemoteService {
+                replicas.append(ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: control, epoch: 2))
+            }
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let map = try String(decoding: encoder.encode(ClusterPlacementMap(projectUUID: project, replicas: replicas)), as: UTF8.self)
+            let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest, canonicalPlacementMapJSON: map)
+            return try ClusterAssignmentOffer(
+                assignmentUUID: UUID(), projectUUID: project, generation: generation, fencingToken: fence, inputs: inputs
+            )
+        }
+
+        func sessionAuthority() throws -> ClusterWorkerAssignmentAuthority {
+            try ClusterWorkerAssignmentAuthority(
+                clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control, caSHA256: ca,
+                certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
+                expiresAt: Date().addingTimeInterval(60)
+            )
+        }
+
+        func registerProject() throws {
+            let stamp = "2026-12-02T12:00:00Z"
+            try store.desiredStates.registerProjectForAdmission(StateProjectRecord(
+                id: "project-demo", name: "demo", manifestPath: nil,
+                manifestHash: String(repeating: "c", count: 64), createdAt: stamp,
+                updatedAt: stamp, resourceUUID: project.uuidString.lowercased(),
+                manifestVersion: HostwrightContractVersions.manifest, mutationProvider: RuntimeProviderID.appleContainerCLI.rawValue,
+                providerGeneration: 1
+            ))
+        }
+
+        func storeStoppedRevision(placement: ClusterOwnershipPlacement) throws -> LifecycleResourceBinding {
+            try registerProject()
+            let stamp = "2026-12-02T12:00:00Z"
+            let provider = RuntimeProviderID.appleContainerCLI
+            let projectID = "project-demo"
+            let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "web", instanceName: "replica-1")
+            let record = OwnershipRecord(
+                id: UUID().uuidString, resourceIdentifier: identity.managedResourceIdentifier, resourceType: "container",
+                projectID: projectID, serviceName: "web", runtimeAdapter: provider.rawValue, createdAt: stamp,
+                observedAt: stamp, cleanupEligible: true, metadataJSONRedacted: "{}",
+                identityVersion: RuntimeManagedResourceIdentity.currentVersion, resourceUUID: UUID().uuidString.lowercased(),
+                resourceGeneration: 2, projectResourceUUID: project.uuidString.lowercased(), clusterPlacement: placement
+            )
+            try store.ownership.upsert(record)
+            return try LifecycleResourceBinding(record: record, identity: identity, providerID: provider)
+        }
+
+        func compile(
+            _ binding: ClusterAssignmentBinding, remoteGeneration: Int64,
+            stoppedRevision: LifecycleResourceBinding? = nil, previous: DesiredRuntimeState? = nil,
+            confirmation: String? = nil, parallelism: Int = 1
+        ) throws -> LifecyclePlan {
+            let digest = String(repeating: "c", count: 64)
+            let metadata = RuntimeAdapterMetadata(
+                providerID: .appleContainerCLI, adapterName: "container", adapterVersion: "1",
+                runtimeName: "container", supportsMutation: true, capabilities: [.readOnlyObservation, .lifecycleMutation]
+            )
+            let observed = stoppedRevision.map { revision in
+                [ObservedRuntimeService(
+                    identity: revision.identity, resourceIdentifier: revision.resourceIdentifier, image: "local/web:latest",
+                    lifecycleState: .stopped, ownership: revision.ownershipEvidence
+                )]
+            } ?? []
+            let preparation = LifecycleCommandPreparation(
+                manifestSHA256: binding.manifestSHA256, manifestBaseDirectory: "/tmp",
+                desiredState: DesiredRuntimeState(projectName: "demo", services: []),
+                previousDesiredState: previous,
+                observedState: ObservedRuntimeState(
+                    projectName: "demo", services: observed, adapterMetadata: metadata, capabilitySHA256: digest
+                ),
+                observationSHA256: digest, projectID: "project-demo", projectResourceUUID: project.uuidString.lowercased(),
+                projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+                capabilitySHA256: digest, planFencingToken: binding.fencingToken.uuidString.lowercased(),
+                resourceBindings: stoppedRevision.map { [$0] } ?? []
+            )
+            let options = LifecycleCLIOptions(
+                command: previous == nil ? .up : .update, manifestPath: "/tmp/hostwright.yaml", serviceNames: [],
+                confirmationPlanSHA256: confirmation, dryRun: confirmation == nil, runtimeProvider: .appleCLI, timeoutSeconds: 30,
+                parallelism: parallelism, output: .json
+            )
+            return try LifecycleCommandPlanCompiler().compileAssigned(
+                options: options, preparation: preparation, store: store, binding: binding,
+                operationUUID: operation, assignmentGenerations: [worker: binding.generation, control: remoteGeneration]
+            ).plan
+        }
+
+        func plan(
+            _ binding: ClusterAssignmentBinding, operation: UUID? = nil, generations: [UUID: Int64]? = nil
+        ) throws -> ClusterWorkerPlacementPlan {
+            try ClusterWorkerPlacementPlanner(store: store).plan(
+                binding: binding, operationUUID: operation ?? self.operation,
+                assignmentGenerations: generations ?? [worker: binding.generation, control: 7],
+                observed: ObservedRuntimeState(projectName: "demo", services: [])
+            )
+        }
+    }
+}
+
+private actor RecordingGateEffects: LifecycleSagaEffects, LifecycleSagaContextValidating, LifecycleSagaFinalizing {
+    private(set) var applied: [String] = []
+    private(set) var finalized = false
+    private let afterApply: @Sendable (Int) -> Void
+
+    init(afterApply: @escaping @Sendable (Int) -> Void = { _ in }) {
+        self.afterApply = afterApply
+    }
+
+    func validate(plan: LifecyclePlan, node: LifecyclePlanNode, expectedFencingToken: String) async -> LifecycleSagaValidation {
+        LifecycleSagaValidation(
+            providerID: plan.providerID, providerGeneration: plan.providerGeneration, capabilitySHA256: plan.capabilitySHA256,
+            projectResourceUUID: plan.projectResourceUUID, projectGeneration: plan.projectGeneration,
+            fencingToken: expectedFencingToken, ownershipVerified: true
+        )
+    }
+
+    func apply(node: LifecyclePlanNode, context: LifecycleSagaContext) async -> LifecycleSagaApplyOutcome {
+        applied.append(node.key)
+        afterApply(applied.count)
+        return .accepted
+    }
+
+    func observe(node: LifecyclePlanNode, context: LifecycleSagaContext) async -> LifecycleSagaObservation {
+        .satisfied(LifecycleNodeVerification(summaryRedacted: "Observed test effect."))
+    }
+
+    func finalize(context: LifecycleSagaContext) async throws {
+        finalized = true
+    }
+
+    func compensate(
+        compensation: LifecycleCompensation, node: LifecyclePlanNode, context: LifecycleSagaContext
+    ) async -> LifecycleSagaCompensationOutcome {
+        XCTFail("The assigned gate wait must not cause compensation.")
+        return .compensated(LifecycleNodeVerification(summaryRedacted: "Unexpected test compensation."))
+    }
+}

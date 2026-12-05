@@ -1060,11 +1060,137 @@ public struct LifecycleCommandPlanCompiler: Sendable {
         )
     }
 
+    package func compileAssigned(
+        options: LifecycleCLIOptions,
+        preparation: LifecycleCommandPreparation,
+        store: SQLiteStateStore,
+        binding: ClusterAssignmentBinding,
+        operationUUID: UUID,
+        assignmentGenerations: [UUID: Int64], runtimePreparedSlice: Bool = false
+    ) throws -> LifecycleCompiledCommand {
+        try validate(preparation)
+        let mode = try Self.assignedMode(options.command)
+        guard options.serviceNames.isEmpty,
+              options.dryRun == (options.confirmationPlanSHA256 == nil),
+              preparation.projectResourceUUID == binding.projectUUID.uuidString.lowercased(),
+              preparation.manifestSHA256 == binding.manifestSHA256,
+              preparation.planFencingToken == binding.fencingToken.uuidString.lowercased() else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        return try ClusterWorkerPlacementPlanner(store: store).withPlacement(
+            binding: binding, operationUUID: operationUUID, assignmentGenerations: assignmentGenerations, mode: mode
+        ) { assigned in
+            let compiled = try compileAssignedPlacement(
+                assigned, mode: mode, options: options, preparation: preparation, store: store,
+                runtimePreparedSlice: runtimePreparedSlice
+            )
+            if let confirmed = options.confirmationPlanSHA256 {
+                guard confirmed == binding.nodePlanSHA256 else {
+                    throw LifecycleCommandRunnerError.confirmationMismatch(expected: binding.nodePlanSHA256, provided: confirmed)
+                }
+                guard compiled.plan.planSHA256 == confirmed else {
+                    throw LifecycleCommandRunnerError.confirmationMismatch(expected: compiled.plan.planSHA256, provided: confirmed)
+                }
+            }
+            return compiled
+        }
+    }
+
+    static func assignedMode(_ command: LifecycleCommandKind) throws -> MultiServiceReconciliationMode {
+        switch command {
+        case .up, .update: return .up
+        case .down: return .down
+        case .rm: return .remove
+        default: throw LifecycleCommandRunnerError.invalidInput("This command has no assigned lifecycle planner.")
+        }
+    }
+
+    func compileOffered(
+        options: LifecycleCLIOptions, preparation: LifecycleCommandPreparation, store: SQLiteStateStore,
+        input: ClusterAssignmentPlanningInput, assigned: ClusterAssignedPlacement
+    ) throws -> LifecycleCompiledCommand {
+        try validate(preparation)
+        guard options.dryRun, options.confirmationPlanSHA256 == nil, options.serviceNames.isEmpty,
+              preparation.projectResourceUUID == input.projectUUID.uuidString.lowercased(),
+              preparation.manifestSHA256 == input.inputs.manifestSHA256,
+              preparation.planFencingToken == input.fencingToken.uuidString.lowercased() else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        return try compileAssignedPlacement(
+            assigned, mode: Self.assignedMode(options.command), options: options, preparation: preparation,
+            store: store, runtimePreparedSlice: true
+        )
+    }
+
+    private func compileAssignedPlacement(
+        _ assigned: ClusterAssignedPlacement, mode: MultiServiceReconciliationMode,
+        options: LifecycleCLIOptions, preparation: LifecycleCommandPreparation,
+        store: SQLiteStateStore, runtimePreparedSlice: Bool
+    ) throws -> LifecycleCompiledCommand {
+        guard preparation.projectID == "project-\(assigned.slice.mapping.desiredState.projectName)" else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        if !preparation.resourceBindings.isEmpty {
+            let placements = try assigned.slice.ownershipPlacements()
+            let records = try store.ownership.clusterContainers(projectUUID: assigned.slice.projectUUID, nodeUUID: assigned.slice.nodeUUID)
+            for resource in preparation.resourceBindings {
+                guard let placement = placements[resource.identity],
+                      let record = records.first(where: {
+                          $0.resourceIdentifier == resource.resourceIdentifier && $0.clusterPlacement == placement &&
+                          RuntimeProviderBinding.stableID(for: $0.runtimeAdapter) == resource.providerID
+                      }),
+                      record.projectID == preparation.projectID,
+                      try LifecycleResourceBinding(record: record, identity: resource.identity, providerID: resource.providerID) == resource else {
+                    throw LifecycleCommandRunnerError.ambiguousOwnership(resource.resourceIdentifier)
+                }
+            }
+        }
+        let desired = runtimePreparedSlice ? preparation.desiredState : assigned.slice.mapping.desiredState
+        let expected = try assigned.slice.ownershipPlacements()
+        guard desired.projectName == assigned.slice.mapping.desiredState.projectName,
+              desired.services.count == expected.count,
+              Set(desired.services.map(\.identity)) == Set(expected.keys) else {
+            throw MultiServiceReconciliationError.clusterPlacementScopeMismatch
+        }
+        let owned = try addOwnershipHints(
+            to: DesiredRuntimeState(projectName: desired.projectName, networks: desired.networks, services: desired.services),
+            bindings: preparation.resourceBindings, preparation: preparation
+        )
+        if options.command == .update {
+            guard let previous = preparation.previousDesiredState else {
+                throw LifecycleCommandRunnerError.invalidInput("Assigned update requires a previously verified revision.")
+            }
+            return try compileUpdate(
+                previous: previous, desired: owned,
+                options: options, preparation: preparation, assigned: assigned
+            )
+        }
+        let local = try assigned.reconcile(
+            observed: preparation.observedState, mode: mode, parallelism: options.parallelism,
+            desired: owned
+        )
+        let compiled = try compileNodes(drafts: local.nodes, options: options, preparation: preparation)
+        return LifecycleCompiledCommand(
+            plan: try LifecyclePlan(
+                command: lifecycleCommand(options.command), projectID: preparation.projectID,
+                projectName: assigned.slice.mapping.desiredState.projectName,
+                projectResourceUUID: preparation.projectResourceUUID, projectGeneration: preparation.projectGeneration,
+                providerID: preparation.providerID, providerGeneration: preparation.providerGeneration,
+                manifestSHA256: preparation.manifestSHA256, observationSHA256: preparation.observationSHA256,
+                capabilitySHA256: preparation.capabilitySHA256, parallelism: options.parallelism,
+                nodes: compiled.nodes, clusterScope: assigned.scope
+            ),
+            desiredServicesByNodeKey: compiled.desiredByNode,
+            localImageRequirements: compiled.imageRequirements
+        )
+    }
+
     private func compileUpdate(
         previous: DesiredRuntimeState,
         desired: DesiredRuntimeState,
         options: LifecycleCLIOptions,
-        preparation: LifecycleCommandPreparation
+        preparation: LifecycleCommandPreparation,
+        assigned: ClusterAssignedPlacement? = nil
     ) throws -> LifecycleCompiledCommand {
         let bindings = Dictionary(
             preparation.resourceBindings.map { ($0.identity, $0) },
@@ -1143,6 +1269,9 @@ public struct LifecycleCommandPlanCompiler: Sendable {
                 }
             }
         }
+        let nodes = try assigned.map {
+            try bindAssignedUpdateNodes(update.nodes, desiredByNode: desiredByNode, placement: $0)
+        } ?? update.nodes
         let plan = try LifecyclePlan(
             command: lifecycleCommand(options.command),
             projectID: preparation.projectID,
@@ -1165,7 +1294,7 @@ public struct LifecycleCommandPlanCompiler: Sendable {
                         impact: $0.availabilityImpact
                     )
                 },
-            nodes: update.nodes
+            nodes: nodes, clusterScope: assigned?.scope
         )
         return LifecycleCompiledCommand(
             plan: plan,
@@ -1625,120 +1754,6 @@ public struct LifecycleCommandPlanCompiler: Sendable {
         ]
     }
 
-    private func compileNodes(
-        drafts: [MultiServiceLifecycleNodeDraft],
-        options: LifecycleCLIOptions,
-        preparation: LifecycleCommandPreparation
-    ) throws -> (
-        nodes: [LifecyclePlanNode],
-        desiredByNode: [String: DesiredRuntimeService],
-        imageRequirements: [LifecycleLocalImageRequirement]
-    ) {
-        let bindingByIdentity = Dictionary(
-            preparation.resourceBindings.map { ($0.identity, $0) },
-            uniquingKeysWith: { first, _ in first }
-        )
-        let createIdentities = Set(
-            drafts.filter { $0.action == .create }.map(\.identity)
-        )
-        var desiredByNode: [String: DesiredRuntimeService] = [:]
-        var imageRequirements = Set<LifecycleImageRequirementKey>()
-        var nodes: [LifecyclePlanNode] = []
-
-        for draft in drafts {
-            let existing = bindingByIdentity[draft.identity]
-            let needsExistingOwnership = draft.action != .create &&
-                !createIdentities.contains(draft.identity)
-            if needsExistingOwnership {
-                guard let existing,
-                      existing.resourceIdentifier == draft.resourceIdentifier else {
-                    throw LifecycleCommandRunnerError.ambiguousOwnership(
-                        draft.resourceIdentifier
-                    )
-                }
-            }
-
-            let resourceUUID = existing?.resourceUUID ?? HostwrightResourceUUID.legacy(
-                kind: "service",
-                identifier: "\(preparation.projectID):\(draft.identity.displayName)"
-            )
-            let resourceGeneration: Int
-            if createIdentities.contains(draft.identity), let existing {
-                resourceGeneration = max(existing.resourceGeneration + 1, preparation.nextResourceGenerations[resourceUUID] ?? 1)
-            } else {
-                resourceGeneration = existing?.resourceGeneration ?? preparation.nextResourceGenerations[resourceUUID] ?? 1
-            }
-            let desiredJSON = try desiredSpecificationJSON(draft.desiredService)
-            let compensation = compensation(
-                for: draft.action,
-                hasDesiredService: draft.desiredService != nil,
-                timeoutSeconds: options.timeoutSeconds
-            )
-            let node = try LifecyclePlanNode(
-                key: draft.key,
-                action: draft.action,
-                serviceName: draft.identity.displayName,
-                resourceIdentifier: draft.resourceIdentifier,
-                resourceUUID: resourceUUID,
-                resourceGeneration: resourceGeneration,
-                fencingToken: preparation.planFencingToken,
-                dependencies: draft.dependencies,
-                preconditions: draft.preconditions,
-                postconditions: draft.postconditions,
-                timeoutSeconds: options.timeoutSeconds,
-                compensation: compensation,
-                desiredSpecificationJSONRedacted: desiredJSON
-            )
-            nodes.append(node)
-            if let desired = draft.desiredService {
-                desiredByNode[draft.key] = desired
-                if draft.action == .create {
-                    imageRequirements.insert(
-                        LifecycleImageRequirementKey(
-                            reference: desired.image,
-                            operatingSystem: desired.platformOperatingSystem,
-                            architecture: desired.platformArchitecture
-                        )
-                    )
-                }
-            }
-        }
-        return (
-            nodes,
-            desiredByNode,
-            imageRequirements.sorted().map {
-                LifecycleLocalImageRequirement(
-                    reference: $0.reference,
-                    operatingSystem: $0.operatingSystem,
-                    architecture: $0.architecture
-                )
-            }
-        )
-    }
-
-    private func compensation(
-        for action: LifecyclePlanAction,
-        hasDesiredService: Bool,
-        timeoutSeconds: Int
-    ) -> LifecycleCompensation? {
-        switch action {
-        case .create:
-            LifecycleCompensation(action: .delete, timeoutSeconds: timeoutSeconds)
-        case .start:
-            LifecycleCompensation(action: .stop, timeoutSeconds: timeoutSeconds)
-        case .stop:
-            LifecycleCompensation(action: .start, timeoutSeconds: timeoutSeconds)
-        case .restart:
-            LifecycleCompensation(action: .restart, timeoutSeconds: timeoutSeconds)
-        case .delete:
-            hasDesiredService
-                ? LifecycleCompensation(action: .create, timeoutSeconds: timeoutSeconds)
-                : nil
-        default:
-            nil
-        }
-    }
-
     private func lifecycleCommand(_ command: LifecycleCommandKind) -> LifecycleCommand {
         switch command {
         case .up: .up
@@ -1750,15 +1765,6 @@ public struct LifecycleCommandPlanCompiler: Sendable {
         case .rm: .remove
         case .update: .update
         }
-    }
-
-    private func desiredSpecificationJSON(
-        _ service: DesiredRuntimeService?
-    ) throws -> String {
-        guard let service else {
-            return "{}"
-        }
-        return try LifecycleRevisionCodec.redactedDesiredJSON(for: service)
     }
 
     private func copy(
@@ -1802,19 +1808,5 @@ public struct LifecycleCommandPlanCompiler: Sendable {
             readOnlyRootFilesystem: service.readOnlyRootFilesystem,
             sharedMemoryBytes: service.sharedMemoryBytes
         )
-    }
-}
-
-private struct LifecycleImageRequirementKey: Hashable, Comparable {
-    let reference: String
-    let operatingSystem: String
-    let architecture: String
-
-    static func < (
-        lhs: LifecycleImageRequirementKey,
-        rhs: LifecycleImageRequirementKey
-    ) -> Bool {
-        (lhs.reference, lhs.operatingSystem, lhs.architecture) <
-            (rhs.reference, rhs.operatingSystem, rhs.architecture)
     }
 }

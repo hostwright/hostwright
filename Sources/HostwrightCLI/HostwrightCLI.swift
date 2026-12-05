@@ -476,10 +476,7 @@ public enum HostwrightCLI {
                 environment: environment
             ).run()
         case .lifecycle(let options):
-            return LifecycleCommandRunner(
-                options: options,
-                driver: LifecycleLiveDriver(environment: environment, options: options)
-            ).run()
+            return try runLifecycleCommand(options, environment: environment)
         case .interactive(let options):
             return InteractiveCommandRunner(
                 options: options,

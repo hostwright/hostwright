@@ -3,14 +3,14 @@ import Foundation
 import HostwrightCore
 import HostwrightManifest
 
-public struct ClusterAssignmentRecoveryInputs: Equatable, Sendable {
+public struct ClusterAssignmentRecoveryInputs: Codable, Equatable, Sendable {
     public static let maximumManifestBytes = ManifestParser.maximumUTF8Bytes
     public static let maximumPlacementMapBytes = 2_097_152
 
     public let canonicalManifest: String
     public let canonicalPlacementMapJSON: String
-    var manifestSHA256: String { Self.sha256(canonicalManifest) }
-    var placementMapSHA256: String { Self.sha256(canonicalPlacementMapJSON) }
+    package var manifestSHA256: String { Self.sha256(canonicalManifest) }
+    package var placementMapSHA256: String { Self.sha256(canonicalPlacementMapJSON) }
 
     public init(canonicalManifest: String, canonicalPlacementMapJSON: String) throws {
         guard (1...Self.maximumManifestBytes).contains(canonicalManifest.utf8.count),
@@ -19,6 +19,14 @@ public struct ClusterAssignmentRecoveryInputs: Equatable, Sendable {
         }
         self.canonicalManifest = canonicalManifest
         self.canonicalPlacementMapJSON = canonicalPlacementMapJSON
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(
+            canonicalManifest: fields.decode(String.self, forKey: .canonicalManifest),
+            canonicalPlacementMapJSON: fields.decode(String.self, forKey: .canonicalPlacementMapJSON)
+        )
     }
 
     func requireMatching(_ binding: ClusterAssignmentBinding) throws {

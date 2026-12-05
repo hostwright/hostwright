@@ -53,6 +53,8 @@ revocation events carry the secret name only.
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
 An authenticated heartbeat samples application payload bytes and open streams.
+The capacity request and response carry the signed session's `clusterOperationUUID`.
+The same UUID identifies that link's events in the controller and worker ledgers.
 When the controller retires a link, its disconnect record includes any payload
 bytes exchanged since the last sample. A new connection clears the previous
 link's open-stream sample, even if the previous link has no disconnect record.

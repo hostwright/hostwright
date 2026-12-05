@@ -50,6 +50,32 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             XCTAssertEqual(received, report)
             XCTAssertEqual(session.worker.certificateSHA256, fixture.worker.localIdentity.certificateSHA256)
             XCTAssertEqual(peer.peer.certificateSHA256, fixture.control.localIdentity.certificateSHA256)
+            let header = withUnsafeBytes(of: session.clusterOperationUUID.uuid) { Data([2]) + Data($0) }
+            let trace = try await withQUICTimeout(timeout) {
+                let stream = try await session.openStream()
+                defer { stream.cancel() }
+                try await stream.sendFrame(header, maximumPayloadBytes: header.count)
+                try await stream.finishSending()
+                return try await stream.receiveFrame()
+            }
+            XCTAssertEqual(trace, try header + ControlPlaneCanonicalJSON.encode(report))
+            var differentHeader = header
+            differentHeader[differentHeader.index(before: differentHeader.endIndex)] ^= 1
+            let mismatched = differentHeader
+            try await withQUICTimeout(timeout) {
+                let stream = try await session.openStream()
+                defer { stream.cancel() }
+                try await stream.sendFrame(mismatched, maximumPayloadBytes: mismatched.count)
+                try await stream.finishSending()
+                do {
+                    let rejected = try await stream.receiveFrame()
+                    XCTAssertNil(rejected)
+                } catch is NWError {
+                    // The worker may reset the rejected stream instead of sending EOF.
+                }
+            }
+            let afterRejection = try await session.readCapacity(timeout: timeout)
+            XCTAssertEqual(afterRejection, report)
         } catch {
             await listener.shutdown()
             throw error

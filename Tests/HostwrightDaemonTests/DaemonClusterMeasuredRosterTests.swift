@@ -191,10 +191,13 @@ private struct MeasuredWorkerLink: Sendable {
             let latestSample = try await receive(at: 60)
             let liveMetrics = try StateMetricsService(store: controlStore).snapshot().series
             XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.openStreams }?.value, 1)
-            let expectedBytes = try [first, middle, latestSample].map { UInt64(1 + (try ControlPlaneCanonicalJSON.encode($0)).count) }
+            let traceBytes = 2 * ClusterEnrolledHeartbeat.capacityHeaderBytes
+            let expectedBytes = try [first, middle, latestSample].map {
+                UInt64(traceBytes + (try ControlPlaneCanonicalJSON.encode($0)).count)
+            }
             XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
             report = try await receive(at: 61)
-            let remainingBytes = UInt64(1 + (try ControlPlaneCanonicalJSON.encode(report)).count)
+            let remainingBytes = UInt64(traceBytes + (try ControlPlaneCanonicalJSON.encode(report)).count)
             link.cancel()
             await link.waitForShutdown()
             links.discard(entry)

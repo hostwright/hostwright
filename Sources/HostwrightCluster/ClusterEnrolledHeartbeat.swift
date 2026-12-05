@@ -61,16 +61,19 @@ package enum ClusterEnrolledHeartbeat {
                 let stream = try await openStream()
                 defer { stream.cancel() }
                 let startedAt = ContinuousClock.now
-                try await stream.sendFrame(capacityRequest, maximumPayloadBytes: 1)
+                let header = capacityHeader(clusterOperationUUID)
+                try await stream.sendFrame(header, maximumPayloadBytes: capacityHeaderBytes)
                 try await stream.finishSending()
                 guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumReportBytes),
                       try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
                 let receivedAt = ContinuousClock.now
-                let capacity = try JSONDecoder().decode(ClusterNodeCapacityReport.self, from: bytes)
+                guard bytes.starts(with: header) else { throw ClusterEnrolledLinkError.invalidHandshake }
+                let payload = bytes.dropFirst(header.count)
+                let capacity = try JSONDecoder().decode(ClusterNodeCapacityReport.self, from: payload)
                 guard capacity.capacity.nodeID.uuidString.lowercased() == worker.identity.nodeID.rawValue,
-                      try ControlPlaneCanonicalJSON.encode(capacity) == bytes else {
+                      try ControlPlaneCanonicalJSON.encode(capacity) == payload else {
                     throw ClusterEnrolledLinkError.unauthorizedPeer
                 }
                 try requireUnfenced()
@@ -188,8 +191,13 @@ package enum ClusterEnrolledHeartbeat {
         }
     }
 
-    private static let capacityRequest = Data([2])
-    private static let maximumReportBytes = ClusterNodeCapacityReport.maximumEncodedBytes
+    package static let capacityHeaderBytes = 17
+    private static let capacityMarker: UInt8 = 2
+    private static let maximumReportBytes = capacityHeaderBytes + ClusterNodeCapacityReport.maximumEncodedBytes
+
+    private static func capacityHeader(_ operationUUID: UUID) -> Data {
+        withUnsafeBytes(of: operationUUID.uuid) { Data([capacityMarker]) + Data($0) }
+    }
 
     package static func establishControl(
         on link: ClusterQUICLink, controlIdentity: ClusterNodeAgentTransportIdentity,
@@ -313,9 +321,8 @@ package enum ClusterEnrolledHeartbeat {
         purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
         removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?
     ) async throws {
-        switch try await stream.receiveFrame(maximumPayloadBytes: 1) {
-        case capacityRequest where purpose == .heartbeat:
-            try await serveReport(on: stream, session: session, sample: sample)
+        let request = try await stream.receiveFrame(maximumPayloadBytes: capacityHeaderBytes)
+        switch request {
         case ClusterWorkerRotationWire.marker:
             guard let rotation else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRotationWire.serve(
@@ -325,13 +332,17 @@ package enum ClusterEnrolledHeartbeat {
         case ClusterWorkerRemovalWire.request where purpose != .rotation:
             guard let removal else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRemovalWire.receive(on: stream, link: link, session: session, handler: removal)
+        case let request? where request.first == capacityMarker && purpose == .heartbeat:
+            guard let operationUUID = await session.authenticatedChallengeUUID,
+                  request == capacityHeader(operationUUID) else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try await serveReport(on: stream, session: session, header: request, sample: sample)
         default:
             throw ClusterEnrolledLinkError.invalidHandshake
         }
     }
 
     private static func serveReport(
-        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, header: Data,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport
     ) async throws {
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
@@ -341,7 +352,7 @@ package enum ClusterEnrolledHeartbeat {
         let capacity = try await sample()
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         let bytes = try ControlPlaneCanonicalJSON.encode(capacity)
-        try await stream.sendFrame(bytes, maximumPayloadBytes: maximumReportBytes)
+        try await stream.sendFrame(header + bytes, maximumPayloadBytes: maximumReportBytes)
         try await stream.finishSending()
     }
 }

@@ -86,6 +86,46 @@ extension HostwrightStateTests {
         }
     }
 
+    func testWorkerRecoveryContinuesPastASupersededPageBoundaryAfterReopen() throws {
+        try withTemporaryStore { store, _ in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            let pageSize = ClusterWorkerAssignmentJournal.maximumProjectPageSize
+            let projects = try (1...(pageSize + 2)).map { number in
+                try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", number)))
+            }
+            let bindings = try projects.map { project in
+                let assignment = try member.assignment(project: project, generation: 1)
+                XCTAssertEqual(try journal.accept(
+                    assignment.binding, inputs: assignment.inputs, operationUUID: UUID(), authority: authority
+                ), .accepted)
+                return assignment.binding
+            }
+            let firstPage = try journal.currentProjects()
+            XCTAssertEqual(firstPage, Array(projects.prefix(pageSize)))
+            let cursor = try XCTUnwrap(firstPage.last)
+
+            for project in [cursor, projects[pageSize]] {
+                let assignment = try member.assignment(project: project, generation: 2)
+                XCTAssertEqual(try journal.accept(
+                    assignment.binding, inputs: assignment.inputs, operationUUID: UUID(), authority: authority
+                ), .accepted)
+            }
+
+            let reopened = ClusterWorkerAssignmentJournal(store: SQLiteStateStore(configuration: store.configuration))
+            let secondPage = try reopened.currentProjects(after: cursor)
+            XCTAssertEqual(secondPage, Array(projects.dropFirst(pageSize)))
+            XCTAssertEqual(Set(firstPage + secondPage).count, projects.count)
+            XCTAssertTrue(try reopened.currentProjects(after: XCTUnwrap(secondPage.last)).isEmpty)
+            XCTAssertEqual(try reopened.current(project: cursor)?.binding.generation, 2)
+            XCTAssertEqual(try reopened.current(project: projects[pageSize])?.binding.generation, 2)
+            let last = try XCTUnwrap(bindings.last)
+            XCTAssertEqual(try reopened.current(project: last.projectUUID)?.binding, last)
+        }
+    }
+
     func testWorkerAssignmentJournalFencesGenerationAndExactReplayAcrossReopen() throws {
         try withTemporaryStore { store, database in
             let scope = AssignmentMember()

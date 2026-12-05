@@ -5,6 +5,7 @@ import argparse
 import base64
 import getpass
 import hashlib
+import io
 import json
 import math
 import os
@@ -407,11 +408,11 @@ def workload_operation(hostwright, manifest, config, project, confirmation, oper
     return {"schemaVersion": 1, "kind": f"hostwright-cluster-{kind}", "receiptBinding": config, **observed}
 
 
-def open_regular(path):
+def open_regular(path, *, buffering=-1):
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     try:
         require(stat.S_ISREG(os.fstat(fd).st_mode), "evidence inputs must be regular files")
-        return os.fdopen(fd, "rb")
+        return os.fdopen(fd, "rb", buffering=buffering)
     except BaseException:
         os.close(fd)
         raise
@@ -1141,8 +1142,19 @@ def seal(args, config, canaries):
     return index
 
 
+class ProofBundleReader(io.BufferedReader):
+    def read(self, size=-1):
+        # ZipFile requests the complete central directory in one read.
+        require(size <= ZIP_METADATA_LIMIT, "ZIP metadata exceeds the evidence size limit")
+        if size >= 0:
+            return super().read(size)
+        data = super().read(ZIP_METADATA_LIMIT + 1)
+        require(len(data) <= ZIP_METADATA_LIMIT, "ZIP metadata exceeds the evidence size limit")
+        return data
+
+
 def verify(args, config, canaries):
-    with open_regular(args.bundle) as bundle, zipfile.ZipFile(bundle) as archive:
+    with open_regular(args.bundle, buffering=0) as raw, ProofBundleReader(raw) as bundle, zipfile.ZipFile(bundle) as archive:
         entries = archive.infolist()
         require(1 <= len(entries) <= len(CHECKS) * MAX_ATTACHMENTS + 1, "unexpected evidence member count")
         require(len({entry.filename for entry in entries}) == len(entries), "duplicate archive member")

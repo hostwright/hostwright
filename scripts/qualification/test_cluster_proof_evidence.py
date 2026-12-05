@@ -934,6 +934,18 @@ class BundleTests(unittest.TestCase):
         with self.assertRaisesRegex(PROOF.Rejected, "fields differ"):
             PROOF.validate_scenario(scenario, old_receipt, names, CONFIG)
 
+    def test_verify_bounds_zip_directory_reads(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            args = SimpleNamespace(bundle=Path(temporary) / "oversized-directory.zip")
+            comment = b" " * 65_535
+            with zipfile.ZipFile(args.bundle, "x") as archive:
+                for index in range(PROOF.ZIP_METADATA_LIMIT // len(comment) + 1):
+                    member = zipfile.ZipInfo(f"S1/entry-{index}.txt")
+                    member.comment = comment
+                    archive.writestr(member, b"observation")
+            with self.assertRaisesRegex(PROOF.Rejected, "ZIP metadata exceeds"):
+                PROOF.verify(args, CONFIG, ())
+
     def test_seal_checks_every_capture_and_verify_rechecks_digests(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

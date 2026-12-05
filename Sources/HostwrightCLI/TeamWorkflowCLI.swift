@@ -28,6 +28,15 @@ struct TeamValidatedManifest {
     }
 }
 
+func hostwrightLoadValidManifest(
+    path: String,
+    teamProfilePath: String?,
+    environment: CLIEnvironment
+) throws -> TeamValidatedManifest {
+    let text = try hostwrightReadManifestText(path: path, environment: environment)
+    return try hostwrightValidatedManifest(text: text, teamProfilePath: teamProfilePath, environment: environment)
+}
+
 func hostwrightValidatedManifest(
     text: String,
     teamProfilePath: String?,

@@ -121,6 +121,20 @@ connection and records their accepted assignment generations. The recovery hold
 remains in place during collection. Check the state report and reconcile
 affected resources before admitting new work.
 
+```sh
+hostwright cluster recover status --json
+hostwright cluster recover release --confirm-recovery "$RECOVERY_UUID" \
+  --acknowledge-offline "$OFFLINE_WORKER_UUID"
+hostwright cluster recover reauthorize --recovery "$RECOVERY_UUID" --node "$WORKER_UUID"
+```
+
+Read the recovery UUID and worker lists from the status report. Omit the
+offline flag when every worker has finished inventory. Otherwise repeat the
+flag once per worker with no inventory. A partially collected inventory must
+finish before release. Release advances the membership epoch and keeps
+every worker fenced. Reauthorize workers individually after reviewing their
+completed inventory. Workers without completed inventory stay fenced.
+
 ## Re-enroll after loss of the control CA key
 
 Preserve the original store, backup, and public identity record. The backup

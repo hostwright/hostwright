@@ -15,6 +15,9 @@ import HostwrightState
 import HostwrightStorage
 
 public struct CLIEnvironment: @unchecked Sendable {
+    package var clusterRecoveryStatus: ClusterRestoreRecoveryStatusRepository?
+    package var clusterRecoveryChange: (@Sendable (ClusterRecoveryChange) throws -> Int64)?
+    package var authorizedClusterRecoveryChange: ClusterRecoveryChange?
     package var initializeCluster: (@Sendable () throws -> ClusterControlIdentity)?
     package var issueClusterInvitation: (@Sendable (String, String) throws -> Void)?
     package var joinClusterWorker: (@Sendable (Data) async throws -> ClusterWorkerJoinResult)?

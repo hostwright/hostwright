@@ -196,6 +196,16 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         }
     }
 
+    package func verifyStoredRestoreAuthority(
+        clusterUUID: UUID, controlNodeUUID: UUID, generation: Int64, authoritySHA256: String
+    ) throws {
+        try withStoredRestoreAuthority(
+            clusterUUID: clusterUUID, controlNodeUUID: controlNodeUUID, generation: generation, authoritySHA256: authoritySHA256
+        ) { stored, retained, _ in
+            try stored.validateGeneration(retained, authorityOnly: true)
+        }
+    }
+
     private func withStoredRestoreAuthority<Value>(
         clusterUUID: UUID, controlNodeUUID: UUID, generation rawGeneration: Int64, authoritySHA256: String,
         _ body: (ClusterCertificateKeychainStore, ClusterCertificateGenerationCredential, Date) throws -> Value

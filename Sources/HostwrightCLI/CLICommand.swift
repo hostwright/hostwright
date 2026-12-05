@@ -238,6 +238,8 @@ public enum CLICommand: Equatable, Sendable {
     case volume(options: StorageCLIOptions)
     case daemon(options: DaemonCLIOptions)
     case clusterInit(output: CLIOutputFormat)
+    case clusterRecoveryStatus(output: CLIOutputFormat)
+    case clusterRecoveryChange(ClusterRecoveryChange)
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeRemove(ClusterNodeRemoveOptions)
@@ -325,15 +327,7 @@ public enum CLICommand: Equatable, Sendable {
             return .image(options: try ImageCLIParser.parse(arguments: arguments))
         case "volume":
             return .volume(options: try StorageCLIParser.parse(arguments: arguments))
-        case "cluster":
-            switch arguments.dropFirst().first {
-            case "init":
-                return try clusterInitCommand(arguments: arguments)
-            case "events":
-                return try eventsCommand(arguments: Array(arguments.dropFirst()), clusterOnly: true)
-            default:
-                throw CLIUsageError("cluster requires the init or events subcommand.")
-            }
+        case "cluster": return try clusterCommand(arguments: arguments)
         case "node":
             return try clusterNodeCommand(arguments: arguments)
         case "daemon":
@@ -2614,15 +2608,6 @@ public enum CLICommand: Equatable, Sendable {
         if approvalRequired, approvalRecordPath == nil {
             throw CLIUsageError("\(commandName) requires --approval-record for a profile-aware confirmed mutation.")
         }
-    }
-
-    private static func clusterInitCommand(arguments: [String]) throws -> CLICommand {
-        if arguments.count == 2 { return .clusterInit(output: .text) }
-        if Array(arguments.dropFirst(2)) == ["--json"] { return .clusterInit(output: .json) }
-        guard arguments.count == 4, arguments[2] == "--output" else {
-            throw CLIUsageError("cluster init accepts only --json or --output text|json.")
-        }
-        return .clusterInit(output: try parseOutputValue(arguments: arguments, index: 2, commandName: "cluster init"))
     }
 
     static func parseOutputValue(arguments: [String], index: Int, commandName: String) throws -> CLIOutputFormat {

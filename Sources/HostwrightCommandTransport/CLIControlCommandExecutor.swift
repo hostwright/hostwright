@@ -152,6 +152,9 @@ public enum CLIControlCommandExecutor {
             executionEnvironment = prepared.environment
         }
         executionEnvironment.interactiveOutputByteLimit = CLIControlResultContract.maximumCombinedOutputBytes
+        if case .clusterRecoveryChange(let change) = command {
+            executionEnvironment.authorizedClusterRecoveryChange = change
+        }
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(
             command: command,
             arguments: route.arguments,

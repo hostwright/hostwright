@@ -17,6 +17,8 @@ extension HostwrightDaemonControlService {
     environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(
       store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
     ) : nil
+    environment.clusterRecoveryStatus = nil
+    environment.clusterRecoveryChange = nil
     environment.clusterNodeRoster = nil
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil
@@ -36,6 +38,9 @@ extension HostwrightDaemonControlService {
         enrollment = ClusterEnrollmentAuthority(store: store)
       }
       enrollmentAuthority = enrollment
+      environment.clusterRecoveryStatus = ClusterRestoreRecoveryStatusRepository(store: store)
+      let recovery = DaemonClusterRecoveryChanges(store: store, enrollment: enrollment)
+      environment.clusterRecoveryChange = { try recovery.apply($0) }
       environment.revokeClusterWorker = { node, authority, operation in
         try Task.checkCancellation()
         let (intent, link) = try links.revoke(node, authority: authority, operation: operation, repository: removals)

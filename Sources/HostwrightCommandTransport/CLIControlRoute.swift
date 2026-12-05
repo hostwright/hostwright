@@ -422,6 +422,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch first {
         case "--version": return "version"
         case "--help", "-h": return "help"
+        case "cluster" where arguments.dropFirst().first == "recover": return "cluster.recovery"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
         case "cluster" where arguments.dropFirst().first == "events": return "events"
         case "node" where Array(arguments.prefix(3)) == ["node", "reset", "--dry-run"]:
@@ -448,6 +449,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return arguments[index]
         }
         switch operation {
+        case "cluster" where value(1) == "recover": return value(2) ?? operation
         case "cluster" where value(1) == "events":
             return normalizedOperation(arguments)
         case "extension":
@@ -490,10 +492,10 @@ public struct CLIControlRoute: Equatable, Sendable {
             return options.confirmation != nil
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
-             .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus:
+             .planStackUpdate, .validate, .plan, .status, .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
-             .initManifest, .clusterInit, .nodeAdd, .nodeJoin, .nodeRemove:
+             .initManifest, .clusterInit, .clusterRecoveryChange, .nodeAdd, .nodeJoin, .nodeRemove:
             return true
         case .plugin(let options):
             switch options.action {

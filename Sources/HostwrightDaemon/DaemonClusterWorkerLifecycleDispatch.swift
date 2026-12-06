@@ -160,10 +160,12 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         let targets = Set(gates.map(\.required))
         let grouped = Dictionary(grouping: targets, by: \.nodeUUID)
         var observed: [ClusterDependencyFact] = []
+        var sourceLinks: [DaemonClusterControlLinks.Link] = []
         do {
             for source in grouped.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
                 guard let sourceBinding = bindings[source] else { throw DispatchError.invalidOffers }
                 let link = try currentLink(node: source, authority: preview.authority)
+                sourceLinks.append(link)
                 let requested = grouped[source, default: []].sorted { $0.placementID.uuidString < $1.placementID.uuidString }
                 for offset in stride(from: 0, to: requested.count, by: 256) {
                     try requireAuthorization()
@@ -171,18 +173,21 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                         targetNodeUUID: source, operationUUID: request.operationUUID, binding: sourceBinding,
                         targets: Array(requested[offset..<min(offset + 256, requested.count)])
                     ), timeout: .seconds(40))
-                    _ = try currentLink(node: source, authority: preview.authority)
+                    guard try currentLink(node: source, authority: preview.authority).id == link.id else { return false }
                     observed.append(contentsOf: facts)
                 }
             }
             let link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
+            let participants = sourceLinks + [link]
             for offset in stride(from: 0, to: observed.count, by: 256) {
                 try requireAuthorization()
+                guard links.areCurrent(participants) else { return false }
                 try await link.session.deliverReadiness(.init(
                     targetNodeUUID: request.targetNodeUUID, operationUUID: request.operationUUID, binding: binding,
                     facts: Array(observed[offset..<min(offset + 256, observed.count)])
                 ), timeout: .seconds(5))
             }
+            guard links.areCurrent(participants) else { return false }
         } catch is CancellationError {
             throw CancellationError()
         } catch {

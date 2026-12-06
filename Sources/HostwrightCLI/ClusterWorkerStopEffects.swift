@@ -16,6 +16,14 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     let assignment: ClusterAcceptedAssignment
     let requireCurrent: @Sendable () throws -> Void
 
+    static func inventory(
+        from runtime: any RuntimeAdapter, expectedCapabilitySHA256: String, retainsLocalPlacements: Bool
+    ) async throws -> RuntimeInventory {
+        guard retainsLocalPlacements else { return try await runtime.inventory() }
+        guard let native = runtime as? AppleContainerizationRuntimeAdapter else { throw ClusterAssignmentStateError.invalidAuthority }
+        return try await native.passiveInventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
+    }
+
     func validate(plan: LifecyclePlan, node: LifecyclePlanNode, expectedFencingToken: String) async -> LifecycleSagaValidation {
         let capability = try? await runtime.capabilitySnapshot()
         let owned = try? await read(node, plan: plan)
@@ -30,7 +38,7 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     func apply(node: LifecyclePlanNode, context: LifecycleSagaContext) async -> LifecycleSagaApplyOutcome {
         do {
             let target = try await read(node, plan: context.plan)
-            if target.container.lifecycle != .running { return .accepted }
+            if node.action == .verify || target.container.lifecycle != .running { return .accepted }
             let witness = try node.supersededStopWitness()
             let enclosing = RuntimeActivationAuthority.validator
             try await RuntimeActivationAuthority.$validator.withValue({
@@ -64,6 +72,7 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
         guard let target = try? await read(node, plan: context.plan) else {
             return .ambiguous(.init(summaryRedacted: "The confirmed source instance could not be verified."))
         }
+        if node.action == .verify { return .satisfied(.init(summaryRedacted: "The retained instance still matches its original ownership.")) }
         if target.container.lifecycle == .running {
             return .noEffect(.init(summaryRedacted: "The confirmed source instance still runs."))
         }
@@ -81,11 +90,13 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     }
 
     func verifyStopped(_ plan: LifecyclePlan) async throws {
-        let inventory = try await runtime.inventory()
+        let inventory = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
+                                                 retainsLocalPlacements: plan.clusterScope?.supersededStop?.retainsLocalPlacements == true)
         try requireCurrent()
         let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
-        let targets = try plan.nodes.map { node in
+        let targets = try plan.nodes.compactMap { node -> Match? in
             let target = try match(node, plan: plan, inventory: inventory, owners: owners)
+            if node.action == .verify { return nil }
             guard target.container.lifecycle != .running else { throw ClusterAssignmentStateError.staleAssignment }
             return target
         }
@@ -103,7 +114,8 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
 
     private func read(_ node: LifecyclePlanNode, plan: LifecyclePlan) async throws -> Match {
         try requireCurrent()
-        let inventory = try await runtime.inventory()
+        let inventory = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
+                                                 retainsLocalPlacements: plan.clusterScope?.supersededStop?.retainsLocalPlacements == true)
         try requireCurrent()
         let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
         return try match(node, plan: plan, inventory: inventory, owners: owners)
@@ -113,7 +125,7 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
         _ node: LifecyclePlanNode, plan: LifecyclePlan, inventory: RuntimeInventory, owners: [OwnershipRecord]
     ) throws -> Match {
         let witness = try node.supersededStopWitness()
-        let fences = [witness.sourceFencingToken, node.fencingToken]
+        let fences = node.action == .verify ? [witness.sourceFencingToken] : [witness.sourceFencingToken, node.fencingToken]
         let records = owners.filter { $0.resourceIdentifier == node.resourceIdentifier || $0.resourceUUID == node.resourceUUID }
         let natives = inventory.containers.filter { $0.name == node.resourceIdentifier || $0.ownership?.resourceUUID == node.resourceUUID }
         guard inventory.authority == .appleContainerizationRuntimeList, plan.providerID == .appleContainerization,

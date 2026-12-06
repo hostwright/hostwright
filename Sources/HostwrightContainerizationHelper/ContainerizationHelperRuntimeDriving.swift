@@ -90,6 +90,7 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32?
     func restart(_ record: ContainerizationHelperPersistedRecord) async throws
     func stop(_ record: ContainerizationHelperPersistedRecord) async throws
+    func stopTracked(_ record: ContainerizationHelperPersistedRecord) async throws
     func delete(_ record: ContainerizationHelperPersistedRecord) async throws
     func allocation(resourceIdentifier: String) async throws -> RuntimeInventoryAllocation?
     func usage(resourceIdentifier: String) async throws -> ContainerizationHelperResourceUsage
@@ -98,6 +99,10 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
 }
 
 extension ContainerizationHelperRuntimeDriving {
+    func stopTracked(_ record: ContainerizationHelperPersistedRecord) async throws {
+        throw ContainerizationHelperBackendError.unavailable("Exact native stop is unavailable.")
+    }
+
     func shutdownIfIdle() async -> Bool { false }
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32? { nil }
 

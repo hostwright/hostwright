@@ -342,19 +342,91 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                 try authority.require(on: connection)
                 try successor.requireCurrent(on: connection)
                 guard let encoded = try Self.stopMarker(for: successor.binding, on: connection),
-                      let stop = try? JSONDecoder().decode(SupersededStop.self, from: Data(encoded.utf8)),
-                      let prior = try load(stop.predecessor, on: connection), prior.clusterOperationUUID == stop.operation,
-                      prior.binding.projectUUID == successor.binding.projectUUID,
-                      prior.binding.generation < successor.binding.generation,
-                      prior.binding.fencingToken != successor.binding.fencingToken,
-                      prior.inputs.canonicalManifest == successor.inputs.canonicalManifest
-                else { throw ClusterAssignmentStateError.staleAssignment }
-                let intents = try Self.predecessorIntents(for: successor, command: "stop", on: connection)
-                guard intents.count == 1, intents[0][0] == stop.groupID else { throw ClusterAssignmentStateError.staleAssignment }
-                try prior.requireStored(latest: false, on: connection)
-                return prior
+                      let stop = try? JSONDecoder().decode(SupersededStop.self, from: Data(encoded.utf8)) else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+                return try stopPredecessor(stop, successor: successor, on: connection)
             }
         }
+    }
+
+    package func verifiedStopOwnershipSource(
+        _ current: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority,
+        startingAtPredecessor: Bool = false
+    ) throws -> ClusterAcceptedAssignment {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                try current.requireCurrent(on: connection)
+                var source = current
+                if startingAtPredecessor {
+                    guard let encoded = try Self.stopMarker(for: current.binding, on: connection),
+                          let stop = try? JSONDecoder().decode(SupersededStop.self, from: Data(encoded.utf8)) else {
+                        throw ClusterAssignmentStateError.staleAssignment
+                    }
+                    source = try stopPredecessor(stop, successor: current, on: connection)
+                }
+                return try verifiedStopLineage(from: source, on: connection).last ?? source
+            }
+        }
+    }
+
+    package func restartLineage(
+        for current: ClusterAcceptedAssignment, credential: ClusterWorkerMembershipRepository.Credential
+    ) throws -> [ClusterAcceptedAssignment] {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try restartLineage(for: current, credential: credential, on: connection)
+            }
+        }
+    }
+
+    func restartLineage(
+        for current: ClusterAcceptedAssignment, credential: ClusterWorkerMembershipRepository.Credential,
+        on connection: SQLiteConnection
+    ) throws -> [ClusterAcceptedAssignment] {
+        guard current.nodeUUID == credential.nodeUUID,
+              current.controlNodeUUID == credential.controlNodeUUID,
+              Double(credential.expiresAtMilliseconds) > Date().timeIntervalSince1970 * 1_000,
+              try ClusterWorkerMembershipRepository(store: store).workerCredential(on: connection) == credential else {
+            throw ClusterAssignmentStateError.invalidAuthority
+        }
+        try current.requireCurrent(on: connection)
+        return try verifiedStopLineage(from: current, on: connection)
+    }
+
+    private func verifiedStopLineage(
+        from current: ClusterAcceptedAssignment, on connection: SQLiteConnection
+    ) throws -> [ClusterAcceptedAssignment] {
+        var lineage = [current]
+        var source = current
+        while let encoded = try Self.stopMarker(for: source.binding, on: connection) {
+            guard let stop = try? JSONDecoder().decode(SupersededStop.self, from: Data(encoded.utf8)),
+                  try connection.query("""
+                      SELECT 1 FROM operation_groups
+                      WHERE id = ? AND status = 'succeeded' AND checkpoint = 'verified'
+                          AND lock_owner IS NULL AND lock_expires_at IS NULL
+                      """, bindings: [.text(stop.groupID)]) == [["1"]] else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            source = try stopPredecessor(stop, successor: source, on: connection)
+            lineage.append(source)
+        }
+        return lineage
+    }
+
+    private func stopPredecessor(_ stop: SupersededStop, successor: ClusterAcceptedAssignment, on connection: SQLiteConnection) throws -> ClusterAcceptedAssignment {
+        guard let prior = try load(stop.predecessor, on: connection), prior.clusterOperationUUID == stop.operation,
+              prior.binding.projectUUID == successor.binding.projectUUID,
+              prior.binding.generation < successor.binding.generation,
+              prior.binding.fencingToken != successor.binding.fencingToken,
+              prior.inputs.canonicalManifest == successor.inputs.canonicalManifest else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        let intents = try Self.predecessorIntents(for: successor, command: "stop", on: connection)
+        guard intents.count == 1, intents[0][0] == stop.groupID else { throw ClusterAssignmentStateError.staleAssignment }
+        try prior.requireStored(latest: false, on: connection)
+        return prior
     }
 
     private static func stopMarker(for binding: ClusterAssignmentBinding, on connection: SQLiteConnection) throws -> String? {

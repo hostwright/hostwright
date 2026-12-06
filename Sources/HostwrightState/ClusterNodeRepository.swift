@@ -64,7 +64,7 @@ enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
 }
 
 package struct ClusterNodeRepository: Sendable {
-    package struct PlacementPin: Encodable, Equatable, Sendable {
+    package struct PlacementPin: Codable, Equatable, Sendable {
         private let name: String
         private let metadataDigest: String
         private let generation: Int64
@@ -77,6 +77,11 @@ package struct ClusterNodeRepository: Sendable {
             generation = report.capacity.generation
             capacityDigest = report.capacity.capacityDigest
             posture = report.pressure.posture
+        }
+
+        package func permitsDrainReplay(with current: Self) -> Bool {
+            current.generation >= generation && current.capacityDigest == capacityDigest && current.posture == posture
+                && current.metadataDigest == metadataDigest && current.name == name
         }
     }
 
@@ -160,6 +165,16 @@ package struct ClusterNodeRepository: Sendable {
             guard let row, let current = try eligiblePlacementPin(row, now: now), current == pin else {
                 throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
             }
+        }
+    }
+
+    static func requireRolloutTarget(_ node: UUID, now: Int64, on connection: SQLiteConnection) throws {
+        let row = try connection.query(
+            rosterWithMetadata + " WHERE node_uuid = ?",
+            bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
+        ).first
+        guard let row, try eligiblePlacementPin(row, now: now) != nil else {
+            throw ClusterDisruptionPermitError.invalidObservation
         }
     }
 

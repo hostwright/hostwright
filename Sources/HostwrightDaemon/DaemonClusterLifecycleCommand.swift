@@ -171,6 +171,21 @@ final class DaemonClusterLifecycleCommand: Sendable {
         if options.command == .down {
             return try await teardown.run(options, text: text, subject: subject, caller: caller)
         }
+        if options.command == .update {
+            let manifest = try ManifestValidator.validated(text)
+            guard let name = manifest.project, let authorization, caller?.actor.identifier == subject,
+                  let project = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(name)")) else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "Cluster update requires an authenticated project.")
+            }
+            let operatorFence = try authorization.rollingUpdateFence(options, project: project, caller: caller)
+            let update = DaemonClusterRollingUpdatePreview(store: store, journal: journal, dispatch: dispatch, roster: .init(store: store))
+            if options.dryRun {
+                return try await update.run(options, project: project, desired: manifest, operatorFence: operatorFence)
+            }
+            return try await StateUpgradeService(store: store).withSerializedLifecycleMutation {
+                try await update.run(options, project: project, desired: manifest, operatorFence: operatorFence)
+            }
+        }
         guard options.command == .up, options.cluster, options.serviceNames.isEmpty, options.stateDatabasePath == nil,
               options.runtimeProvider == .automatic, options.workloadProfileID == nil,
               options.dryRun == (options.confirmationPlanSHA256 == nil),
@@ -334,6 +349,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         _ digest: String, options: LifecycleCLIOptions, manifest: HostwrightManifest, canonical: String,
         project: UUID, key: String, manifestSHA256: String, subject: String, caller: ClusterLifecycleCaller?
     ) async throws -> CLIRunResult {
+        try requireCurrentUp(project: project)
         if let entry = try journal.load(project: project) {
             guard entry.options.subject == subject, entry.planSHA256 == digest, entry.inputs.manifestSHA256 == manifestSHA256,
                   entry.options.timeoutSeconds == options.timeoutSeconds, entry.options.parallelism == options.parallelism else {
@@ -502,6 +518,9 @@ final class DaemonClusterLifecycleCommand: Sendable {
     }
 
     private func requireCurrentUp(project: UUID) throws {
+        guard try !journal.hasUnfinishedDrain(project: project) else {
+            throw HostwrightDiagnostic(code: .daemonConflict, message: "A confirmed drain is in progress for this project.")
+        }
         guard try !journal.hasTeardown(project: project) else {
             throw HostwrightDiagnostic(code: .daemonConflict, message: "A confirmed cluster Down superseded this Up operation.")
         }

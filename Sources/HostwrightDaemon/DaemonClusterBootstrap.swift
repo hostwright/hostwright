@@ -21,6 +21,7 @@ extension HostwrightDaemonControlService {
     environment.runClusterLifecycle = nil
     environment.pullClusterImage = nil
     environment.previewClusterDrain = nil
+    environment.confirmClusterDrain = nil
     environment.clusterNodeRoster = nil
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil
@@ -39,6 +40,10 @@ extension HostwrightDaemonControlService {
       let drain = DaemonClusterDrainAdmission(store: store, links: links)
       environment.previewClusterDrain = { project, node, output in
         try await drain.preview(project: project, node: node, output: output)
+      }
+      environment.confirmClusterDrain = { project, node, digest, output, caller in
+        let operatorFence = try authorization.drainFence(project: project, node: node, digest: digest, caller: caller)
+        return try await drain.confirm(project: project, node: node, digest: digest, output: output, operatorFence: operatorFence)
       }
       let endpoints = ClusterWorkerEndpointRepository(store: store)
       environment.clusterWorkerRemovals = removals

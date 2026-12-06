@@ -7,6 +7,8 @@ import HostwrightPolicy
 import HostwrightState
 
 struct DaemonClusterInitialUpAuthorization: Sendable {
+    typealias OperatorFence = (subject: String, generation: Int, validate: @Sendable () throws -> Void)
+
     let store: SQLiteStateStore
     let rbac: RBACAuthorizationEngine
     let admission: AdmissionPolicyEngine
@@ -80,19 +82,41 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == "cluster.image.pull",
               case .image(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options,
               scoped.clusterNodeIdentifier != nil else { throw denial }
-        return try liveFence(caller, route: route, mutating: true, project: nil, resource: worker, denial: denial)
+        return try liveFence(caller, route: route, mutating: true, project: nil, resource: worker, denial: denial).validate
+    }
+
+    func rollingUpdateFence(
+        _ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?
+    ) throws -> OperatorFence {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster update requires access to the exact project.")
+        guard let caller, let route = try CLIControlRoute.validate(request: caller.request), route.operation == "update",
+              case .lifecycle(let scoped) = try CLICommand.parse(arguments: route.arguments),
+              scoped.command == .update, scoped.cluster, scoped.dryRun == options.dryRun,
+              scoped.confirmationPlanSHA256 == options.confirmationPlanSHA256,
+              scoped.timeoutSeconds == options.timeoutSeconds, scoped.parallelism == options.parallelism else { throw denial }
+        return try liveFence(caller, route: route, mutating: !options.dryRun, project: project, resource: nil, denial: denial)
+    }
+
+    func drainFence(
+        project: UUID, node: UUID, digest: String, caller: ClusterLifecycleCaller
+    ) throws -> OperatorFence {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Drain requires current authorization for the exact worker and project.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == "node.drain",
+              case .nodeDrainPreview(let options) = try CLICommand.parse(arguments: route.arguments),
+              options.confirmation == digest, options.projectUUID == project else { throw denial }
+        return try liveFence(caller, route: route, mutating: true, project: project, resource: node, denial: denial)
     }
 
     private func liveFence(
         _ caller: ClusterLifecycleCaller, route: CLIControlRoute, mutating: Bool, project: UUID?, resource: UUID?,
         denial: HostwrightDiagnostic
-    ) throws -> @Sendable () throws -> Void {
+    ) throws -> OperatorFence {
         let projectID = project?.uuidString.lowercased()
         let resourceID = resource?.uuidString.lowercased()
         guard route.mutating == mutating, route.authorizationScope.projectIdentifier == projectID,
               route.authorizationScope.resourceIdentifier == resourceID,
               let initial = try? activeIdentity(caller.actor.identifier, now: Date()) else { throw denial }
-        return {
+        let validate: @Sendable () throws -> Void = {
             let now = Date()
             guard let current = try? activeIdentity(caller.actor.identifier, now: now), current.generation == initial.generation,
                   current.userID == caller.actor.userID, current.credentialID == caller.actor.credentialID,
@@ -104,6 +128,7 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
             let policy = try admission.evaluate(subjectID: caller.actor.identifier, request: caller.request, at: now)
             guard decision.effect == .allow, policy.allowed, !policy.dryRun, policy.effectiveRequest == caller.request else { throw denial }
         }
+        return (initial.subjectID, initial.generation, validate)
     }
 
     private func activeIdentity(_ subject: String, now: Date) throws -> ControlPeerIdentityRecord {

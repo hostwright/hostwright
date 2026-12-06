@@ -303,7 +303,7 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       }
       (resourceKind, verb) = (.clusterNode, .update)
     case "node.drain":
-      guard commandOperation == request.operation, subcommand == "drain", declaredMutation == false,
+      guard commandOperation == request.operation, subcommand == "drain", declaredMutation != nil,
         let project, let resource, UUID(uuidString: project)?.uuidString.lowercased() == project,
         UUID(uuidString: resource)?.uuidString.lowercased() == resource,
         profileHash == nil else { throw RBACAuthorizationError.invalidTarget }

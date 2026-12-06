@@ -1,0 +1,128 @@
+import Foundation
+import HostwrightControlPlane
+import HostwrightCore
+import HostwrightState
+
+package struct ClusterWorkerRollingUpdateExecuteRequest: Codable, Sendable {
+    package enum Intent: String, Codable, Sendable { case verifyUnopenedExpiry, resumeOpened }
+
+    package let requestUUID: UUID
+    package let authorization: ClusterWorkerRolloutPreparation.Authorization
+    package let controlRelease: String
+    package let intent: Intent?
+
+    package init(_ authorization: ClusterWorkerRolloutPreparation.Authorization, intent: Intent? = nil) throws {
+        requestUUID = UUID()
+        self.authorization = authorization
+        controlRelease = HostwrightIdentity.version
+        self.intent = intent
+        try validate()
+    }
+
+    func validate() throws {
+        try authorization.validate()
+        try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: controlRelease).require(.assignment)
+    }
+}
+
+package struct ClusterWorkerRollingUpdateExecuteResult: Codable, Equatable, Sendable {
+    package struct Completion: Codable, Equatable, Sendable {
+        package let retirement: ClusterWorkerRolloutPreparationRepository.Retirement
+        package let fact: ClusterDependencyFact
+
+        package init(retirement: ClusterWorkerRolloutPreparationRepository.Retirement, fact: ClusterDependencyFact) {
+            self.retirement = retirement
+            self.fact = fact
+        }
+    }
+
+    package enum Status: String, Codable, Sendable { case completed, held, expiredUnopened }
+
+    package let status: Status
+    package let completion: Completion?
+    package let unopenedExpiry: ClusterWorkerRolloutPreparationRepository.UnopenedExpiry?
+
+    package init(
+        status: Status, completion: Completion? = nil, unopenedExpiry: ClusterWorkerRolloutPreparationRepository.UnopenedExpiry? = nil
+    ) {
+        self.status = status
+        self.completion = completion
+        self.unopenedExpiry = unopenedExpiry
+    }
+
+    func validate(for request: ClusterWorkerRollingUpdateExecuteRequest) throws {
+        guard (status == .completed) == (completion != nil), (status == .expiredUnopened) == (unopenedExpiry != nil) else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        guard request.intent != .verifyUnopenedExpiry || completion == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
+        try unopenedExpiry?.requireMatches(request.authorization)
+        guard let completion else { return }
+        let dispatch = request.authorization.dispatch
+        let retirement = completion.retirement
+        try completion.fact.requireValid()
+        guard dispatch.matchesReadyReplacement(completion.fact),
+              retirement.predecessorResourceUUID == dispatch.previousResourceUUID,
+              retirement.candidate.ownership.resourceUUID == dispatch.replacementResourceUUID.uuidString.lowercased(),
+              retirement.candidate.ownership.projectUUID == dispatch.permit.assignment.projectUUID.uuidString.lowercased(),
+              retirement.candidate.ownership.fencingToken == dispatch.permit.assignment.fencingToken.uuidString.lowercased(),
+              retirement.retiredAtMilliseconds >= dispatch.authorizedAtMilliseconds,
+              completion.fact.observedAtMilliseconds >= retirement.retiredAtMilliseconds else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+    }
+}
+
+enum ClusterWorkerRollingUpdateExecuteWire {
+    static let marker = Data([67])
+    private static let requestLimit = 16_384
+    private static let replyLimit = 8_192
+
+    typealias Handler = @Sendable (
+        ClusterWorkerRollingUpdateExecuteRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterWorkerRollingUpdateExecuteResult
+
+    private struct Reply: Codable {
+        let requestUUID: UUID
+        let result: ClusterWorkerRollingUpdateExecuteResult
+    }
+
+    static func send(
+        _ request: ClusterWorkerRollingUpdateExecuteRequest, on stream: ClusterQUICStream, authorize: () throws -> Void
+    ) async throws -> ClusterWorkerRollingUpdateExecuteResult {
+        try request.validate()
+        let payload = try ControlPlaneCanonicalJSON.encode(request)
+        try authorize()
+        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
+        try authorize()
+        try await stream.sendFrame(payload, maximumPayloadBytes: requestLimit)
+        try await stream.finishSending()
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: replyLimit),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        try reply.result.validate(for: request)
+        return reply.result
+    }
+
+    static func serve(
+        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, handler: Handler
+    ) async throws {
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: requestLimit),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try JSONDecoder().decode(ClusterWorkerRollingUpdateExecuteRequest.self, from: bytes)
+        try request.validate()
+        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let now = try ClusterEnrolledLinkHandshake.milliseconds()
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
+        let requireSession = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        try requireSession()
+        let result = try await handler(request, handoff, requireSession)
+        try result.validate(for: request)
+        try requireSession()
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(Reply(requestUUID: request.requestUUID, result: result)), maximumPayloadBytes: replyLimit)
+        try await stream.finishSending()
+    }
+}

@@ -1461,6 +1461,7 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         record.command = ["/bin/sleep", "30"]
         record.workingDirectory = "/"
         record.phase = .running
+        record.hasStartedInstance = nil
         try store.save(record)
 
         let driver = RecordingContainerizationDriver()
@@ -1481,6 +1482,8 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
             context: context
         )
         XCTAssertEqual(result.lifecycle, .running)
+        XCTAssertNotNil(record.runtimeInstanceID)
+        XCTAssertNotEqual(try store.loadRecords().first?.runtimeInstanceID, record.runtimeInstanceID)
         let operations = await driver.operations()
         XCTAssertEqual(operations, ["images", "start"])
     }
@@ -1506,11 +1509,16 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
             store: store,
             driver: driver
         )
+        let passive = try await backend.observePassive().validatedInventory()
+        XCTAssertEqual(passive.containers.first?.lifecycle, .failed)
+        XCTAssertEqual(try store.loadRecords().map(\.phase), [.preparedDelete])
+        let before = await driver.operations()
+        XCTAssertEqual(before, ["images"])
         let observation = try await backend.observe(.init())
         XCTAssertTrue(try observation.validatedInventory().containers.isEmpty)
         XCTAssertTrue(try store.loadRecords().isEmpty)
         let operations = await driver.operations()
-        XCTAssertEqual(operations, ["delete", "images"])
+        XCTAssertEqual(operations, ["images", "delete", "images"])
     }
 
     func testCreateRejectsLabelsThatDoNotMatchFenceBeforeDriverMutation() async throws {
@@ -1589,6 +1597,97 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         XCTAssertEqual(try store.loadRecords()[0].runtimeInstanceID, current.runtimeID)
         let acceptedEffects = await driver.operations()
         XCTAssertEqual(acceptedEffects, priorEffects + ["stop"])
+    }
+
+    func testExactCandidateStartRunsOnlyTheFreshInstance() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state", isDirectory: true))
+        let driver = RecordingContainerizationDriver()
+        let backend = try ContainerizationFrameworkBackend(snapshot: snapshot(), store: store, driver: driver)
+        let creator = mutationContext(operationID: "candidate-operation")
+        let unrelated = mutationContext(operationID: "different-candidate-operation")
+        let create = try createRequest(context: creator)
+        _ = try await backend.create(create, context: creator)
+        let candidate = try XCTUnwrap(store.loadRecords().first)
+        let instance = try XCTUnwrap(candidate.runtimeInstanceID.flatMap(UUID.init(uuidString:)))
+        let expected = RuntimeInventoryOwnershipEvidence(resourceUUID: creator.resourceUUID, projectUUID: creator.projectResourceUUID,
+            resourceGeneration: creator.resourceGeneration, projectGeneration: creator.projectGeneration,
+            providerID: creator.providerID, providerGeneration: creator.providerGeneration, fencingToken: creator.fencingToken)
+        let proof = ContainerizationHelperInstancePayload(resourceIdentifier: create.resourceIdentifier,
+            runtimeInstanceUUID: instance, expectedOwnership: expected)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.startExact(proof, context: unrelated)
+        }
+        let started = try await backend.startExact(proof, context: creator)
+        XCTAssertEqual(started.lifecycle, .running)
+        XCTAssertEqual(try store.loadRecords().first?.runtimeInstanceID, candidate.runtimeInstanceID)
+        let replayed = try await backend.startExact(proof, context: creator)
+        XCTAssertEqual(replayed, started)
+        _ = try await backend.stopExact(proof, context: creator)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.startExact(proof, context: creator)
+        }
+        XCTAssertEqual(try store.loadRecords().map(\.phase), [.stopped])
+        let operations = await driver.operations()
+        XCTAssertEqual(operations, ["resolve", "create", "start", "stop"])
+    }
+
+    func testExactClusterStopAndRetirementRefuseAReplacedNativeInstance() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state", isDirectory: true))
+        let driver = RecordingContainerizationDriver()
+        let backend = try ContainerizationFrameworkBackend(snapshot: snapshot(), store: store, driver: driver)
+        let original = mutationContext()
+        let rollout = mutationContext(operationID: "rollout-stop-operation")
+        let foreign = mutationContext(fencingToken: UUID().uuidString.lowercased(), operationID: "foreign-rollout-stop")
+        let create = try createRequest(context: original)
+        _ = try await backend.create(create, context: original)
+        let mutation = ContainerizationHelperMutationPayload(resourceIdentifier: create.resourceIdentifier, resourceUUID: create.resourceUUID)
+        _ = try await backend.start(mutation, context: original)
+        let state = try XCTUnwrap(store.loadRecords().first)
+        let instance = try XCTUnwrap(state.runtimeInstanceID.flatMap(UUID.init(uuidString:)))
+        let expected = RuntimeInventoryOwnershipEvidence(resourceUUID: original.resourceUUID, projectUUID: original.projectResourceUUID,
+            resourceGeneration: original.resourceGeneration, projectGeneration: original.projectGeneration,
+            providerID: original.providerID, providerGeneration: original.providerGeneration, fencingToken: original.fencingToken)
+        let proof = ContainerizationHelperInstancePayload(resourceIdentifier: create.resourceIdentifier,
+            runtimeInstanceUUID: instance, expectedOwnership: expected)
+        let wrong = ContainerizationHelperInstancePayload(resourceIdentifier: create.resourceIdentifier,
+            runtimeInstanceUUID: UUID(), expectedOwnership: expected)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.stopExact(proof, context: foreign)
+        }
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.stopExact(wrong, context: rollout)
+        }
+        XCTAssertEqual(try store.loadRecords().map(\.phase), [.running])
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.deleteExact(proof, context: rollout)
+        }
+        let stopped = try await backend.stopExact(proof, context: rollout)
+        XCTAssertEqual(stopped.lifecycle, .stopped)
+        XCTAssertEqual(try store.loadRecords().first?.mutationContext, original)
+        let replayed = try await backend.stopExact(proof, context: rollout)
+        XCTAssertEqual(replayed, stopped)
+        _ = try await backend.start(mutation, context: original)
+        XCTAssertNotEqual(try store.loadRecords().first?.runtimeInstanceID, state.runtimeInstanceID)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.stopExact(proof, context: rollout)
+        }
+        XCTAssertEqual(try store.loadRecords().map(\.phase), [.running])
+        let replacement = try XCTUnwrap(store.loadRecords().first?.runtimeInstanceID.flatMap(UUID.init(uuidString:)))
+        let successor = ContainerizationHelperInstancePayload(resourceIdentifier: create.resourceIdentifier,
+            runtimeInstanceUUID: replacement, expectedOwnership: expected)
+        _ = try await backend.stopExact(successor, context: rollout)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.deleteExact(proof, context: rollout)
+        }
+        let retired = try await backend.deleteExact(successor, context: rollout)
+        XCTAssertEqual(retired.lifecycle, .missing)
+        XCTAssertTrue(try store.loadRecords().isEmpty)
+        let operations = await driver.operations()
+        XCTAssertEqual(operations, ["resolve", "create", "start", "stop", "start", "stop", "delete"])
     }
 
     func testStopRejectsAStaleFenceBeforeDriverMutation() async throws {
@@ -2133,6 +2232,13 @@ private actor RecordingContainerizationDriver: ContainerizationHelperRuntimeDriv
         )
         runningResources.insert(record.resourceIdentifier)
         events.append("restart")
+    }
+
+    func stopTracked(_ record: ContainerizationHelperPersistedRecord) async throws {
+        guard runningResources.contains(record.resourceIdentifier) else {
+            throw ContainerizationHelperBackendError.conflict("No tracked instance.")
+        }
+        try await stop(record)
     }
 
     func stop(_ record: ContainerizationHelperPersistedRecord) async throws {

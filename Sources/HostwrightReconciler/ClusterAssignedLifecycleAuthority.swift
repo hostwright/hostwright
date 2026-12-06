@@ -40,6 +40,12 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
             guard stop.assignmentUUID == assignment.binding.assignmentUUID,
                   stop.predecessor == prior.binding.assignmentUUID, stop.predecessorOperation == prior.clusterOperationUUID,
                   stop.predecessorFence == prior.binding.fencingToken else { throw ClusterAssignmentStateError.invalidBinding }
+            if let ownerFence = stop.retainedOwnershipFence {
+                let ownerSource = try journal.verifiedStopOwnershipSource(assignment, authority: session, startingAtPredecessor: true)
+                guard ownerFence == ownerSource.binding.fencingToken, ownerFence != prior.binding.fencingToken else {
+                    throw ClusterAssignmentStateError.invalidBinding
+                }
+            }
         }
         if let downWave {
             guard let down = scope.down, down.assignmentUUID == binding.assignmentUUID,

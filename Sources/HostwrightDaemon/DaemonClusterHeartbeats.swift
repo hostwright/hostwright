@@ -498,7 +498,8 @@ enum DaemonClusterHeartbeats {
                         if let stop = request.supersededStop {
                             return try await ClusterWorkerSupersededStop(store: store, environment: execution.environment).preview(
                                 offer, operation: request.operationUUID, predecessor: stop.predecessor,
-                                previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: authority
+                                previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: authority,
+                                retainsLocalPlacements: stop.retainsLocalPlacements == true
                             ).planSHA256
                         }
                         if let down = request.down {
@@ -524,6 +525,36 @@ enum DaemonClusterHeartbeats {
                         options: options, binding: binding, operationUUID: request.operationUUID,
                         assignmentGenerations: request.assignmentGenerations
                     ).planSHA256
+                },
+                planRollingUpdate: { request, handoff in
+                    let authority = try authorizeSlice(request.observation.target.nodeUUID, request.controlRelease, handoff)
+                    return try await ClusterWorkerRollingUpdatePlanning.plan(
+                        request, authority: authority, store: store, runtime: execution.environment.runtimeAdapterForProvider
+                    )
+                },
+                prepareRollingUpdate: { request, handoff, requireLiveSession in
+                    let plan = request.plan
+                    let authorization = request.authorization
+                    let authority = try authorizeSlice(plan.observation.target.nodeUUID, plan.controlRelease, handoff)
+                    let prepared = try await ClusterWorkerRollingUpdatePlanning.prepare(
+                        plan, authorization: authorization, authority: authority, store: store,
+                        runtime: execution.environment.runtimeAdapterForProvider,
+                        requireLiveSession: {
+                            try requireLiveSession()
+                            _ = try authorizeSlice(plan.observation.target.nodeUUID, plan.controlRelease, handoff)
+                        }
+                    )
+                    return .init(planSHA256: prepared.authorization.planSHA256,
+                        previousResourceUUID: authorization.dispatch.previousResourceUUID,
+                        replacementResourceUUID: authorization.dispatch.replacementResourceUUID)
+                },
+                executeRollingUpdate: { request, handoff, requireLiveSession in
+                    let node = request.authorization.dispatch.permit.target.nodeUUID
+                    let authority = try authorizeSlice(node, request.controlRelease, handoff)
+                    return try await execution.executeRollingUpdate(request, authority: authority, requireLiveSession: {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(node, request.controlRelease, handoff)
+                    })
                 },
                 executeSlice: { request, confirmation, handoff, requireLiveSession in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)

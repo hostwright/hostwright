@@ -40,7 +40,8 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding,
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
     ) async throws -> [ClusterDependencyFact] {
-        try await ClusterWorkerAssignmentJournal(store: store).withCurrent(
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        return try await journal.withCurrent(
             binding, operationUUID: operationUUID, authority: authority
         ) { assignment in
             guard let group = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256),
@@ -50,10 +51,14 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                   group.fencingToken == binding.fencingToken.uuidString.lowercased() else {
                 throw ClusterAssignmentStateError.staleAssignment
             }
-            let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            let currentPlan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
             let accepted = try ClusterAssignedLifecycleAuthority(
-                assignment: assignment, session: authority, store: store, plan: plan
+                assignment: assignment, session: authority, store: store, plan: currentPlan
             )
+            let retained = try retainedReadinessEvidence(currentPlan: currentPlan, group: group, assignment: assignment,
+                journal: journal, authority: authority)
+            let plan = retained?.plan ?? currentPlan
+            let evidenceGroup = retained?.group ?? group
             let placements = try JSONDecoder().decode(
                 ClusterPlacementMap.self, from: Data(assignment.inputs.canonicalPlacementMapJSON.utf8)
             )
@@ -104,10 +109,12 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                  (.appleContainerization, .appleContainerizationRuntimeList): break
             default: throw RuntimeInventoryError.invalidAuthority
             }
+            let rollouts = ClusterWorkerRolloutPreparationRepository(store: store)
             var facts: [ClusterDependencyFact] = []
             for (target, service) in zip(targets, serviceForTarget) {
                 try Task.checkCancellation()
                 let planned = newRevisions[target.placementID, default: []]
+                let promoted = try teardown || retained != nil ? nil : rollouts.promotedCandidate(for: target, assignment: assignment, authority: authority)
                 let teardownActions = teardownNodes[target.placementID, default: []]
                 let teardownStops = teardownActions.filter { $0.action == .stop }
                 let teardownVerified = teardownActions.allSatisfy { node in
@@ -119,7 +126,9 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                     owner.clusterPlacement?.placementID == target.placementID && owner.clusterPlacement?.epoch == target.placementEpoch &&
                         owner.serviceName == service.name && owner.providerGeneration == plan.providerGeneration &&
                         RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID &&
-                        (planned.isEmpty || planned.contains { $0.resourceUUID == owner.resourceUUID }) &&
+                        (retained?.matches(owner) ?? true) &&
+                        (planned.isEmpty || planned.contains { $0.resourceUUID == owner.resourceUUID } ||
+                            promoted?.ownership.resourceUUID == owner.resourceUUID) &&
                         teardownStops.allSatisfy { stop in
                             stop.resourceUUID == owner.resourceUUID && stop.resourceGeneration == owner.resourceGeneration &&
                                 stop.resourceIdentifier == owner.resourceIdentifier
@@ -127,9 +136,10 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                 }
                 let observation = if teardownVerified, matches.count == 1, let owner = matches.first {
                     try await observe(
-                        owner, service: service, desired: desiredByPlacement[target.placementID], groupID: group.id,
+                        owner, service: service, desired: desiredByPlacement[target.placementID], groupID: evidenceGroup.id,
                         inventory: inventory, adapter: adapter, capability: capability, project: binding.projectUUID,
-                        completionStarts: completionStarts[target.placementID, default: []], teardown: teardown
+                        completionStarts: completionStarts[target.placementID, default: []], teardown: teardown,
+                        promoted: promoted
                     )
                 } else {
                     Observation(state: .unavailable, resource: nil)
@@ -144,6 +154,52 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         }
     }
 
+    private struct RetainedEvidence {
+        let group: OperationGroupRecord
+        let plan: LifecyclePlan
+        let ownedPlacements: [UUID?: [LifecyclePlanNode]]
+
+        func matches(_ owner: OwnershipRecord) -> Bool {
+            guard let placement = owner.clusterPlacement else { return false }
+            return ownedPlacements[placement.placementID, default: []].contains { node in
+                node.clusterPlacement == placement && node.resourceUUID == owner.resourceUUID &&
+                    node.resourceIdentifier == owner.resourceIdentifier && node.resourceGeneration == owner.resourceGeneration &&
+                    node.fencingToken == owner.fencingToken
+            }
+        }
+    }
+
+    private func retainedReadinessEvidence(
+        currentPlan: LifecyclePlan, group: OperationGroupRecord, assignment: ClusterAcceptedAssignment,
+        journal: ClusterWorkerAssignmentJournal, authority: ClusterWorkerAssignmentAuthority
+    ) throws -> RetainedEvidence? {
+        guard currentPlan.clusterScope?.supersededStop != nil else { return nil }
+        guard currentPlan.command == .stop, group.groupKind == "lifecycle-v1", group.plannedActionType == "stop", group.status == .succeeded,
+              group.checkpoint == "verified", group.lockOwner == nil, group.lockExpiresAt == nil else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        let source = try journal.verifiedStopOwnershipSource(assignment, authority: authority)
+        guard let up = try store.operationGroups.latest(groupIdempotencyKey: source.binding.nodePlanSHA256),
+              up.groupKind == "lifecycle-v1", up.plannedActionType == "up", up.status == .succeeded,
+              up.checkpoint == "verified", up.lockOwner == nil, up.lockExpiresAt == nil,
+              up.operationID == source.clusterOperationUUID.uuidString.lowercased(), up.planHash == source.binding.nodePlanSHA256,
+              up.fencingToken == source.binding.fencingToken.uuidString.lowercased() else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        let plan = try LifecyclePersistedIntentCodec.decode(up.intentJSONRedacted)
+        guard plan.command == .up else { throw ClusterAssignmentStateError.invalidBinding }
+        _ = try ClusterAssignedLifecycleAuthority(assignment: source, session: authority, store: store, plan: plan)
+        let original = try ClusterSupersededStopPlan.placementMap(source.inputs, project: source.binding.projectUUID)
+        let replacement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: assignment.binding.projectUUID)
+        let retained = Set(original.replicas).intersection(replacement.replicas).filter { $0.nodeUUID == assignment.nodeUUID }
+        let placements = Set(retained.map { $0.placementID(projectUUID: assignment.binding.projectUUID) })
+        let nodes = plan.nodes.filter { node in
+            (node.action == .create || node.action == .start) &&
+                node.clusterPlacement.map { placements.contains($0.placementID.uuidString.lowercased()) } == true
+        }
+        return RetainedEvidence(group: up, plan: plan, ownedPlacements: Dictionary(grouping: nodes) { $0.clusterPlacement?.placementID })
+    }
+
     private struct Observation {
         let state: ClusterDependencyState
         let resource: UUID?
@@ -153,7 +209,8 @@ package struct ClusterAssignedReadinessCollection: Sendable {
     private func observe(
         _ owner: OwnershipRecord, service: HostwrightService, desired: DesiredRuntimeService?, groupID: String,
         inventory: RuntimeInventory, adapter: any RuntimeAdapter, capability: RuntimeCapabilitySnapshot, project: UUID,
-        completionStarts: [LifecyclePlanNode], teardown: Bool
+        completionStarts: [LifecyclePlanNode], teardown: Bool,
+        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?
     ) async throws -> Observation {
         let provider = capability.descriptor.providerID
         let unavailable = Observation(state: .unavailable, resource: nil)
@@ -171,6 +228,10 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             }
             guard matches.count == 1, let container = matches.first, container.ownership == evidence,
                   container.name == owner.resourceIdentifier || container.runtimeID == owner.resourceIdentifier else { return nil }
+            if let promoted {
+                guard promoted.ownership == evidence, promoted.resourceIdentifier == owner.resourceIdentifier,
+                      UUID(uuidString: container.runtimeID) == promoted.instanceUUID else { return nil }
+            }
             return container
         }
         func allowsReady(_ container: RuntimeInventoryContainer) -> Bool {

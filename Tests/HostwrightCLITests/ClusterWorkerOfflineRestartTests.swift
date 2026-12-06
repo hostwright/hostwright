@@ -149,9 +149,92 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testRebindingAnUnchangedWorkerPreservesEveryNativeInstanceAndOfflineRestart() throws {
+        try assertOfflineRestartAfterRebind(lostReply: false)
+    }
+
+    func testUncertainStartIsNotDispatchedAgainAfterTheAssignmentAdvances() throws {
+        try assertOfflineRestartAfterRebind(lostReply: true)
+    }
+
+    private func assertOfflineRestartAfterRebind(lostReply: Bool) throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, startReply: lostReply ? .lostBeforeEffect : .received,
+                                                    withRemoteDependency: true, foreignOwnershipMatches: true)
+            if lostReply { XCTAssertThrowsError(try fixture.wait { try await offline.reconcile() }) }
+            let startsBeforeRebind = try fixture.wait { await offline.helper.starts().map(\.payload.resourceUUID) }
+            XCTAssertEqual(startsBeforeRebind, lostReply ? [offline.exactOwner.resourceUUID] : [])
+            let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
+            let original = try XCTUnwrap(journal.current(project: offline.project))
+            let originalMap = try ClusterSupersededStopPlan.placementMap(original.inputs, project: offline.project)
+            let destination = UUID()
+            func offer(moving service: String) throws -> ClusterAssignmentOffer {
+                let replicas = originalMap.replicas.map { replica in
+                    guard replica.serviceName == service else { return replica }
+                    return ClusterReplicaPlacement(serviceName: service, replicaIndex: replica.replicaIndex,
+                                                   nodeUUID: destination, epoch: replica.epoch + 1)
+                }
+                let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: original.inputs.canonicalManifest,
+                    canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(
+                        ClusterPlacementMap(projectUUID: offline.project, replicas: replicas)), as: UTF8.self))
+                return try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: offline.project, generation: 2,
+                                                  fencingToken: UUID(), inputs: inputs)
+            }
+            let unrelated = try offer(moving: "remote")
+            let unsafe = try offer(moving: "api")
+            let operation = UUID()
+            let runtime = try offline.environment.runtimeAdapterForProvider(.appleContainerization)
+            let worker = ClusterWorkerSupersededStop(store: fixture.store, environment: offline.environment)
+            let inventory = try fixture.wait { try await runtime.inventory() }
+            let regularObservations = try fixture.wait { await offline.helper.regularObservations() }
+            let owners = try fixture.store.ownership.loadAll()
+            XCTAssertThrowsError(try fixture.wait {
+                try await worker.preview(unsafe, operation: operation, predecessor: original.binding, previousOperation: original.clusterOperationUUID,
+                                         timeoutSeconds: 30, authority: offline.authority, retainsLocalPlacements: true)
+            }) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding)
+            }
+            let plan = try fixture.wait {
+                try await worker.preview(unrelated, operation: operation, predecessor: original.binding, previousOperation: original.clusterOperationUUID,
+                                         timeoutSeconds: 30, authority: offline.authority, retainsLocalPlacements: true)
+            }
+            XCTAssertEqual(Set(plan.nodes.map(\.resourceUUID)), Set(owners.map(\.resourceUUID)))
+            XCTAssertTrue(plan.nodes.allSatisfy { $0.action == .verify })
+            for expected: LifecycleSagaExecutionStatus in [.succeeded, .alreadySucceeded] {
+                let reopened = ClusterWorkerSupersededStop(store: SQLiteStateStore(configuration: fixture.store.configuration), environment: offline.environment)
+                let result = try fixture.wait {
+                    try await reopened.execute(unrelated, operation: operation, predecessor: original.binding,
+                                               previousOperation: original.clusterOperationUUID, timeoutSeconds: 30, confirmation: plan.planSHA256,
+                                               authority: offline.authority, retainsLocalPlacements: true, requireLiveSession: {})
+                }
+                XCTAssertEqual(result.status, expected)
+            }
+            XCTAssertEqual(try journal.current(project: offline.project)?.binding.generation, 2)
+            XCTAssertEqual(try fixture.store.ownership.loadAll(), owners)
+            XCTAssertEqual(try fixture.wait { await offline.helper.regularObservations() }, regularObservations)
+            XCTAssertEqual(try fixture.wait { try await runtime.inventory() }.containers, inventory.containers)
+            XCTAssertTrue(try fixture.wait { await offline.helper.stops().isEmpty })
+            XCTAssertEqual(try fixture.wait { await offline.helper.starts().map(\.payload.resourceUUID) }, startsBeforeRebind)
+            if lostReply {
+                XCTAssertThrowsError(try fixture.wait { try await offline.reconcile() })
+            } else {
+                XCTAssertTrue(try fixture.wait { try await offline.reconcile() })
+                XCTAssertTrue(try fixture.wait { try await offline.reconcile() })
+            }
+            XCTAssertFalse(try fixture.wait { try await offline.reconcile() })
+            let restarts = try fixture.wait { await offline.helper.starts() }
+            let foreign = try XCTUnwrap(owners.first { $0.serviceName == "foreign" })
+            XCTAssertEqual(restarts.map(\.payload.resourceUUID), [offline.exactOwner.resourceUUID, foreign.resourceUUID])
+            XCTAssertEqual(restarts.map(\.payload.expectedOwnership?.fencingToken),
+                           [offline.exactOwner.fencingToken, foreign.fencingToken])
+            XCTAssertEqual(try journal.current(project: offline.project)?.binding.generation, 2)
+        }
+    }
+
     func testReconnectStopReusesExactReceiptWhenTheHelperReplyWasLost() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, loseStopReply: true)
+            XCTAssertTrue(try fixture.wait { try await offline.reconcile() })
             let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
             let prior = try XCTUnwrap(journal.current(project: offline.project))
             let map = try ClusterSupersededStopPlan.placementMap(prior.inputs, project: offline.project)
@@ -218,6 +301,40 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
                                          timeoutSeconds: 30, confirmation: plan.planSHA256, authority: offline.authority, requireLiveSession: {})
             }
             XCTAssertEqual(result.status, .succeeded)
+            let current = try XCTUnwrap(journal.current(project: offline.project))
+            let collector = ClusterAssignedReadinessCollection(store: fixture.store, runtime: offline.environment.runtimeAdapterForProvider)
+            func target(_ owner: OwnershipRecord) throws -> ClusterDependencyTarget {
+                let placement = try XCTUnwrap(owner.clusterPlacement)
+                return try .init(projectUUID: offline.project, nodeUUID: placement.nodeUUID, placementID: placement.placementID,
+                                 placementEpoch: placement.epoch, assignmentGeneration: current.binding.generation)
+            }
+            let retained = try target(offline.exactOwner)
+            let observed = try fixture.wait {
+                try await collector.collect([retained], binding: current.binding, operationUUID: operation, authority: offline.authority)
+            }
+            XCTAssertEqual(observed.first?.target, retained)
+            XCTAssertEqual(observed.first?.state, .ready)
+            XCTAssertEqual(observed.first?.resourceUUID?.canonical, offline.exactOwner.resourceUUID)
+            let moved = try target(runningOwner)
+            XCTAssertThrowsError(try fixture.wait {
+                try await collector.collect([moved], binding: current.binding, operationUUID: operation, authority: offline.authority)
+            }) {
+                XCTAssertEqual($0 as? ClusterDependencyFactError, .unauthorizedSource)
+            }
+            try fixture.store.withValidatedConnection {
+                try $0.run("UPDATE operation_groups SET checkpoint = 'intent-persisted' WHERE plan_hash = ?", bindings: [.text(plan.planSHA256)])
+            }
+            XCTAssertThrowsError(try journal.verifiedStopOwnershipSource(current, authority: offline.authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try fixture.wait {
+                try await collector.collect([retained], binding: current.binding, operationUUID: operation, authority: offline.authority)
+            }) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            try fixture.store.withValidatedConnection {
+                try $0.run("UPDATE operation_groups SET checkpoint = 'verified' WHERE plan_hash = ?", bindings: [.text(plan.planSHA256)])
+            }
             let reopened = ClusterWorkerSupersededStop(
                 store: SQLiteStateStore(configuration: fixture.store.configuration), environment: offline.environment
             )
@@ -242,6 +359,36 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
                                             timeoutSeconds: 30, confirmation: plan.planSHA256, authority: offline.authority, requireLiveSession: {})
             })
             XCTAssertEqual(try fixture.wait { await offline.helper.stops().count }, 1)
+
+            try fixture.wait { await offline.helper.restoreStoppedInstance(for: runningOwner.resourceUUID, fence: offer.fencingToken.canonical) }
+            let secondOperation = UUID()
+            let secondPlacement = ClusterPlacementMap(projectUUID: offline.project, replicas: replicas.map { replica in
+                guard replica.serviceName == "api" else { return replica }
+                return .init(serviceName: replica.serviceName, replicaIndex: replica.replicaIndex, nodeUUID: destination, epoch: replica.epoch + 1)
+            })
+            let secondInputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: inputs.canonicalManifest,
+                canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(secondPlacement), as: UTF8.self))
+            let secondOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: offline.project, generation: 3,
+                                                        fencingToken: UUID(), inputs: secondInputs)
+            let secondPlan = try fixture.wait {
+                try await reopened.preview(secondOffer, operation: secondOperation, predecessor: current.binding, previousOperation: operation,
+                                           timeoutSeconds: 30, authority: offline.authority)
+            }
+            XCTAssertEqual(secondPlan.nodes.map(\.resourceUUID), [offline.exactOwner.resourceUUID])
+            XCTAssertEqual(secondPlan.clusterScope?.supersededStop?.retainedOwnershipFence, prior.binding.fencingToken)
+            let second = try fixture.wait {
+                try await reopened.execute(secondOffer, operation: secondOperation, predecessor: current.binding, previousOperation: operation,
+                                           timeoutSeconds: 30, confirmation: secondPlan.planSHA256, authority: offline.authority, requireLiveSession: {})
+            }
+            XCTAssertEqual(second.status, .succeeded)
+            let secondReplay = try fixture.wait {
+                try await reopened.execute(secondOffer, operation: secondOperation, predecessor: current.binding, previousOperation: operation,
+                                           timeoutSeconds: 30, confirmation: secondPlan.planSHA256, authority: offline.authority, requireLiveSession: {})
+            }
+            XCTAssertEqual(secondReplay.status, .alreadySucceeded)
+            XCTAssertEqual(try journal.current(project: offline.project)?.binding.generation, 3)
+            XCTAssertEqual(try fixture.wait { await offline.helper.stops().map(\.payload.resourceUUID) },
+                           [runningOwner.resourceUUID, offline.exactOwner.resourceUUID])
         }
     }
 
@@ -267,7 +414,7 @@ private struct OfflineRestartFixture: Sendable {
 
     init(
         fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received,
-        withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false
+        withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false, foreignOwnershipMatches: Bool = false
     ) throws {
         let store = fixture.store
         let node = UUID()
@@ -383,7 +530,7 @@ private struct OfflineRestartFixture: Sendable {
             )
             try store.ownership.upsert(owner)
             return OfflineRestartHelper.Replica(
-                owner: owner, foreignFence: service == "foreign" ? UUID().canonical : nil,
+                owner: owner, foreignFence: service == "foreign" && !foreignOwnershipMatches ? UUID().canonical : nil,
                 instanceID: UUID().canonical, startOperationID: UUID().canonical, exitCode: service == "steady" && !steadyExited ? nil : 17
             )
         }
@@ -501,6 +648,7 @@ private actor OfflineRestartHelper {
     private var stoppedFences: [String: String] = [:]
     private var requestedStarts: [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] = []
     private var replacementInstances: [String: String] = [:]
+    private var regularInventoryRequests = 0
 
     init(replicas: [Replica], startReply: StartReply, loseStopReply: Bool) {
         self.replicas = replicas
@@ -515,7 +663,13 @@ private actor OfflineRestartHelper {
         replacementInstances[resource] = UUID().canonical
     }
 
+    func restoreStoppedInstance(for resource: String, fence: String) {
+        replacementInstances.removeValue(forKey: resource)
+        stoppedFences[resource] = fence
+    }
+
     func starts() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStarts }
+    func regularObservations() -> Int { regularInventoryRequests }
 
     func exchange(_ frame: Data) throws -> ContainerizationHelperTransportResponse {
         let bytes = try ContainerizationHelperFraming.decodeSingleFrame(frame)
@@ -524,7 +678,11 @@ private actor OfflineRestartHelper {
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: bytes)
             return try response(request, result: Self.capability)
         case .observe:
+            regularInventoryRequests += 1
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperObservePayload.self, from: bytes)
+            return try response(request, result: ContainerizationHelperObservation(inventory: inventory()))
+        case .observePassive:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: bytes)
             return try response(request, result: ContainerizationHelperObservation(inventory: inventory()))
         case .start:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperMutationPayload.self, from: bytes)
@@ -549,9 +707,11 @@ private actor OfflineRestartHelper {
             requestedStops.append(request)
             guard let replica = replicas.first(where: { $0.owner.resourceUUID == request.payload.resourceUUID }),
                   let fence = request.mutationContext?.fencingToken, fence != replica.owner.fencingToken,
-                  replica.exit == nil, replica.foreignFence == nil, stoppedFences[replica.owner.resourceUUID] == nil,
+                  replica.exit == nil || replacementInstances[replica.owner.resourceUUID] != nil,
+                  replica.foreignFence == nil, stoppedFences[replica.owner.resourceUUID] == nil,
                   request.payload.expectedOwnership?.fencingToken == replica.owner.fencingToken,
-                  request.payload.stopWitness == .init(runtimeInstanceID: replica.instanceID, sourceFencingToken: replica.owner.fencingToken)
+                  request.payload.stopWitness == .init(runtimeInstanceID: replacementInstances[replica.owner.resourceUUID] ?? replica.instanceID,
+                                                       sourceFencingToken: replica.owner.fencingToken)
             else { throw ContainerizationHelperClientError.invalidResponse }
             stoppedFences[replica.owner.resourceUUID] = fence
             if loseStopReply { throw ContainerizationHelperClientError.truncatedResponse }

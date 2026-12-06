@@ -24,10 +24,12 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package struct SupersededStop: Codable, Equatable, Sendable {
         package let predecessor: ClusterAssignmentBinding
         package let previousOperationUUID: UUID
+        package let retainsLocalPlacements: Bool?
 
-        package init(predecessor: ClusterAssignmentBinding, previousOperationUUID: UUID) {
+        package init(predecessor: ClusterAssignmentBinding, previousOperationUUID: UUID, retainsLocalPlacements: Bool = false) {
             self.predecessor = predecessor
             self.previousOperationUUID = previousOperationUUID
+            self.retainsLocalPlacements = retainsLocalPlacements ? true : nil
         }
     }
 
@@ -90,7 +92,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         }
         if let stop = supersededStop {
             let previous = stop.predecessor
-            guard let offer, offer.projectUUID == previous.projectUUID, offer.generation > previous.generation,
+            guard stop.retainsLocalPlacements != false, let offer, offer.projectUUID == previous.projectUUID, offer.generation > previous.generation,
                   offer.assignmentUUID != previous.assignmentUUID, offer.fencingToken != previous.fencingToken,
                   operationUUID != stop.previousOperationUUID, parallelism == 1, generations.count == 1,
                   offer.inputs.manifestSHA256 == previous.manifestSHA256, offer.inputs.placementMapSHA256 != previous.placementMapSHA256

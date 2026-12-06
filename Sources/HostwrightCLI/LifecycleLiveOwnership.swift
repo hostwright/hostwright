@@ -533,7 +533,7 @@ struct LifecycleOwnershipMetadata: Codable {
     }
 }
 
-private func lifecycleOwnershipMetadataJSON(
+func lifecycleOwnershipMetadataJSON(
     identity: RuntimeServiceIdentity,
     desiredService: DesiredRuntimeService?,
     healthy: Bool,

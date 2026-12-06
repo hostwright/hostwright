@@ -32,34 +32,38 @@ package struct ClusterWorkerExitedRestart: Sendable {
         guard try hostwrightStateStoreConfiguration(explicitPath: nil, environment: environment).databasePath == store.path else {
             throw ClusterAssignmentStateError.invalidAuthority
         }
-        guard let assignment = try journal.current(project: project),
-              let group = try store.operationGroups.latest(groupIdempotencyKey: assignment.binding.nodePlanSHA256),
-              group.status == .succeeded else { return false }
+        guard let assignment = try journal.current(project: project) else { return false }
 
         return try await journal.withPersistedCurrent(assignment) { current in
             try Task.checkCancellation()
             try requireOrdinaryMode()
-            guard current.nodeUUID == credential.nodeUUID, current.controlNodeUUID == credential.controlNodeUUID,
-                  Double(credential.expiresAtMilliseconds) > Date().timeIntervalSince1970 * 1_000,
-                  try ClusterWorkerMembershipRepository(store: store).workerCredential() == credential,
-                  try store.operationGroups.latest(groupIdempotencyKey: current.binding.nodePlanSHA256) == group,
-                  group.groupKind == "lifecycle-v1", group.plannedActionType == LifecycleCommand.up.rawValue,
-                  group.checkpoint == "verified", group.planHash == current.binding.nodePlanSHA256,
-                  group.operationID == current.clusterOperationUUID.uuidString.lowercased(),
-                  group.fencingToken == current.binding.fencingToken.uuidString.lowercased() else {
+            let lineage = try journal.restartLineage(for: current, credential: credential)
+            guard let source = lineage.last,
+                  let group = try store.operationGroups.latest(groupIdempotencyKey: source.binding.nodePlanSHA256),
+                  group.status == .succeeded else { return false }
+            guard group.groupKind == "lifecycle-v1", group.plannedActionType == LifecycleCommand.up.rawValue,
+                  group.checkpoint == "verified", group.planHash == source.binding.nodePlanSHA256,
+                  group.operationID == source.clusterOperationUUID.uuidString.lowercased(),
+                  group.fencingToken == source.binding.fencingToken.uuidString.lowercased() else {
                 throw ClusterAssignmentStateError.invalidAuthority
             }
             let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
             guard plan.providerID == .appleContainerization, plan.projectID == group.projectID,
                   !plan.nodes.contains(where: { $0.action == .promote || $0.action == .retire }) else { return false }
             let manifest = try ManifestValidator.validated(current.inputs.canonicalManifest)
-            let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(current.inputs.canonicalPlacementMapJSON.utf8))
+            let placements = try ClusterSupersededStopPlan.placementMap(current.inputs, project: project)
+            var retained = Set(placements.replicas.filter { $0.nodeUUID == current.nodeUUID })
+            for predecessor in lineage.dropFirst() {
+                let previous = try ClusterSupersededStopPlan.placementMap(predecessor.inputs, project: project)
+                retained.formIntersection(previous.replicas)
+            }
+            let retainedIDs = Set(retained.map { $0.placementID(projectUUID: project) })
             guard let scope = plan.clusterScope, placements.projectUUID == project,
                   plan.projectResourceUUID == project.uuidString.lowercased(), plan.command == .up,
-                  plan.planSHA256 == current.binding.nodePlanSHA256, plan.manifestSHA256 == current.binding.manifestSHA256,
-                  scope.nodeUUID == current.nodeUUID, scope.operationUUID == current.clusterOperationUUID,
-                  scope.assignmentGeneration == current.binding.generation, scope.fencingToken == current.binding.fencingToken,
-                  scope.placementMapSHA256 == current.binding.placementMapSHA256 else {
+                  plan.planSHA256 == source.binding.nodePlanSHA256, plan.manifestSHA256 == source.binding.manifestSHA256,
+                  scope.nodeUUID == source.nodeUUID, scope.operationUUID == source.clusterOperationUUID,
+                  scope.assignmentGeneration == source.binding.generation, scope.fencingToken == source.binding.fencingToken,
+                  scope.placementMapSHA256 == source.binding.placementMapSHA256 else {
                 throw ClusterAssignmentStateError.invalidBinding
             }
             let slice = try ManifestRuntimeMapper.mapClusterSlice(
@@ -78,8 +82,10 @@ package struct ClusterWorkerExitedRestart: Sendable {
                   inventory.authority == .appleContainerizationRuntimeList else { return false }
             let owners = try store.ownership.clusterContainers(projectUUID: project, nodeUUID: current.nodeUUID)
             let ownershipPlacements = try slice.ownershipPlacements()
-            let replicas = slice.mapping.desiredState.services.compactMap {
-                Self.replica(desired: $0, placement: ownershipPlacements[$0.identity], plan: plan, owners: owners, inventory: inventory)
+            let replicas = slice.mapping.desiredState.services.compactMap { desired -> Replica? in
+                guard let placement = ownershipPlacements[desired.identity],
+                      retainedIDs.contains(placement.placementID.uuidString.lowercased()) else { return nil }
+                return Self.replica(desired: desired, placement: placement, plan: plan, owners: owners, inventory: inventory)
             }
             let definitions = Dictionary(uniqueKeysWithValues: manifest.services.map { ($0.name, $0) })
             let ordered = replicas.sorted { lhs, rhs in
@@ -98,7 +104,7 @@ package struct ClusterWorkerExitedRestart: Sendable {
                       starts.contains(where: { Self.matches($0, replica: replica) }),
                       Self.dependenciesAreReady(for: replica, slice: slice, replicas: replicas) else { continue }
                 let scope = ClusterWorkerRestartAdmission.Scope(
-                    credential: credential, assignment: current, group: group, owner: replica.owner, exit: exit
+                    credential: credential, assignment: current, lineage: lineage, group: group, owner: replica.owner, exit: exit
                 )
                 guard try !admission.isPlacementHeld(scope) else { continue }
                 let policy = RestartBudgetPolicy(service: definition.restart, project: manifest.restartBudget)

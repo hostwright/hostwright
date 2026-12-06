@@ -93,3 +93,37 @@ public struct OwnershipRecord: Equatable, Sendable {
         )
     }
 }
+
+extension OwnershipRepository {
+    static func insert(_ redacted: OwnershipRecord, on connection: SQLiteConnection) throws {
+        try connection.run(
+            """
+            INSERT INTO ownership_records (
+                id, resource_identifier, resource_type, project_id, service_name, runtime_adapter,
+                created_at, observed_at, cleanup_eligible, metadata_json_redacted, identity_version,
+                resource_uuid, resource_generation, project_resource_uuid, project_generation,
+                provider_generation, fencing_token
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            bindings: [
+                .text(redacted.id),
+                .text(redacted.resourceIdentifier),
+                .text(redacted.resourceType),
+                optionalText(redacted.projectID),
+                optionalText(redacted.serviceName),
+                .text(redacted.runtimeAdapter),
+                .text(redacted.createdAt),
+                .text(redacted.observedAt),
+                .bool(redacted.cleanupEligible),
+                .text(redacted.metadataJSONRedacted),
+                .int(redacted.identityVersion),
+                .text(redacted.resourceUUID),
+                .int(redacted.resourceGeneration),
+                optionalText(redacted.projectResourceUUID),
+                .int(redacted.projectGeneration),
+                .int(redacted.providerGeneration),
+                .text(redacted.fencingToken)
+            ]
+        )
+    }
+}

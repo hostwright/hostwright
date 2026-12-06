@@ -84,6 +84,8 @@ public struct ClusterNodeMetadataOptions: Equatable, Sendable {
             }
         } catch is CancellationError {
             throw CancellationError()
+        } catch ClusterNodeMetadataError.drainInProgress {
+            throw HostwrightDiagnostic(code: .daemonConflict, message: "Finish the confirmed drain before uncordoning its source worker.")
         } catch ClusterNodeMetadataError.targetUnavailable {
             throw denied
         } catch ClusterNodeMetadataError.reservedKey {

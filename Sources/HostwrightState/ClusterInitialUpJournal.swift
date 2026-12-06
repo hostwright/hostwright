@@ -130,6 +130,19 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
+    package func hasTeardown(project: UUID) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try Self.hasTeardown(project: project, on: connection)
+        }
+    }
+
+    private static func hasTeardown(project: UUID, on connection: SQLiteConnection) throws -> Bool {
+        try !connection.query("""
+            SELECT 1 FROM cluster_operation_groups
+            WHERE project_uuid = ? AND direction = 'teardown' AND lifecycle_command = 'down' LIMIT 1
+            """, bindings: [key(project)]).isEmpty
+    }
+
     package func recoveryProjects(after cursor: UUID?, authority: ClusterWorkerRemovalAuthority) throws -> (projects: [UUID], hasMore: Bool) {
         let pageSize = 8
         return try store.withValidatedConnection(readOnly: true) { connection in
@@ -168,7 +181,7 @@ package struct ClusterInitialUpJournal: Sendable {
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 try Self.requireAuthority(authority, on: connection)
-                guard let row = try connection.query("""
+                guard try !Self.hasTeardown(project: project, on: connection), let row = try connection.query("""
                     SELECT execution_options_json, node_outcomes_json FROM cluster_operation_groups
                     WHERE cluster_operation_uuid = ? AND project_uuid = ? AND direction = 'start' AND lifecycle_command = 'up'
                     """, bindings: [Self.key(operation), Self.key(project)]).first,
@@ -293,7 +306,8 @@ extension ClusterInitialUpJournal {
 
     package func beginTeardown(
         operation: UUID, previous: Entry, planSHA256: String, options: Options, assignments: [UUID: ClusterAssignmentBinding],
-        leaves: [UUID: String], schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority
+        leaves: [UUID: String], schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority,
+        operatorGeneration: Int? = nil
     ) throws -> Teardown {
         let project = previous.projectUUID
         let nodes = Set(assignments.keys)
@@ -313,6 +327,7 @@ extension ClusterInitialUpJournal {
         return try store.withValidatedConnection { connection in
             try connection.transaction {
                 try Self.requireAuthority(authority, on: connection)
+                try Self.requireTeardownOperator(options.subject, generation: operatorGeneration, on: connection)
                 guard try Self.load(project: project, on: connection) == previous else { throw ClusterAssignmentStateError.staleAssignment }
                 if let saved = try Self.loadTeardown(previous, schedule: schedule, authority: authority, on: connection) {
                     guard saved.entry.operationUUID == operation, saved.entry.planSHA256 == planSHA256,
@@ -369,7 +384,7 @@ extension ClusterInitialUpJournal {
 
     package func recordTeardownReceipt(
         operation: UUID, wave: Int, node: UUID, binding: ClusterAssignmentBinding, placements: Set<UUID>,
-        leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority
+        leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil
     ) throws -> Teardown {
         guard schedule.waves.indices.contains(wave), let now = ClusterNodeRepository.milliseconds(Date()) else {
             throw ClusterAssignmentStateError.invalidBinding
@@ -386,6 +401,7 @@ extension ClusterInitialUpJournal {
                       saved.entry.assignments[node] == binding, wave <= saved.nextWave else {
                     throw ClusterAssignmentStateError.staleAssignment
                 }
+                try Self.requireTeardownOperator(saved.entry.options.subject, generation: operatorGeneration, on: connection)
                 guard wave == saved.nextWave, !saved.verifiedNodesInWave.contains(node) else { return saved }
                 let verified = saved.verifiedNodesInWave.union([node])
                 let advance = verified == Set(schedule.waves[wave].map(\.nodeUUID))
@@ -406,6 +422,17 @@ extension ClusterInitialUpJournal {
                 return result
             }
         }
+    }
+
+    private static func requireTeardownOperator(_ subject: String, generation: Int?, on connection: SQLiteConnection) throws {
+        guard let generation else { return }
+        guard try connection.query(
+            """
+            SELECT 1 FROM peer_identities
+            WHERE subject_id = ? AND generation = ? AND revoked_at IS NULL
+                AND (credential_expires_at IS NULL OR julianday(credential_expires_at) > julianday('now'))
+            """, bindings: [.text(subject), .int(generation)]
+        ) == [["1"]] else { throw ClusterAssignmentStateError.invalidAuthority }
     }
 
     private static func loadTeardown(

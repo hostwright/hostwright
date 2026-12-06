@@ -11,6 +11,12 @@ final class ClusterTeardownJournalTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
         try store.migrate()
+        let subject = "operator"
+        let code = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-down-journal",
+                                codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        let now = ISO8601DateFormatter().string(from: Date())
+        try store.controlIdentities.bootstrap(.init(subjectID: subject, userID: 501, codeIdentity: code,
+                                                    declaredBySubjectID: subject, declaredAt: now, updatedAt: now))
         let authority = try controlAuthority(store)
         let project = UUID()
         let first = UUID()
@@ -34,7 +40,7 @@ final class ClusterTeardownJournalTests: XCTestCase {
         let map = try JSONSerialization.data(withJSONObject: ["projectUUID": project.uuidString, "replicas": mapRows], options: .sortedKeys)
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: "project: teardown",
                                                         canonicalPlacementMapJSON: String(decoding: map, as: UTF8.self))
-        let options = ClusterInitialUpJournal.Options(authority: authority, subject: "operator", timeoutSeconds: 15, parallelism: 2)
+        let options = ClusterInitialUpJournal.Options(authority: authority, subject: subject, timeoutSeconds: 15, parallelism: 2)
         let journal = ClusterInitialUpJournal(store: store)
         try installCompletedUp(project: project, nodes: Set(leaves.keys), inputs: inputs, options: options, store: store)
         let previous = try XCTUnwrap(journal.load(project: project))
@@ -49,21 +55,35 @@ final class ClusterTeardownJournalTests: XCTestCase {
         }
 
         func record(_ journal: ClusterInitialUpJournal, _ wave: Int, _ placement: ClusterOwnershipPlacement,
-                    leaf: String? = nil) throws -> ClusterInitialUpJournal.Teardown {
+                    leaf: String? = nil, operatorGeneration: Int = 1) throws -> ClusterInitialUpJournal.Teardown {
             let node = placement.nodeUUID
             return try journal.recordTeardownReceipt(
                 operation: operation, wave: wave, node: node, binding: XCTUnwrap(assignments[node]),
-                placements: [placement.placementID], leaf: XCTUnwrap(leaf ?? leaves[node]), schedule: schedule, authority: authority
+                placements: [placement.placementID], leaf: XCTUnwrap(leaf ?? leaves[node]), schedule: schedule, authority: authority,
+                operatorGeneration: operatorGeneration
             )
         }
 
+        XCTAssertThrowsError(try journal.beginTeardown(operation: operation, previous: previous, planSHA256: planHash,
+            options: options, assignments: assignments, leaves: leaves, schedule: schedule, authority: authority, operatorGeneration: 2)) {
+            XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+        }
+        XCTAssertNil(try journal.loadTeardown(project: project, schedule: schedule, authority: authority))
         let initial = try journal.beginTeardown(operation: operation, previous: previous, planSHA256: planHash,
-                                                options: options, assignments: assignments, leaves: leaves, schedule: schedule, authority: authority)
+            options: options, assignments: assignments, leaves: leaves, schedule: schedule, authority: authority, operatorGeneration: 1)
         XCTAssertEqual(initial.previousOperationUUID, previous.operationUUID)
         XCTAssertEqual(initial.nextWave, 0)
+        XCTAssertThrowsError(try journal.record(operation: previous.operationUUID, project: project, node: first,
+            outcome: .init(status: .executed), authority: authority)) {
+            XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+        }
         XCTAssertThrowsError(try record(journal, 1, placements[2]))
         XCTAssertThrowsError(try record(journal, 0, placements[0], leaf: secondLeaf))
         XCTAssertThrowsError(try record(journal, 0, .init(nodeUUID: first, placementID: UUID(), epoch: 1)))
+        XCTAssertThrowsError(try record(journal, 0, placements[0], operatorGeneration: 2)) {
+            XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+        }
+        XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority), initial)
 
         let partial = try record(journal, 0, placements[0])
         XCTAssertEqual(partial.nextWave, 0)

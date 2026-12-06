@@ -545,7 +545,7 @@ In JSON output, `nodes` reports each worker as `pending` or `executed` after
 confirmation. A worker becomes `executed` after its last wave is verified. If a
 worker goes offline or a reply is lost, rerun the command with the supplied
 `retryArguments`. The control daemon resumes at the saved wave after reopening
-its state.
+its state. Starting a confirmed Down supersedes the original Up confirmation.
 
 ## `hostwright explain placement <service>`
 

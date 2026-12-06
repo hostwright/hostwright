@@ -91,14 +91,15 @@ final class DaemonClusterDownCommand: Sendable {
                         throw ClusterPlanCommitmentError.confirmationMismatch
                     }
                     active = try self.journal.beginTeardown(operation: approved.operation, previous: previous, planSHA256: digest,
-                        options: requested, assignments: approved.assignments, leaves: approved.leaves, schedule: schedule, authority: authority)
+                        options: requested, assignments: approved.assignments, leaves: approved.leaves, schedule: schedule, authority: authority,
+                        operatorGeneration: grant?.identityGeneration)
                     _ = self.approvals.withLock { $0.removeValue(forKey: digest) }
                 }
                 guard active.entry.options == requested, active.entry.planSHA256 == digest else {
                     throw ClusterPlanCommitmentError.confirmationMismatch
                 }
                 let final = try await self.resume(active, previous: previous, graph: graph, schedule: schedule,
-                                                  authority: authority, requireAuthorization: requireAuthorization)
+                    authority: authority, operatorGeneration: grant?.identityGeneration, requireAuthorization: requireAuthorization)
                 return try self.render(final.entry, options: options)
             }
         }
@@ -161,7 +162,8 @@ final class DaemonClusterDownCommand: Sendable {
 
     private func resume(
         _ active: ClusterInitialUpJournal.Teardown, previous: ClusterInitialUpJournal.Entry, graph: ClusterReplicaActionGraph,
-        schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, requireAuthorization: @Sendable () throws -> Void
+        schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int?,
+        requireAuthorization: @Sendable () throws -> Void
     ) async throws -> ClusterInitialUpJournal.Teardown {
         var progress = active
         let entry = active.entry
@@ -223,7 +225,8 @@ final class DaemonClusterDownCommand: Sendable {
                     let freshness = earliest...latest
                     guard observations.allSatisfy({ freshness.contains($0.observedAtMilliseconds) }) else { return }
                     progress = try journal.recordTeardownReceipt(operation: entry.operationUUID, wave: wave, node: node, binding: binding,
-                        placements: targetsByID, leaf: link.session.worker.certificateSHA256, schedule: schedule, authority: authority)
+                        placements: targetsByID, leaf: link.session.worker.certificateSHA256, schedule: schedule, authority: authority,
+                        operatorGeneration: operatorGeneration)
                 }
             }
             guard progress.nextWave > wave else { return progress }

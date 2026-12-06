@@ -53,12 +53,18 @@ final class DaemonClusterDownTests: XCTestCase {
             .init(serviceName: "web", replicaIndex: 0, nodeUUID: workers[0].workerID, epoch: 1),
             .init(serviceName: "db", replicaIndex: 0, nodeUUID: workers[1].workerID, epoch: 1)
         ])
-        let schedule = try ClusterReplicaActionGraph(manifest: manifest, placements: placement, controlNodeUUID: authority.controlNodeUUID)
-            .downReplicaSchedule()
+        let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placement, controlNodeUUID: authority.controlNodeUUID)
+        let schedule = try graph.downReplicaSchedule()
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
             canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self))
         let previousOperation = UUID()
-        try seedCompletedUp(store: store, project: project, operation: previousOperation, inputs: inputs, workers: workers)
+        let previousSlices = try workers.map {
+            try ClusterNodePlanReference(nodeUUID: $0.workerID, assignmentGeneration: 1, nodePlanSHA256: String(repeating: "c", count: 64))
+        }
+        let previousDigest = try ClusterPlanCommitment(nodePlans: previousSlices, crossNodeDependencyEdges: Array(graph.dependencies))
+            .clusterPlanSHA256
+        try seedCompletedUp(store: store, project: project, operation: previousOperation, inputs: inputs,
+                            workers: workers, digest: previousDigest)
 
         struct WorkerEvidence {
             var effects: [Int] = []
@@ -66,6 +72,7 @@ final class DaemonClusterDownTests: XCTestCase {
             var requests: [ClusterWorkerPlanSliceRequest] = []
             var dependenciesDelivered = false
             var staleObservation = false
+            var changeOperatorGeneration = false
         }
         let observed = Mutex(WorkerEvidence())
         enum LostReply: Error { case firstWave }
@@ -108,6 +115,16 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(request.facts.map(\.state), [.stopped])
                 observed.withLock { $0.dependenciesDelivered = true }
             }, collectReadiness: { request, _ in
+                let changeGeneration = observed.withLock { state in
+                    let change = state.changeOperatorGeneration
+                    state.changeOperatorGeneration = false
+                    return change
+                }
+                if changeGeneration {
+                    try store.withValidatedConnection {
+                        try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subject)])
+                    }
+                }
                 let now = Int64(Date().timeIntervalSince1970 * 1_000)
                 return request.targets.map { target in
                     let (stopped, stale) = observed.withLock { ($0.effects.contains(index), $0.staleObservation) }
@@ -131,8 +148,9 @@ final class DaemonClusterDownTests: XCTestCase {
             environment.readBoundedTextFile = { _, _ in manifestText }
             environment.runClusterLifecycle = { options, text, subject, _ in
                 let caller = try options.confirmationPlanSHA256.map { digest in
-                    let route = try CLIControlRoute.classify(arguments: ["down", "cluster-down.yaml", "--cluster", "--confirm-plan", digest,
-                                                                         "--output", "json"])
+                    let route = try CLIControlRoute.classify(arguments: [options.command.rawValue, "cluster-down.yaml", "--cluster", "--confirm-plan", digest,
+                                                                         "--timeout", String(options.timeoutSeconds), "--parallelism",
+                                                                         String(options.parallelism), "--output", "json"])
                         .withAuthorizationScope(.init(projectIdentifier: project.uuidString.lowercased(), resourceIdentifier: nil))
                     return ClusterLifecycleCaller(request: .init(requestID: project.uuidString.lowercased(), operation: route.operation,
                         timeoutMilliseconds: 30_000, body: route.requestBody()), actor: actor)
@@ -142,9 +160,14 @@ final class DaemonClusterDownTests: XCTestCase {
             return environment
         }
         let arguments = ["down", "cluster-down.yaml", "--cluster", "--output", "json"]
+        let originalUp = ["up", "cluster-down.yaml", "--cluster", "--confirm-plan", previousDigest,
+                          "--timeout", "60", "--parallelism", "1", "--output", "json"]
         try await withWorker(0) { _ in
             try await withWorker(1) { _ in
                 let cli = environment(store)
+                let beforeTeardown = HostwrightCLI.run(arguments: originalUp, environment: cli)
+                XCTAssertEqual(beforeTeardown.exitCode, 0, beforeTeardown.standardError)
+                XCTAssertTrue(beforeTeardown.standardOutput.contains("alreadySucceeded"), beforeTeardown.standardOutput)
                 let preview = HostwrightCLI.run(arguments: arguments + ["--dry-run"], environment: cli)
                 XCTAssertEqual(preview.exitCode, 0, preview.standardError)
                 let plan = try JSONDecoder().decode(Output.self, from: Data(preview.standardOutput.utf8))
@@ -160,19 +183,36 @@ final class DaemonClusterDownTests: XCTestCase {
                 let journal = ClusterInitialUpJournal(store: reopened)
                 let saved = try XCTUnwrap(journal.loadTeardown(project: project, schedule: schedule, authority: authority))
                 XCTAssertEqual(saved.nextWave, 0)
+                func requireSupersededUpRefusal() {
+                    let requests = observed.withLock { $0.requests }
+                    let result = HostwrightCLI.run(arguments: originalUp, environment: environment(reopened))
+                    XCTAssertNotEqual(result.exitCode, 0)
+                    XCTAssertTrue(result.standardError.contains("Down superseded this Up operation"), result.standardError)
+                    XCTAssertEqual(observed.withLock { $0.requests }, requests)
+                }
+                requireSupersededUpRefusal()
                 observed.withLock { $0.staleObservation = true }
                 let stale = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
                 XCTAssertEqual(stale.exitCode, CLIExitCode.partialFailure.rawValue, stale.standardError)
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
-                observed.withLock { $0.staleObservation = false }
+                observed.withLock {
+                    $0.staleObservation = false
+                    $0.changeOperatorGeneration = true
+                }
+                let invalidated = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                XCTAssertNotEqual(invalidated.exitCode, 0)
+                XCTAssertTrue(invalidated.standardError.contains("requires current authorization"), invalidated.standardError)
+                XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
+                XCTAssertEqual(observed.withLock { $0.effects }, [0])
                 let retry = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
                 XCTAssertEqual(retry.exitCode, 0, retry.standardError + retry.standardOutput)
                 let completed = try JSONDecoder().decode(Output.self, from: Data(retry.standardOutput.utf8))
                 XCTAssertEqual(completed.operationUUID, plan.operationUUID)
                 XCTAssertEqual(completed.nodes?.map(\.outcome.status), ["executed", "executed"])
                 XCTAssertEqual(observed.withLock { $0.effects }, [0, 1])
-                XCTAssertEqual(observed.withLock { $0.requests.map(\.operationUUID) }, Array(repeating: plan.operationUUID, count: 5))
+                XCTAssertEqual(observed.withLock { $0.requests.map(\.operationUUID) }, Array(repeating: plan.operationUUID, count: 6))
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 2)
+                requireSupersededUpRefusal()
             }
         }
     }
@@ -190,14 +230,14 @@ final class DaemonClusterDownTests: XCTestCase {
     }
 
     private func seedCompletedUp(
-        store: SQLiteStateStore, project: UUID, operation: UUID, inputs: ClusterAssignmentRecoveryInputs, workers: [MeasuredWorkerLink]
+        store: SQLiteStateStore, project: UUID, operation: UUID, inputs: ClusterAssignmentRecoveryInputs,
+        workers: [MeasuredWorkerLink], digest: String
     ) throws {
         let authority = try XCTUnwrap(workers.first?.authority)
         let options = ClusterInitialUpJournal.Options(authority: authority, subject: "test-controller", timeoutSeconds: 60, parallelism: 1)
         let outcomes = Dictionary(uniqueKeysWithValues: workers.map {
-            ($0.workerID.uuidString.lowercased(), ClusterInitialUpJournal.Outcome(status: .executed))
+            ($0.workerID.uuidString.lowercased(), ClusterInitialUpJournal.Outcome(status: .executed, result: "succeeded"))
         })
-        let digest = String(repeating: "c", count: 64)
         let projectKey = SQLiteValue.text(project.uuidString.lowercased())
         let operationKey = SQLiteValue.text(operation.uuidString.lowercased())
         try store.withValidatedConnection { connection in
@@ -213,7 +253,8 @@ final class DaemonClusterDownTests: XCTestCase {
                         INSERT INTO cluster_assignments (assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation, fencing_token,
                             slice_sha256, manifest_sha256, node_plan_sha256, state) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'executed')
                         """, bindings: [.text(UUID().uuidString.lowercased()), operationKey, projectKey, .text(worker.workerID.uuidString.lowercased()),
-                            .text(UUID().uuidString.lowercased()), .text(inputs.placementMapSHA256), .text(inputs.manifestSHA256), .text(digest)])
+                            .text(UUID().uuidString.lowercased()), .text(inputs.placementMapSHA256), .text(inputs.manifestSHA256),
+                            .text(String(repeating: "c", count: 64))])
                 }
             }
         }

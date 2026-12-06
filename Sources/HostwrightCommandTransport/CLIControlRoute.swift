@@ -498,7 +498,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return options.confirmation != nil
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
-             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus:
+             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus, .nodeDrainPreview:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
              .initManifest, .clusterInit, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata:

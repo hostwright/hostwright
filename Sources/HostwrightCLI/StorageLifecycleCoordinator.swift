@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import HostwrightCore
 import HostwrightManifest
+import HostwrightRuntime
 import HostwrightState
 import HostwrightStorage
 
@@ -221,15 +222,11 @@ enum StorageLifecycleCoordinator {
         planSHA256: String,
         timeoutSeconds: Int,
         store: SQLiteStateStore,
-        environment: CLIEnvironment
+        environment: CLIEnvironment,
+        cluster: ClusterLifecycleExecutionContext? = nil
     ) async throws -> StorageLifecycleReconciliationResult {
-        let declarations = manifest.volumes
-        guard !declarations.isEmpty else {
-            return StorageLifecycleReconciliationResult(
-                volumesByName: [:],
-                newlyAttachedIDs: []
-            )
-        }
+        let empty = StorageLifecycleReconciliationResult(volumesByName: [:], newlyAttachedIDs: [])
+        guard !manifest.volumes.isEmpty else { return empty }
         guard let projectUUID = UUID(
             uuidString: preparation.projectResourceUUID
         ) else {
@@ -239,20 +236,13 @@ enum StorageLifecycleCoordinator {
             )
         }
 
-        let topology = ClusterVolumeTopologyRepository(store: store)
-        let local = try topology.localNode()
-        let localNode = local?.id.uuidString.lowercased() ?? topologyNodeID
-        guard local?.isControl != false else {
-            throw diagnostic(.storageConflict, "Named volumes on a worker require a verified cluster assignment.")
-        }
-        if let local {
-            let owners = try topology.owners(
-                projectUUID: projectUUID, localProjectID: preparation.projectID, volumes: Set(declarations.keys)
-            )
-            if let remote = owners.keys.sorted().first(where: { owners[$0] != local.id }) {
-                throw diagnostic(.storageConflict, "Named volume '\(remote)' belongs to a worker. Use its cluster assignment.")
-            }
-        }
+        let topology = try namedVolumeTopology(
+            manifest: manifest, projectUUID: projectUUID, projectID: preparation.projectID,
+            plan: compiled.plan, cluster: cluster, store: store
+        )
+        let localNode = topology.nodeID
+        let declarations = topology.declarations
+        guard !declarations.isEmpty else { return empty }
 
         let provider = try await environment.storageProvider()
         let client = try StorageProviderClient(
@@ -295,12 +285,16 @@ enum StorageLifecycleCoordinator {
         }
 
         let state = StorageStateRepository(store: store)
-        let existingRecords = try state.loadVolumes(
-            projectID: preparation.projectID
+        let stateByName = Dictionary(uniqueKeysWithValues:
+            try state.loadVolumes(projectID: preparation.projectID).map { ($0.name, $0) }
         )
-        let stateByName = Dictionary(
-            uniqueKeysWithValues: existingRecords.map { ($0.name, $0) }
-        )
+        for name in declarations.keys.sorted() {
+            if let volume = stateByName[name], volume.topologyNodeID != localNode,
+               !(topology.allowsLegacy && volume.topologyNodeID == topologyNodeID) {
+                throw diagnostic(.storageConflict, "Named volume '\(name)' belongs to a different node.")
+            }
+        }
+
         let providerByID = Dictionary(
             uniqueKeysWithValues: observation.volumes.map {
                 ($0.volumeID, $0)
@@ -334,9 +328,6 @@ enum StorageLifecycleCoordinator {
                 name: name
             )
             let persisted = stateByName[name]
-            if let persisted, persisted.topologyNodeID != localNode, persisted.topologyNodeID != topologyNodeID {
-                throw diagnostic(.storageConflict, "Named volume '\(name)' belongs to a different node.")
-            }
             let deletedPredecessor =
                 persisted?.lifecycleState == .deleted
                     ? persisted
@@ -746,6 +737,7 @@ enum StorageLifecycleCoordinator {
                             uuidString: record.authority.fencingToken
                         )!
                     )
+                    try RuntimeActivationAuthority.validate()
                     let result: LocalStorageMutationResult =
                         try await client.invoke(
                             operation: .attach,
@@ -1158,6 +1150,7 @@ enum StorageLifecycleCoordinator {
                         uuidString: replacement.fencingToken
                     )!
                 )
+                try RuntimeActivationAuthority.validate()
                 let result: LocalStorageMutationResult =
                     try await client.invoke(
                         operation: .detach,
@@ -1615,6 +1608,7 @@ enum StorageLifecycleCoordinator {
                 verification: "{}",
                 store: store
             )
+            try RuntimeActivationAuthority.validate()
             result = try await client.invoke(
                 operation: .create,
                 mutationContext: context,
@@ -1753,6 +1747,7 @@ enum StorageLifecycleCoordinator {
                 verification: "{}",
                 store: store
             )
+            try RuntimeActivationAuthority.validate()
             result = try await client.invoke(
                 operation: .expand,
                 mutationContext: context,

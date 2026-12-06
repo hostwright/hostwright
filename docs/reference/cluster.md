@@ -69,6 +69,19 @@ press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
 worker's node UUID, readiness, capacity, and pressure.
 
+## Pause new placement on a node
+
+Run `hostwright node cordon <name-or-uuid>` on the control Mac to exclude an
+enrolled node from new placements. Existing assignments retain their node
+and continue to reconcile. Use `hostwright node uncordon <name-or-uuid>` to
+restore placement eligibility when the node is ready.
+
+After cordoning a worker, preview the drain budget for one deployed project
+with `hostwright node drain <name-or-uuid> --project <uuid> --dry-run --json`.
+The daemon reports which replicas pass the budget and which are held. It
+checks readiness on the enrolled links for surviving replicas and reports
+services that depend on node-bound storage, credentials, or host access.
+
 ## Upgrade the control Mac and workers
 
 1. Upgrade the control Mac using the [verified installer](install.md). Preserve
@@ -95,6 +108,13 @@ While a worker sleeps, missed heartbeats can change its condition to
 records `daemon.sleep_wake_resumed`. A fresh heartbeat from the current
 enrolled worker can restore `Ready`. On the control Mac, use
 `hostwright node show build-worker --json` to verify the condition.
+
+## Inspect named-volume placement
+
+`hostwright explain placement <service>` includes the recorded volume owner
+when evaluating where its workloads can run. If connected volumes are bound
+to different nodes, both placement explanation and cluster Up refuse the
+request with diagnostic `HW-SECURITY-001` and exit code 71.
 
 ## Revoke a worker
 

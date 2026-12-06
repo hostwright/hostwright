@@ -1,11 +1,11 @@
 import Foundation
 import HostwrightManifest
 
-struct ClusterVolumePlacementGroup {
-    let services: Set<String>
-    let volumes: Set<String>
+package struct ClusterVolumePlacementGroup {
+    package let services: Set<String>
+    package let volumes: Set<String>
 
-    static func build(manifest: HostwrightManifest) -> [Self] {
+    package static func build(manifest: HostwrightManifest) -> [Self] {
         var groups: [Self] = []
         for service in manifest.services.sorted(by: { $0.name < $1.name }) {
             let volumes = Set(service.mounts.compactMap { mount in

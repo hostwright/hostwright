@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCore
+import HostwrightManifest
 import HostwrightNetworking
 import HostwrightObservability
 import HostwrightReconciler
@@ -1061,12 +1062,10 @@ public struct LifecycleCommandPlanCompiler: Sendable {
     }
 
     package func compileAssigned(
-        options: LifecycleCLIOptions,
-        preparation: LifecycleCommandPreparation,
-        store: SQLiteStateStore,
-        binding: ClusterAssignmentBinding,
-        operationUUID: UUID,
-        assignmentGenerations: [UUID: Int64], runtimePreparedSlice: Bool = false
+        options: LifecycleCLIOptions, preparation: LifecycleCommandPreparation, store: SQLiteStateStore,
+        binding: ClusterAssignmentBinding, operationUUID: UUID, assignmentGenerations: [UUID: Int64],
+        runtimePreparedSlice: Bool = false,
+        namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] }
     ) throws -> LifecycleCompiledCommand {
         try validate(preparation)
         let mode = try Self.assignedMode(options.command)
@@ -1078,7 +1077,8 @@ public struct LifecycleCommandPlanCompiler: Sendable {
             throw ClusterAssignmentStateError.invalidBinding
         }
         return try ClusterWorkerPlacementPlanner(store: store).withPlacement(
-            binding: binding, operationUUID: operationUUID, assignmentGenerations: assignmentGenerations, mode: mode
+            binding: binding, operationUUID: operationUUID, assignmentGenerations: assignmentGenerations,
+            mode: mode, namedVolumeSources: namedVolumeSources
         ) { assigned in
             let compiled = try compileAssignedPlacement(
                 assigned, mode: mode, options: options, preparation: preparation, store: store,

@@ -101,6 +101,14 @@ public enum CLIControlAuthorizationScopeResolver {
             let node = try environment.clusterNodeRoster?.metadata.target(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: node?.uuidString.lowercased())
         }
+        if case .nodeDrainPreview(let options) = command {
+            guard let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier) else {
+                return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
+            }
+            return CLIControlAuthorizationScope(
+                projectIdentifier: options.projectUUID.uuidString.lowercased(), resourceIdentifier: worker.uuidString.lowercased()
+            )
+        }
         let explicitProject = option("--project", in: arguments)
         let explicitServices = options("--service", in: arguments)
         let manifestPath = manifestPath(for: command)

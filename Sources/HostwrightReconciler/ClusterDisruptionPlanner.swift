@@ -32,7 +32,8 @@ public struct ClusterDisruptionPlanner: Sendable {
         self.mode = mode
         self.replicas = Set(placements.replicas)
         drainHoldServices = Set(manifest.services.lazy.filter { service in
-            !service.clusterControlHostFeatures.isEmpty || service.mounts.contains { $0.kind == .volume }
+            !service.secretEnv.isEmpty || !service.clusterControlHostFeatures.isEmpty ||
+                service.mounts.contains { $0.kind == .volume }
         }.map(\.name))
         self.minimumByService = Dictionary(uniqueKeysWithValues: manifest.services.map { service in
             let budget = service.scheduling?.disruption
@@ -56,7 +57,7 @@ public struct ClusterDisruptionPlanner: Sendable {
         let candidates = Set(orderedCandidates)
         guard candidates.count == orderedCandidates.count, candidates.isSubset(of: replicas), freshAvailable.isSubset(of: replicas),
               disruptionsInFlight.isSubset(of: replicas), candidates.isDisjoint(with: disruptionsInFlight),
-              promotedReplacements.isSubset(of: freshAvailable) else {
+              promotedReplacements.isSubset(of: disruptionsInFlight), promotedReplacements.isSubset(of: freshAvailable) else {
             throw ClusterDisruptionPlanningError.invalidAvailability
         }
         if case .drain(let nodeUUID) = mode {
@@ -73,7 +74,7 @@ public struct ClusterDisruptionPlanner: Sendable {
         var held: [ClusterDisruptionWave.Held] = []
         for replica in orderedCandidates {
             guard let minimum = minimumByService[replica.serviceName] else { throw ClusterDisruptionPlanningError.invalidAvailability }
-            let removesAvailable = currentlyAvailable.contains(replica) && !promotedReplacements.contains(replica)
+            let removesAvailable = currentlyAvailable.contains(replica)
             let after = count[replica.serviceName, default: 0] - (removesAvailable ? 1 : 0)
             if after < minimum {
                 held.append(.init(replica: replica, availableAfterDisruption: after, minimumAvailable: minimum))

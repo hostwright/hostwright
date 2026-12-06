@@ -243,6 +243,7 @@ public enum CLICommand: Equatable, Sendable {
     case nodeRemove(ClusterNodeRemoveOptions)
     case nodeReset(ClusterWorkerResetOptions)
     case nodeMetadata(ClusterNodeMetadataOptions)
+    case nodeDrainPreview(ClusterNodeDrainPreviewOptions)
     case nodeStatus(action: NodeStatusCLIAction, output: CLIOutputFormat)
     case restartBudget(options: RestartBudgetCLIOptions)
     case maintenance(options: MaintenanceCLIOptions)
@@ -3084,17 +3085,5 @@ public struct CLIUsageError: Error, Equatable, Sendable {
 
     public init(_ message: String) {
         self.message = message
-    }
-}
-
-public struct CLIRunResult: Equatable, Sendable {
-    public let standardOutput: String
-    public let standardError: String
-    public let exitCode: Int32
-
-    public init(standardOutput: String = "", standardError: String = "", exitCode: Int32 = 0) {
-        self.standardOutput = standardOutput
-        self.standardError = standardError
-        self.exitCode = exitCode
     }
 }

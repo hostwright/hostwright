@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightCore
 
 package struct ClusterInitialUpJournal: Sendable {
     package struct Options: Codable, Equatable, Sendable {
@@ -78,7 +79,8 @@ package struct ClusterInitialUpJournal: Sendable {
     package func begin(
         operation: UUID, project: UUID, planSHA256: String, inputs: ClusterAssignmentRecoveryInputs,
         options: Options, assignments: [UUID: ClusterAssignmentBinding],
-        placementPins: [UUID: ClusterNodeRepository.PlacementPin], authority: ClusterWorkerRemovalAuthority
+        placementPins: [UUID: ClusterNodeRepository.PlacementPin], authority: ClusterWorkerRemovalAuthority,
+        volumeBindings: (localProjectID: String, owners: [String: UUID])? = nil
     ) throws -> Entry {
         guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == Set(assignments.keys),
               assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }),
@@ -96,6 +98,15 @@ package struct ClusterInitialUpJournal: Sendable {
                 guard try connection.query(
                     "SELECT 1 FROM cluster_operation_groups WHERE project_uuid = ? LIMIT 1", bindings: [Self.key(project)]
                 ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
+                if let volumeBindings {
+                    guard HostwrightResourceUUID.legacy(kind: "project", identifier: volumeBindings.localProjectID) == project.uuidString.lowercased(),
+                          Set(volumeBindings.owners.values).isSubset(of: Set(assignments.keys)) else {
+                        throw ClusterVolumeTopologyError.invalidBinding
+                    }
+                    try ClusterVolumeTopologyRepository.bind(
+                        volumeBindings.owners, projectUUID: project, localProjectID: volumeBindings.localProjectID, on: connection
+                    )
+                }
                 try connection.run("""
                     INSERT INTO cluster_operation_groups (
                         cluster_operation_uuid, project_uuid, cluster_plan_sha256, direction, lifecycle_command,
@@ -127,6 +138,16 @@ package struct ClusterInitialUpJournal: Sendable {
     package func load(project: UUID) throws -> Entry? {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction { try Self.load(project: project, on: connection) }
+        }
+    }
+
+    package func hasUnsettledDisruptions(project: UUID) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            !(try connection.query("""
+                SELECT 1 FROM cluster_disruption_permits permits
+                JOIN cluster_operation_groups operations USING (cluster_operation_uuid)
+                WHERE operations.project_uuid = ? AND permits.completed_at_ms IS NULL LIMIT 1
+                """, bindings: [Self.key(project)]).isEmpty)
         }
     }
 

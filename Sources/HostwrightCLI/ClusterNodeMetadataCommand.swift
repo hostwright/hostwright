@@ -4,12 +4,29 @@ import HostwrightScheduler
 import HostwrightState
 
 public struct ClusterNodeMetadataOptions: Equatable, Sendable {
+    enum Change: Equatable, Sendable {
+        case labelsOrTaints(ClusterNodeMetadataChange)
+        case cordon(Bool)
+    }
+
     let identifier: String
-    let change: ClusterNodeMetadataChange
+    let change: Change
     let output: CLIOutputFormat
 
     static func parse(_ arguments: [String]) throws -> Self {
         var fields = Array(arguments.dropFirst())
+        if let action = fields.first, action == "cordon" || action == "uncordon" {
+            let usage = CLIUsageError("Use node cordon or node uncordon with one node name or UUID.")
+            guard fields.indices.contains(1) else { throw usage }
+            let identifier = try CLICommand.validatedNodeIdentifier(fields[1])
+            let output: CLIOutputFormat
+            switch Array(fields.dropFirst(2)) {
+            case [], ["--output", "text"]: output = .text
+            case ["--json"], ["--output", "json"]: output = .json
+            default: throw usage
+            }
+            return Self(identifier: identifier, change: .cordon(action == "cordon"), output: output)
+        }
         let output: CLIOutputFormat = fields.last == "--json" ? .json : .text
         if output == .json { fields.removeLast() }
         let usage = CLIUsageError(
@@ -36,7 +53,7 @@ public struct ClusterNodeMetadataOptions: Equatable, Sendable {
             change = .removeTaint(key: key, effect: effect)
         default: throw usage
         }
-        return Self(identifier: identifier, change: change, output: output)
+        return Self(identifier: identifier, change: .labelsOrTaints(change), output: output)
     }
 
     private static func invalidEffect() -> CLIUsageError {
@@ -49,8 +66,22 @@ public struct ClusterNodeMetadataOptions: Equatable, Sendable {
         )
         guard let repository = environment.clusterNodeRoster?.metadata,
               let node = environment.authorizedClusterNodeMetadataTarget else { throw denied }
+        let id = node.uuidString.lowercased()
         do {
-            try repository.apply(change, to: node)
+            switch change {
+            case .cordon(let cordoned):
+                try repository.setCordoned(cordoned, to: node)
+                if output == .json {
+                    let kind = cordoned ? "node.cordon" : "node.uncordon"
+                    return CLIRunResult(standardOutput: CLIJSON.render(["kind": kind, "nodeUUID": id, "cordoned": cordoned]))
+                }
+                return CLIRunResult(standardOutput: "\(cordoned ? "Cordoned" : "Uncordoned") node \(id).\n")
+            case .labelsOrTaints(let change):
+                try repository.apply(change, to: node)
+                let kind = if case .label = change { "node.label" } else { "node.taint" }
+                if output == .json { return CLIRunResult(standardOutput: CLIJSON.render(["kind": kind, "nodeUUID": id])) }
+                return CLIRunResult(standardOutput: "Updated metadata for node \(id).\n")
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch ClusterNodeMetadataError.targetUnavailable {
@@ -64,11 +95,5 @@ public struct ClusterNodeMetadataOptions: Equatable, Sendable {
         } catch {
             throw HostwrightDiagnostic(code: .stateStoreUnavailable, message: "The daemon could not update node metadata.")
         }
-
-        let id = node.uuidString.lowercased()
-        let kind: String
-        if case .label = change { kind = "node.label" } else { kind = "node.taint" }
-        if output == .json { return CLIRunResult(standardOutput: CLIJSON.render(["kind": kind, "nodeUUID": id])) }
-        return CLIRunResult(standardOutput: "Updated metadata for node \(id).\n")
     }
 }

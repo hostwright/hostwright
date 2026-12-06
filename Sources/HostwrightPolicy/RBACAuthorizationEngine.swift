@@ -197,13 +197,14 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       fields = [:]
     }
     let workerScoped = request.operation == "cluster.image.pull"
-    let projectKeys = workerScoped || request.operation == "explain.placement"
+    let isDrain = request.operation == "node.drain"
+    let projectKeys = workerScoped || isDrain || request.operation == "explain.placement"
       ? ["authorizationProjectID"] : ["projectUUID", "projectID", "project"]
     let project = workerScoped && fields["authorizationProjectID"] == .null
       ? nil : try string(in: fields, keys: projectKeys)
     let resource = try string(
       in: fields,
-      keys: workerScoped ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
+      keys: workerScoped || isDrain ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
     let profileHash = try string(in: fields, keys: ["profileHash"])
     let subcommand = try string(in: fields, keys: ["subcommand", "action", "verb"])
     let commandOperation = try string(in: fields, keys: ["commandOperation"])
@@ -278,12 +279,28 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.clusterNode, .admin)
+    case "node.cordon", "node.uncordon":
+      guard commandOperation == request.operation, subcommand == String(request.operation.dropFirst(5)),
+        declaredMutation == true, project == nil, resource == nil,
+        fields["authorizationProjectID"] == .null,
+        case .string(let nodeID) = fields["authorizationResourceID"], UUID(uuidString: nodeID) != nil else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      return RBACAuthorizationTarget(
+        resource: .clusterNode, verb: .cordon, projectIdentifier: nil,
+        resourceIdentifier: nodeID.lowercased(), profileHash: profileHash)
     case "node.label", "node.taint":
       guard commandOperation == request.operation, subcommand == String(request.operation.dropFirst(5)),
         declaredMutation == true, project == nil, resource == nil else {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.clusterNode, .update)
+    case "node.drain":
+      guard commandOperation == request.operation, subcommand == "drain", declaredMutation == false,
+        let project, let resource, UUID(uuidString: project)?.uuidString.lowercased() == project,
+        UUID(uuidString: resource)?.uuidString.lowercased() == resource,
+        profileHash == nil else { throw RBACAuthorizationError.invalidTarget }
+      (resourceKind, verb) = (.clusterNode, .admin)
     case "cluster.init":
       guard subcommand == "init", declaredMutation == true, project == nil, resource == nil else {
         throw RBACAuthorizationError.invalidTarget

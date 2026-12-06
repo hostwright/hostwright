@@ -8,6 +8,7 @@ import HostwrightRuntime
 import HostwrightSecrets
 import Synchronization
 @testable import HostwrightState
+import HostwrightStorage
 import XCTest
 
 final class ClusterWorkerPlacementPlannerTests: XCTestCase {
@@ -558,6 +559,103 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertEqual(prepared.clusterScope?.fencingToken, offer.fencingToken)
             XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: fixture.store).current(project: worker.project)?.binding, prior)
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+        }
+    }
+
+    func testConfirmedWorkerAssignmentProvisionsAndDetachesOnlyItsOwnNamedVolume() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store)
+            try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
+            let directory = fixture.directory.path
+            let canonicalDirectory = directory.hasPrefix("/var/") ? "/private" + directory : directory
+            let providerRoot = URL(fileURLWithPath: canonicalDirectory).appendingPathComponent("provider")
+            let provider = try LocalStorageProvider(rootURL: providerRoot, totalCapacityBytes: 16 * 1_024 * 1_024)
+            var environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
+            environment.storageProvider = { provider }
+            environment.storageProviderRootURL = { providerRoot }
+            let engine = ClusterWorkerLifecyclePlanning(environment: environment)
+            let digest = String(repeating: "a", count: 64)
+            let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+                version: 3
+                project: demo
+                volumes:
+                  data: {capacity: 1MiB}
+                  archive: {capacity: 1MiB}
+                services:
+                  api:
+                    image: registry.example/api@sha256:\(digest)
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                    volumes: ["data:/var/lib/api"]
+                  db:
+                    image: registry.example/db@sha256:\(digest)
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                    volumes: ["archive:/var/lib/db"]
+                """))
+            let map = try ClusterPlacementMap(projectUUID: worker.project, replicas: [
+                .init(serviceName: "api", replicaIndex: 0, nodeUUID: worker.worker, epoch: 1),
+                .init(serviceName: "db", replicaIndex: 0, nodeUUID: worker.control, epoch: 1)
+            ])
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = .sortedKeys
+            let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
+                canonicalPlacementMapJSON: String(decoding: encoder.encode(map), as: UTF8.self))
+            let offer = try ClusterAssignmentOffer(
+                assignmentUUID: UUID(), projectUUID: worker.project, generation: 1, fencingToken: UUID(), inputs: inputs
+            )
+            let authority = try worker.sessionAuthority()
+            let generations: [UUID: Int64] = [worker.worker: 1, worker.control: 1]
+            let preview = try engine.preview(options: fixture.options(command: .up, dryRun: true),
+                offer: offer, operationUUID: worker.operation, assignmentGenerations: generations, authority: authority)
+            let state = StorageStateRepository(store: worker.store)
+            XCTAssertTrue(try state.loadVolumes(projectID: preview.projectID).isEmpty)
+            let options = fixture.options(command: .up, dryRun: false, confirmation: preview.planSHA256)
+            let result = try fixture.wait {
+                try await engine.executeOffer(options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority)
+            }
+            XCTAssertEqual(result.status, .succeeded, result.recoveryHintRedacted)
+            let volumes = try state.loadVolumes(projectID: preview.projectID)
+            XCTAssertEqual(volumes.map(\.name), ["data"])
+            let volume = try XCTUnwrap(volumes.first)
+            XCTAssertEqual(volume.topologyNodeID, worker.worker.uuidString.lowercased())
+            let attachment = try XCTUnwrap(state.loadAttachments(volumeID: volume.id).first)
+            XCTAssertEqual(attachment.nodeUUID, volume.topologyNodeID)
+            XCTAssertEqual(attachment.path, "/var/lib/api")
+
+            let stagingPath = try XCTUnwrap(attachment.stagingPath)
+            let retained = URL(fileURLWithPath: stagingPath).appendingPathComponent("retained.txt")
+            try Data("retain".utf8).write(to: retained)
+            try fixture.wait { await fixture.adapter.setPreserveExistingOwnershipFenceOnMutation(true) }
+            let predecessor = try offer.confirmed(nodePlanSHA256: preview.planSHA256)
+            let downOffer = try ClusterAssignmentOffer(
+                assignmentUUID: UUID(), projectUUID: worker.project, generation: 2, fencingToken: UUID(), inputs: inputs
+            )
+            let schedule = try ClusterReplicaActionGraph(manifest: ManifestValidator.validated(manifest),
+                placements: map, controlNodeUUID: worker.control).downReplicaSchedule()
+            let wave = try XCTUnwrap(schedule.waves.firstIndex { $0.contains { $0.nodeUUID == worker.worker } })
+            let scheduleSHA256 = try schedule.sha256()
+            let downOperation = UUID()
+            let downGenerations: [UUID: Int64] = [worker.worker: 2, worker.control: 2]
+            let downPreview = try engine.previewDown(options: fixture.options(command: .down, dryRun: true),
+                offer: downOffer, operationUUID: downOperation, assignmentGenerations: downGenerations,
+                predecessor: predecessor, previousOperation: worker.operation, scheduleSHA256: scheduleSHA256, authority: authority)
+            XCTAssertEqual(try state.loadAttachment(id: attachment.id)?.checkpoint, .attachedCommitted)
+            let down = try fixture.wait {
+                try await engine.executeDownOffer(
+                    options: fixture.options(command: .down, dryRun: false, confirmation: downPreview.planSHA256),
+                    offer: downOffer, operationUUID: downOperation, assignmentGenerations: downGenerations,
+                    previousOperation: worker.operation, scheduleSHA256: scheduleSHA256,
+                    wave: .init(predecessor: predecessor, index: wave), authority: authority, requireLiveSession: {}
+                )
+            }
+            XCTAssertEqual(down.status, .succeeded, down.recoveryHintRedacted)
+            XCTAssertEqual(try state.loadAttachment(id: attachment.id)?.checkpoint, .detachedCommitted)
+            XCTAssertEqual(try Data(contentsOf: retained), Data("retain".utf8))
+            XCTAssertEqual(try state.loadVolumes(projectID: preview.projectID), volumes)
         }
     }
 

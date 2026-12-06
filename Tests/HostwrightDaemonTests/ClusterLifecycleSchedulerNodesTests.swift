@@ -126,6 +126,70 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         let nextReplica: Int?
     }
 
+    func testCordonFencesPlacementAndUncordonRestoresEligibility() throws {
+        try withStore { store, _ in
+            let fixture = try Fixture(store: store, enrolled: true, now: Date())
+            let report = try fixture.report()
+            try fixture.record(report)
+            let roster = ClusterNodeRepository(store: fixture.store)
+            let node = try XCTUnwrap(roster.load(nameOrUUID: "worker", now: fixture.now))
+            let pin = ClusterNodeRepository.PlacementPin(
+                name: node.name, metadataDigest: try XCTUnwrap(node.placementMetadataDigest()), report: report
+            )
+            var environment = CLIEnvironment.live
+            environment.clusterNodeRoster = roster
+            func prepare(_ action: String, identifier: String = "worker", declaredID: String? = nil) throws -> CLIControlPreparedCommand {
+                let route = try CLIControlRoute.classify(arguments: ["node", action, identifier, "--json"])
+                    .withAuthorizationScope(.init(projectIdentifier: nil, resourceIdentifier: declaredID))
+                XCTAssertTrue(route.mutating)
+                let prepared = try CLIControlCommandExecutor.prepare(
+                    request: ControlRequestEnvelope(requestID: UUID().uuidString, operation: route.operation, body: route.requestBody()),
+                    environment: environment
+                )
+                return try XCTUnwrap(prepared)
+            }
+            func checkPin() throws {
+                try fixture.store.withValidatedConnection(readOnly: true) {
+                    try ClusterNodeRepository.requirePlacementPins([fixture.worker: pin], on: $0)
+                }
+            }
+            let unbound = HostwrightCLI.run(arguments: ["node", "cordon", "worker"], environment: environment)
+            XCTAssertNotEqual(unbound.exitCode, 0)
+            XCTAssertThrowsError(try prepare("cordon", declaredID: UUID().uuidString.lowercased()))
+
+            let cordon = try prepare("cordon")
+            XCTAssertEqual(cordon.route.authorizationScope.resourceIdentifier, fixture.worker.uuidString.lowercased())
+            try checkPin()
+            for _ in 0..<2 {
+                let result = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: cordon))
+                XCTAssertEqual(result.exitCode, 0, result.standardError)
+                let response = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+                XCTAssertEqual(response["cordoned"] as? Bool, true)
+            }
+            XCTAssertEqual(try fixture.snapshot().exclusions[fixture.worker], "cordoned")
+            XCTAssertThrowsError(try checkPin()) {
+                XCTAssertEqual($0 as? SchedulerAdmissionError, .staleInput(field: "cluster-placement"))
+            }
+
+            let uncordon = try prepare("uncordon", identifier: fixture.worker.uuidString.lowercased())
+            XCTAssertEqual(try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: uncordon)).exitCode, 0)
+            XCTAssertTrue(try fixture.snapshot().input.nodes.contains { $0.nodeID == fixture.worker })
+            try checkPin()
+            let events = try fixture.store.events.loadAll().map(\.type).filter {
+                $0 == "cluster.node.cordoned" || $0 == "cluster.node.uncordoned"
+            }
+            XCTAssertEqual(events.sorted(), ["cluster.node.cordoned", "cluster.node.uncordoned"])
+
+            _ = try ClusterWorkerRemovalRepository(store: fixture.store).revokeWorker(
+                fixture.worker, authority: fixture.authority, operationUUID: UUID(), now: fixture.now
+            )
+            XCTAssertThrowsError(try roster.metadata.setCordoned(true, to: fixture.worker)) {
+                XCTAssertEqual($0 as? ClusterNodeMetadataError, .targetUnavailable)
+            }
+            XCTAssertEqual(try fixture.snapshot().exclusions[fixture.worker], "revoked")
+        }
+    }
+
     func testPlacementUsesTheRosterUUIDAndEachNodesOwnCapacityAndPressure() throws {
         try withFixture { fixture in
             let controlCapacity = try ClusterControlCapacitySampler(store: fixture.store)
@@ -399,6 +463,16 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 expectedPressurePosture: pressure.posture.pressure, leaseCreatedAt: timestamp,
                 leaseExpiresAt: ISO8601DateFormatter().string(from: fixture.now.addingTimeInterval(60))
             )
+            try nodeMetadata.setCordoned(true, to: fixture.worker)
+            XCTAssertThrowsError(try repository.applyDecision(
+                decisionID: decision.decisionID, projectUUID: fixture.project, workloadID: workload.workloadID,
+                expectedInputDigest: artifact.inputDigest, currentAuthority: issued
+            )) {
+                XCTAssertEqual(($0 as? SchedulerAdmissionError)?.stableKey, "stale-input:node-placement-metadata")
+            }
+            XCTAssertEqual(try apply().error?.code, "schedulerApplyRejected")
+            try nodeMetadata.setCordoned(false, to: fixture.worker)
+
             try nodeMetadata.apply(.setTaint(try NodeTaint(key: "dedicated", effect: .noSchedule)), to: fixture.worker)
             let tainted = try authority(fixture.project, decision, nil)
             XCTAssertThrowsError(try tainted.currentAuthority(for: binding)) {

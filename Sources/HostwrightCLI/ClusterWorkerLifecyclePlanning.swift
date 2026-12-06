@@ -30,7 +30,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             try LifecycleCommandPlanCompiler().compileAssigned(
                 options: options, preparation: preparation, store: store, binding: binding,
                 operationUUID: operationUUID, assignmentGenerations: assignmentGenerations,
-                runtimePreparedSlice: true
+                runtimePreparedSlice: true, namedVolumeSources: namedVolumeSources
             )
         }.compiled.plan
     }
@@ -47,7 +47,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         ))
         return try ClusterWorkerAssignmentJournal(store: store).preview(offer, operationUUID: operationUUID, authority: authority) { input in
             let assigned = try ClusterWorkerPlacementPlanner.placement(
-                for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command)
+                for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command),
+                namedVolumeSources: namedVolumeSources
             )
             return try prepare(options: options, input: input) { preparation in
                 try LifecycleCommandPlanCompiler().compileOffered(
@@ -80,7 +81,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             let assigned = try ClusterWorkerPlacementPlanner.placement(
                 for: input, assignmentGenerations: assignmentGenerations, mode: .down,
                 down: .init(assignmentUUID: offer.assignmentUUID, previousAssignmentUUID: predecessor.assignmentUUID, previousOperationUUID: previousOperation,
-                            scheduleSHA256: scheduleSHA256)
+                            scheduleSHA256: scheduleSHA256), namedVolumeSources: namedVolumeSources
             )
             return try prepare(options: options, input: input) { preparation in
                 try LifecycleCommandPlanCompiler().compileOffered(
@@ -140,7 +141,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             try requireLiveSession()
             let input = ClusterAssignmentPlanningInput(accepted: assignment)
             let placement = try ClusterWorkerPlacementPlanner.placement(for: input, assignmentGenerations: assignmentGenerations,
-                                                                         mode: .down, down: expectedDown)
+                mode: .down, down: expectedDown, namedVolumeSources: namedVolumeSources)
             guard plan.clusterScope == placement.scope else { throw ClusterAssignmentStateError.invalidBinding }
             let (compiled, preparation) = try restoreAssigned(plan, options: initialOptions, input: input, slice: placement.slice)
             return try execute(compiled: compiled, preparation: preparation, options: options, scheduler: scheduler, assignment: assignment,
@@ -181,6 +182,13 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         )
     }
 
+    private func namedVolumeSources(_ manifest: HostwrightManifest, _ projectUUID: UUID) -> [String: String] {
+        StorageLifecycleCoordinator.namedVolumeSources(
+            manifest: manifest, projectResourceUUID: projectUUID.uuidString.lowercased(),
+            providerRootURL: environment.storageProviderRootURL()
+        )
+    }
+
     private func previewOptions(_ options: LifecycleCLIOptions) -> LifecycleCLIOptions {
         LifecycleCLIOptions(
             command: options.command, manifestPath: options.manifestPath, serviceNames: options.serviceNames,
@@ -208,7 +216,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             try requireLiveSession()
             let input = ClusterAssignmentPlanningInput(accepted: assignment)
             let assigned = try ClusterWorkerPlacementPlanner.placement(
-                for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command)
+                for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command),
+                namedVolumeSources: namedVolumeSources
             )
             let existing = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256)
             if let group = existing, group.status == .succeeded {
@@ -248,7 +257,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 preparation = prepared.preparation
                 compiled = try compiler.compileAssigned(
                     options: options, preparation: preparation, store: store, binding: binding, operationUUID: operationUUID,
-                    assignmentGenerations: assignmentGenerations, runtimePreparedSlice: true
+                    assignmentGenerations: assignmentGenerations, runtimePreparedSlice: true, namedVolumeSources: namedVolumeSources
                 )
             }
             return try execute(

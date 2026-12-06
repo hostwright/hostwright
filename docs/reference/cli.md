@@ -55,6 +55,7 @@ hostwright registry provenance status <absolute-manifest-path> [--service <name>
 hostwright registry provenance resume <operation-group-uuid> --confirm-plan <sha256> [--signing-key-ref <typed-secret-reference>] [--state-db <path>] [--json | --output text|json]
 hostwright image inspect <reference>... [--runtime-provider auto|apple-cli|containerization] [--output text|json]
 hostwright image pull <reference> [--platform linux/arm64|linux/amd64] [--offline] [--progress none|plain] [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--output text|json]
+hostwright image pull <digest-pinned-reference> --node <name|UUID> [--platform linux/arm64|linux/amd64] [--runtime-provider auto|apple-cli|containerization] [--output text|json]
 hostwright image push <reference> [--platform linux/arm64|linux/amd64] [--offline] [--progress none|plain] [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--output text|json]
 hostwright image tag <source> <target> [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--output text|json]
 hostwright image load --input <absolute-path> --reference <expected-reference>... [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--output text|json]
@@ -297,6 +298,11 @@ Severity, minimum age, exploitability, and fix-availability selectors are ANDed.
 No registry credential, username, access token, refresh token, helper stderr, or auth-file content is written to command arguments, state, output, or diagnostics. Registry commands authenticate and report capability; image commands consume only provider-managed authentication and never copy credentials into their request, argv, state, progress, or result.
 
 ## `hostwright image ...`
+
+With `--node`, the control daemon prepares the digest-pinned image on an
+enrolled worker. The worker verifies the local manifest and platform after the
+pull and returns a lock tied to its node UUID. Specify `--platform` for a target
+other than the default `linux/arm64`.
 
 Provides versioned `inspect`, `pull`, `push`, `tag`, `load`, `save`, `build`, `delete`, and `prune` contracts. Apple `container` is the full image provider after exact version and capability negotiation. The Containerization helper exposes structured inspection only; every image mutation reports unavailable before a provider effect.
 

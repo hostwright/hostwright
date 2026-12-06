@@ -526,6 +526,13 @@ enum DaemonClusterHeartbeats {
                     return try await collector.collect(
                         request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority
                     )
+                }, prepareImage: { request, handoff, requireLiveSession in
+                    let authority = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
+                    return try await ClusterWorkerImagePreparation.pull(request, authority: authority, store: store,
+                        environment: execution.environment, requireLiveSession: {
+                            try requireLiveSession()
+                            _ = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
+                        })
                 }, onOrdinaryLinkState: { state, operationUUID in
                     recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: credential.nodeUUID, events: store.events)
                 }

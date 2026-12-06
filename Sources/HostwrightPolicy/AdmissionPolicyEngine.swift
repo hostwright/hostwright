@@ -470,9 +470,11 @@ public struct AdmissionPolicyEngine: Sendable {
   private static func target(
     operation: String, fields: [String: ControlPlaneJSONValue]
   ) throws -> String {
-    let project = try oneString(fields, keys: ["projectUUID", "projectID", "project"])
-    let resource = try oneString(
-      fields, keys: ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
+    let projectKeys = operation == "cluster.image.pull" ? ["authorizationProjectID"] : ["projectUUID", "projectID", "project"]
+    let project = operation == "cluster.image.pull" && fields["authorizationProjectID"] == .null
+      ? nil : try oneString(fields, keys: projectKeys)
+    let resourceKeys = operation == "cluster.image.pull" ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"]
+    let resource = try oneString(fields, keys: resourceKeys)
     return "operation:\(operation)|project:\(project ?? "-")|resource:\(resource ?? "-")"
   }
 

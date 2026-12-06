@@ -155,6 +155,13 @@ public enum CLIControlCommandExecutor {
             executionEnvironment = prepared.environment
         }
         executionEnvironment.interactiveOutputByteLimit = CLIControlResultContract.maximumCombinedOutputBytes
+        if case .image(let options) = command, options.clusterNodeIdentifier != nil,
+           let caller = executionEnvironment.clusterLifecycleCaller {
+            executionEnvironment = executionEnvironment.authorizingClusterLifecycle(
+                as: caller.actor.identifier, caller: .init(request: request, actor: caller.actor)
+            )
+            executionEnvironment.authorizedClusterImageWorker = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
+        }
         if case .nodeMetadata = command {
             executionEnvironment.authorizedClusterNodeMetadataTarget = route.authorizationScope.resourceIdentifier
                 .flatMap(UUID.init(uuidString:))

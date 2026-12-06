@@ -1,0 +1,105 @@
+import Foundation
+import HostwrightControlPlane
+import HostwrightCore
+import HostwrightRuntime
+import HostwrightState
+
+package struct ClusterWorkerImagePullRequest: Codable, Equatable, Sendable {
+    package let requestUUID: UUID
+    package let nodeUUID: UUID
+    package let reference: String
+    package let platform: String
+    package let provider: RuntimeProviderSelection
+    package let controlRelease: String
+
+    package init(nodeUUID: UUID, reference: String, platform: String, provider: RuntimeProviderSelection) throws {
+        requestUUID = UUID()
+        self.nodeUUID = nodeUUID
+        self.reference = reference
+        self.platform = platform
+        self.provider = provider
+        controlRelease = HostwrightIdentity.version
+        try validate()
+    }
+
+    package static func pinnedDigest(for reference: String) throws -> String {
+        let reference = try RuntimeImageLifecycleContract.validatedReference(reference)
+        let parts = reference.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty else { throw RuntimeImageDigestLockError.invalidReference }
+        return try RuntimeImageLifecycleContract.validatedDigest(String(parts[1]))
+    }
+
+    package func requireMatching(_ lock: RuntimeImageDigestLock) throws {
+        let target = try RuntimeImageLifecycleContract.parsedPlatform(platform)
+        guard lock.nodeUUID == nodeUUID, lock.requestedReference == reference,
+              lock.descriptorDigest == (try Self.pinnedDigest(for: reference)), lock.operatingSystem == target.operatingSystem,
+              lock.architecture == target.architecture, provider.explicitProviderID.map({ $0 == lock.providerID }) ?? true else {
+            throw RuntimeImageDigestLockError.evidenceMismatch
+        }
+    }
+
+    fileprivate func validate() throws {
+        try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: controlRelease).require(.assignment)
+        _ = try Self.pinnedDigest(for: reference)
+        _ = try RuntimeImageLifecycleContract.parsedPlatform(platform)
+    }
+}
+
+enum ClusterWorkerImagePullWire {
+    static let marker = Data([52])
+    private static let maximumBytes = 8_192
+    typealias Handler = @Sendable (
+        ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+    ) async throws -> RuntimeImageDigestLock
+
+    private struct Reply: Codable {
+        let requestUUID: UUID
+        let lock: RuntimeImageDigestLock
+    }
+
+    static func send(
+        _ request: ClusterWorkerImagePullRequest, on stream: ClusterQUICStream, authorize: @Sendable () throws -> Void
+    ) async throws -> RuntimeImageDigestLock {
+        try request.validate()
+        let requestBytes = try ControlPlaneCanonicalJSON.encode(request)
+        try authorize()
+        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
+        try authorize()
+        try await stream.sendFrame(requestBytes, maximumPayloadBytes: maximumBytes)
+        try await stream.finishSending()
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        try request.requireMatching(reply.lock)
+        try authorize()
+        return reply.lock
+    }
+
+    static func serve(
+        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, handler: Handler
+    ) async throws {
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
+              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let request = try JSONDecoder().decode(ClusterWorkerImagePullRequest.self, from: bytes)
+        try request.validate()
+        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let now = try ClusterEnrolledLinkHandshake.milliseconds()
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
+        let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        let lock = try await handler(request, handoff, requireLiveSession)
+        try request.requireMatching(lock)
+        try requireLiveSession()
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let reply = Reply(requestUUID: request.requestUUID, lock: lock)
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
+        try await stream.finishSending()
+    }
+}

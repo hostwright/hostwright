@@ -89,6 +89,10 @@ public enum CLIControlAuthorizationScopeResolver {
         arguments: [String],
         environment: CLIEnvironment
     ) throws -> CLIControlAuthorizationScope {
+        if case .image(let options) = command, let identifier = options.clusterNodeIdentifier {
+            let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: identifier)
+            return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())
+        }
         if case .nodeRemove(let options) = command {
             let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())

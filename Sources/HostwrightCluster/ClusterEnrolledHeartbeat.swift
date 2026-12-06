@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightRuntime
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightState
@@ -204,6 +205,22 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
 
+        package func prepareImage(
+            _ request: ClusterWorkerImagePullRequest, timeout: Duration, authorize: @escaping @Sendable () throws -> Void
+        ) async throws -> RuntimeImageDigestLock {
+            guard worker.identity.nodeID == ClusterNodeID(uuid: request.nodeUUID) else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+            return try await withQUICTimeout(timeout) {
+                let stream = try await openStream(priority: .bulk)
+                defer { stream.cancel() }
+                return try await ClusterWorkerImagePullWire.send(request, on: stream) {
+                    try requireUnfenced()
+                    try authorize()
+                }
+            }
+        }
+
         package func prepareRotation(timeout: Duration) async throws -> ClusterWorkerCertificateRotationRequest {
             guard case .prepared(let request) = try await rotation(.prepare, timeout: timeout) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
@@ -372,6 +389,8 @@ package enum ClusterEnrolledHeartbeat {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
+            async throws -> RuntimeImageDigestLock)? = nil,
         onOrdinaryLinkState: (@Sendable (LinkState, UUID) -> Void)? = nil
     ) async throws {
         do {
@@ -406,7 +425,7 @@ package enum ClusterEnrolledHeartbeat {
                                 try await serveRequest(
                                     on: stream, marker: marker, link: link, session: session, purpose: purpose, sample: sample,
                                     removal: removal, rotation: rotation, planSlice: planSlice, executeSlice: executeSlice,
-                                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness
+                                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, prepareImage: prepareImage
                                 )
                             }
                         } catch {}
@@ -427,7 +446,7 @@ package enum ClusterEnrolledHeartbeat {
         removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)?,
         executeSlice: ClusterWorkerExecuteSliceWire.Handler?, deliverReadiness: ClusterWorkerReadinessWire.Handler?,
-        collectReadiness: ClusterWorkerReadinessCollectionWire.Handler?
+        collectReadiness: ClusterWorkerReadinessCollectionWire.Handler?, prepareImage: ClusterWorkerImagePullWire.Handler?
     ) async throws {
         switch marker {
         case let request? where purpose == .heartbeat && [capacityRequest, versionedCapacityRequest].contains(request):
@@ -446,6 +465,9 @@ package enum ClusterEnrolledHeartbeat {
         case ClusterWorkerReadinessCollectionWire.marker where purpose == .heartbeat:
             guard let collectReadiness else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerReadinessCollectionWire.serve(on: stream, session: session, handler: collectReadiness)
+        case ClusterWorkerImagePullWire.marker where purpose == .heartbeat:
+            guard let prepareImage else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try await ClusterWorkerImagePullWire.serve(on: stream, link: link, session: session, handler: prepareImage)
         case ClusterWorkerRotationWire.marker:
             guard let rotation else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRotationWire.serve(

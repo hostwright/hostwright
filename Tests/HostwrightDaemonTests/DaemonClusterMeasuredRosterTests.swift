@@ -15,6 +15,7 @@ import HostwrightCore
 import HostwrightHealth
 import HostwrightManifest
 import HostwrightReconciler
+import HostwrightRuntime
 import HostwrightScheduler
 @testable import HostwrightDaemon
 import HostwrightPolicy
@@ -909,11 +910,13 @@ struct MeasuredWorkerLink: Sendable {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         pressureProbe: (any HostPressureProbe)? = nil,
+        prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
+            async throws -> RuntimeImageDigestLock)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
     ) async throws -> Result {
         try await withTransport(
             workerStore: workerStore, planSlice: planSlice, executeSlice: executeSlice,
-            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, pressureProbe: pressureProbe
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, pressureProbe: pressureProbe, prepareImage: prepareImage
         ) { session, timeout, _, _ in
             try await body(session, timeout)
         }
@@ -928,6 +931,8 @@ struct MeasuredWorkerLink: Sendable {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         pressureProbe: (any HostPressureProbe)? = nil,
+        prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
+            async throws -> RuntimeImageDigestLock)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
     ) async throws -> Result {
         let timeout = Duration.seconds(5)
@@ -963,7 +968,8 @@ struct MeasuredWorkerLink: Sendable {
                         }
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
                     }, planSlice: planSlice, executeSlice: executeSlice,
-                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, onOrdinaryLinkState: { state, operationUUID in
+                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
+                    prepareImage: prepareImage, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {
                             DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)
                         }

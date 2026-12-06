@@ -24,7 +24,7 @@ extension ClusterInitialUpJournal {
 
     static func projectStatus(project: UUID, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection) throws -> ProjectStatus? {
         try requireAuthority(authority, on: connection)
-        guard let previous = try load(project: project, on: connection), previous.options.matches(authority) else { return nil }
+        guard let previous = try load(project: project, on: connection), previous.options.matchesStatusAuthority(authority) else { return nil }
         let teardown = try teardownEntryForStatus(previous, authority: authority, on: connection)
         let entry = teardown ?? previous
         let nodes = Dictionary(uniqueKeysWithValues: try entry.assignments.map { node, binding in

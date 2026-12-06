@@ -35,8 +35,12 @@ package struct ClusterInitialUpJournal: Sendable {
         }
 
         package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
+            membershipEpoch == authority.membershipEpoch && matchesStatusAuthority(authority)
+        }
+
+        func matchesStatusAuthority(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
             initialUpVersion == 1 && clusterUUID == authority.clusterUUID && controlNodeUUID == authority.controlNodeUUID
-                && membershipEpoch == authority.membershipEpoch && certificateGeneration == authority.authorityGeneration
+                && membershipEpoch > 0 && membershipEpoch <= authority.membershipEpoch && certificateGeneration == authority.authorityGeneration
                 && authoritySHA256 == authority.authoritySHA256
         }
     }
@@ -579,11 +583,12 @@ extension ClusterInitialUpJournal {
     static func teardownEntryForStatus(
         _ previous: Entry, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
     ) throws -> Entry? {
-        try readTeardownEntry(previous, authority: authority, on: connection)?.0
+        try readTeardownEntry(previous, authority: authority, on: connection, allowsHistoricalEpoch: true)?.0
     }
 
     private static func readTeardownEntry(
-        _ previous: Entry, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
+        _ previous: Entry, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection,
+        allowsHistoricalEpoch: Bool = false
     ) throws -> (Entry, TeardownScope, TeardownProgress)? {
         let project = previous.projectUUID
         let rows = try connection.query("""
@@ -600,8 +605,8 @@ extension ClusterInitialUpJournal {
         let scope = try JSONDecoder().decode(TeardownScope.self, from: Data(options.utf8))
         let progress = try JSONDecoder().decode(TeardownProgress.self, from: Data(outcomes.utf8))
         let nodes = Set(previous.assignments.keys)
-        guard scope.previousOperationUUID == previous.operationUUID,
-              scope.options.matches(authority), scope.options.recoveryAuthorization == nil else {
+        let currentScope = allowsHistoricalEpoch ? scope.options.matchesStatusAuthority(authority) : scope.options.matches(authority)
+        guard scope.previousOperationUUID == previous.operationUUID, currentScope, scope.options.recoveryAuthorization == nil else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         var assignments: [UUID: ClusterAssignmentBinding] = [:]

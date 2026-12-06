@@ -155,12 +155,23 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             XCTAssertEqual(request.binding, binding)
             return request.targets == [localTarget] ? [localReady] : [ready]
         }) { session, timeout in
+            let foreign = try request(node: UUID())
             do {
-                _ = try await session.planSlice(request(node: UUID()), timeout: timeout)
+                _ = try await session.planSlice(foreign, timeout: timeout)
                 XCTFail("The TLS-observed worker did not match the request target.")
             } catch {
                 XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
             }
+            do {
+                _ = try await session.executeSlice(foreign, confirmation: binding.nodePlanSHA256, timeout: timeout)
+                XCTFail("The enrolled worker link must refuse execution for another node.")
+            } catch {
+                XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+            }
+            XCTAssertTrue(seen.withLock { $0.isEmpty })
+            XCTAssertTrue(confirmed.withLock { $0.isEmpty })
+            let capacity = try await session.readCompatibleCapacity(timeout: timeout)
+            XCTAssertEqual(capacity.capacity.nodeID, fixture.workerID)
             let wrongRelease = HostwrightIdentity.version == "0.0.1" ? "0.0.2" : "0.0.1"
             let skewed = try request(node: fixture.workerID, release: wrongRelease)
             do {

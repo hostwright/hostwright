@@ -95,6 +95,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
+    private let teardown: DaemonClusterDownCommand
     private let pending = Mutex<[String: Pending]>([:])
 
     init(
@@ -105,11 +106,15 @@ final class DaemonClusterLifecycleCommand: Sendable {
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
         dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
+        teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization)
     }
 
     func run(
         _ options: LifecycleCLIOptions, text: String, subject: String, caller: ClusterLifecycleCaller? = nil
     ) async throws -> CLIRunResult {
+        if options.command == .down {
+            return try await teardown.run(options, text: text, subject: subject, caller: caller)
+        }
         guard options.command == .up, options.cluster, options.serviceNames.isEmpty, options.stateDatabasePath == nil,
               options.runtimeProvider == .automatic, options.workloadProfileID == nil,
               options.dryRun == (options.confirmationPlanSHA256 == nil),
@@ -134,6 +139,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 )
             }
         }
+        try requireCurrentUp(project: project)
         guard try store.operationGroups.latest(groupIdempotencyKey: key) == nil, try journal.load(project: project) == nil else {
             throw HostwrightDiagnostic(code: .daemonConflict, message: "This project already has a confirmed cluster up. Retry its exact plan digest.")
         }
@@ -305,6 +311,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     }
 
     private func replay(_ entry: ClusterInitialUpJournal.Entry, options: LifecycleCLIOptions) async throws -> CLIRunResult {
+        try requireCurrentUp(project: entry.projectUUID)
         guard let authority = try dispatch.repository.controlAuthority(), entry.options.matches(authority) else {
             throw DaemonClusterWorkerLifecycleDispatch.DispatchError.controlUnavailable
         }
@@ -346,6 +353,12 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let status = outcomes.count == 1 ? outcomes[0].status : (success ? "succeeded" : "incomplete")
         return try render(digest: entry.planSHA256, operation: entry.operationUUID, status: status,
                           nodes: outcomes, options: options, success: success)
+    }
+
+    private func requireCurrentUp(project: UUID) throws {
+        guard try !journal.hasTeardown(project: project) else {
+            throw HostwrightDiagnostic(code: .daemonConflict, message: "A confirmed cluster Down superseded this Up operation.")
+        }
     }
 
     private func execute(

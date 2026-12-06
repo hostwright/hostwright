@@ -6,6 +6,20 @@ import HostwrightState
 package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package enum Command: String, Codable, Sendable { case up, down, remove, update }
 
+    package struct Down: Codable, Equatable, Sendable {
+        package let predecessor: ClusterAssignmentBinding
+        package let previousOperationUUID: UUID
+        package let scheduleSHA256: String
+        package let wave: Int?
+
+        package init(predecessor: ClusterAssignmentBinding, previousOperationUUID: UUID, scheduleSHA256: String, wave: Int? = nil) {
+            self.predecessor = predecessor
+            self.previousOperationUUID = previousOperationUUID
+            self.scheduleSHA256 = scheduleSHA256
+            self.wave = wave
+        }
+    }
+
     private struct Generation: Codable, Equatable, Sendable {
         let nodeUUID: UUID
         let generation: Int64
@@ -20,12 +34,13 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package let timeoutSeconds: Int
     package let parallelism: Int
     package let controlRelease: String
+    package let down: Down?
     private let generations: [Generation]
 
     package init(
         requestUUID: UUID = UUID(), targetNodeUUID: UUID, operationUUID: UUID,
         binding: ClusterAssignmentBinding? = nil, offer: ClusterAssignmentOffer? = nil, command: Command, timeoutSeconds: Int,
-        parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version
+        parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version, down: Down? = nil
     ) throws {
         self.requestUUID = requestUUID
         self.targetNodeUUID = targetNodeUUID
@@ -36,6 +51,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         self.timeoutSeconds = timeoutSeconds
         self.parallelism = parallelism
         self.controlRelease = controlRelease
+        self.down = down
         generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
             .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
         try validate()
@@ -51,6 +67,17 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
               Set(generations.map(\.nodeUUID)).count == generations.count, generations.allSatisfy({ $0.generation > 0 }),
               assignmentGenerations[targetNodeUUID] == (binding?.generation ?? offer?.generation) else {
             throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        guard (command == .down) == (down != nil) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        if let down {
+            let previous = down.predecessor
+            guard let offer, offer.projectUUID == previous.projectUUID, previous.generation < Int64.max,
+                  offer.generation == previous.generation + 1, offer.assignmentUUID != previous.assignmentUUID,
+                  offer.fencingToken != previous.fencingToken, operationUUID != down.previousOperationUUID,
+                  offer.inputs.manifestSHA256 == previous.manifestSHA256, offer.inputs.placementMapSHA256 == previous.placementMapSHA256,
+                  down.scheduleSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil, down.wave.map({ $0 >= 0 }) ?? true else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
         }
         _ = try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: controlRelease)
     }
@@ -69,6 +96,7 @@ enum ClusterWorkerPlanSliceWire {
 
     static func send(_ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream) async throws -> String {
         try request.validate()
+        guard request.down?.wave == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let offer = request.offer != nil
         try await stream.sendFrame(offer ? offerMarker : marker, maximumPayloadBytes: 1)
         try await stream.sendFrame(
@@ -101,7 +129,7 @@ enum ClusterWorkerPlanSliceWire {
         }
         let request = try JSONDecoder().decode(ClusterWorkerPlanSliceRequest.self, from: bytes)
         try request.validate()
-        guard (request.offer != nil) == isOffer, try ControlPlaneCanonicalJSON.encode(request) == bytes else {
+        guard (request.offer != nil) == isOffer, request.down?.wave == nil, try ControlPlaneCanonicalJSON.encode(request) == bytes else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.controlRelease).require(.assignment)

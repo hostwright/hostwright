@@ -15,13 +15,53 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord? = nil,
         requireLiveSession: () throws -> Void = {}
     ) throws -> Admission {
+        try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+                   predecessor: nil, requireLiveSession: requireLiveSession)
+    }
+
+    package func acceptDown(
+        _ binding: ClusterAssignmentBinding, replacing previous: ClusterAssignmentBinding, previousOperation: UUID,
+        inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        intent: OperationGroupRecord, requireLiveSession: () throws -> Void
+    ) throws -> Admission {
+        guard previous.projectUUID == binding.projectUUID, previous.generation < Int64.max,
+              binding.generation == previous.generation + 1,
+              previous.assignmentUUID != binding.assignmentUUID, previous.fencingToken != binding.fencingToken,
+              previousOperation != operationUUID else { throw ClusterAssignmentStateError.invalidBinding }
+        try inputs.requireMatching(previous)
+        return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+                          predecessor: (previous, previousOperation), requireLiveSession: requireLiveSession)
+    }
+
+    private func accept(
+        _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord?,
+        predecessor: (binding: ClusterAssignmentBinding, operation: UUID)?, requireLiveSession: () throws -> Void
+    ) throws -> Admission {
         try inputs.requireMatching(binding)
+        if let intent {
+            let command = predecessor == nil ? "up" : "down"
+            guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
+                  intent.plannedActionType == command, intent.checkpoint == "intent-persisted", intent.status == .interrupted,
+                  intent.lockOwner == nil, intent.lockExpiresAt == nil, intent.planHash == binding.nodePlanSHA256,
+                  intent.groupIdempotencyKey == binding.nodePlanSHA256, intent.fencingToken == binding.fencingToken.uuidString.lowercased()
+            else { throw ClusterAssignmentStateError.invalidBinding }
+        }
         return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
             try store.withValidatedConnection { connection in
                 try Self.commitAdmission(on: connection, requireLiveSession: requireLiveSession) {
                     try authority.require(on: connection)
                     let project = binding.projectUUID
-                    if let previous = try latestBinding(project: project, cluster: authority.clusterUUID, on: connection) {
+                    let current = try latestBinding(project: project, cluster: authority.clusterUUID, on: connection)
+                    if let predecessor {
+                        guard current == predecessor.binding || current == binding,
+                              let prior = try load(predecessor.binding, on: connection),
+                              prior.clusterOperationUUID == predecessor.operation, prior.inputs == inputs else {
+                            throw ClusterAssignmentStateError.staleAssignment
+                        }
+                        try prior.requireStored(latest: current == predecessor.binding, on: connection)
+                    }
+                    if let previous = current {
                         guard previous.generation <= binding.generation else { throw ClusterAssignmentStateError.staleAssignment }
                         if previous.generation == binding.generation {
                             guard previous == binding,
@@ -30,6 +70,12 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                                 throw ClusterAssignmentStateError.conflictingReplay
                             }
                             try retained.requireCurrent(on: connection)
+                            if predecessor != nil, let intent {
+                                let rows = try Self.downIntents(for: retained, on: connection)
+                                guard rows == [[intent.id, intent.redacted().intentJSONRedacted]] else {
+                                    throw ClusterAssignmentStateError.conflictingReplay
+                                }
+                            }
                             return .replayed
                         }
                     }
@@ -39,11 +85,6 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                     )
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
                     if let intent {
-                        guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
-                              intent.plannedActionType == "up", intent.checkpoint == "intent-persisted", intent.status == .interrupted,
-                              intent.lockOwner == nil, intent.lockExpiresAt == nil, intent.planHash == binding.nodePlanSHA256,
-                              intent.groupIdempotencyKey == binding.nodePlanSHA256, intent.fencingToken == binding.fencingToken.uuidString.lowercased()
-                        else { throw ClusterAssignmentStateError.invalidBinding }
                         try store.operationGroups.insert(intent.redacted(), on: connection)
                     }
                     let event = try EventLedger.clusterRecord(
@@ -55,6 +96,19 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                 }
             }
         }
+    }
+
+    private static func downIntents(for assignment: ClusterAcceptedAssignment, on connection: SQLiteConnection) throws -> [[String?]] {
+        try connection.query(
+            """
+            SELECT id, intent_json_redacted FROM operation_groups
+            WHERE operation_id = ? AND group_kind = 'lifecycle-v1' AND planned_action_type = 'down'
+                AND plan_hash = ? AND group_idempotency_key = ? AND fencing_token = ?
+            LIMIT 2
+            """,
+            bindings: [.text(assignment.clusterOperationUUID.uuidString.lowercased()), .text(assignment.binding.nodePlanSHA256),
+                       .text(assignment.binding.nodePlanSHA256), .text(assignment.binding.fencingToken.uuidString.lowercased())]
+        )
     }
 
     private struct HandoffRefused: StateTransactionPreservedError {
@@ -170,6 +224,25 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             try connection.transaction {
                 try authority.require(on: connection)
                 try assignment.requireCurrent(on: connection)
+            }
+        }
+    }
+
+    package func predecessorForDown(
+        _ previous: ClusterAssignmentBinding, operationUUID: UUID, successor: ClusterAcceptedAssignment,
+        authority: ClusterWorkerAssignmentAuthority
+    ) throws -> ClusterAcceptedAssignment {
+        guard previous.projectUUID == successor.binding.projectUUID, previous.generation < Int64.max,
+              successor.binding.generation == previous.generation + 1 else { throw ClusterAssignmentStateError.invalidBinding }
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                try successor.requireCurrent(on: connection)
+                guard let prior = try load(previous, on: connection), prior.clusterOperationUUID == operationUUID,
+                      prior.inputs == successor.inputs else { throw ClusterAssignmentStateError.staleAssignment }
+                try prior.requireStored(latest: false, on: connection)
+                guard try Self.downIntents(for: successor, on: connection).count == 1 else { throw ClusterAssignmentStateError.staleAssignment }
+                return prior
             }
         }
     }

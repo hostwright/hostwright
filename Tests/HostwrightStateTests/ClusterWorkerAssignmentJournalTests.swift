@@ -230,6 +230,87 @@ extension HostwrightStateTests {
         }
     }
 
+    func testDownAssignmentPersistsExactPredecessorAndIntentAcrossReopen() throws {
+        enum Closed: Error { case handoff }
+        try withTemporaryStore { store, database in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let project = UUID()
+            let before = try member.assignment(project: project, generation: 1)
+            let offered = try member.assignment(project: project, generation: 2)
+            let down = try ClusterAssignmentBinding(
+                assignmentUUID: offered.binding.assignmentUUID, projectUUID: project, generation: 2,
+                fencingToken: offered.binding.fencingToken, manifestSHA256: before.binding.manifestSHA256,
+                placementMapSHA256: before.binding.placementMapSHA256, nodePlanSHA256: String(repeating: "b", count: 64)
+            )
+            let upOperation = UUID()
+            let downOperation = UUID()
+            let id = UUID().uuidString.lowercased()
+            let now = "2026-12-06T01:00:00Z"
+            func intent(_ command: String, json: String = "{}") -> OperationGroupRecord {
+                OperationGroupRecord(
+                    id: id, operationID: downOperation.uuidString.lowercased(), groupKind: "lifecycle-v1", projectID: "project-demo",
+                    serviceName: nil, plannedActionType: command, status: .interrupted, groupIdempotencyKey: down.nodePlanSHA256,
+                    planHash: down.nodePlanSHA256, checkpoint: "intent-persisted", lockOwner: nil, lockExpiresAt: nil,
+                    rollbackAvailable: false, manualRecoveryHintRedacted: "", createdAt: now, updatedAt: now,
+                    metadataJSONRedacted: "{}", fencingToken: down.fencingToken.uuidString.lowercased(), intentJSONRedacted: json
+                )
+            }
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            XCTAssertEqual(try journal.accept(before.binding, inputs: before.inputs, operationUUID: upOperation, authority: authority), .accepted)
+            let beforeEvents = try store.events.loadAll()
+            func accept(_ journal: ClusterWorkerAssignmentJournal, priorOperation: UUID, plan: OperationGroupRecord,
+                        requireLiveSession: () throws -> Void = {}) throws -> ClusterWorkerAssignmentJournal.Admission {
+                try journal.acceptDown(down, replacing: before.binding, previousOperation: priorOperation,
+                                       inputs: before.inputs, operationUUID: downOperation, authority: authority,
+                                       intent: plan, requireLiveSession: requireLiveSession)
+            }
+            XCTAssertThrowsError(try accept(journal, priorOperation: UUID(), plan: intent("down"))) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try accept(journal, priorOperation: upOperation, plan: intent("up"))) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding)
+            }
+            XCTAssertThrowsError(try accept(journal, priorOperation: upOperation, plan: intent("down"), requireLiveSession: {
+                throw Closed.handoff
+            })) { XCTAssertEqual($0 as? Closed, .handoff) }
+            let reopenedStore = try SQLiteStateStore(path: database.path)
+            let reopenedJournal = ClusterWorkerAssignmentJournal(store: reopenedStore)
+            XCTAssertEqual(try reopenedJournal.current(project: project)?.binding, before.binding)
+            XCTAssertNil(try reopenedStore.operationGroups.latest(groupIdempotencyKey: down.nodePlanSHA256))
+            XCTAssertEqual(try reopenedStore.events.loadAll(), beforeEvents)
+
+            XCTAssertEqual(try accept(reopenedJournal, priorOperation: upOperation, plan: intent("down")), .accepted)
+            XCTAssertEqual(try reopenedJournal.current(project: project)?.binding, down)
+            XCTAssertEqual(try reopenedStore.operationGroups.latest(groupIdempotencyKey: down.nodePlanSHA256), intent("down"))
+            let resumedJournal = ClusterWorkerAssignmentJournal(store: try SQLiteStateStore(path: database.path))
+            XCTAssertEqual(try accept(resumedJournal, priorOperation: upOperation, plan: intent("down")), .replayed)
+            let successor = try XCTUnwrap(resumedJournal.current(project: project))
+            let predecessor = try resumedJournal.predecessorForDown(
+                before.binding, operationUUID: upOperation, successor: successor, authority: authority
+            )
+            XCTAssertEqual(predecessor.binding, before.binding)
+            XCTAssertThrowsError(try accept(resumedJournal, priorOperation: upOperation, plan: intent("down", json: "{\"changed\":true}"))) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
+            XCTAssertEqual(try reopenedStore.events.loadAll().count, beforeEvents.count + 1)
+
+            let newer = try member.assignment(project: project, generation: 3)
+            XCTAssertEqual(try reopenedJournal.accept(newer.binding, inputs: newer.inputs, operationUUID: UUID(), authority: authority), .accepted)
+            XCTAssertThrowsError(try accept(resumedJournal, priorOperation: upOperation, plan: intent("down"))) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try resumedJournal.predecessorForDown(
+                before.binding, operationUUID: upOperation, successor: successor, authority: authority
+            )) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment) }
+            let genericSuccessor = try XCTUnwrap(resumedJournal.current(project: project))
+            XCTAssertThrowsError(try resumedJournal.predecessorForDown(
+                down, operationUUID: downOperation, successor: genericSuccessor, authority: authority
+            )) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment) }
+        }
+    }
+
     func testWorkerAssignmentJournalStartsSameProjectAtNewAuthorityAndRefusesOldSession() throws {
         try withTemporaryStore { store, _ in
             let former = AssignmentMember()

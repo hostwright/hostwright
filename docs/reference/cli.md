@@ -94,6 +94,7 @@ hostwright ownership handoff --group <uuid> --confirm-plan <sha256> --confirm-fe
 hostwright apply [path] [--state-db <path>] --confirm-plan <hash> [--runtime-provider auto|apple-cli|containerization] [--team-profile <path> --approval-record <path>]
 hostwright up [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright down [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
+hostwright down [path] --cluster (--dry-run | --confirm-plan <hash>) [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright start [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright stop [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright restart [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
@@ -532,6 +533,19 @@ JSON shape:
   "actions": []
 }
 ```
+
+## `hostwright down --cluster`
+
+Run on the control node with the same complete manifest used for a successful
+cluster `up`. The dry run returns a cluster plan hash and a confirmation
+command. Confirm with the same manifest, timeout, and parallelism. The control
+node stops dependent replicas before their prerequisites across enrolled workers.
+
+In JSON output, `nodes` reports each worker as `pending` or `executed` after
+confirmation. A worker becomes `executed` after its last wave is verified. If a
+worker goes offline or a reply is lost, rerun the command with the supplied
+`retryArguments`. The control daemon resumes at the saved wave after reopening
+its state. Starting a confirmed Down supersedes the original Up confirmation.
 
 ## `hostwright explain placement <service>`
 

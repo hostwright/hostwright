@@ -181,7 +181,7 @@ public struct LifecycleMutationCheckpointRecord: Codable, Equatable, Sendable {
             classified = (.compensation, .safeHold)
         case "restored-health-safe-hold":
             classified = (.restoredHealth, .safeHold)
-        case "cancelled-before-effect", "cancelled-no-effect", "remote-dependency-wait":
+        case "cancelled-before-effect", "cancelled-no-effect", "remote-dependency-wait", "cluster-teardown-wave-wait":
             classified = (.interruption, .resume)
         case "ambiguous-after-resume", "ambiguous-effect",
              "accepted-without-effect", "context-stale",
@@ -321,14 +321,16 @@ public struct LifecycleSagaExecutor: Sendable {
 
     package func executeAssigned(
         plan: LifecyclePlan, binding: ClusterAssignmentBinding, authority: ClusterWorkerAssignmentAuthority,
-        groupID: String, lockOwner: String
+        groupID: String, lockOwner: String, downWave: ClusterAssignedDownWave? = nil
     ) async throws -> LifecycleSagaExecutionResult {
-        guard let scope = plan.clusterScope else { throw ClusterAssignmentStateError.invalidBinding }
+        guard let scope = plan.clusterScope, (scope.down == nil) == (downWave == nil) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
         return try await ClusterWorkerAssignmentJournal(store: store).withCurrent(
             binding, operationUUID: scope.operationUUID, authority: authority
         ) { assignment in
             let accepted = try ClusterAssignedLifecycleAuthority(
-                assignment: assignment, session: authority, store: store, plan: plan
+                assignment: assignment, session: authority, store: store, plan: plan, downWave: downWave
             )
             return try await Self(copying: self, assignedAuthority: accepted).execute(
                 plan: plan, operationID: scope.operationUUID.uuidString.lowercased(), groupID: groupID,
@@ -495,6 +497,11 @@ public struct LifecycleSagaExecutor: Sendable {
                     : group.manualRecoveryHintRedacted
             )
         }
+        if let earlier = assignedAuthority?.firstUnverifiedEarlierDownNode(in: plan, completed: completed) {
+            return try interrupt(plan: plan, group: group, completed: completed,
+                                 checkpoint: "\(earlier.key):cluster-teardown-wave-wait",
+                                 hint: "Resume this assignment from its earlier confirmed teardown wave.")
+        }
         while completed != planNodeKeys {
             if Task.isCancelled {
                 let pendingKey = plan.nodes.first { !completed.contains($0.key) }?.key ?? "lifecycle"
@@ -519,26 +526,9 @@ public struct LifecycleSagaExecutor: Sendable {
             }
             let wave: [LifecyclePlanNode]
             do {
-                let blocked = try assignedAuthority?.blockedNodes(in: ready, plan: plan, now: Date()) ?? []
-                if blocked.isEmpty {
-                    wave = Array(ready.prefix(plan.parallelism))
-                } else {
-                    let blockedKeys = Set(blocked.map(\.key))
-                    let steps = try store.operationGroupSteps.load(groupID: group.id).filter { $0.direction == .forward }
-                    let latest = Dictionary(grouping: steps, by: \.stepKey).compactMapValues(\.last)
-                    // Resolve any effects already in flight before scheduling independent work.
-                    let recovery = ready.filter {
-                        latest[$0.key]?.status == .started || latest[$0.key]?.status == .failed
-                    }
-                    let eligible = ready.filter { !blockedKeys.contains($0.key) }
-                    if !recovery.isEmpty {
-                        wave = Array(recovery.prefix(plan.parallelism))
-                    } else if !eligible.isEmpty {
-                        wave = Array(eligible.prefix(plan.parallelism))
-                    } else {
-                        wave = [blocked[0]]
-                    }
-                }
+                wave = try assignedAuthority?.executionWave(from: ready, plan: plan) {
+                    try store.operationGroupSteps.load(groupID: group.id)
+                } ?? Array(ready.prefix(plan.parallelism))
             } catch let error as ClusterAssignmentStateError where error == .invalidAuthority || error == .staleAssignment {
                 return try staleAssignmentHold(plan: plan, group: group, completed: completed)
             }
@@ -854,10 +844,12 @@ public struct LifecycleSagaExecutor: Sendable {
                 if let blocked = try assignedAuthority?.blockedNodes(
                     in: activeNodes, plan: plan, now: Date()
                 ).first {
+                    let outsideWave = assignedAuthority?.isOutsideDownWave(blocked) == true
                     return .terminal(try interrupt(
                         plan: plan, group: group, completed: completed.union(advanced),
-                        checkpoint: "\(blocked.key):remote-dependency-wait",
-                        hint: "Resume this assignment after the control node reports fresh dependency readiness."
+                        checkpoint: "\(blocked.key):\(outsideWave ? "cluster-teardown-wave-wait" : "remote-dependency-wait")",
+                        hint: outsideWave ? "Resume this assignment from its next confirmed teardown wave."
+                            : "Resume this assignment after the control node reports fresh dependency readiness."
                     ))
                 }
             } catch let error as ClusterAssignmentStateError where error == .invalidAuthority || error == .staleAssignment {

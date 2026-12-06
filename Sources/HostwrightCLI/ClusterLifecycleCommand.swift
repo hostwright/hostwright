@@ -8,7 +8,7 @@ func runLifecycleCommand(_ options: LifecycleCLIOptions, environment: CLIEnviron
         ).run()
     }
     guard let run = environment.runClusterLifecycle, let subject = environment.clusterLifecycleSubjectID else {
-        throw HostwrightDiagnostic(code: .daemonUnavailable, message: "Cluster up requires the initialized control daemon.")
+        throw HostwrightDiagnostic(code: .daemonUnavailable, message: "Cluster \(options.command.rawValue) requires the initialized control daemon.")
     }
     let manifest = try hostwrightReadBoundedManifestText(
         path: options.manifestPath, maximumBytes: ManifestParser.maximumUTF8Bytes, environment: environment

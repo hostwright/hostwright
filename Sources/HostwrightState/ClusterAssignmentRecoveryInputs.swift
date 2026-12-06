@@ -48,6 +48,10 @@ public struct ClusterAcceptedAssignment: Equatable, Sendable {
     public let clusterOperationUUID: UUID
 
     func requireCurrent(on connection: SQLiteConnection) throws {
+        try requireStored(latest: true, on: connection)
+    }
+
+    func requireStored(latest: Bool, on connection: SQLiteConnection) throws {
         let row = try connection.query(
             """
             SELECT 1
@@ -64,11 +68,11 @@ public struct ClusterAcceptedAssignment: Equatable, Sendable {
                 AND inputs.node_uuid = ? AND inputs.control_node_uuid = ? AND inputs.cluster_operation_uuid = ?
                 AND inputs.canonical_manifest = ? AND inputs.placement_map_json = ?
                 AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
-                AND NOT EXISTS (
+                AND (? = 0 OR NOT EXISTS (
                     SELECT 1 FROM cluster_accepted_assignments AS newer
                     WHERE newer.cluster_uuid = accepted.cluster_uuid AND newer.project_uuid = accepted.project_uuid
                         AND newer.generation > accepted.generation
-                )
+                ))
             """,
             bindings: [
                 .text(HostwrightIdentity.version),
@@ -77,7 +81,7 @@ public struct ClusterAcceptedAssignment: Equatable, Sendable {
                 .text(binding.manifestSHA256), .text(binding.placementMapSHA256), .text(binding.nodePlanSHA256),
                 .text(nodeUUID.uuidString.lowercased()), .text(controlNodeUUID.uuidString.lowercased()),
                 .text(clusterOperationUUID.uuidString.lowercased()),
-                .text(inputs.canonicalManifest), .text(inputs.canonicalPlacementMapJSON)
+                .text(inputs.canonicalManifest), .text(inputs.canonicalPlacementMapJSON), .int(latest ? 1 : 0)
             ]
         )
         guard row == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }

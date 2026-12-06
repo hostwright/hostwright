@@ -486,6 +486,13 @@ enum DaemonClusterHeartbeats {
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                     let options = sliceOptions(request)
                     if let offer = request.offer {
+                        if let down = request.down {
+                            return try planning.previewDown(
+                                options: options, offer: offer, operationUUID: request.operationUUID,
+                                assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
+                                previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: authority
+                            ).planSHA256
+                        }
                         return try planning.preview(
                             options: options, offer: offer, operationUUID: request.operationUUID,
                             assignmentGenerations: request.assignmentGenerations, authority: authority

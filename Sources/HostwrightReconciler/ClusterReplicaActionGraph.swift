@@ -112,6 +112,32 @@ public struct ClusterReplicaActionGraph: Sendable {
         return gates.sorted { $0.orderingKey.lexicographicallyPrecedes($1.orderingKey) }
     }
 
+    package func downReplicaSchedule() throws -> ClusterDownReplicaSchedule {
+        var remaining = byPrerequisite.mapValues(\.count)
+        var ready = replicas.filter { remaining[$0] == nil }
+        var waves: [[ClusterOwnershipPlacement]] = []
+        var scheduled = 0
+        while !ready.isEmpty {
+            waves.append(try ready.map { replica in
+                guard let id = UUID(uuidString: replica.placementID(projectUUID: projectUUID)) else {
+                    throw ClusterPlanCommitmentError.invalidDependencies
+                }
+                return try ClusterOwnershipPlacement(nodeUUID: replica.nodeUUID, placementID: id, epoch: replica.epoch)
+            })
+            scheduled += ready.count
+            var next: [ClusterReplicaPlacement] = []
+            for replica in ready {
+                for prerequisite in byDependent[replica, default: []] {
+                    remaining[prerequisite, default: 0] -= 1
+                    if remaining[prerequisite] == 0 { next.append(prerequisite) }
+                }
+            }
+            ready = next
+        }
+        guard scheduled == replicas.count else { throw ClusterPlanCommitmentError.invalidDependencies }
+        return try ClusterDownReplicaSchedule(projectUUID: projectUUID, waves: waves)
+    }
+
     public func readyReplicas(
         direction: Direction, completed: Set<ClusterReplicaPlacement>, inFlight: Set<ClusterReplicaPlacement> = []
     ) throws -> [ClusterReplicaPlacement] {

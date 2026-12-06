@@ -88,6 +88,10 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             let owners = try store.ownership.clusterContainers(projectUUID: binding.projectUUID, nodeUUID: assignment.nodeUUID)
             let newRevisions = Dictionary(grouping: plan.nodes.filter { $0.action == .create }, by: { $0.clusterPlacement?.placementID })
             let completionStarts = Dictionary(grouping: plan.nodes.filter(\.requiresVerifiedCompletion), by: { $0.clusterPlacement?.placementID })
+            let teardown = plan.clusterScope?.down != nil
+            let teardownNodes = teardown ? Dictionary(grouping: plan.nodes, by: { $0.clusterPlacement?.placementID }) : [:]
+            let teardownSteps = teardown ? try store.operationGroupSteps.load(groupID: group.id).filter { $0.direction == .forward } : []
+            let latestTeardownSteps = Dictionary(grouping: teardownSteps, by: \.stepKey).compactMapValues(\.last)
             let adapter = try runtime(plan.providerID)
             let capability = try await adapter.capabilitySnapshot()
             guard capability.descriptor.providerID == plan.providerID else {
@@ -104,17 +108,28 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             for (target, service) in zip(targets, serviceForTarget) {
                 try Task.checkCancellation()
                 let planned = newRevisions[target.placementID, default: []]
+                let teardownActions = teardownNodes[target.placementID, default: []]
+                let teardownStops = teardownActions.filter { $0.action == .stop }
+                let teardownVerified = teardownActions.allSatisfy { node in
+                    guard let step = latestTeardownSteps[node.key] else { return false }
+                    return step.status == .succeeded && step.plannedActionType == node.action.rawValue &&
+                        step.resourceIdentifier == node.resourceIdentifier
+                }
                 let matches = owners.filter { owner in
                     owner.clusterPlacement?.placementID == target.placementID && owner.clusterPlacement?.epoch == target.placementEpoch &&
                         owner.serviceName == service.name && owner.providerGeneration == plan.providerGeneration &&
                         RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID &&
-                        (planned.isEmpty || planned.contains { $0.resourceUUID == owner.resourceUUID })
+                        (planned.isEmpty || planned.contains { $0.resourceUUID == owner.resourceUUID }) &&
+                        teardownStops.allSatisfy { stop in
+                            stop.resourceUUID == owner.resourceUUID && stop.resourceGeneration == owner.resourceGeneration &&
+                                stop.resourceIdentifier == owner.resourceIdentifier
+                        }
                 }
-                let observation = if matches.count == 1, let owner = matches.first {
+                let observation = if teardownVerified, matches.count == 1, let owner = matches.first {
                     try await observe(
                         owner, service: service, desired: desiredByPlacement[target.placementID], groupID: group.id,
                         inventory: inventory, adapter: adapter, capability: capability, project: binding.projectUUID,
-                        completionStarts: completionStarts[target.placementID, default: []]
+                        completionStarts: completionStarts[target.placementID, default: []], teardown: teardown
                     )
                 } else {
                     Observation(state: .unavailable, resource: nil)
@@ -138,7 +153,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
     private func observe(
         _ owner: OwnershipRecord, service: HostwrightService, desired: DesiredRuntimeService?, groupID: String,
         inventory: RuntimeInventory, adapter: any RuntimeAdapter, capability: RuntimeCapabilitySnapshot, project: UUID,
-        completionStarts: [LifecyclePlanNode]
+        completionStarts: [LifecyclePlanNode], teardown: Bool
     ) async throws -> Observation {
         let provider = capability.descriptor.providerID
         let unavailable = Observation(state: .unavailable, resource: nil)
@@ -186,6 +201,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         case .stopped:
             return Observation(state: .stopped, resource: resource)
         case .exited:
+            if teardown { return Observation(state: .stopped, resource: resource) }
             let exact = completionStarts.filter {
                 $0.clusterPlacement == owner.clusterPlacement && $0.resourceUUID == owner.resourceUUID &&
                     $0.resourceIdentifier == owner.resourceIdentifier && $0.resourceGeneration == owner.resourceGeneration &&

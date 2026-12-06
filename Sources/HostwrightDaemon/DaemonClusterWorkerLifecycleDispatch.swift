@@ -105,6 +105,10 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 guard let placement = outcomes[node]?.result?.waitingPlacementID,
                       let request = requests[node], let binding = bindings[node],
                       revisited[node]?.contains(placement) != true else { continue }
+                if waiting[node] == placement {
+                    try requireAuthorization()
+                    guard try await workerRetainsWait(request, binding: binding, authority: preview.authority) else { continue }
+                }
                 let gates = preview.gates[node, default: []].filter { $0.waitingPlacementID == placement }
                 guard let participants = try await forward(gates, to: request, binding: binding, bindings: bindings,
                     preview: preview, requireAuthorization: requireAuthorization) else { continue }
@@ -160,6 +164,25 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         }
         if !recorded { try requireCurrent(preview) }
         return recorded ? result : nil
+    }
+
+    private func workerRetainsWait(
+        _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, authority: ClusterWorkerRemovalAuthority
+    ) async throws -> Bool {
+        let node = request.targetNodeUUID
+        do {
+            let link = try currentLink(node: node, authority: authority)
+            let report = try await link.session.acceptedGeneration(
+                .init(targetNodeUUID: node, projectUUID: binding.projectUUID), timeout: .seconds(5)
+            )
+            return try currentLink(node: node, authority: authority).id == link.id
+                && report?.matches(binding, operationUUID: request.operationUUID) == true
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            guard try repository.controlAuthority() == authority else { throw DispatchError.controlUnavailable }
+            return false
+        }
     }
 
     private func forward(

@@ -147,6 +147,39 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         }
     }
 
+    package func acceptedGeneration(
+        project: UUID, authority: ClusterWorkerAssignmentAuthority
+    ) throws -> ClusterWorkerAcceptedGeneration? {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                guard let binding = try latestBinding(project: project, cluster: authority.clusterUUID, on: connection) else { return nil }
+                guard let accepted = try load(binding, on: connection), accepted.nodeUUID == authority.nodeUUID,
+                      accepted.controlNodeUUID == authority.controlNodeUUID else {
+                    throw ClusterAssignmentStateError.invalidBinding
+                }
+                try accepted.requireCurrent(on: connection)
+                let retained = try connection.query(
+                    """
+                    SELECT id FROM operation_groups
+                    WHERE group_kind = 'lifecycle-v1' AND plan_hash = ? AND group_idempotency_key = ?
+                        AND fencing_token = ? AND operation_id = ?
+                    ORDER BY updated_at DESC, created_at DESC, rowid DESC LIMIT 1
+                    """,
+                    bindings: [.text(binding.nodePlanSHA256), .text(binding.nodePlanSHA256),
+                        .text(binding.fencingToken.uuidString.lowercased()), .text(accepted.clusterOperationUUID.uuidString.lowercased())]
+                ).first?.first ?? nil
+                let recoveryGroup = retained.flatMap(UUID.init(uuidString:))
+                guard retained == nil || recoveryGroup != nil else { throw ClusterAssignmentStateError.invalidBinding }
+                return try ClusterWorkerAcceptedGeneration(
+                    projectUUID: project, assignmentUUID: binding.assignmentUUID, generation: binding.generation,
+                    fencingToken: binding.fencingToken, operationUUID: accepted.clusterOperationUUID,
+                    nodePlanSHA256: binding.nodePlanSHA256, recoveryGroupUUID: recoveryGroup
+                )
+            }
+        }
+    }
+
     package func currentProjects(after project: UUID? = nil) throws -> [UUID] {
         try store.withValidatedConnection(readOnly: true) { connection in
             let rows = try connection.query(

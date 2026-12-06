@@ -3,6 +3,7 @@ import Foundation
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
 import Synchronization
@@ -343,6 +344,11 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
                                             timeoutSeconds: 30, confirmation: plan.planSHA256, authority: offline.authority, requireLiveSession: {})
             }
             XCTAssertEqual(replay.status, .alreadySucceeded)
+            let completionEvents = try SQLiteStateStore(configuration: fixture.store.configuration).events.loadAll()
+                .filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                .compactMap(ClusterEventPayload.decode)
+                .filter { $0.clusterOperationUUID == operation }
+            XCTAssertEqual(completionEvents.map(\.nodeUUID), [current.nodeUUID])
             XCTAssertEqual(try fixture.wait { await offline.helper.stops().map(\.payload.resourceUUID) }, [runningOwner.resourceUUID])
             let after = try fixture.wait { try await runtime.inventory() }
             let stopped = try XCTUnwrap(after.containers.first { $0.name == runningOwner.resourceIdentifier })

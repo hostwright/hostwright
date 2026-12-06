@@ -605,7 +605,7 @@ public struct LifecycleSagaExecutor: Sendable {
                 "planSHA256": plan.planSHA256,
                 "result": LifecycleSagaExecutionStatus.succeeded.rawValue
             ]),
-            clusterAssignmentNode: plan.command == .up || plan.command == .down ? plan.clusterScope?.nodeUUID : nil
+            clusterAssignmentNode: (plan.command == .up || plan.command == .down || plan.clusterScope?.supersededStop != nil) ? plan.clusterScope?.nodeUUID : nil
         )
         return result(
             status: .succeeded,

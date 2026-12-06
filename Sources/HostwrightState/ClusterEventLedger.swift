@@ -53,9 +53,13 @@ extension EventLedger {
                 AND membership.control_node_uuid = inputs.control_node_uuid
                 AND membership.ca_certificate_sha256 = inputs.authority_sha256
             WHERE saga.id = ? AND saga.status = 'succeeded' AND saga.group_kind = 'lifecycle-v1'
-                AND saga.planned_action_type IN ('up', 'down') AND saga.checkpoint = 'verified'
+                AND saga.checkpoint = 'verified'
                 AND membership.singleton = 1 AND inputs.node_uuid = ? AND inputs.accepted_release = ?
-                AND inputs.superseded_stop_plan_json IS NULL
+                AND (
+                    (saga.planned_action_type IN ('up', 'down') AND inputs.superseded_stop_plan_json IS NULL)
+                    OR (saga.planned_action_type = 'stop'
+                        AND json_extract(inputs.superseded_stop_plan_json, '$.groupID') = saga.id)
+                )
                 AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
                 AND NOT EXISTS (
                     SELECT 1 FROM cluster_accepted_assignments AS newer

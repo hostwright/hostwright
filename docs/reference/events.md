@@ -52,6 +52,9 @@ revocation events carry the secret name only.
 
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
+For a confirmed assignment, the controller records the time spent obtaining
+and checking the worker's final receipt. Interrupted attempts leave the
+completion event unset. Exact retries keep any previously verified completion.
 An authenticated heartbeat samples application payload bytes and open streams.
 Traced capacity requests and responses carry the signed session's
 `clusterOperationUUID`. During upgrades, the controller can read an older

@@ -12,6 +12,7 @@ import HostwrightControlPlane
 import HostwrightCore
 import HostwrightHealth
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightScheduler
@@ -757,6 +758,11 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(applied.exitCode, 1)
                 XCTAssertEqual(partial.status, "incomplete")
                 XCTAssertEqual(Set(partial.nodeOutcomes.map(\.status)), ["succeeded", "interrupted"])
+                func completions(_ state: SQLiteStateStore) throws -> [ClusterEventPayload] {
+                    try state.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                        .compactMap(ClusterEventPayload.decode).filter { $0.clusterOperationUUID == preview.operationUUID }
+                }
+                XCTAssertEqual(try completions(store).map(\.nodeUUID), [first.workerID])
                 let receiptsBeforeRetry = firstRequests.withLock { $0.count } + secondRequests.withLock { $0.count }
                 let savedPreview = try await initial.run(options(), text: manifest, subject: subjectID)
                 let stored = try JSONDecoder().decode(ClusterUpResult.self, from: Data(savedPreview.standardOutput.utf8))
@@ -865,6 +871,10 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(complete.operationUUID, preview.operationUUID)
                 XCTAssertEqual(Set(complete.nodeOutcomes.map(\.status)), ["alreadySucceeded"])
                 XCTAssertEqual(complete.nodes?.map(\.outcome.status), [.executed, .executed])
+                let completedEvents = try completions(reopened)
+                XCTAssertEqual(completedEvents.count, 2)
+                XCTAssertEqual(Set(completedEvents.map(\.nodeUUID)), [first.workerID, second.workerID])
+                XCTAssertTrue(completedEvents.allSatisfy { $0.assignmentLatencyMilliseconds != nil })
                 XCTAssertEqual(firstRequests.withLock { $0.count }, 2)
                 XCTAssertEqual(secondRequests.withLock { $0.count }, 4)
                 let attempts = secondRequests.withLock { $0.filter { $0.operationUUID == preview.operationUUID } }

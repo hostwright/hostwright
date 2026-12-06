@@ -35,6 +35,52 @@ extension EventLedger {
         }
     }
 
+    static func insertWorkerAssignmentCompletion(
+        groupID: String, node: UUID, updatedAt: String, on connection: SQLiteConnection
+    ) throws {
+        let rows = try connection.query("""
+            SELECT inputs.cluster_operation_uuid
+            FROM operation_groups AS saga
+            JOIN projects AS project ON project.id = saga.project_id
+            JOIN cluster_accepted_assignments AS accepted
+                ON accepted.project_uuid = project.resource_uuid AND accepted.fencing_token = saga.fencing_token
+                AND accepted.node_plan_sha256 = saga.plan_hash
+            JOIN cluster_assignment_recovery_inputs AS inputs
+                ON inputs.assignment_uuid = accepted.assignment_uuid AND inputs.cluster_uuid = accepted.cluster_uuid
+                AND inputs.cluster_operation_uuid = saga.operation_id
+            JOIN cluster_membership AS membership
+                ON membership.cluster_uuid = inputs.cluster_uuid AND membership.node_uuid = inputs.node_uuid
+                AND membership.control_node_uuid = inputs.control_node_uuid
+                AND membership.ca_certificate_sha256 = inputs.authority_sha256
+            WHERE saga.id = ? AND saga.status = 'succeeded' AND saga.group_kind = 'lifecycle-v1'
+                AND saga.planned_action_type IN ('up', 'down') AND saga.checkpoint = 'verified'
+                AND membership.singleton = 1 AND inputs.node_uuid = ? AND inputs.accepted_release = ?
+                AND inputs.superseded_stop_plan_json IS NULL
+                AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
+                AND NOT EXISTS (
+                    SELECT 1 FROM cluster_accepted_assignments AS newer
+                    WHERE newer.cluster_uuid = accepted.cluster_uuid AND newer.project_uuid = accepted.project_uuid
+                    AND newer.generation > accepted.generation
+                )
+            """, bindings: [.text(groupID), .text(node.uuidString.lowercased()), .text(HostwrightIdentity.version)])
+        guard !rows.isEmpty else { return }
+        guard rows.count == 1, let raw = rows[0][0], let operation = UUID(uuidString: raw),
+              let timestamp = ISO8601DateFormatter().date(from: updatedAt) else {
+            throw StateStoreError.invalidRecord("Cannot correlate the worker assignment completion.")
+        }
+        try insertAssignmentCompletion(operation: operation, node: node, timestamp: timestamp, on: connection)
+    }
+
+    static func insertAssignmentCompletion(
+        operation: UUID, node: UUID, timestamp: Date, latencyMilliseconds: UInt64? = nil, on connection: SQLiteConnection
+    ) throws {
+        let event = try clusterRecord(
+            .assignmentCompleted, operation: .init(clusterOperationUUID: operation), nodeUUID: node,
+            assignmentLatencyMilliseconds: latencyMilliseconds, timestamp: timestamp
+        )
+        try insert(event.redacted(), on: connection)
+    }
+
     public func appendClusterEvent(
         _ kind: ClusterEventKind,
         operation: ClusterOperationContext,

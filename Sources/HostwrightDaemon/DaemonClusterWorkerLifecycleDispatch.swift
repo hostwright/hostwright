@@ -30,6 +30,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     struct Outcome: Sendable, Equatable {
         let nodeUUID: UUID
         let result: ClusterWorkerExecuteSliceResult?
+        let latencyMilliseconds: UInt64?
     }
 
     let repository: ClusterWorkerRemovalRepository
@@ -98,9 +99,9 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
               }) else { throw DispatchError.invalidOffers }
 
         var outcomes: [UUID: Outcome] = [:]
-        func save(_ result: ClusterWorkerExecuteSliceResult?, node: UUID) throws {
+        func save(_ result: ClusterWorkerExecuteSliceResult?, node: UUID, latencyMilliseconds: UInt64? = nil) throws {
             try requireAuthorization()
-            let outcome = Outcome(nodeUUID: node, result: result)
+            let outcome = Outcome(nodeUUID: node, result: result, latencyMilliseconds: latencyMilliseconds)
             try record(outcome)
             outcomes[node] = outcome
         }
@@ -118,7 +119,9 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                                waitingPlacementID: placement), node: node)
             } else {
                 let result = try await executeSlice(request, binding: binding, preview: preview,
-                    requireAuthorization: requireAuthorization) { try save($0, node: node) }
+                    requireAuthorization: requireAuthorization) {
+                    try save($0, node: node, latencyMilliseconds: $1)
+                }
                 if result == nil { try save(nil, node: node) }
             }
         }
@@ -141,7 +144,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 revisited[node, default: []].insert(placement)
                 try requireAuthorization()
                 if let result = try await executeSlice(request, binding: binding, preview: preview, participants: participants,
-                    requireAuthorization: requireAuthorization, record: { try save($0, node: node) }) {
+                    requireAuthorization: requireAuthorization, record: { try save($0, node: node, latencyMilliseconds: $1) }) {
                     advanced = advanced || result.waitingPlacementID != placement
                 }
             }
@@ -152,10 +155,11 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     private func executeSlice(
         _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview,
         participants: [DaemonClusterControlLinks.Link] = [], requireAuthorization: @escaping @Sendable () throws -> Void,
-        record: (ClusterWorkerExecuteSliceResult) throws -> Void
+        record: (ClusterWorkerExecuteSliceResult, UInt64?) throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult? {
         let result: ClusterWorkerExecuteSliceResult
         let link: DaemonClusterControlLinks.Link
+        let startedAt = ContinuousClock.now
         do {
             link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
             result = try await link.session.executeSlice(
@@ -185,7 +189,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             try repository.requireActiveWorker(
                 request.targetNodeUUID, authority: preview.authority, presentedLeaf: .server(link.session.worker.certificateSHA256)
             )
-            try record(result)
+            try record(result, Self.assignmentLatency(since: startedAt))
             recorded = true
         }
         if !recorded { try requireCurrent(preview) }
@@ -209,6 +213,10 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             guard try repository.controlAuthority() == authority else { throw DispatchError.controlUnavailable }
             return false
         }
+    }
+
+    static func assignmentLatency(since start: ContinuousClock.Instant) -> UInt64? {
+        UInt64(exactly: (start.duration(to: .now) / .milliseconds(1)).rounded(.down))
     }
 
     private func forward(

@@ -283,7 +283,8 @@ package struct ClusterInitialUpJournal: Sendable {
     }
 
     package func record(
-        operation: UUID, project: UUID, node: UUID, outcome: Outcome, authority: ClusterWorkerRemovalAuthority
+        operation: UUID, project: UUID, node: UUID, outcome: Outcome, authority: ClusterWorkerRemovalAuthority,
+        latencyMilliseconds: UInt64? = nil
     ) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
@@ -314,6 +315,10 @@ package struct ClusterInitialUpJournal: Sendable {
                 try connection.run("""
                     UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?
                     """, bindings: [.text(try Self.encode(outcomes)), Self.key(operation)])
+                if outcome.status == .executed {
+                    try EventLedger.insertAssignmentCompletion(operation: operation, node: node, timestamp: Date(),
+                        latencyMilliseconds: latencyMilliseconds, on: connection)
+                }
             }
         }
     }
@@ -494,9 +499,11 @@ extension ClusterInitialUpJournal {
 
     package func recordTeardownReceipt(
         operation: UUID, wave: Int, node: UUID, binding: ClusterAssignmentBinding, placements: Set<UUID>,
-        leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil
+        leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil,
+        latencyMilliseconds: UInt64? = nil
     ) throws -> Teardown {
-        guard schedule.waves.indices.contains(wave), let now = ClusterNodeRepository.milliseconds(Date()) else {
+        let timestamp = Date()
+        guard schedule.waves.indices.contains(wave), let now = ClusterNodeRepository.milliseconds(timestamp) else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         let receipts = schedule.waves[wave].filter { $0.nodeUUID == node }
@@ -518,10 +525,13 @@ extension ClusterInitialUpJournal {
                 let progress = TeardownProgress(nextWave: wave + (advance ? 1 : 0),
                                                 verifiedNodes: advance ? [] : verified.sorted { $0.uuidString < $1.uuidString })
                 let pending = try progress.pendingNodes(in: schedule)
-                for (completed, prior) in saved.entry.outcomes where prior.status != .executed && !pending.contains(completed) {
+                for (completed, prior) in saved.entry.outcomes.sorted(by: { $0.key.uuidString < $1.key.uuidString })
+                    where prior.status != .executed && !pending.contains(completed) {
                     try connection.run("""
                         UPDATE cluster_assignments SET state = 'executed' WHERE cluster_operation_uuid = ? AND node_uuid = ?
                         """, bindings: [Self.key(operation), Self.key(completed)])
+                    try EventLedger.insertAssignmentCompletion(operation: operation, node: completed, timestamp: timestamp,
+                        latencyMilliseconds: completed == node ? latencyMilliseconds : nil, on: connection)
                 }
                 try connection.run("""
                     UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?

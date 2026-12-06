@@ -1,0 +1,100 @@
+import Foundation
+import HostwrightCore
+import HostwrightReconciler
+import HostwrightRuntime
+import HostwrightState
+
+package struct ClusterWorkerSupersededStop: Sendable {
+    private let store: SQLiteStateStore
+    private let environment: CLIEnvironment
+    private let journal: ClusterWorkerAssignmentJournal
+
+    package init(store: SQLiteStateStore, environment: CLIEnvironment) {
+        self.store = store
+        self.environment = environment
+        journal = ClusterWorkerAssignmentJournal(store: store)
+    }
+
+    package func preview(
+        _ offer: ClusterAssignmentOffer, operation: UUID, predecessor: ClusterAssignmentBinding, previousOperation: UUID,
+        timeoutSeconds: Int, authority: ClusterWorkerAssignmentAuthority
+    ) async throws -> LifecyclePlan {
+        guard try hostwrightStateStoreConfiguration(explicitPath: nil, environment: environment).databasePath == store.path,
+              let source = try journal.current(project: predecessor.projectUUID),
+              source.binding == predecessor, source.clusterOperationUUID == previousOperation,
+              let group = try store.operationGroups.latest(groupIdempotencyKey: predecessor.nodePlanSHA256),
+              group.groupKind == "lifecycle-v1", group.status == .succeeded, group.checkpoint == "verified",
+              group.operationID == previousOperation.uuidString.lowercased(),
+              group.fencingToken == predecessor.fencingToken.uuidString.lowercased() else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        try journal.requireCurrent(source, authority: authority)
+        let input = try journal.preview(offer, operationUUID: operation, authority: authority) { $0 }
+        let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
+        let capability = try await runtime.capabilitySnapshot()
+        let inventory = try await runtime.inventory()
+        let owners = try store.ownership.clusterContainers(projectUUID: predecessor.projectUUID, nodeUUID: source.nodeUUID)
+        let plan = try ClusterSupersededStopPlan.compile(
+            source: source, replacement: input, sourcePlan: LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted),
+            owners: owners, inventory: inventory, capability: capability, timeoutSeconds: timeoutSeconds
+        )
+        try journal.requireCurrent(source, authority: authority)
+        return plan
+    }
+
+    package func execute(
+        _ offer: ClusterAssignmentOffer, operation: UUID, predecessor: ClusterAssignmentBinding, previousOperation: UUID,
+        timeoutSeconds: Int, confirmation: String, authority: ClusterWorkerAssignmentAuthority,
+        requireLiveSession: @escaping @Sendable () throws -> Void
+    ) async throws -> LifecycleSagaExecutionResult {
+        let inherited = RuntimeActivationAuthority.validator
+        let validate: @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            try inherited?()
+            try requireLiveSession()
+        }
+        try validate()
+        let binding = try offer.confirmed(nodePlanSHA256: confirmation)
+        let plan: LifecyclePlan
+        if try journal.current(project: offer.projectUUID)?.binding == binding {
+            guard let saved = try store.operationGroups.latest(groupIdempotencyKey: confirmation) else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            plan = try LifecyclePersistedIntentCodec.decode(saved.intentJSONRedacted)
+        } else {
+            plan = try await preview(offer, operation: operation, predecessor: predecessor, previousOperation: previousOperation,
+                                     timeoutSeconds: timeoutSeconds, authority: authority)
+        }
+        guard plan.planSHA256 == confirmation, let scope = plan.clusterScope, scope.operationUUID == operation,
+              scope.supersededStop == .init(assignmentUUID: offer.assignmentUUID, predecessor: predecessor.assignmentUUID,
+                                            predecessorOperation: previousOperation, predecessorFence: predecessor.fencingToken),
+              plan.nodes.allSatisfy({ $0.timeoutSeconds == timeoutSeconds }) else {
+            throw ClusterPlanCommitmentError.confirmationMismatch
+        }
+        let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+        _ = try journal.acceptSupersededStop(
+            binding, replacing: predecessor, previousOperation: previousOperation, inputs: offer.inputs,
+            operationUUID: operation, authority: authority, intent: intent, requireLiveSession: validate
+        )
+        guard let assignment = try journal.current(project: offer.projectUUID), assignment.binding == binding else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
+        let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment) {
+            try validate()
+            try journal.requireCurrent(assignment, authority: authority)
+        }
+        let executor = LifecycleSagaExecutor(store: store, effects: effects, validator: effects, finalizer: effects)
+        let result = try await executor.executeAssigned(
+            plan: plan, binding: binding, authority: authority, groupID: intent.id, lockOwner: UUID().uuidString.lowercased()
+        )
+        if result.status == .alreadySucceeded {
+            try await journal.withCurrent(binding, operationUUID: operation, authority: authority) { _ in
+                try await effects.verifyStopped(plan)
+            }
+        }
+        try validate()
+        try journal.requireCurrent(assignment, authority: authority)
+        return result
+    }
+}

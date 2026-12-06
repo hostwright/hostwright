@@ -69,6 +69,82 @@ final class ClusterPlacementTests: XCTestCase {
         }
     }
 
+    func testSupersededStopSelectsOnlyMovedLocalReplicasAtANewerEpoch() throws {
+        let manifest = try replicatedWebManifest()
+        let source = ClusterPlacementMap(projectUUID: project, replicas: webAssignments)
+        let former = try XCTUnwrap(source.replicas.first { $0.nodeUUID == worker })
+        let retained = source.replicas.filter { $0 != former }
+        let destination = UUID()
+
+        func replacement(node: UUID, epoch: Int64, retained: [ClusterReplicaPlacement]) -> ClusterPlacementMap {
+            ClusterPlacementMap(projectUUID: project, replicas: retained + [
+                ClusterReplicaPlacement(serviceName: former.serviceName, replicaIndex: former.replicaIndex, nodeUUID: node, epoch: epoch)
+            ])
+        }
+
+        XCTAssertEqual(try source.supersededLocalReplicas(
+            replacedBy: replacement(node: destination, epoch: former.epoch + 1, retained: retained),
+            manifest: manifest, source: worker, control: control
+        ), [former])
+        XCTAssertThrowsError(try source.supersededLocalReplicas(
+            replacedBy: replacement(node: destination, epoch: former.epoch, retained: retained),
+            manifest: manifest, source: worker, control: control
+        ))
+        XCTAssertThrowsError(try source.supersededLocalReplicas(
+            replacedBy: replacement(node: worker, epoch: former.epoch + 1, retained: retained),
+            manifest: manifest, source: worker, control: control
+        ))
+        let drifted = retained.map {
+            ClusterReplicaPlacement(serviceName: $0.serviceName, replicaIndex: $0.replicaIndex, nodeUUID: $0.nodeUUID, epoch: $0.epoch + 1)
+        }
+        XCTAssertThrowsError(try source.supersededLocalReplicas(
+            replacedBy: replacement(node: destination, epoch: former.epoch + 1, retained: drifted),
+            manifest: manifest, source: worker, control: control
+        ))
+    }
+
+    func testSupersededStopHoldsVolumesAndRetainedLocalDependencies() throws {
+        let resources = HostwrightResources(
+            requests: HostwrightResourceSet(cpus: 1, memory: "256MiB"),
+            limits: HostwrightResourceSet(cpus: 1, memory: "256MiB")
+        )
+        let former = ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: worker, epoch: 1)
+        let replacement = ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: control, epoch: 2)
+        let volumeService = HostwrightService(
+            name: "db", image: "local/db:latest", resources: resources,
+            mounts: [HostwrightMountSpec(kind: .volume, source: "data", target: "/data")]
+        )
+        var volumeManifest = HostwrightManifest(version: 3, project: "demo", services: [volumeService])
+        volumeManifest.volumes = ["data": HostwrightVolumeDeclaration(capacity: "512MiB")]
+        XCTAssertThrowsError(try ClusterPlacementMap(projectUUID: project, replicas: [former]).supersededLocalReplicas(
+            replacedBy: ClusterPlacementMap(projectUUID: project, replicas: [replacement]),
+            manifest: volumeManifest, source: worker, control: control
+        ))
+
+        let dependencyManifest = try ManifestValidator.validated("""
+            version: 3
+            project: demo
+            services:
+              db:
+                image: local/db:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+              web:
+                image: local/web:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                dependsOn:
+                  db: ready
+            """)
+        let retained = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: worker, epoch: 1)
+        XCTAssertThrowsError(try ClusterPlacementMap(projectUUID: project, replicas: [former, retained]).supersededLocalReplicas(
+            replacedBy: ClusterPlacementMap(projectUUID: project, replicas: [replacement, retained]),
+            manifest: dependencyManifest, source: worker, control: control
+        ))
+    }
+
     func testStandalonePlanMatchesExistingReplicaWaves() throws {
         let manifest = try replicatedWebManifest()
         let planner = try MultiServiceReconciliationPlanner()

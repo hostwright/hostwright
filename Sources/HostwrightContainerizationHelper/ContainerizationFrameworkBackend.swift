@@ -57,19 +57,6 @@ private final class GuestPolicyBoundedBufferWriter:
     }
 }
 
-enum ContainerizationHelperSDKResourceConfiguration {
-    static func make(cpuCount: Int?, memoryBytes: UInt64?) throws -> LinuxContainer.Configuration {
-        guard let cpuCount, let memoryBytes,
-              ContainerizationHelperResourceAllocation.isValid(cpuCount: cpuCount, memoryBytes: memoryBytes) else {
-            throw ContainerizationHelperBackendError.rejected("stored allocation is missing or invalid")
-        }
-        var configuration = LinuxContainer.Configuration()
-        configuration.cpus = cpuCount
-        configuration.memoryInBytes = memoryBytes
-        return configuration
-    }
-}
-
 actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     private let snapshot: RuntimeCapabilitySnapshot
     private let store: ContainerizationHelperStateStore
@@ -1013,7 +1000,7 @@ extension ContainerizationFrameworkBackend {
         _ request: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        var record = try requireRecord(request, context: context)
+        var record = try requireRecord(request, context: context, allowsFencedStop: true)
         inFlightMutations.insert(record.resourceIdentifier)
         defer { inFlightMutations.remove(record.resourceIdentifier) }
         if record.phase == .stopped, record.initExit != nil {
@@ -1286,7 +1273,7 @@ extension ContainerizationFrameworkBackend {
     private func requireRecord(
         _ request: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext,
-        allowsExitRestart: Bool = false
+        allowsExitRestart: Bool = false, allowsFencedStop: Bool = false
     ) throws -> ContainerizationHelperPersistedRecord {
         try Task.checkCancellation()
         guard !idleShutdownAccepted,
@@ -1317,6 +1304,11 @@ extension ContainerizationFrameworkBackend {
               prior.fencingToken == record.mutationContext.fencingToken.lowercased(),
               request.expectedOwnership == nil || request.expectedOwnership == prior else {
             throw ContainerizationHelperBackendError.conflict("prior resource ownership changed")
+        }
+        if let witness = request.stopWitness {
+            try record.requireStopWitness(
+                witness, prior: prior, expectedOwnership: request.expectedOwnership, context: context, allowed: allowsFencedStop
+            )
         }
         if let expected = request.expectedExitedInstance {
             guard allowsExitRestart, expected.isValid, context.validationIssue == nil, record.desiredNetworks != nil,

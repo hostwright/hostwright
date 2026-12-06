@@ -129,7 +129,7 @@ public struct AppleContainerApplyAdapter: RuntimeAdapter {
                 message: "Runtime mutation requires a valid Runtime Provider API v2 identity, generation, and fencing context."
             )
         }
-        guard context.providerID == .appleContainerCLI, action.expectedExitedInstance == nil else {
+        guard context.providerID == .appleContainerCLI, action.expectedExitedInstance == nil, action.stopWitness == nil else {
             throw RuntimeAdapterError.commandRejected(
                 classification: .mutating,
                 message: "Apple container CLI mutation requires the apple-container-cli provider binding."

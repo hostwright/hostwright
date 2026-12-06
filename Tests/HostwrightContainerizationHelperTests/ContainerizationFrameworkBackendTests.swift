@@ -1552,6 +1552,45 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         XCTAssertEqual(operations, [])
     }
 
+    func testFencedStopRefusesAReplacedRuntimeInstanceAtTheSameResource() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state", isDirectory: true))
+        let driver = RecordingContainerizationDriver()
+        let backend = try ContainerizationFrameworkBackend(snapshot: snapshot(), store: store, driver: driver)
+        let source = mutationContext()
+        let request = try createRequest(context: source)
+        let mutation = ContainerizationHelperMutationPayload(resourceIdentifier: request.resourceIdentifier, resourceUUID: request.resourceUUID)
+        _ = try await backend.create(request, context: source)
+        _ = try await backend.start(mutation, context: source)
+        let first = try await backend.observe(.init()).validatedInventory().containers[0]
+        _ = try await backend.restart(mutation, context: source)
+        let current = try await backend.observe(.init()).validatedInventory().containers[0]
+        XCTAssertNotEqual(first.runtimeID, current.runtimeID)
+        let owner = try XCTUnwrap(current.ownership)
+        let successor = mutationContext(fencingToken: "44444444-4444-4444-8444-444444444444", operationID: "fenced-reconnect-stop")
+
+        func stop(_ instance: String, sourceFence: String = source.fencingToken) -> ContainerizationHelperMutationPayload {
+            .init(resourceIdentifier: request.resourceIdentifier, resourceUUID: request.resourceUUID, expectedOwnership: owner,
+                  stopWitness: .init(runtimeInstanceID: instance, sourceFencingToken: sourceFence))
+        }
+
+        let priorEffects = await driver.operations()
+        await XCTAssertThrowsErrorAsync { _ = try await backend.stop(stop(first.runtimeID), context: successor) }
+        await XCTAssertThrowsErrorAsync { _ = try await backend.stop(stop(current.runtimeID), context: source) }
+        await XCTAssertThrowsErrorAsync { _ = try await backend.stop(stop(current.runtimeID, sourceFence: UUID().uuidString.lowercased()), context: successor) }
+        let rejectedEffects = await driver.operations()
+        XCTAssertEqual(rejectedEffects, priorEffects)
+        XCTAssertEqual(try store.loadRecords()[0].mutationContext, source)
+
+        let result = try await backend.stop(stop(current.runtimeID), context: successor)
+        XCTAssertEqual(result.lifecycle, .stopped)
+        XCTAssertEqual(try store.loadRecords()[0].mutationContext, successor)
+        XCTAssertEqual(try store.loadRecords()[0].runtimeInstanceID, current.runtimeID)
+        let acceptedEffects = await driver.operations()
+        XCTAssertEqual(acceptedEffects, priorEffects + ["stop"])
+    }
+
     func testStopRejectsAStaleFenceBeforeDriverMutation() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }

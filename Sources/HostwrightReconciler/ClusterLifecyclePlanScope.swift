@@ -9,6 +9,21 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
     public let remoteGates: [ClusterLifecycleDependencyGate]
     package let down: Down?
     package let imageTrustPolicySHA256: String?
+    package let supersededStop: SupersededStop?
+
+    package struct SupersededStop: Codable, Equatable, Sendable {
+        package let assignmentUUID: UUID
+        package let predecessor: UUID
+        package let predecessorOperation: UUID
+        package let predecessorFence: UUID
+
+        package init(assignmentUUID: UUID, predecessor: UUID, predecessorOperation: UUID, predecessorFence: UUID) {
+            self.assignmentUUID = assignmentUUID
+            self.predecessor = predecessor
+            self.predecessorOperation = predecessorOperation
+            self.predecessorFence = predecessorFence
+        }
+    }
 
     package struct Down: Codable, Equatable, Sendable {
         package let assignmentUUID: UUID
@@ -27,7 +42,8 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
     package init(
         nodeUUID: UUID, assignmentGeneration: Int64, placementMapSHA256: String,
         fencingToken: UUID, operationUUID: UUID, remoteGates: [ClusterLifecycleDependencyGate], down: Down? = nil,
-        imageTrustPolicySHA256: String? = nil
+        imageTrustPolicySHA256: String? = nil,
+        supersededStop: SupersededStop? = nil
     ) {
         self.nodeUUID = nodeUUID
         self.assignmentGeneration = assignmentGeneration
@@ -37,6 +53,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         self.remoteGates = remoteGates.sorted { $0.orderingKey.lexicographicallyPrecedes($1.orderingKey) }
         self.down = down
         self.imageTrustPolicySHA256 = imageTrustPolicySHA256
+        self.supersededStop = supersededStop
     }
 
     func validate(command: LifecycleCommand, project: String, nodes: [LifecyclePlanNode]) throws {
@@ -55,6 +72,15 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
             guard command == .up, imageTrustPolicySHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
                 throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent delegated image trust scope.")
             }
+        }
+        if let stop = supersededStop {
+            guard command == .stop, assignmentGeneration > 1, down == nil, remoteGates.isEmpty, !nodes.isEmpty,
+                  stop.predecessor != stop.assignmentUUID, stop.predecessorOperation != operationUUID,
+                  stop.predecessorFence != fencingToken,
+                  try nodes.allSatisfy({ node in
+                      try node.supersededStopWitness().sourceFencingToken == stop.predecessorFence.uuidString.lowercased()
+                  })
+            else { throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent superseded stop scope.") }
         }
         if let down {
             guard command == .down, assignmentGeneration > 1, down.previousOperationUUID != operationUUID,

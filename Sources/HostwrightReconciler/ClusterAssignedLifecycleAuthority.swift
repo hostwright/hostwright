@@ -35,6 +35,12 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
             throw ClusterAssignmentStateError.invalidBinding
         }
         let journal = ClusterWorkerAssignmentJournal(store: store)
+        if let stop = scope.supersededStop {
+            let prior = try journal.predecessorForSupersededStop(successor: assignment, authority: session)
+            guard stop.assignmentUUID == assignment.binding.assignmentUUID,
+                  stop.predecessor == prior.binding.assignmentUUID, stop.predecessorOperation == prior.clusterOperationUUID,
+                  stop.predecessorFence == prior.binding.fencingToken else { throw ClusterAssignmentStateError.invalidBinding }
+        }
         if let downWave {
             guard let down = scope.down, down.assignmentUUID == binding.assignmentUUID,
                   down.previousAssignmentUUID == downWave.predecessor.assignmentUUID else {

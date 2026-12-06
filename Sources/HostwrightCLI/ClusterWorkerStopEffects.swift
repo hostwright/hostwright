@@ -1,0 +1,152 @@
+import Foundation
+import HostwrightCore
+import HostwrightReconciler
+import HostwrightRuntime
+import HostwrightState
+
+struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValidating, LifecycleSagaFinalizing {
+    private struct Match {
+        let owner: OwnershipRecord
+        let container: RuntimeInventoryContainer
+        let identity: RuntimeServiceIdentity
+    }
+
+    let store: SQLiteStateStore
+    let runtime: any RuntimeAdapter
+    let assignment: ClusterAcceptedAssignment
+    let requireCurrent: @Sendable () throws -> Void
+
+    func validate(plan: LifecyclePlan, node: LifecyclePlanNode, expectedFencingToken: String) async -> LifecycleSagaValidation {
+        let capability = try? await runtime.capabilitySnapshot()
+        let owned = try? await read(node, plan: plan)
+        return .init(
+            providerID: capability?.descriptor.providerID ?? plan.providerID, providerGeneration: plan.providerGeneration,
+            capabilitySHA256: capability?.canonicalSHA256 ?? "", projectResourceUUID: plan.projectResourceUUID,
+            projectGeneration: plan.projectGeneration, fencingToken: expectedFencingToken,
+            ownershipVerified: owned != nil && node.fencingToken == expectedFencingToken
+        )
+    }
+
+    func apply(node: LifecyclePlanNode, context: LifecycleSagaContext) async -> LifecycleSagaApplyOutcome {
+        do {
+            let target = try await read(node, plan: context.plan)
+            if target.container.lifecycle != .running { return .accepted }
+            let witness = try node.supersededStopWitness()
+            let enclosing = RuntimeActivationAuthority.validator
+            try await RuntimeActivationAuthority.$validator.withValue({
+                try enclosing?()
+                try requireCurrent()
+            }) {
+                try RuntimeActivationAuthority.validate()
+                _ = try await runtime.execute(
+                    PlannedRuntimeAction(kind: .stop, identity: target.identity, resourceIdentifier: target.owner.resourceIdentifier,
+                                         isDestructive: true, stopWitness: witness, summary: "Stop the exact superseded worker instance."),
+                    confirmation: RuntimeMutationConfirmation(
+                        confirmed: true, reason: "Confirmed newer worker assignment", planHash: context.plan.planSHA256,
+                        manifestHash: context.plan.manifestSHA256,
+                        context: RuntimeMutationContext(
+                            providerID: context.plan.providerID, capabilitySHA256: context.plan.capabilitySHA256,
+                            operationID: context.operationID, resourceUUID: node.resourceUUID, resourceGeneration: node.resourceGeneration,
+                            projectResourceUUID: context.plan.projectResourceUUID, projectGeneration: context.plan.projectGeneration,
+                            providerGeneration: context.plan.providerGeneration, fencingToken: context.fencingToken,
+                            clusterNodeUUID: assignment.nodeUUID
+                        )
+                    )
+                )
+            }
+            return .accepted
+        } catch {
+            return .failed(failure(context, "The exact superseded instance could not be stopped."))
+        }
+    }
+
+    func observe(node: LifecyclePlanNode, context: LifecycleSagaContext) async -> LifecycleSagaObservation {
+        guard let target = try? await read(node, plan: context.plan) else {
+            return .ambiguous(.init(summaryRedacted: "The confirmed source instance could not be verified."))
+        }
+        if target.container.lifecycle == .running {
+            return .noEffect(.init(summaryRedacted: "The confirmed source instance still runs."))
+        }
+        return .satisfied(.init(summaryRedacted: "The exact source instance is inactive."))
+    }
+
+    func compensate(
+        compensation: LifecycleCompensation, node: LifecyclePlanNode, context: LifecycleSagaContext
+    ) async -> LifecycleSagaCompensationOutcome {
+        .failed(failure(context, "A superseded instance cannot be restarted by stop compensation."))
+    }
+
+    func finalize(context: LifecycleSagaContext) async throws {
+        try await verifyStopped(context.plan)
+    }
+
+    func verifyStopped(_ plan: LifecyclePlan) async throws {
+        let inventory = try await runtime.inventory()
+        try requireCurrent()
+        let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
+        let targets = try plan.nodes.map { node in
+            let target = try match(node, plan: plan, inventory: inventory, owners: owners)
+            guard target.container.lifecycle != .running else { throw ClusterAssignmentStateError.staleAssignment }
+            return target
+        }
+        let fence = assignment.binding.fencingToken.uuidString.lowercased()
+        for target in targets where target.container.ownership?.fencingToken == fence && target.owner.fencingToken != fence {
+            try requireCurrent()
+            guard try store.ownership.advanceFencingToken(
+                resourceIdentifier: target.owner.resourceIdentifier, runtimeAdapter: target.owner.runtimeAdapter,
+                expectedResourceUUID: target.owner.resourceUUID, expectedFencingToken: target.owner.fencingToken,
+                newFencingToken: fence, observedAt: ISO8601DateFormatter().string(from: Date())
+            ) != nil else { throw ClusterAssignmentStateError.staleAssignment }
+        }
+        try requireCurrent()
+    }
+
+    private func read(_ node: LifecyclePlanNode, plan: LifecyclePlan) async throws -> Match {
+        try requireCurrent()
+        let inventory = try await runtime.inventory()
+        try requireCurrent()
+        let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
+        return try match(node, plan: plan, inventory: inventory, owners: owners)
+    }
+
+    private func match(
+        _ node: LifecyclePlanNode, plan: LifecyclePlan, inventory: RuntimeInventory, owners: [OwnershipRecord]
+    ) throws -> Match {
+        let witness = try node.supersededStopWitness()
+        let fences = [witness.sourceFencingToken, node.fencingToken]
+        let records = owners.filter { $0.resourceIdentifier == node.resourceIdentifier || $0.resourceUUID == node.resourceUUID }
+        let natives = inventory.containers.filter { $0.name == node.resourceIdentifier || $0.ownership?.resourceUUID == node.resourceUUID }
+        guard inventory.authority == .appleContainerizationRuntimeList, plan.providerID == .appleContainerization,
+              let stop = plan.clusterScope?.supersededStop, stop.assignmentUUID == assignment.binding.assignmentUUID,
+              node.clusterPlacement?.nodeUUID == assignment.nodeUUID, node.fencingToken == assignment.binding.fencingToken.uuidString.lowercased(),
+              records.count == 1, let owner = records.first, owner.resourceIdentifier == node.resourceIdentifier,
+              owner.resourceUUID == node.resourceUUID, owner.resourceGeneration == node.resourceGeneration, owner.clusterPlacement == node.clusterPlacement,
+              owner.projectID == plan.projectID, owner.projectResourceUUID == plan.projectResourceUUID,
+              owner.projectGeneration == plan.projectGeneration, owner.providerGeneration == plan.providerGeneration,
+              owner.identityVersion == RuntimeManagedResourceIdentity.currentVersion, fences.contains(owner.fencingToken),
+              RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID,
+              try OwnershipAuthorityMetadata.decode(from: owner.metadataJSONRedacted)?.deletionTimestamp == nil,
+              natives.count == 1, let container = natives.first, container.name == owner.resourceIdentifier,
+              let evidence = container.ownership, evidence.resourceUUID == node.resourceUUID,
+              evidence.resourceGeneration == node.resourceGeneration, evidence.projectUUID == plan.projectResourceUUID,
+              evidence.projectGeneration == plan.projectGeneration, evidence.providerID == plan.providerID,
+              evidence.providerGeneration == plan.providerGeneration, fences.contains(evidence.fencingToken),
+              container.runtimeID == witness.runtimeInstanceID, [.running, .created, .stopped, .exited].contains(container.lifecycle)
+        else { throw ClusterAssignmentStateError.staleAssignment }
+
+        let labels = Dictionary(uniqueKeysWithValues: container.labels.map { ($0.key, $0.value) })
+        guard let identity = RuntimeManagedResourceIdentity.identity(from: labels), identity.displayName == node.serviceName,
+              identity.projectName == plan.projectName,
+              RuntimeManagedResourceIdentity.labelsMatch(labels, identity: identity, resourceIdentifier: owner.resourceIdentifier)
+        else { throw ClusterAssignmentStateError.staleAssignment }
+        return Match(owner: owner, container: container, identity: identity)
+    }
+
+    private func failure(_ context: LifecycleSagaContext, _ diagnostic: String) -> RuntimeNormalizedFailure {
+        RuntimeNormalizedFailure(
+            category: .fencingConflict, retryDisposition: .safeAfterObservation, recoveryDisposition: .reobserve,
+            providerID: context.plan.providerID.rawValue, providerVersion: HostwrightIdentity.version, operationID: context.operationID,
+            diagnostic: diagnostic, guidance: "Check the active worker assignment and the exact native instance."
+        )
+    }
+}

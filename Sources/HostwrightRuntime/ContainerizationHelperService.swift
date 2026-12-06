@@ -873,22 +873,7 @@ public actor ContainerizationHelperDispatcher {
             validate: { request in
                 _ = try Self.requireMutation(request, resourceUUID: request.payload.resourceUUID)
                 try Self.requireText(request.payload.resourceIdentifier)
-                if let exit = request.payload.expectedExitedInstance {
-                    guard operation == .start, exit.isValid,
-                          let prior = request.payload.expectedOwnership, prior.fencingToken == request.mutationContext?.fencingToken else {
-                        throw ContainerizationHelperServiceError.invalidPayload
-                    }
-                }
-                if let prior = request.payload.expectedOwnership {
-                    guard HostwrightResourceUUID.isValid(prior.resourceUUID),
-                          HostwrightResourceUUID.isValid(prior.projectUUID),
-                          HostwrightResourceUUID.isValid(prior.fencingToken),
-                          prior.providerID == .appleContainerization,
-                          prior.resourceGeneration > 0, prior.projectGeneration > 0,
-                          prior.providerGeneration > 0 else {
-                        throw ContainerizationHelperServiceError.invalidPayload
-                    }
-                }
+                try request.payload.validateWitnesses(operation: operation, context: request.mutationContext)
             },
             action: { request in
                 let context = try Self.requireMutation(request, resourceUUID: request.payload.resourceUUID)

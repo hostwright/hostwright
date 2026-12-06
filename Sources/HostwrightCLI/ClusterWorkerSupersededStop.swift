@@ -47,7 +47,13 @@ package struct ClusterWorkerSupersededStop: Sendable {
         timeoutSeconds: Int, confirmation: String, authority: ClusterWorkerAssignmentAuthority,
         requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult {
-        try requireLiveSession()
+        let inherited = RuntimeActivationAuthority.validator
+        let validate: @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            try inherited?()
+            try requireLiveSession()
+        }
+        try validate()
         let binding = try offer.confirmed(nodePlanSHA256: confirmation)
         let plan: LifecyclePlan
         if try journal.current(project: offer.projectUUID)?.binding == binding {
@@ -68,15 +74,14 @@ package struct ClusterWorkerSupersededStop: Sendable {
         let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
         _ = try journal.acceptSupersededStop(
             binding, replacing: predecessor, previousOperation: previousOperation, inputs: offer.inputs,
-            operationUUID: operation, authority: authority, intent: intent, requireLiveSession: requireLiveSession
+            operationUUID: operation, authority: authority, intent: intent, requireLiveSession: validate
         )
         guard let assignment = try journal.current(project: offer.projectUUID), assignment.binding == binding else {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
         let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment) {
-            try Task.checkCancellation()
-            try requireLiveSession()
+            try validate()
             try journal.requireCurrent(assignment, authority: authority)
         }
         let executor = LifecycleSagaExecutor(store: store, effects: effects, validator: effects, finalizer: effects)
@@ -88,7 +93,7 @@ package struct ClusterWorkerSupersededStop: Sendable {
                 try await effects.verifyStopped(plan)
             }
         }
-        try requireLiveSession()
+        try validate()
         try journal.requireCurrent(assignment, authority: authority)
         return result
     }

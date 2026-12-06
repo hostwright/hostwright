@@ -5,6 +5,7 @@ import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
+import Synchronization
 @testable import HostwrightState
 @testable import HostwrightCLI
 import XCTest
@@ -189,6 +190,28 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
             })
             XCTAssertTrue(try fixture.wait { await offline.helper.stops().isEmpty })
             XCTAssertEqual(try journal.current(project: offline.project), prior)
+
+            enum AuthorizationError: Error { case withdrawn }
+            let checks = Mutex(0)
+            let groupsBefore = try fixture.store.operationGroups.loadAll()
+            XCTAssertThrowsError(try fixture.wait {
+                try await RuntimeActivationAuthority.$validator.withValue({
+                    let count = checks.withLock {
+                        $0 += 1
+                        return $0
+                    }
+                    if count > 1 { throw AuthorizationError.withdrawn }
+                }) {
+                    try await worker.execute(offer, operation: operation, predecessor: prior.binding, previousOperation: prior.clusterOperationUUID,
+                                             timeoutSeconds: 30, confirmation: plan.planSHA256, authority: offline.authority, requireLiveSession: {})
+                }
+            }) {
+                XCTAssertEqual($0 as? AuthorizationError, .withdrawn)
+            }
+            XCTAssertEqual(checks.withLock { $0 }, 2)
+            XCTAssertEqual(try journal.current(project: offline.project), prior)
+            XCTAssertEqual(try fixture.store.operationGroups.loadAll(), groupsBefore)
+            XCTAssertTrue(try fixture.wait { await offline.helper.stops().isEmpty })
 
             let result = try fixture.wait {
                 try await worker.execute(offer, operation: operation, predecessor: prior.binding, previousOperation: prior.clusterOperationUUID,

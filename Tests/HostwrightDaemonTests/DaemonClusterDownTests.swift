@@ -22,7 +22,11 @@ final class DaemonClusterDownTests: XCTestCase {
         try await exerciseDown(retireSourceDuringDelivery: true)
     }
 
-    private func exerciseDown(retireSourceDuringDelivery: Bool = false) async throws {
+    func testClusterStatusKeepsTheOriginalObservationTimestampWhenAWorkerDisconnects() async throws {
+        try await exerciseDown(onlyCheckRetainedStatus: true)
+    }
+
+    private func exerciseDown(retireSourceDuringDelivery: Bool = false, onlyCheckRetainedStatus: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-down-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -210,8 +214,8 @@ final class DaemonClusterDownTests: XCTestCase {
             }
             return environment
         }
-        func read(_ arguments: [String], state: SQLiteStateStore) throws -> CLIRunResult {
-            let route = try CLIControlRoute.classify(arguments: arguments + ["--cluster", "--project", project.uuidString, "--json"])
+        func read(_ arguments: [String], state: SQLiteStateStore, output: CLIOutputFormat = .json) throws -> CLIRunResult {
+            let route = try CLIControlRoute.classify(arguments: arguments + ["--cluster", "--project", project.uuidString, "--output", output.rawValue])
             let request = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
                 operation: route.operation, timeoutMilliseconds: 10_000, body: route.requestBody())
             let scoped = environment(state).authorizingClusterLifecycle(as: subject, caller: .init(request: request, actor: actor))
@@ -257,6 +261,29 @@ final class DaemonClusterDownTests: XCTestCase {
                     [try XCTUnwrap(record.requestID), try XCTUnwrap(record.operationRef), record.payloadDigest]
                 }
                 XCTAssertEqual(try Set(controlObservations.map(receipt)), try Set(workerObservations.map(receipt)))
+                if onlyCheckRetainedStatus {
+                    let disconnected = workers[1].workerID
+                    func replica(_ replicas: [[String: Any]]) throws -> [String: Any] {
+                        try XCTUnwrap(replicas.first { ($0["nodeUUID"] as? String).flatMap(UUID.init(uuidString:)) == disconnected })
+                    }
+                    let active = try replica(activeReplicas)
+                    let original = try XCTUnwrap(active["observation"] as? [String: Any])
+                    let milliseconds = try XCTUnwrap(original["observedAtMilliseconds"] as? Int64)
+                    XCTAssertEqual(active["observationStatus"] as? String, "observed")
+                    links.discardAbsent([workers[0].workerID])
+                    let offlineStatus = try projectStatus(store)
+                    let offline = try replica(XCTUnwrap(offlineStatus["replicas"] as? [[String: Any]]))
+                    XCTAssertEqual(offline["observationStatus"] as? String, "last-known")
+                    XCTAssertEqual((offline["observation"] as? [String: Any])?["observedAtMilliseconds"] as? Int64, milliseconds)
+                    let text = try read(["status"], state: store, output: .text)
+                    XCTAssertEqual(text.exitCode, 0, text.standardError)
+                    let formatter = ISO8601DateFormatter()
+                    formatter.formatOptions.insert(.withFractionalSeconds)
+                    let originalDate = Date(timeIntervalSince1970: TimeInterval(milliseconds) / 1_000)
+                    let row = try XCTUnwrap(text.standardOutput.split(separator: "\n").first { $0.contains(disconnected.uuidString.lowercased()) })
+                    XCTAssertTrue(row.contains("running (last known at \(formatter.string(from: originalDate)))"), String(row))
+                    return
+                }
                 let activeLogs = try read(["logs", "web"], state: store)
                 XCTAssertEqual(activeLogs.exitCode, 0, activeLogs.standardError)
                 XCTAssertTrue(activeLogs.standardOutput.contains("web ready"))

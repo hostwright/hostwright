@@ -122,8 +122,14 @@ struct DaemonClusterProjectStatus: Sendable {
         if options.output == .json {
             return CLIRunResult(standardOutput: String(decoding: try ControlPlaneCanonicalJSON.encode(page), as: UTF8.self) + "\n")
         }
+        let observedAt = ISO8601DateFormatter()
+        observedAt.formatOptions.insert(.withFractionalSeconds)
         let rows = replicas.map { replica in
-            "\(replica.service)[\(replica.index)] \(replica.nodeUUID.uuidString.lowercased()) generation \(replica.assignmentGeneration) \(replica.observation?.lifecycle.rawValue ?? replica.assignmentOutcome.rawValue)"
+            let lifecycle = replica.observation?.lifecycle.rawValue ?? replica.assignmentOutcome.rawValue
+            let row = "\(replica.service)[\(replica.index)] \(replica.nodeUUID.uuidString.lowercased()) generation \(replica.assignmentGeneration) \(lifecycle)"
+            guard replica.observationStatus == "last-known", let observation = replica.observation else { return row }
+            let lastSeen = Date(timeIntervalSince1970: TimeInterval(observation.observedAtMilliseconds) / 1_000)
+            return "\(row) (last known at \(observedAt.string(from: lastSeen)))"
         }
         let tail = page.nextReplicaOffset.map { ["Next replica offset \($0)"] } ?? []
         return CLIRunResult(standardOutput: ([name] + rows + tail).joined(separator: "\n") + "\n")

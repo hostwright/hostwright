@@ -6,13 +6,21 @@ import HostwrightHealth
 import HostwrightObservability
 import HostwrightReconciler
 import HostwrightScheduler
-import HostwrightState
+@testable import HostwrightState
 import Synchronization
 import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterReplanTests: XCTestCase {
     func testPreEffectRefusalInvalidatesOldPreviewAndShowsOnlyOneAlternate() async throws {
+        try await exerciseReplan(pinnedVolume: false)
+    }
+
+    func testWorkerRefusalDoesNotMoveAPreboundNamedVolume() async throws {
+        try await exerciseReplan(pinnedVolume: true)
+    }
+
+    private func exerciseReplan(pinnedVolume: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-replan-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -27,12 +35,16 @@ final class DaemonClusterReplanTests: XCTestCase {
         let rejected = Mutex<Set<UUID>>([])
         let previews = Mutex<[UUID]>([])
         let executions = Mutex<[UUID]>([])
+        let volumes = pinnedVolume ? "volumes:\n  data: {capacity: 1MiB}" : ""
+        let mount = pinnedVolume ? "volumes: [\"data:/data\"]" : ""
         let manifest = """
             version: 3
             project: replan
+            \(volumes)
             services:
               web:
                 image: local/web:latest
+                \(mount)
                 resources:
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
@@ -79,6 +91,42 @@ final class DaemonClusterReplanTests: XCTestCase {
 
         try await useWorker(0) {
             try await useWorker(1) {
+                if pinnedVolume {
+                    let owner = workers[0].workerID
+                    let projectID = "project-replan"
+                    try store.withValidatedConnection { connection in
+                        try connection.transaction {
+                            try ClusterVolumeTopologyRepository.bind(
+                                ["data": owner], projectUUID: project, localProjectID: projectID, on: connection
+                            )
+                        }
+                    }
+                    let original = try await preview()
+                    XCTAssertEqual(original.placement.replicas.map(\.nodeUUID), [owner])
+                    rejected.withLock { $0 = [owner] }
+                    previews.withLock { $0.removeAll() }
+                    do {
+                        _ = try await preview()
+                        XCTFail("A worker refusal must not move its named volume to the other worker.")
+                    } catch let error as HostwrightDiagnostic {
+                        XCTAssertEqual(error.code, .daemonUnavailable)
+                        XCTAssertTrue(error.message.contains(owner.uuidString.lowercased()))
+                        XCTAssertTrue(error.message.contains("No alternate placement"))
+                    }
+                    XCTAssertEqual(previews.withLock { $0 }, [owner])
+                    do {
+                        _ = try await run(original.clusterPlanSHA256)
+                        XCTFail("The original preview must be invalidated even when no alternate is possible.")
+                    } catch let error as ClusterPlanCommitmentError {
+                        XCTAssertEqual(error, .confirmationMismatch)
+                    }
+                    XCTAssertNil(try ClusterInitialUpJournal(store: store).load(project: project))
+                    XCTAssertTrue(executions.withLock { $0.isEmpty })
+                    XCTAssertEqual(try ClusterVolumeTopologyRepository(store: store).owners(
+                        projectUUID: project, localProjectID: projectID, volumes: ["data"]
+                    ), ["data": owner])
+                    return
+                }
                 let original = try await preview()
                 let first = try XCTUnwrap(original.placement.replicas.first?.nodeUUID)
                 let second = try XCTUnwrap(workers.first { $0.workerID != first }?.workerID)

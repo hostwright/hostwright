@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 
 package struct ClusterInitialUpJournal: Sendable {
     package struct Options: Codable, Equatable, Sendable {
@@ -130,7 +131,10 @@ package struct ClusterInitialUpJournal: Sendable {
                         .text(inputs.canonicalPlacementMapJSON), .text(try Self.encode(options)),
                         .text(try Self.encodeOutcomes(outcomes))
                     ])
-                for (node, binding) in assignments {
+                let context = ClusterOperationContext(clusterOperationUUID: operation)
+                let decision = try EventLedger.clusterRecord(.placementDecided, operation: context, nodeUUID: authority.controlNodeUUID)
+                try EventLedger.insert(decision.redacted(), on: connection)
+                for (node, binding) in assignments.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                     try connection.run("""
                         INSERT INTO cluster_assignments (
                             assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation, fencing_token,
@@ -141,6 +145,8 @@ package struct ClusterInitialUpJournal: Sendable {
                             .int64(binding.generation), Self.key(binding.fencingToken), .text(binding.placementMapSHA256),
                             .text(binding.manifestSHA256), .text(binding.nodePlanSHA256)
                         ])
+                    let planned = try EventLedger.clusterRecord(.assignmentPlanned, operation: context, nodeUUID: node)
+                    try EventLedger.insert(planned.redacted(), on: connection)
                 }
                 return Entry(operationUUID: operation, projectUUID: project, planSHA256: planSHA256,
                              inputs: inputs, options: options, assignments: assignments, outcomes: outcomes)

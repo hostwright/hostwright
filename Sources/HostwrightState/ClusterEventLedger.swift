@@ -21,15 +21,29 @@ extension EventLedger {
         let event = try Self.clusterRecord(
             .imagePrepared, operation: .init(clusterOperationUUID: operation), nodeUUID: worker, eventID: id
         ).redacted()
+        try recordUniqueClusterEvent(event)
+    }
+
+    package func recordClusterPlanningRefusal(operation: UUID, worker: UUID, reason: ClusterAssignmentRefusalReason) throws {
+        let key = [operation.uuidString.lowercased(), worker.uuidString.lowercased(), reason.rawValue].joined(separator: "/")
+        let id = HostwrightResourceUUID.legacy(kind: "cluster-assignment-refused", identifier: key)
+        let event = try Self.clusterRecord(
+            .assignmentRefused, operation: .init(clusterOperationUUID: operation), nodeUUID: worker,
+            severity: .warning, assignmentRefusal: reason, eventID: id
+        ).redacted()
+        try recordUniqueClusterEvent(event)
+    }
+
+    private func recordUniqueClusterEvent(_ event: EventRecord) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 let existing = try connection.query("""
                     SELECT type, source, payload_json_redacted FROM event_ledger WHERE id = ?
-                    """, bindings: [.text(id)])
+                    """, bindings: [.text(event.id)])
                 if existing.isEmpty {
                     try Self.insert(event, on: connection)
                 } else if existing != [[event.type, event.source, event.payloadJSONRedacted]] {
-                    throw StateStoreError.invalidRecord("The saved image preparation event has conflicting scope.")
+                    throw StateStoreError.invalidRecord("The saved cluster event has conflicting scope.")
                 }
             }
         }

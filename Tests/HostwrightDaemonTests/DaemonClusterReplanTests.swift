@@ -147,6 +147,12 @@ final class DaemonClusterReplanTests: XCTestCase {
                 XCTAssertEqual(previews.withLock { $0 }, [first, second])
                 XCTAssertEqual(revised.replannedFrom?.nodeUUID, first)
                 XCTAssertEqual(revised.replannedFrom?.reason, .imageUnavailable)
+                let refusals = try store.events.loadAll().filter { $0.type == ClusterEventKind.assignmentRefused.rawValue }
+                    .compactMap(ClusterEventPayload.decode)
+                XCTAssertEqual(refusals.count, 2)
+                XCTAssertEqual(refusals.filter { $0.clusterOperationUUID == original.operationUUID }.map(\.nodeUUID), [first])
+                XCTAssertEqual(refusals.filter { $0.clusterOperationUUID == revised.operationUUID }.map(\.nodeUUID), [second])
+                XCTAssertTrue(refusals.allSatisfy { $0.assignmentRefusal == .imageUnavailable })
                 XCTAssertEqual(revised.placement.replicas.map(\.nodeUUID), [second])
                 XCTAssertNotEqual(revised.clusterPlanSHA256, original.clusterPlanSHA256)
                 do {
@@ -160,6 +166,15 @@ final class DaemonClusterReplanTests: XCTestCase {
                 let executed = try await run(revised.clusterPlanSHA256)
                 XCTAssertEqual(executed.exitCode, 0, executed.standardError)
                 XCTAssertEqual(executions.withLock { $0 }, [second])
+                let settled = try store.events.loadAll().filter {
+                    ClusterEventPayload.decode($0)?.clusterOperationUUID == revised.operationUUID
+                }
+                XCTAssertEqual(settled.filter { $0.type == ClusterEventKind.placementDecided.rawValue }
+                    .compactMap(ClusterEventPayload.decode).map(\.nodeUUID), [workers[0].authority.controlNodeUUID])
+                XCTAssertEqual(settled.filter { $0.type == ClusterEventKind.assignmentPlanned.rawValue }
+                    .compactMap(ClusterEventPayload.decode).map(\.nodeUUID), [second])
+                XCTAssertEqual(settled.filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                    .compactMap(ClusterEventPayload.decode).map(\.nodeUUID), [second])
             }
         }
     }
@@ -169,6 +184,7 @@ final class DaemonClusterReplanTests: XCTestCase {
             let nodeUUID: UUID
             let reason: ClusterAssignmentRefusalReason
         }
+        let operationUUID: UUID
         let clusterPlanSHA256: String
         let placement: ClusterPlacementMap
         let replannedFrom: Refusal?

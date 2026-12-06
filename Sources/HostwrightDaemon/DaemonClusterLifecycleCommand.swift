@@ -276,10 +276,16 @@ final class DaemonClusterLifecycleCommand: Sendable {
                                        fence: Self.previewUUID(kind: "cluster-up-fence", identity: identity))
             }
             let offers = try Self.makeOffers(workers: workers, placement: placement, canonical: canonical)
-            let preview = try await dispatch.preview(
-                offers: offers, operationUUID: operation, command: .up,
-                timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
-            )
+            let preview: DaemonClusterWorkerLifecycleDispatch.Preview
+            do {
+                preview = try await dispatch.preview(
+                    offers: offers, operationUUID: operation, command: .up,
+                    timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
+                )
+            } catch let refusal as ClusterWorkerPlanRefusal {
+                try? store.events.recordClusterPlanningRefusal(operation: operation, worker: refusal.nodeUUID, reason: refusal.reason)
+                throw refusal
+            }
             let confirmation = Confirmation(
                 clusterUUID: authority.clusterUUID, membershipEpoch: authority.membershipEpoch,
                 caFingerprint: authority.authoritySHA256, certificateGeneration: authority.authorityGeneration,

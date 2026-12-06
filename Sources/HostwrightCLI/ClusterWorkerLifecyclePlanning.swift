@@ -37,7 +37,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
 
     package func preview(
         options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
-        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority
+        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority,
+        imageTrust: ClusterDelegatedImageTrustBundle? = nil
     ) throws -> LifecyclePlan {
         guard options.dryRun, options.confirmationPlanSHA256 == nil else {
             throw ClusterAssignmentStateError.invalidBinding
@@ -48,13 +49,16 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         return try ClusterWorkerAssignmentJournal(store: store).preview(offer, operationUUID: operationUUID, authority: authority) { input in
             let assigned = try ClusterWorkerPlacementPlanner.placement(
                 for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command),
-                namedVolumeSources: namedVolumeSources
+                imageTrustPolicySHA256: imageTrust?.policySHA256, namedVolumeSources: namedVolumeSources
             )
-            return try prepare(options: options, input: input) { preparation in
+            let plan = try prepare(options: options, input: input) { preparation in
                 try LifecycleCommandPlanCompiler().compileOffered(
                     options: options, preparation: preparation, store: store, input: input, assigned: assigned
                 )
             }.compiled.plan
+            try ClusterWorkerImageTrust.validateOffer(imageTrust, offer: offer, input: input, placement: assigned.slice, plan: plan)
+            try ClusterWorkerImageTrust.requirePlanLocks(plan)
+            return plan
         }
     }
 
@@ -152,7 +156,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
     package func executeOffer(
         options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority,
-        requireLiveSession: @escaping @Sendable () throws -> Void = {}
+        imageTrust: ClusterDelegatedImageTrustBundle? = nil, requireLiveSession: @escaping @Sendable () throws -> Void = {}
     ) async throws -> LifecycleSagaExecutionResult {
         guard !options.dryRun, let confirmation = options.confirmationPlanSHA256,
               environment.lifecycleScheduler != nil else { throw ClusterAssignmentStateError.invalidAuthority }
@@ -165,7 +169,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         if try journal.current(project: offer.projectUUID)?.binding != binding {
             let planned = try preview(
                 options: previewOptions(options), offer: offer, operationUUID: operationUUID,
-                assignmentGenerations: assignmentGenerations, authority: authority
+                assignmentGenerations: assignmentGenerations, authority: authority, imageTrust: imageTrust
             )
             guard planned.planSHA256 == confirmation else {
                 throw LifecycleCommandRunnerError.confirmationMismatch(expected: planned.planSHA256, provided: confirmation)
@@ -173,7 +177,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             if options.command == .up { intent = try LifecycleSagaExecutor.acceptedWorkerIntent(planned) }
         }
         _ = try journal.accept(
-            binding, inputs: offer.inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+            binding, inputs: offer.inputs, operationUUID: operationUUID, authority: authority, intent: intent, imageTrust: imageTrust,
             requireLiveSession: requireLiveSession
         )
         return try await executeAccepted(
@@ -215,13 +219,13 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         ) { assignment in
             try requireLiveSession()
             let input = ClusterAssignmentPlanningInput(accepted: assignment)
+            let existing = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256)
+            let savedPlan = try existing.map { try LifecyclePersistedIntentCodec.decode($0.intentJSONRedacted) }
             let assigned = try ClusterWorkerPlacementPlanner.placement(
                 for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command),
-                namedVolumeSources: namedVolumeSources
+                imageTrustPolicySHA256: savedPlan?.clusterScope?.imageTrustPolicySHA256, namedVolumeSources: namedVolumeSources
             )
-            let existing = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256)
-            if let group = existing, group.status == .succeeded {
-                let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            if let group = existing, let plan = savedPlan, group.status == .succeeded {
                 guard group.operationID == operationUUID.uuidString.lowercased(),
                       group.fencingToken == binding.fencingToken.uuidString.lowercased(),
                       group.planHash == binding.nodePlanSHA256, plan.planSHA256 == binding.nodePlanSHA256,
@@ -237,8 +241,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             let initialOptions = previewOptions(options)
             let preparation: LifecycleCommandPreparation
             let compiled: LifecycleCompiledCommand
-            if options.command == .up, let group = existing {
-                let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            if options.command == .up, let group = existing, let plan = savedPlan {
                 guard group.operationID == operationUUID.uuidString.lowercased(), group.planHash == binding.nodePlanSHA256,
                       group.fencingToken == binding.fencingToken.uuidString.lowercased(), plan.planSHA256 == binding.nodePlanSHA256,
                       plan.command == .up, plan.clusterScope == assigned.scope else {

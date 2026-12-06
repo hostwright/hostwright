@@ -82,7 +82,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
 
     package static func placement(
         for input: ClusterAssignmentPlanningInput, assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode,
-        down: ClusterLifecyclePlanScope.Down? = nil,
+        down: ClusterLifecyclePlanScope.Down? = nil, imageTrustPolicySHA256: String? = nil,
         namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] }
     ) throws -> ClusterAssignedPlacement {
         let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
@@ -122,7 +122,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         let scope = ClusterLifecyclePlanScope(
             nodeUUID: input.nodeUUID, assignmentGeneration: input.generation,
             placementMapSHA256: input.inputs.placementMapSHA256, fencingToken: input.fencingToken,
-            operationUUID: input.operationUUID, remoteGates: gates, down: down
+            operationUUID: input.operationUUID, remoteGates: gates, down: down, imageTrustPolicySHA256: imageTrustPolicySHA256
         )
         return ClusterAssignedPlacement(slice: slice, scope: scope)
     }

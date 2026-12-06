@@ -36,12 +36,14 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package let parallelism: Int
     package let controlRelease: String
     package let down: Down?
+    package let imageTrust: ClusterDelegatedImageTrustBundle?
     private let generations: [Generation]
 
     package init(
         requestUUID: UUID = UUID(), targetNodeUUID: UUID, operationUUID: UUID,
         binding: ClusterAssignmentBinding? = nil, offer: ClusterAssignmentOffer? = nil, command: Command, timeoutSeconds: Int,
-        parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version, down: Down? = nil
+        parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version, down: Down? = nil,
+        imageTrust: ClusterDelegatedImageTrustBundle? = nil
     ) throws {
         self.requestUUID = requestUUID
         self.targetNodeUUID = targetNodeUUID
@@ -53,6 +55,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         self.parallelism = parallelism
         self.controlRelease = controlRelease
         self.down = down
+        self.imageTrust = imageTrust
         generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
             .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
         try validate()
@@ -70,6 +73,10 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         guard (command == .down) == (down != nil) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        if let imageTrust {
+            guard command == .up, offer != nil else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try imageTrust.validate()
+        }
         if let down {
             let previous = down.predecessor
             guard let offer, offer.projectUUID == previous.projectUUID, previous.generation < Int64.max,

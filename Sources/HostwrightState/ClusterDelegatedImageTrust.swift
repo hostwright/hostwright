@@ -12,7 +12,7 @@ package struct ClusterDelegatedImageTrust: Codable, Equatable, Sendable {
     let nodeUUID: UUID
     let controlNodeUUID: UUID
     let clusterOperationUUID: UUID
-    let verification: ImageTrustVerificationRecord
+    package let verification: ImageTrustVerificationRecord
     let trustedRootSHA256: String?
     let authorityMaterialSHA256: [String: String]
 
@@ -20,16 +20,53 @@ package struct ClusterDelegatedImageTrust: Codable, Equatable, Sendable {
         assignment: ClusterAssignmentBinding, nodeUUID: UUID, controlNodeUUID: UUID, clusterOperationUUID: UUID,
         verification: ImageTrustVerificationRecord, material: ImageTrustPolicyMaterial
     ) {
-        assignmentUUID = assignment.assignmentUUID
-        projectUUID = assignment.projectUUID
-        generation = assignment.generation
-        manifestSHA256 = assignment.manifestSHA256
+        self.init(assignmentUUID: assignment.assignmentUUID, projectUUID: assignment.projectUUID, generation: assignment.generation,
+                  manifestSHA256: assignment.manifestSHA256, nodeUUID: nodeUUID, controlNodeUUID: controlNodeUUID,
+                  clusterOperationUUID: clusterOperationUUID, verification: verification, material: material)
+    }
+
+    package init(
+        offer: ClusterAssignmentOffer, nodeUUID: UUID, controlNodeUUID: UUID, clusterOperationUUID: UUID,
+        verification: ImageTrustVerificationRecord, material: ImageTrustPolicyMaterial
+    ) {
+        self.init(assignmentUUID: offer.assignmentUUID, projectUUID: offer.projectUUID, generation: offer.generation,
+                  manifestSHA256: offer.inputs.manifestSHA256, nodeUUID: nodeUUID, controlNodeUUID: controlNodeUUID,
+                  clusterOperationUUID: clusterOperationUUID, verification: verification, material: material)
+    }
+
+    private init(
+        assignmentUUID: UUID, projectUUID: UUID, generation: Int64, manifestSHA256: String,
+        nodeUUID: UUID, controlNodeUUID: UUID, clusterOperationUUID: UUID,
+        verification: ImageTrustVerificationRecord, material: ImageTrustPolicyMaterial
+    ) {
+        self.assignmentUUID = assignmentUUID
+        self.projectUUID = projectUUID
+        self.generation = generation
+        self.manifestSHA256 = manifestSHA256
         self.nodeUUID = nodeUUID
         self.controlNodeUUID = controlNodeUUID
         self.clusterOperationUUID = clusterOperationUUID
         self.verification = verification
         trustedRootSHA256 = material.trustedRootSHA256
         authorityMaterialSHA256 = material.authorityMaterialSHA256
+    }
+}
+
+package struct ClusterDelegatedImageTrustBundle: Codable, Equatable, Sendable {
+    static let maximumRecords = 4_096
+    package let policySHA256: String
+    package let records: [ClusterDelegatedImageTrust]
+
+    package init(policySHA256: String, records: [ClusterDelegatedImageTrust]) {
+        self.policySHA256 = policySHA256
+        self.records = records
+    }
+
+    package func validate() throws {
+        guard policySHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil, (1...Self.maximumRecords).contains(records.count),
+              Set(records.map(\.verification.serviceName)).count == records.count else {
+            throw ClusterDelegatedImageTrustError.insufficientEvidence
+        }
     }
 }
 
@@ -42,9 +79,10 @@ package struct ClusterWorkerImageTrustScope: Sendable {
     private let projectID: String
     private let policy: ImageTrustVerificationPolicy
     private let services: Set<String>
+    fileprivate let expectedPolicySHA256: String?
     private static let noRootSHA256 = SHA256.hash(data: Data()).map { String(format: "%02x", $0) }.joined()
 
-    package init(assignment: ClusterAcceptedAssignment) throws {
+    package init(assignment: ClusterAcceptedAssignment, expectedPolicySHA256: String? = nil) throws {
         let binding = assignment.binding
         try assignment.inputs.requireMatching(binding)
         let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
@@ -62,6 +100,7 @@ package struct ClusterWorkerImageTrustScope: Sendable {
         projectID = "project-\(project)"
         policy = try ManifestImageTrustPolicy.make(from: source)
         services = localServices
+        self.expectedPolicySHA256 = expectedPolicySHA256
     }
 
     func requireService(_ service: String, digest: String) throws {
@@ -71,8 +110,8 @@ package struct ClusterWorkerImageTrustScope: Sendable {
         }
     }
 
-    func require(
-        _ record: ClusterDelegatedImageTrust, service: String, digest: String, now: Date
+    func requireBinding(
+        _ record: ClusterDelegatedImageTrust, service: String, digest: String
     ) throws {
         try requireService(service, digest: digest)
         let binding = assignment.binding
@@ -85,6 +124,13 @@ package struct ClusterWorkerImageTrustScope: Sendable {
               verification.descriptorDigest == digest else {
             throw ClusterDelegatedImageTrustError.bindingMismatch
         }
+    }
+
+    package func require(
+        _ record: ClusterDelegatedImageTrust, service: String, digest: String, now: Date
+    ) throws {
+        try requireBinding(record, service: service, digest: digest)
+        let verification = record.verification
         let material = try ImageTrustPolicyMaterial.binding(
             policy: policy, trustedRootSHA256: record.trustedRootSHA256, authorityMaterialSHA256: record.authorityMaterialSHA256
         )
@@ -93,7 +139,8 @@ package struct ClusterWorkerImageTrustScope: Sendable {
                 && (authority.revokedAt.map { now < $0 } ?? true)
         }.map(\.id))
         let matched = Set(verification.matchedAuthorityIDs)
-        guard verification.policySHA256 == material.policySHA256,
+        guard expectedPolicySHA256.map({ $0 == material.policySHA256 }) ?? true,
+              verification.policySHA256 == material.policySHA256,
               verification.trustedRootSHA256 == (material.trustedRootSHA256 ?? Self.noRootSHA256),
               verification.outcome == ImageTrustVerificationOutcome.passed.rawValue, verification.exceptionID == nil,
               verification.threshold == policy.threshold, matched.count >= policy.threshold,
@@ -114,30 +161,44 @@ package struct ClusterDelegatedImageTrustRepository: Sendable {
     package func receiveFromControl(
         _ records: [ClusterDelegatedImageTrust], scope: ClusterWorkerImageTrustScope, now: Date = Date()
     ) throws {
-        guard records.count <= 4_096 else { throw ClusterDelegatedImageTrustError.insufficientEvidence }
+        guard records.count <= ClusterDelegatedImageTrustBundle.maximumRecords else { throw ClusterDelegatedImageTrustError.insufficientEvidence }
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 try scope.assignment.requireCurrent(on: connection)
-                for record in records {
-                    let service = record.verification.serviceName
-                    let digest = record.verification.descriptorDigest
-                    try scope.require(record, service: service, digest: digest, now: now)
-                    let bytes = try ControlPlaneCanonicalJSON.encode(record)
-                    guard bytes.count <= Self.maximumRecordBytes else { throw ClusterDelegatedImageTrustError.insufficientEvidence }
-                    let text = String(decoding: bytes, as: UTF8.self)
-                    let key = key(assignment: scope.assignment, service: service, digest: digest)
-                    if let previous = try read(key, on: connection) {
-                        guard previous == text else { throw ClusterDelegatedImageTrustError.conflictingReplay }
-                    } else {
-                        try connection.run(
-                            """
-                            INSERT INTO cluster_delegated_image_trust (assignment_uuid, service_name, descriptor_digest, record_json)
-                            VALUES (?, ?, ?, ?)
-                            """,
-                            bindings: key + [.text(text)]
-                        )
-                    }
+                try receiveFromControl(records, scope: scope, now: now, on: connection)
+            }
+        }
+    }
+
+    func receiveFromControl(
+        _ records: [ClusterDelegatedImageTrust], scope: ClusterWorkerImageTrustScope, now: Date, on connection: SQLiteConnection, requireExisting: Bool = false
+    ) throws {
+        for record in records {
+            let service = record.verification.serviceName
+            let digest = record.verification.descriptorDigest
+            if requireExisting {
+                try scope.requireBinding(record, service: service, digest: digest)
+                guard record.verification.policySHA256 == scope.expectedPolicySHA256 else {
+                    throw ClusterDelegatedImageTrustError.bindingMismatch
                 }
+            } else {
+                try scope.require(record, service: service, digest: digest, now: now)
+            }
+            let bytes = try ControlPlaneCanonicalJSON.encode(record)
+            guard bytes.count <= Self.maximumRecordBytes else { throw ClusterDelegatedImageTrustError.insufficientEvidence }
+            let text = String(decoding: bytes, as: UTF8.self)
+            let key = key(assignment: scope.assignment, service: service, digest: digest)
+            if let previous = try read(key, on: connection) {
+                guard previous == text else { throw ClusterDelegatedImageTrustError.conflictingReplay }
+            } else {
+                guard !requireExisting else { throw ClusterDelegatedImageTrustError.insufficientEvidence }
+                try connection.run(
+                    """
+                    INSERT INTO cluster_delegated_image_trust (assignment_uuid, service_name, descriptor_digest, record_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    bindings: key + [.text(text)]
+                )
             }
         }
     }

@@ -8,6 +8,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
     public let operationUUID: UUID
     public let remoteGates: [ClusterLifecycleDependencyGate]
     package let down: Down?
+    package let imageTrustPolicySHA256: String?
 
     package struct Down: Codable, Equatable, Sendable {
         package let assignmentUUID: UUID
@@ -25,7 +26,8 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
 
     package init(
         nodeUUID: UUID, assignmentGeneration: Int64, placementMapSHA256: String,
-        fencingToken: UUID, operationUUID: UUID, remoteGates: [ClusterLifecycleDependencyGate], down: Down? = nil
+        fencingToken: UUID, operationUUID: UUID, remoteGates: [ClusterLifecycleDependencyGate], down: Down? = nil,
+        imageTrustPolicySHA256: String? = nil
     ) {
         self.nodeUUID = nodeUUID
         self.assignmentGeneration = assignmentGeneration
@@ -34,6 +36,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         self.operationUUID = operationUUID
         self.remoteGates = remoteGates.sorted { $0.orderingKey.lexicographicallyPrecedes($1.orderingKey) }
         self.down = down
+        self.imageTrustPolicySHA256 = imageTrustPolicySHA256
     }
 
     func validate(command: LifecycleCommand, project: String, nodes: [LifecyclePlanNode]) throws {
@@ -47,6 +50,11 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
               remoteGates == remoteGates.sorted(by: { $0.orderingKey.lexicographicallyPrecedes($1.orderingKey) }),
               remoteGates.allSatisfy({ $0.required.projectUUID == projectUUID && $0.required.nodeUUID != nodeUUID }) else {
             throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent cluster assignment scope.")
+        }
+        if let imageTrustPolicySHA256 {
+            guard command == .up, imageTrustPolicySHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+                throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent delegated image trust scope.")
+            }
         }
         if let down {
             guard command == .down, assignmentGeneration > 1, down.previousOperationUUID != operationUUID,

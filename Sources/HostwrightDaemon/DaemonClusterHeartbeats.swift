@@ -503,7 +503,7 @@ enum DaemonClusterHeartbeats {
                         do {
                             return try planning.preview(
                                 options: options, offer: offer, operationUUID: request.operationUUID,
-                                assignmentGenerations: request.assignmentGenerations, authority: authority
+                                assignmentGenerations: request.assignmentGenerations, authority: authority, imageTrust: request.imageTrust
                             ).planSHA256
                         } catch SchedulerAdmissionError.insufficientCapacity(let node, _, _) where node == request.targetNodeUUID {
                             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .insufficientCapacity)

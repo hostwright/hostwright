@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCLI
 import HostwrightCluster
 import HostwrightManifest
 import HostwrightReconciler
@@ -16,6 +17,13 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         let authority: ClusterWorkerRemovalAuthority
         fileprivate let requests: [ClusterWorkerPlanSliceRequest]
         fileprivate let gates: [UUID: [ClusterLifecycleDependencyGate]]
+
+        var delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? {
+            let bundles = Dictionary(uniqueKeysWithValues: requests.compactMap { request in
+                request.imageTrust.map { (request.targetNodeUUID.uuidString.lowercased(), $0) }
+            })
+            return bundles.isEmpty ? nil : bundles
+        }
     }
 
     struct Outcome: Sendable, Equatable {
@@ -25,6 +33,13 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     let repository: ClusterWorkerRemovalRepository
     let links: DaemonClusterControlLinks
+    private let imageTrustStore: SQLiteStateStore?
+
+    init(repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks, imageTrustStore: SQLiteStateStore? = nil) {
+        self.repository = repository
+        self.links = links
+        self.imageTrustStore = imageTrustStore
+    }
 
     func preview(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID,
@@ -256,7 +271,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     func restore(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
         commitment: ClusterPlanCommitment, expectedClusterSHA256: String, clusterUUID: UUID, membershipEpoch: Int64,
-        authoritySHA256: String, authorityGeneration: Int64
+        authoritySHA256: String, authorityGeneration: Int64, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil
     ) throws -> Preview {
         try commitment.requireConfirmation(expectedClusterSHA256)
         guard let authority = try repository.controlAuthority(), authority.clusterUUID == clusterUUID,
@@ -264,16 +279,18 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
               authority.authorityGeneration == authorityGeneration else { throw DispatchError.controlUnavailable }
         return try restore(offers: offers, operationUUID: operationUUID, timeoutSeconds: timeoutSeconds,
                            parallelism: parallelism, nodePlans: commitment.nodePlans,
-                           expectedClusterSHA256: expectedClusterSHA256, authority: authority)
+                           expectedClusterSHA256: expectedClusterSHA256, authority: authority, delegatedImageTrust: delegatedImageTrust)
     }
 
     func restore(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
-        nodePlans: [ClusterNodePlanReference], expectedClusterSHA256: String, authority: ClusterWorkerRemovalAuthority
+        nodePlans: [ClusterNodePlanReference], expectedClusterSHA256: String, authority: ClusterWorkerRemovalAuthority,
+        delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil
     ) throws -> Preview {
         let (requests, graph) = try prepare(
             offers: offers, operationUUID: operationUUID, command: .up,
-            timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority
+            timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority,
+            restoredTrust: delegatedImageTrust ?? [:]
         )
         let edges = graph.dependencies.filter { $0.dependent.nodeUUID != $0.prerequisite.nodeUUID }
         let commitment = try ClusterPlanCommitment(nodePlans: nodePlans, crossNodeDependencyEdges: Array(edges))
@@ -301,7 +318,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     private func prepare(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, command: ClusterWorkerPlanSliceRequest.Command,
-        timeoutSeconds: Int, parallelism: Int, authority: ClusterWorkerRemovalAuthority
+        timeoutSeconds: Int, parallelism: Int, authority: ClusterWorkerRemovalAuthority,
+        restoredTrust: [String: ClusterDelegatedImageTrustBundle]? = nil
     ) throws -> ([ClusterWorkerPlanSliceRequest], ClusterReplicaActionGraph) {
         guard (1...ClusterPlanCommitment.maximumNodes).contains(offers.count),
               let first = offers.values.first, offers[authority.controlNodeUUID] == nil,
@@ -332,11 +350,29 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             )
         }
 
+        let needsDelegation = command == .up && manifest.imageTrust != nil
+        let delegated: [String: ClusterDelegatedImageTrustBundle]
+        if let restoredTrust {
+            let keys = needsDelegation ? Set(offers.keys.map { $0.uuidString.lowercased() }) : []
+            guard Set(restoredTrust.keys) == keys else { throw ClusterDelegatedImageTrustError.bindingMismatch }
+            delegated = restoredTrust
+        } else if needsDelegation {
+            guard let imageTrustStore else { throw DispatchError.invalidOffers }
+            let services = Dictionary(grouping: graph.replicas, by: \.nodeUUID).mapValues { Set($0.map(\.serviceName)) }
+            let bundles = try ClusterWorkerImageTrust.delegate(
+                manifest: manifest, servicesByNode: services, offers: offers,
+                control: authority.controlNodeUUID, operation: operationUUID, store: imageTrustStore
+            )
+            delegated = Dictionary(uniqueKeysWithValues: bundles.map { ($0.key.uuidString.lowercased(), $0.value) })
+        } else {
+            delegated = [:]
+        }
+
         let generations = offers.mapValues(\.generation)
         let slices = try offers.sorted { $0.key.uuidString < $1.key.uuidString }.map { node, offer in
-            try ClusterWorkerPlanSliceRequest(
+            return try ClusterWorkerPlanSliceRequest(
                 targetNodeUUID: node, operationUUID: operationUUID, offer: offer, command: command,
-                timeoutSeconds: timeoutSeconds, parallelism: parallelism, assignmentGenerations: generations
+                timeoutSeconds: timeoutSeconds, parallelism: parallelism, assignmentGenerations: generations, imageTrust: delegated[node.uuidString.lowercased()]
             )
         }
         return (slices, graph)

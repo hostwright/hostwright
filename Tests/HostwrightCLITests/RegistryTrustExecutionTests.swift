@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import HostwrightManifest
 import HostwrightRegistry
 import HostwrightState
 import XCTest
@@ -85,6 +86,22 @@ final class RegistryTrustExecutionTests: XCTestCase {
                     descriptorDigest: fixture.subjectDigest
                 )
             )
+
+            let manifest = try ManifestValidator.validated(String(contentsOfFile: fixture.manifestPath, encoding: .utf8))
+            let offer = try ClusterAssignmentOffer(
+                assignmentUUID: UUID(), projectUUID: UUID(), generation: 1, fencingToken: UUID(),
+                inputs: ClusterAssignmentRecoveryInputs(
+                    canonicalManifest: ManifestCanonicalEncoder.encode(manifest), canonicalPlacementMapJSON: "{\"replicas\":[]}"
+                )
+            )
+            let node = UUID()
+            let bundles = try ClusterWorkerImageTrust.delegate(
+                manifest: manifest, servicesByNode: [node: ["api"]], offers: [node: offer],
+                control: UUID(), operation: UUID(), store: store
+            )
+            let delegated = try XCTUnwrap(bundles[node])
+            XCTAssertEqual(delegated.records.map(\.verification), records)
+            XCTAssertEqual(delegated.policySHA256, records[0].policySHA256)
 
             let status = try RegistryTrustCommandRunner(
                 action: .status(

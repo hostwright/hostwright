@@ -127,7 +127,14 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
         func register(
             _ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration
         ) async throws -> ClusterNodeRepository.PlacementPin {
-            let received = try await session.readCompatibleCapacity(timeout: timeout)
+            let measured = try await session.readCompatibleCapacity(timeout: timeout)
+            let capacity = try SchedulerNodeCapacitySnapshot(
+                nodeID: worker.workerID,
+                capacity: ResourceVector(["cpu": 8, "memory": 4_294_967_296]),
+                generation: measured.capacity.generation, observedAt: measured.capacity.observedAt
+            )
+            let received = try ClusterNodeCapacityReport(capacity: capacity, pressure: measured.pressure,
+                                                         productVersion: measured.productVersion)
             try roster.recordWorkerReport(received, authenticatedWorker: .init(
                 clusterUUID: source.authority.clusterUUID, nodeUUID: worker.workerID,
                 certificateGeneration: source.authority.authorityGeneration, authoritySHA256: session.worker.authorityCertificateSHA256,
@@ -324,7 +331,7 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                 XCTAssertEqual(stale.exitCode, 1)
                 readiness.withLock { $0 = (.ready, 0) }
                 let admitted = try await drain.preview(project: project, node: source.workerID, output: .text)
-                XCTAssertEqual(admitted.exitCode, 0)
+                XCTAssertEqual(admitted.exitCode, 0, admitted.standardOutput)
                 XCTAssertTrue(admitted.standardOutput.contains("Budget permits draining web[0]"))
                 XCTAssertTrue(admitted.standardOutput.contains(survivor.workerID.uuidString.lowercased()))
                 XCTAssertEqual(observations.withLock { $0 }, 3)

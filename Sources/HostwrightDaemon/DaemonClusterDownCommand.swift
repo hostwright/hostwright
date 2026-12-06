@@ -282,7 +282,8 @@ final class DaemonClusterDownCommand: Sendable {
         let complete = entry.outcomes.values.allSatisfy { $0.status == .executed }
         let text = if options.output == .json {
             try String(decoding: ControlPlaneCanonicalJSON.encode(Output(clusterPlanSHA256: entry.planSHA256, operationUUID: entry.operationUUID,
-                projectUUID: entry.projectUUID, nodes: nodes, retryArguments: retryArguments(digest: entry.planSHA256, options: options))), as: UTF8.self) + "\n"
+                projectUUID: entry.projectUUID, nodes: nodes,
+                retryArguments: retryArguments(digest: entry.planSHA256, options: options) + ["--output", "json"])), as: UTF8.self) + "\n"
         } else {
             renderText(digest: entry.planSHA256, nodes: nodes, options: options)
         }

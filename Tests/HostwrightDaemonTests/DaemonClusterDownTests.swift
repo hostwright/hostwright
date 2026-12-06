@@ -159,7 +159,7 @@ final class DaemonClusterDownTests: XCTestCase {
             }
             return environment
         }
-        let arguments = ["down", "cluster-down.yaml", "--cluster", "--output", "json"]
+        let arguments = ["down", "cluster-down.yaml", "--cluster", "--output", "json", "--timeout", "67", "--parallelism", "2"]
         let originalUp = ["up", "cluster-down.yaml", "--cluster", "--confirm-plan", previousDigest,
                           "--timeout", "60", "--parallelism", "1", "--output", "json"]
         try await withWorker(0) { _ in
@@ -178,6 +178,13 @@ final class DaemonClusterDownTests: XCTestCase {
                 let confirmed = arguments + ["--confirm-plan", plan.clusterPlanSHA256]
                 let partial = HostwrightCLI.run(arguments: confirmed, environment: cli)
                 XCTAssertEqual(partial.exitCode, CLIExitCode.partialFailure.rawValue, partial.standardError)
+                let receipt = try JSONDecoder().decode(Output.self, from: Data(partial.standardOutput.utf8))
+                let retryArguments = try XCTUnwrap(receipt.retryArguments)
+                XCTAssertEqual(retryArguments, ["down", "cluster-down.yaml", "--cluster", "--confirm-plan",
+                    plan.clusterPlanSHA256, "--timeout", "67", "--parallelism", "2", "--output", "json"])
+                XCTAssertEqual(receipt.operationUUID, plan.operationUUID)
+                XCTAssertEqual(receipt.nodes?.count, 2)
+                XCTAssertTrue(receipt.nodes?.allSatisfy { $0.outcome.status != "executed" } == true)
                 XCTAssertEqual(observed.withLock { $0.effects }, [0])
                 let reopened = SQLiteStateStore(configuration: store.configuration)
                 let journal = ClusterInitialUpJournal(store: reopened)
@@ -196,19 +203,19 @@ final class DaemonClusterDownTests: XCTestCase {
                 }
                 requireSupersededUpRefusal()
                 observed.withLock { $0.staleObservation = true }
-                let stale = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                let stale = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
                 XCTAssertEqual(stale.exitCode, CLIExitCode.partialFailure.rawValue, stale.standardError)
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
                 observed.withLock {
                     $0.staleObservation = false
                     $0.changeOperatorGeneration = true
                 }
-                let invalidated = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                let invalidated = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
                 XCTAssertNotEqual(invalidated.exitCode, 0)
                 XCTAssertTrue(invalidated.standardError.contains("requires current authorization"), invalidated.standardError)
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
                 XCTAssertEqual(observed.withLock { $0.effects }, [0])
-                let retry = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                let retry = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
                 XCTAssertEqual(retry.exitCode, 0, retry.standardError + retry.standardOutput)
                 let completed = try JSONDecoder().decode(Output.self, from: Data(retry.standardOutput.utf8))
                 XCTAssertEqual(completed.operationUUID, plan.operationUUID)
@@ -231,6 +238,7 @@ final class DaemonClusterDownTests: XCTestCase {
         let placement: ClusterPlacementMap?
         let nodePlans: [ClusterNodePlanReference]?
         let nodes: [Node]?
+        let retryArguments: [String]?
     }
 
     private func seedCompletedUp(

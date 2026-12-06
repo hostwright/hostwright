@@ -83,7 +83,7 @@ package enum ClusterEnrolledLinkHandshake {
         on link: ClusterQUICLink, identity: ClusterNodeAgentTransportIdentity,
         membershipEpoch: ClusterMembershipEpoch, timeout: Duration
     ) async throws {
-        try await authenticate(
+        _ = try await authenticate(
             on: link, identity: identity, membershipEpoch: membershipEpoch, opening: enrolled, timeout: timeout
         )
     }
@@ -91,11 +91,11 @@ package enum ClusterEnrolledLinkHandshake {
     static func authenticateEnrolledSession(
         on link: ClusterQUICLink, identity: ClusterNodeAgentTransportIdentity,
         membershipEpoch: ClusterMembershipEpoch, purpose: Purpose, timeout: Duration
-    ) async throws {
+    ) async throws -> UUID {
         guard membershipEpoch.value > 0 else { throw ClusterEnrolledLinkError.invalidHandshake }
         var opening = Data([purpose.rawValue])
         withUnsafeBytes(of: membershipEpoch.value.bigEndian) { opening.append(contentsOf: $0) }
-        try await authenticate(
+        return try await authenticate(
             on: link, identity: identity, membershipEpoch: membershipEpoch, opening: opening, timeout: timeout
         )
     }
@@ -103,9 +103,9 @@ package enum ClusterEnrolledLinkHandshake {
     private static func authenticate(
         on link: ClusterQUICLink, identity: ClusterNodeAgentTransportIdentity,
         membershipEpoch: ClusterMembershipEpoch, opening: Data, timeout: Duration
-    ) async throws {
+    ) async throws -> UUID {
         do {
-            try await withQUICTimeout(timeout) {
+            return try await withQUICTimeout(timeout) {
                 let certificate = identity.certificateIdentity
                 guard certificate.role == .nodeAgentClient, case .server(let worker) = link.authenticatedPeer,
                       worker.identity.clusterID == certificate.clusterID else {
@@ -117,13 +117,14 @@ package enum ClusterEnrolledLinkHandshake {
                 guard let challenge = try await handshake.receiveFrame(maximumPayloadBytes: challengeLimit) else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
-                let proof = try makeProof(challenge, identity: identity, membershipEpoch: membershipEpoch)
+                let (proof, operationUUID) = try makeProof(challenge, identity: identity, membershipEpoch: membershipEpoch)
                 try await handshake.sendFrame(proof, maximumPayloadBytes: ClusterLinkWorkerSession.maximumProofBytes)
                 try await handshake.finishSending()
                 guard try await handshake.receiveFrame(maximumPayloadBytes: 1) == enrolled,
                       try await handshake.receiveFrame(maximumPayloadBytes: 1) == nil else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
+                return operationUUID
             }
         } catch {
             link.cancel()
@@ -133,7 +134,7 @@ package enum ClusterEnrolledLinkHandshake {
 
     private static func makeProof(
         _ bytes: Data, identity: ClusterNodeAgentTransportIdentity, membershipEpoch: ClusterMembershipEpoch
-    ) throws -> Data {
+    ) throws -> (Data, UUID) {
         let challenge = try ClusterSessionWireContract.decodeChallenge(bytes)
         let certificate = identity.certificateIdentity
         let credential = ClusterSessionCredential.x509CredentialID(leafCertificateSHA256: identity.certificateSHA256)
@@ -143,7 +144,7 @@ package enum ClusterEnrolledLinkHandshake {
               challenge.credentialID == credential, challenge.membershipEpoch == membershipEpoch,
               challenge.issuedAtMilliseconds <= now + 2_000, now < challenge.expiresAtMilliseconds,
               challenge.expiresAtMilliseconds - challenge.issuedAtMilliseconds <= ClusterSessionContract.maximumChallengeLifetimeMilliseconds,
-              bytes == (try challenge.canonicalData()) else {
+              bytes == (try challenge.canonicalData()), let operationUUID = UUID(uuidString: challenge.challengeID) else {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         var key: SecKey?
@@ -152,7 +153,7 @@ package enum ClusterEnrolledLinkHandshake {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         let proof = try ClusterSessionProof(credentialID: credential, signatureDERBase64: (signature as Data).base64EncodedString())
-        return try ControlPlaneCanonicalJSON.encode(proof)
+        return (try ControlPlaneCanonicalJSON.encode(proof), operationUUID)
     }
 
     package static func milliseconds() throws -> UInt64 {

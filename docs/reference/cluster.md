@@ -69,6 +69,33 @@ press Enter. The command reads the invitation with terminal echo disabled.
 On control, run `hostwright node show build-worker --json` to confirm the
 worker's node UUID, readiness, capacity, and pressure.
 
+## Upgrade the control Mac and workers
+
+1. Upgrade the control Mac using the [verified installer](install.md). Preserve
+   its role, state, and cluster credentials.
+2. Upgrade workers one at a time to the same release. Preserve their state and
+   enrollment. If macOS asks for Local Network access, allow it for the verified
+   installation.
+3. Run `hostwright node show <name-or-uuid> --json` from the control Mac.
+   Check `node.capacity.productVersion` and wait for `node.condition` to be
+   `Ready` before placing workloads on that worker.
+
+A mismatched or legacy worker can still report capacity. Its roster condition
+is `VersionSkew`, and placement excludes it until a fresh heartbeat reports the
+control release.
+
+## Worker sleep and wake
+
+Disable automatic system sleep in every power profile a worker uses. On an
+enrolled worker, `hostwright doctor` reports automatic sleep when it is enabled
+and identifies settings it could not read.
+
+While a worker sleeps, missed heartbeats can change its condition to
+`NotReady` or `Unknown`. The daemon resumes its scheduling loop on wake and
+records `daemon.sleep_wake_resumed`. A fresh heartbeat from the current
+enrolled worker can restore `Ready`. On the control Mac, use
+`hostwright node show build-worker --json` to verify the condition.
+
 ## Revoke a worker
 
 On the control Mac, run `hostwright node remove build-worker --json` with the

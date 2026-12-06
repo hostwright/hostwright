@@ -9,44 +9,59 @@ func clusterMetricSeries(
     var heartbeatAge = ClusterDurationSummary()
     var assignmentLatency = ClusterDurationSummary()
     var bytesTransferred: UInt64?
-    var openStreamsByNode: [UUID: UInt32] = [:]
+    var openStreamsByNode: [UUID: (linkID: UUID, count: UInt32)] = [:]
     var measuredOpenStreams = false
 
     try connection.forEachRow(
         """
         SELECT type, substr(payload_json_redacted, 1, 2049)
         FROM event_ledger
-        WHERE source = ? AND type IN (?, ?, ?)
+        WHERE (source = ? AND type IN (?, ?, ?, ?)) OR (source = ? AND type = ?)
         ORDER BY rowid
         """,
         bindings: [
             .text(ClusterEventPayload.source),
+            .text(ClusterEventKind.linkConnected.rawValue),
             .text(ClusterEventKind.linkHeartbeat.rawValue),
             .text(ClusterEventKind.linkDisconnected.rawValue),
-            .text(ClusterEventKind.assignmentCompleted.rawValue)
+            .text(ClusterEventKind.assignmentCompleted.rawValue),
+            .text(EventLedger.clusterLinkObservationSource),
+            .text(EventLedger.clusterLinkObservationStart)
         ]
     ) { row in
+        if row[0] == EventLedger.clusterLinkObservationStart {
+            openStreamsByNode.removeAll(keepingCapacity: true)
+            return
+        }
         guard let type = row[0], let kind = ClusterEventKind(rawValue: type),
               let json = row[1], let payload = ClusterEventPayload.decode(json) else {
             dropped["invalid-record", default: 0] += 1
             return
         }
+        if kind == .linkHeartbeat || kind == .linkDisconnected {
+            if let bytes = payload.link?.bytesTransferred {
+                let next = (bytesTransferred ?? 0).addingReportingOverflow(bytes)
+                bytesTransferred = next.overflow ? UInt64.max : next.partialValue
+                if next.overflow { dropped["overflow", default: 0] += 1 }
+            }
+        }
         switch kind {
+        case .linkConnected:
+            if let previous = openStreamsByNode[payload.nodeUUID], previous.linkID != payload.clusterOperationUUID {
+                openStreamsByNode.removeValue(forKey: payload.nodeUUID)
+            }
         case .linkHeartbeat:
             guard let sample = payload.link else { return }
             roundTrip.record(sample.roundTripMilliseconds)
             heartbeatAge.record(sample.heartbeatAgeMilliseconds)
             if let value = sample.openStreams {
                 measuredOpenStreams = true
-                openStreamsByNode[payload.nodeUUID] = value
-            }
-            if let bytes = sample.bytesTransferred {
-                let next = (bytesTransferred ?? 0).addingReportingOverflow(bytes)
-                bytesTransferred = next.overflow ? UInt64.max : next.partialValue
-                if next.overflow { dropped["overflow", default: 0] += 1 }
+                openStreamsByNode[payload.nodeUUID] = (payload.clusterOperationUUID, value)
             }
         case .linkDisconnected:
-            openStreamsByNode.removeValue(forKey: payload.nodeUUID)
+            if openStreamsByNode[payload.nodeUUID]?.linkID == payload.clusterOperationUUID {
+                openStreamsByNode.removeValue(forKey: payload.nodeUUID)
+            }
         case .assignmentCompleted:
             assignmentLatency.record(payload.assignmentLatencyMilliseconds)
         default:
@@ -65,7 +80,7 @@ func clusterMetricSeries(
         ))
     }
     if measuredOpenStreams {
-        let openStreams = openStreamsByNode.values.reduce(UInt64(0)) { $0 + UInt64($1) }
+        let openStreams = openStreamsByNode.values.reduce(UInt64(0)) { $0 + UInt64($1.count) }
         series.append(HostwrightMetricSeries(name: ClusterMetric.openStreams, type: .gauge, value: openStreams))
     }
     return series

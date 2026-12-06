@@ -5,6 +5,7 @@ import XCTest
 @testable import HostwrightCluster
 import HostwrightClusterTestSupport
 import HostwrightControlPlane
+import HostwrightCore
 import HostwrightScheduler
 import HostwrightState
 
@@ -48,13 +49,189 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             defer { session.cancel() }
             let received = try await session.readCapacity(timeout: timeout)
             XCTAssertEqual(received, report)
+            XCTAssertEqual(try received.sessionMode(), .observationOnly)
+            let versioned = try await session.readCompatibleCapacity(timeout: timeout)
+            XCTAssertEqual(versioned.capacity, report.capacity)
+            XCTAssertEqual(versioned.pressure, report.pressure)
+            XCTAssertEqual(versioned.productVersion, HostwrightIdentity.version)
+            XCTAssertEqual(try versioned.sessionMode(), .operational)
             XCTAssertEqual(session.worker.certificateSHA256, fixture.worker.localIdentity.certificateSHA256)
             XCTAssertEqual(peer.peer.certificateSHA256, fixture.control.localIdentity.certificateSHA256)
+            let header = withUnsafeBytes(of: session.clusterOperationUUID.uuid) { Data([7]) + Data($0) }
+            let trace = try await withQUICTimeout(timeout) {
+                let stream = try await session.openStream()
+                defer { stream.cancel() }
+                try await stream.sendFrame(header, maximumPayloadBytes: header.count)
+                try await stream.finishSending()
+                return try await stream.receiveFrame()
+            }
+            XCTAssertEqual(trace, try header + ControlPlaneCanonicalJSON.encode(versioned))
+            var differentHeader = header
+            differentHeader[differentHeader.index(before: differentHeader.endIndex)] ^= 1
+            let mismatched = differentHeader
+            try await withQUICTimeout(timeout) {
+                let stream = try await session.openStream()
+                defer { stream.cancel() }
+                try await stream.sendFrame(mismatched, maximumPayloadBytes: mismatched.count)
+                try await stream.finishSending()
+                do {
+                    let rejected = try await stream.receiveFrame()
+                    XCTAssertNil(rejected)
+                } catch is NWError {
+                    // The worker may reset the rejected stream instead of sending EOF.
+                }
+            }
+            let afterRejection = try await session.readCapacity(timeout: timeout)
+            XCTAssertEqual(afterRejection, report)
         } catch {
             await listener.shutdown()
             throw error
         }
         await listener.shutdown()
+    }
+
+    func testPayloadMeasurementsExcludeFramingAndStreamNegotiation() async throws {
+        let timeout = self.timeout
+        let fixture = try HeartbeatFixture()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let next = await arrivals.next()
+            return try XCTUnwrap(next)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        XCTAssertNil(control.applicationMeasurement())
+        control.beginApplicationMeasurements()
+        worker.beginApplicationMeasurements()
+
+        try await withQUICTimeout(timeout) {
+            let outgoing = try await control.openStream(priority: .bulk)
+            defer { outgoing.cancel() }
+            var arrivals = worker.inboundStreams.makeAsyncIterator()
+            let next = await arrivals.next()
+            let incoming = try XCTUnwrap(next)
+            defer { incoming.cancel() }
+            XCTAssertEqual(control.applicationMeasurement()?.openStreams, 1)
+            XCTAssertEqual(worker.applicationMeasurement()?.openStreams, 1)
+            XCTAssertEqual(control.applicationMeasurement()?.payloadBytes, 0)
+
+            let raw = Data([1, 2, 3])
+            let framed = Data(repeating: 4, count: ClusterQUICStream.maximumChunkBytes + 1)
+            try await outgoing.send(raw, priority: .bulk)
+            let receivedRaw = try await incoming.receive(minimumBytes: raw.count, maximumBytes: raw.count)
+            XCTAssertEqual(receivedRaw, raw)
+            async let sent: Void = incoming.sendFrame(framed, maximumPayloadBytes: framed.count)
+            let receivedFrame = try await outgoing.receiveFrame(maximumPayloadBytes: framed.count)
+            XCTAssertEqual(receivedFrame, framed)
+            try await sent
+
+            try await outgoing.finishSending()
+            let endOfRaw = try await incoming.receive()
+            XCTAssertNil(endOfRaw)
+            try await incoming.finishSending()
+            let endOfFrames = try await outgoing.receiveFrame()
+            XCTAssertNil(endOfFrames)
+            for link in [control, worker] {
+                XCTAssertEqual(link.applicationMeasurement()?.payloadBytes, UInt64(raw.count + framed.count))
+                XCTAssertEqual(link.applicationMeasurement()?.openStreams, 0)
+            }
+        }
+    }
+
+    func testHeartbeatRejectsMismatchedTraceAndKeepsLegacyPeersObservationOnly() async throws {
+        let timeout = self.timeout
+        let fixture = try HeartbeatFixture()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let next = await arrivals.next()
+            return try XCTUnwrap(next)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        guard case .client(let peer) = worker.authenticatedPeer else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        let report = fixture.report
+        let serving = Task {
+            try await withQUICTimeout(timeout) {
+                let (session, _) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
+                    on: worker, timeout: timeout, authorityForEpoch: { epoch in
+                        try ClusterSessionAuthority(
+                            clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID, membershipEpoch: epoch,
+                            credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
+                            credentialGenerationAuthorizer: ExactControlCredential(peer: peer.peer)
+                        )
+                    }, authorizePurpose: { purpose in
+                        guard purpose == .heartbeat else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                    }
+                )
+                var incoming = worker.inboundStreams.makeAsyncIterator()
+                let traceStream = await incoming.next()
+                let traced = try XCTUnwrap(traceStream)
+                defer { traced.cancel() }
+                let trace = try await traced.receiveFrame(maximumPayloadBytes: ClusterEnrolledHeartbeat.capacityHeaderBytes)
+                var wrongTrace = try XCTUnwrap(trace)
+                XCTAssertEqual(wrongTrace.first, 7)
+                let traceEnd = try await traced.receiveFrame(maximumPayloadBytes: 1)
+                XCTAssertNil(traceEnd)
+                let versioned = try ClusterNodeCapacityReport(capacity: report.capacity, pressure: report.pressure,
+                                                              productVersion: HostwrightIdentity.version)
+                wrongTrace[wrongTrace.index(before: wrongTrace.endIndex)] ^= 1
+                try await traced.sendFrame(wrongTrace + ControlPlaneCanonicalJSON.encode(versioned))
+                try await traced.finishSending()
+
+                for response in [versioned, report] {
+                    let replyMarker: UInt8 = response.productVersion == nil ? 2 : 6
+                    let unsupportedMarkers: [UInt8] = replyMarker == 6 ? [7] : [7, 6]
+                    for marker in unsupportedMarkers {
+                        let next = await incoming.next()
+                        let unsupported = try XCTUnwrap(next)
+                        defer { unsupported.cancel() }
+                        let probe = try await unsupported.receiveFrame(maximumPayloadBytes: ClusterEnrolledHeartbeat.capacityHeaderBytes)
+                        XCTAssertEqual(probe?.first, marker)
+                        let probeEnd = try await unsupported.receiveFrame(maximumPayloadBytes: 1)
+                        XCTAssertNil(probeEnd)
+                        try await unsupported.finishSending()
+                    }
+                    let next = await incoming.next()
+                    let stream = try XCTUnwrap(next)
+                    defer { stream.cancel() }
+                    let request = try await stream.receiveFrame(maximumPayloadBytes: 1)
+                    XCTAssertEqual(request, Data([replyMarker]))
+                    let end = try await stream.receiveFrame(maximumPayloadBytes: 1)
+                    XCTAssertNil(end)
+                    _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+                    try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(response))
+                    try await stream.finishSending()
+                }
+                try await session.close()
+            }
+        }
+        defer { serving.cancel() }
+        let session = try await ClusterEnrolledHeartbeat.establishControl(
+            on: control, controlIdentity: fixture.control.localIdentity, membershipEpoch: ClusterMembershipEpoch(1), timeout: timeout
+        )
+        do {
+            _ = try await session.readCompatibleCapacity(timeout: timeout)
+            XCTFail("A report for a different trace must be refused without falling back.")
+        } catch {
+            XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+        let legacyVersioned = try await session.readCompatibleCapacity(timeout: timeout)
+        XCTAssertEqual(legacyVersioned.productVersion, HostwrightIdentity.version)
+        XCTAssertEqual(try legacyVersioned.sessionMode(), .operational)
+        let received = try await session.readCompatibleCapacity(timeout: timeout)
+        XCTAssertEqual(received, report)
+        XCTAssertEqual(try received.sessionMode(), .observationOnly)
+        try await serving.value
     }
 
     func testWorkerAllowlistRejectsLoopbackOutsideItsCIDR() async throws {

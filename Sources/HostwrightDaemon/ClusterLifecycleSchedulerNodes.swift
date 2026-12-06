@@ -79,6 +79,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
 
     static func exclusionReason(_ entry: ClusterNodeStatusRecord) -> String? {
         if entry.condition == "Revoked" { return "revoked" }
+        if entry.condition == "VersionSkew" { return "version-skew" }
         if entry.capacityStatus == .stale { return "capacity-stale" }
         if entry.capacityStatus == .unavailable { return "capacity-unavailable" }
         if entry.condition != "Ready" { return "node-not-ready" }

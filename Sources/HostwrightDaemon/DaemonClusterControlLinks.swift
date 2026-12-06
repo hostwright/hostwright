@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCluster
+import HostwrightObservability
 import HostwrightState
 import Synchronization
 
@@ -9,28 +10,43 @@ final class DaemonClusterControlLinks: Sendable {
         let target: ClusterWorkerEndpointRepository.Endpoint
         let authority: ClusterWorkerRemovalAuthority
         let session: ClusterEnrolledHeartbeat.ControlSession
+        let events: EventLedger?
+
+        init(target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
+             session: ClusterEnrolledHeartbeat.ControlSession, events: EventLedger? = nil) {
+            self.target = target
+            self.authority = authority
+            self.session = session
+            self.events = events
+        }
     }
 
     private let links = Mutex<[UUID: Link]>([:])
 
     func link(for node: UUID) -> Link? { links.withLock { $0[node] } }
 
+    @discardableResult
     func recordIfCurrent(_ link: Link, _ record: () throws -> Void) rethrows -> Bool {
-        try links.withLock { active in
-            guard active[link.target.nodeUUID]?.id == link.id else { return false }
+        try links.withLock { current in
+            guard current[link.target.nodeUUID]?.id == link.id else { return false }
             try record()
             return true
         }
     }
 
-    func register(_ link: Link, repository: ClusterWorkerRemovalRepository) throws {
+    func register(_ link: Link, repository: ClusterWorkerRemovalRepository, acceptReport: () throws -> Void = {}) throws {
         let discarded = try links.withLock { active in
             try Task.checkCancellation()
             try repository.requireActiveWorker(
                 link.target.nodeUUID, authority: link.authority, presentedLeaf: .server(link.session.worker.certificateSHA256)
             )
+            try acceptReport()
             let previous = active.updateValue(link, forKey: link.target.nodeUUID)
-            previous?.session.fence()
+            if let previous {
+                previous.session.fence()
+                record(.linkDisconnected, for: previous)
+            }
+            record(.linkConnected, for: link)
             return previous
         }
         discarded?.session.cancel()
@@ -40,6 +56,7 @@ final class DaemonClusterControlLinks: Sendable {
         let discarded = links.withLock { active -> Link? in
             guard active[link.target.nodeUUID]?.id == link.id else { return nil }
             link.session.fence()
+            record(.linkDisconnected, for: link)
             return active.removeValue(forKey: link.target.nodeUUID)
         }
         discarded?.session.cancel()
@@ -47,9 +64,10 @@ final class DaemonClusterControlLinks: Sendable {
 
     func discardAbsent(_ observed: Set<UUID>) {
         let discarded = links.withLock { active in
-            Set(active.keys).subtracting(observed).compactMap { node in
-                let link = active.removeValue(forKey: node)
-                link?.session.fence()
+            Set(active.keys).subtracting(observed).compactMap { node -> Link? in
+                guard let link = active.removeValue(forKey: node) else { return nil }
+                link.session.fence()
+                record(.linkDisconnected, for: link)
                 return link
             }
         }
@@ -63,8 +81,20 @@ final class DaemonClusterControlLinks: Sendable {
         try links.withLock { active in
             let intent = try repository.revokeWorker(node, authority: authority, operationUUID: operation)
             let link = active.removeValue(forKey: node)
-            link?.session.fence()
+            if let link {
+                link.session.fence()
+                record(.linkDisconnected, for: link)
+            }
             return (intent, link)
         }
+    }
+
+    private func record(_ kind: ClusterEventKind, for link: Link) {
+        guard let events = link.events else { return }
+        let bytes = kind == .linkDisconnected ? link.session.takeRemainingPayloadBytes() : nil
+        try? events.appendClusterEvent(
+            kind, operation: .init(clusterOperationUUID: link.session.clusterOperationUUID), nodeUUID: link.target.nodeUUID,
+            link: bytes.map { ClusterLinkMeasurement(bytesTransferred: $0) }
+        )
     }
 }

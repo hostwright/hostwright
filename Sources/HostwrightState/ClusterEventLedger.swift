@@ -2,6 +2,18 @@ import Foundation
 import HostwrightObservability
 
 extension EventLedger {
+    static let clusterLinkObservationStart = "daemon.cluster.link-observation-started"
+    static let clusterLinkObservationSource = "hostwrightd"
+
+    package func recordClusterLinkObservationStart(timestamp: Date = Date()) throws {
+        try append([EventRecord(
+            id: UUID().uuidString.lowercased(), timestamp: ISO8601DateFormatter().string(from: timestamp),
+            severity: .info, type: Self.clusterLinkObservationStart, source: Self.clusterLinkObservationSource,
+            projectID: nil, serviceName: nil, runtimeAdapter: nil,
+            message: "Cluster link observation started.", payloadJSONRedacted: "{}"
+        )])
+    }
+
     public func appendClusterEvent(
         _ kind: ClusterEventKind,
         operation: ClusterOperationContext,
@@ -36,7 +48,11 @@ extension EventLedger {
         assignmentRefusal: ClusterAssignmentRefusalReason? = nil,
         timestamp: Date = Date()
     ) throws -> EventRecord {
-        guard link == nil || kind == .linkHeartbeat,
+        let validLinkMeasurement = link.map { sample in
+            kind == .linkHeartbeat || (kind == .linkDisconnected && sample.bytesTransferred != nil &&
+                sample.roundTripMilliseconds == nil && sample.openStreams == nil && sample.heartbeatAgeMilliseconds == nil)
+        } ?? true
+        guard validLinkMeasurement,
               assignmentLatencyMilliseconds == nil || kind == .assignmentCompleted,
               nodeCondition == nil || kind == .nodeConditionChanged,
               assignmentRefusal == nil || kind == .assignmentRefused else {

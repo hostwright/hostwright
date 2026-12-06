@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCore
 
 public struct ClusterHeartbeatPolicy: Equatable, Sendable {
     public static let standard = Self(notReadyMilliseconds: 30_000, unknownMilliseconds: 120_000)
@@ -32,9 +33,9 @@ package struct ClusterHeartbeatRepository: Sendable {
     }
 
     static let conditionQuery = """
-        WITH clock(now_ms) AS (VALUES (?)),
+        WITH clock(now_ms, product_version) AS (VALUES (?, ?)),
         evidence AS (
-            SELECT n.*, c.recovery_hold, clock.now_ms, c.heartbeat_not_ready_ms, c.heartbeat_unknown_ms,
+            SELECT n.*, c.recovery_hold, clock.now_ms, c.heartbeat_not_ready_ms, c.heartbeat_unknown_ms, clock.product_version,
                 n.certificate_generation = c.certificate_generation AS current_generation,
                 CASE
                     WHEN n.role = 'control' AND n.certificate_generation = c.certificate_generation
@@ -51,8 +52,12 @@ package struct ClusterHeartbeatRepository: Sendable {
             SELECT evidence.*,
                 CASE
                     WHEN revoked_at_ms IS NOT NULL THEN 'Revoked'
-                    WHEN condition = 'VersionSkew' THEN 'VersionSkew'
-                    WHEN recovery_hold != 0 OR requires_reauthorization != 0 OR receipt_ms IS NULL
+                    WHEN recovery_hold != 0 OR requires_reauthorization != 0 THEN 'Unknown'
+                    WHEN condition = 'VersionSkew' OR (
+                        role = 'worker' AND capacity_report_json IS NOT NULL
+                        AND json_extract(capacity_report_json, '$.productVersion') IS NOT product_version
+                    ) THEN 'VersionSkew'
+                    WHEN receipt_ms IS NULL
                         OR receipt_ms > now_ms OR now_ms - receipt_ms >= heartbeat_unknown_ms THEN 'Unknown'
                     WHEN now_ms - receipt_ms >= heartbeat_not_ready_ms THEN 'NotReady'
                     ELSE 'Ready'
@@ -60,6 +65,10 @@ package struct ClusterHeartbeatRepository: Sendable {
             FROM evidence
         )
         """
+
+    static func conditionBindings(now: Int64) -> [SQLiteValue] {
+        [.int64(now), .text(HostwrightIdentity.version)]
+    }
 
     private let store: SQLiteStateStore
 
@@ -85,7 +94,7 @@ package struct ClusterHeartbeatRepository: Sendable {
                         WHERE condition != current_condition AND revoked_at_ms IS NULL
                         ORDER BY receipt_ms, node_uuid LIMIT ?
                         """,
-                    bindings: [.int64(current), .int(ClusterNodeRepository.pageSize)]
+                    bindings: Self.conditionBindings(now: current) + [.int(ClusterNodeRepository.pageSize)]
                 )
                 for row in rows {
                     guard let nodeID = row[0], UUID(uuidString: nodeID) != nil, let previous = row[1],

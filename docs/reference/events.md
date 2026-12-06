@@ -50,6 +50,12 @@ returned `nextCursor` for subsequent pages. The JSON response uses
 `clusterOperationUUID` for correlation across records. Secret delivery and
 revocation events carry the secret name only.
 
+Run `hostwright cluster events --node <uuid> --json` through the control
+daemon to read the retained records for one enrolled worker. The controller
+keeps a separate cursor for each worker, so authorized operators can read
+retained events while the worker is offline. The response identifies the worker
+and reports a retention gap if the supplied cursor can no longer be resumed.
+
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
 For a confirmed assignment, the controller records the time spent obtaining

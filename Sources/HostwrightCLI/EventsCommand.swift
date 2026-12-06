@@ -4,6 +4,49 @@ import HostwrightCore
 import HostwrightRuntime
 import HostwrightState
 
+public enum EventSortOrder: String, Equatable, Sendable {
+    case ascending = "asc"
+    case descending = "desc"
+}
+
+public struct EventFilters: Equatable, Sendable {
+    public let type: String?
+    public let serviceName: String?
+    public let severity: StateEventSeverity?
+    public let limit: Int?
+    public let sort: EventSortOrder
+
+    public init(type: String? = nil, serviceName: String? = nil, severity: StateEventSeverity? = nil, limit: Int? = nil, sort: EventSortOrder = .ascending) {
+        self.type = type
+        self.serviceName = serviceName
+        self.severity = severity
+        self.limit = limit
+        self.sort = sort
+    }
+}
+
+public struct EventStreamCLIOptions: Equatable, Sendable {
+    public static let defaultTimeoutSeconds = 30
+    public static let maximumTimeoutSeconds = 300
+
+    public let cursor: String?
+    public let watch: Bool
+    public let timeoutSeconds: Int
+    public let clusterOnly: Bool
+
+    public init(
+        cursor: String? = nil,
+        watch: Bool = false,
+        timeoutSeconds: Int = EventStreamCLIOptions.defaultTimeoutSeconds,
+        clusterOnly: Bool = false
+    ) {
+        self.cursor = cursor
+        self.watch = watch
+        self.timeoutSeconds = timeoutSeconds
+        self.clusterOnly = clusterOnly
+    }
+}
+
 struct EventsCommandRunner {
     private static let pollingIntervalSeconds: TimeInterval = 0.1
 
@@ -162,17 +205,26 @@ struct EventsCommandRunner {
         _ page: HostwrightEventStreamPage,
         pageSize: Int
     ) -> CLIRunResult {
+        Self.renderStream(page, pageSize: pageSize, stateDatabasePath: stateStoreConfiguration.databasePath,
+                          projectName: projectName, filters: filters, stream: stream, output: output)
+    }
+
+    static func renderStream(
+        _ page: HostwrightEventStreamPage, pageSize: Int, stateDatabasePath: String? = nil, projectName: String? = nil,
+        filters: EventFilters, stream: EventStreamCLIOptions, output: CLIOutputFormat, workerNode: UUID? = nil
+    ) -> CLIRunResult {
         if output == .json {
             return CLIRunResult(
                 standardOutput: CLIJSON.eventStream(
-                    stateDatabasePath: stateStoreConfiguration.databasePath,
+                    stateDatabasePath: stateDatabasePath,
                     projectName: projectName,
                     filters: filters,
                     pageSize: pageSize,
                     watch: stream.watch,
                     timeoutSeconds: stream.watch ? stream.timeoutSeconds : nil,
                     page: page,
-                    clusterOnly: stream.clusterOnly
+                    clusterOnly: stream.clusterOnly,
+                    workerNode: workerNode
                 )
             )
         }
@@ -180,11 +232,12 @@ struct EventsCommandRunner {
         var lines = [
             stream.clusterOnly ? "Hostwright cluster events" : "Hostwright event stream",
             "Schema: v\(HostwrightEventStreamPage.schemaVersion)",
-            "State DB: \(stateStoreConfiguration.databasePath)",
             "Status: \(page.status.rawValue)",
             "Page size: \(pageSize)",
             "More available: \(page.moreAvailable)"
         ]
+        if let stateDatabasePath { lines.insert("State DB: \(stateDatabasePath)", at: 2) }
+        if let workerNode { lines.insert("Worker: \(workerNode.uuidString.lowercased())", at: 2) }
         if let projectName { lines.append("Project: \(projectName)") }
         if let gap = page.retentionGap {
             lines.append("Retention gap: requested cursor is no longer retained")
@@ -324,6 +377,8 @@ extension CLICommand {
 
         while index < arguments.count {
             switch arguments[index] {
+            case "--node" where clusterOnly:
+                return .clusterWorkerEvents(try ClusterWorkerEventsOptions.parse(arguments.dropFirst()))
             case "--state-db":
                 guard index + 1 < arguments.count else {
                     throw CLIUsageError("events requires a value after --state-db.")
@@ -439,14 +494,15 @@ extension CLICommand {
 
 extension CLIJSON {
     static func eventStream(
-        stateDatabasePath: String,
+        stateDatabasePath: String?,
         projectName: String?,
         filters: EventFilters,
         pageSize: Int,
         watch: Bool,
         timeoutSeconds: Int?,
         page: HostwrightEventStreamPage,
-        clusterOnly: Bool = false
+        clusterOnly: Bool = false,
+        workerNode: UUID? = nil
     ) -> String {
         render([
             "kind": clusterOnly ? "cluster.events" : "events",
@@ -454,7 +510,8 @@ extension CLIJSON {
             "cursorSchemaVersion": HostwrightEventCursor.schemaVersion,
             "mode": watch ? "watch" : "cursor-page",
             "status": page.status.rawValue,
-            "stateDatabasePath": stateDatabasePath,
+            "stateDatabasePath": stateDatabasePath as Any,
+            "nodeUUID": workerNode?.uuidString.lowercased() as Any,
             "project": projectName as Any,
             "pageSize": pageSize,
             "timeoutSeconds": timeoutSeconds as Any,

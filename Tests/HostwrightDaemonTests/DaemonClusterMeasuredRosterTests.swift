@@ -1173,6 +1173,7 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -1182,7 +1183,7 @@ struct MeasuredWorkerLink: Sendable {
         try await withTransport(
             workerStore: workerStore, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
             prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
-            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, collectEvents: collectEvents,
             acceptedGeneration: acceptedGeneration, pressureProbe: pressureProbe,
             workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage
         ) { session, timeout, _, _ in
@@ -1205,6 +1206,7 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -1260,7 +1262,7 @@ struct MeasuredWorkerLink: Sendable {
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
                     }, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
                     prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
-                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
+                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, collectEvents: collectEvents,
                     acceptedGeneration: acceptedGeneration, prepareImage: prepareImage, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {
                             DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)

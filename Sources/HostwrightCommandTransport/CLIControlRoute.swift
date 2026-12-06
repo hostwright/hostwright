@@ -37,12 +37,20 @@ public struct CLIControlRoute: Equatable, Sendable {
         let output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
         let operation: String
         let subcommand: String
-        if case .image(let options) = command, options.clusterNodeIdentifier != nil {
+        let scope: CLIControlAuthorizationScope
+        switch command {
+        case .image(let options) where options.clusterNodeIdentifier != nil:
             operation = "cluster.image.pull"
             subcommand = "pull"
-        } else {
+            scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
+        case .clusterWorkerEvents(let options):
+            operation = ClusterWorkerEventsOptions.operation
+            subcommand = "events"
+            scope = .init(projectIdentifier: nil, resourceIdentifier: options.node.uuidString.lowercased())
+        default:
             operation = normalizedOperation(arguments)
             subcommand = semanticSubcommand(arguments)
+            scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
         }
         let transport: CLIControlTransportKind
         let execution: CLIControlExecutionKind
@@ -84,10 +92,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             mutating: mutationIntent(command: command, operation: operation, subcommand: subcommand),
             output: output,
             arguments: arguments,
-            authorizationScope: CLIControlAuthorizationScope(
-                projectIdentifier: nil,
-                resourceIdentifier: nil
-            ),
+            authorizationScope: scope,
             workingDirectory: nil,
             dockerEndpoint: nil
         )
@@ -506,7 +511,8 @@ public struct CLIControlRoute: Equatable, Sendable {
             return options.confirmation != nil
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
-             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
+             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .clusterWorkerEvents,
+             .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
              .initManifest, .clusterInit, .clusterRecoveryChange, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata:

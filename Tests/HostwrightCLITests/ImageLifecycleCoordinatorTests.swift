@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import HostwrightCluster
 import HostwrightCore
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
 @testable import HostwrightState
@@ -72,11 +73,17 @@ final class ImageLifecycleCoordinatorTests: XCTestCase {
             }
             XCTAssertThrowsError(try run { throw ClusterAssignmentStateError.invalidAuthority })
             XCTAssertEqual(awaitValue { await provider.operations() }, [])
+            XCTAssertTrue(try store.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }.isEmpty)
             let prepared = try run()
             XCTAssertEqual(prepared.nodeUUID, node)
             XCTAssertEqual(prepared.descriptorDigest, digest)
             XCTAssertEqual(try run(), prepared)
             XCTAssertEqual(awaitValue { await provider.operations() }, [.pull])
+            let events = try store.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }
+            XCTAssertEqual(events.count, 1)
+            let event = try XCTUnwrap(events.first)
+            let context = try JSONDecoder().decode(ClusterOperationContext.self, from: Data(event.payloadJSONRedacted.utf8))
+            XCTAssertEqual(context.clusterOperationUUID, request.requestUUID)
             XCTAssertTrue(try store.imageOwnership.load().ownsExact(
                 reference: reference, digest: digest, providerID: RuntimeProviderID.appleContainerCLI.rawValue
             ))

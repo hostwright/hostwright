@@ -4,6 +4,7 @@ import HostwrightCluster
 import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 import HostwrightPolicy
 import HostwrightRuntime
 @testable import HostwrightState
@@ -101,6 +102,10 @@ final class DaemonClusterImagePullTests: XCTestCase {
             XCTAssertNotEqual(denied.exitCode, 0)
             XCTAssertFalse(denied.standardOutput.contains(digest))
             XCTAssertEqual(captured.withLock { $0.count }, 2)
+            let eventIDs = try store.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }.map {
+                try JSONDecoder().decode(ClusterOperationContext.self, from: Data($0.payloadJSONRedacted.utf8)).clusterOperationUUID
+            }
+            XCTAssertEqual(eventIDs, [receipt.operationUUID])
         }
     }
 }

@@ -68,6 +68,9 @@ package enum ClusterWorkerImagePreparation {
             )
             try request.requireMatching(lock)
             try requireCurrent()
+            try store.events.recordClusterImagePrepared(
+                operation: request.requestUUID, worker: request.nodeUUID, recordedBy: authority.nodeUUID
+            )
             return lock
         }
     }

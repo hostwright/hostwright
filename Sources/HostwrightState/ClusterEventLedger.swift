@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCore
 import HostwrightObservability
 
 extension EventLedger {
@@ -12,6 +13,26 @@ extension EventLedger {
             projectID: nil, serviceName: nil, runtimeAdapter: nil,
             message: "Cluster link observation started.", payloadJSONRedacted: "{}"
         )])
+    }
+
+    package func recordClusterImagePrepared(operation: UUID, worker: UUID, recordedBy node: UUID) throws {
+        let key = [operation, worker, node].map { $0.uuidString.lowercased() }.joined(separator: "/")
+        let id = HostwrightResourceUUID.legacy(kind: "cluster-image-prepared", identifier: key)
+        let event = try Self.clusterRecord(
+            .imagePrepared, operation: .init(clusterOperationUUID: operation), nodeUUID: worker, eventID: id
+        ).redacted()
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let existing = try connection.query("""
+                    SELECT type, source, payload_json_redacted FROM event_ledger WHERE id = ?
+                    """, bindings: [.text(id)])
+                if existing.isEmpty {
+                    try Self.insert(event, on: connection)
+                } else if existing != [[event.type, event.source, event.payloadJSONRedacted]] {
+                    throw StateStoreError.invalidRecord("The saved image preparation event has conflicting scope.")
+                }
+            }
+        }
     }
 
     public func appendClusterEvent(
@@ -46,7 +67,8 @@ extension EventLedger {
         name: String? = nil,
         nodeCondition: ClusterNodeCondition? = nil,
         assignmentRefusal: ClusterAssignmentRefusalReason? = nil,
-        timestamp: Date = Date()
+        timestamp: Date = Date(),
+        eventID: String = UUID().uuidString.lowercased()
     ) throws -> EventRecord {
         let validLinkMeasurement = link.map { sample in
             kind == .linkHeartbeat || (kind == .linkDisconnected && sample.bytesTransferred != nil &&
@@ -76,7 +98,7 @@ extension EventLedger {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         return EventRecord(
-            id: UUID().uuidString.lowercased(),
+            id: eventID,
             timestamp: ISO8601DateFormatter().string(from: timestamp),
             severity: severity,
             type: kind.rawValue,

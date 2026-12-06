@@ -42,6 +42,9 @@ struct DaemonClusterWorkerImagePull: Sendable {
         guard try links.recordIfCurrent(link, {
             try link.session.requireUnfenced()
             try verifyAuthority()
+            try store.events.recordClusterImagePrepared(
+                operation: request.requestUUID, worker: worker, recordedBy: authority.controlNodeUUID
+            )
         }) else { throw unavailable }
         let receipt = Receipt(nodeUUID: worker, operationUUID: request.requestUUID, lock: lock)
         if options.output == .json {

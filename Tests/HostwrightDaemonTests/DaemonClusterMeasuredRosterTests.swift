@@ -347,7 +347,8 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
             """
-        let arguments = ["up", "demo.yaml", "--cluster", "--output", "json"]
+        let manifestPath = "demo's project.yaml"
+        let arguments = ["up", manifestPath, "--cluster", "--output", "json", "--timeout", "73", "--parallelism", "2"]
         func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws {
             try links.register(.init(
                 target: ClusterWorkerEndpointRepository.Endpoint(
@@ -421,7 +422,13 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             XCTAssertEqual(result.exitCode, 1)
             let incomplete = try JSONDecoder().decode(ClusterUpResult.self, from: Data(result.standardOutput.utf8))
             XCTAssertEqual(incomplete.nodeOutcomes.map(\.status), ["unconfirmed"])
-            return planned
+            XCTAssertNil(planned.retryArguments)
+            XCTAssertEqual(incomplete.retryArguments, [
+                "up", manifestPath, "--cluster", "--confirm-plan", incomplete.clusterPlanSHA256,
+                "--timeout", "73", "--parallelism", "2", "--output", "json"
+            ])
+            XCTAssertTrue(incomplete.retryCommand.contains("'demo'\\''s project.yaml'"))
+            return incomplete
         }
 
         let reopenedStore = SQLiteStateStore(configuration: store.configuration)
@@ -453,7 +460,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         }) { session, timeout in
             try register(session)
             let reopened = environment(store: reopenedStore)
-            let command = arguments + ["--confirm-plan", confirmation.clusterPlanSHA256]
+            let command = try XCTUnwrap(confirmation.retryArguments)
             let retried = HostwrightCLI.run(arguments: command, environment: reopened)
             XCTAssertEqual(retried.exitCode, 0, retried.standardError)
             let returned = try JSONDecoder().decode(ClusterUpResult.self, from: Data(retried.standardOutput.utf8))
@@ -601,7 +608,8 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                     return requests.count(where: { $0.operationUUID == request.operationUUID })
                 }
                 XCTAssertEqual(confirmation, secondDigest)
-                return .init(status: count == 1 ? .interrupted : .succeeded,
+                let hold: ClusterWorkerExecuteSliceResult.Status = request.offer?.projectUUID == project ? .interrupted : .safeHold
+                return .init(status: count == 1 ? hold : .succeeded,
                              operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
             }, pressureProbe: NominalWorkerPressure()) { secondSession, secondTimeout in
                 try await register(second, session: secondSession, timeout: secondTimeout)
@@ -680,6 +688,10 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                     caller: caller(project: secondProject, digest: secondPreview.clusterPlanSHA256)
                 )
                 XCTAssertEqual(secondApplied.exitCode, 1)
+                let held = try JSONDecoder().decode(ClusterUpResult.self, from: Data(secondApplied.standardOutput.utf8))
+                XCTAssertEqual(held.nodes?.first { $0.nodeUUID == second.workerID }?.outcome.status, .held)
+                XCTAssertEqual(held.nodes?.first { $0.nodeUUID == second.workerID }?.outcome.result, "safeHold")
+                XCTAssertTrue(held.retryArguments?.contains(held.clusterPlanSHA256) == true)
 
                 try roster.metadata.apply(.label(key: "zone", value: "east"), to: first.workerID)
                 links.discardAbsent([second.workerID])
@@ -789,6 +801,8 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         let operationUUID: UUID
         let status: String
         let nodeOutcomes: [Worker]
+        let retryCommand: String
+        let retryArguments: [String]?
         let placement: ClusterPlacementMap?
         let nodePlans: [ClusterNodePlanReference]?
         let projectUUID: UUID?

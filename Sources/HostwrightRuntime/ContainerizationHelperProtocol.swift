@@ -6,6 +6,58 @@ public enum ContainerizationHelperProtocolV1 {
     public static let frameHeaderBytes = 4
 }
 
+public struct ContainerizationHelperImageEvidence: Codable, Equatable, Sendable {
+    public let reference: String
+    public let descriptorDigest: String
+    public let variantDigest: String
+    public let architecture: String
+    public let operatingSystem: String
+
+    public init(
+        reference: String,
+        descriptorDigest: String,
+        variantDigest: String,
+        architecture: String,
+        operatingSystem: String
+    ) {
+        self.reference = reference
+        self.descriptorDigest = descriptorDigest
+        self.variantDigest = variantDigest
+        self.architecture = architecture
+        self.operatingSystem = operatingSystem
+    }
+
+    public init(_ evidence: RuntimeLocalImageEvidence) {
+        self.init(
+            reference: evidence.reference,
+            descriptorDigest: evidence.descriptorDigest,
+            variantDigest: evidence.variantDigest,
+            architecture: evidence.architecture,
+            operatingSystem: evidence.operatingSystem
+        )
+    }
+
+    public static func verifiedLocalImage(
+        reference: String, storedDescriptorDigest: String, variantDigest: String, architecture: String, operatingSystem: String
+    ) throws -> Self {
+        let reference = try RuntimeImageLifecycleContract.validatedReference(reference)
+        let stored = try RuntimeImageLifecycleContract.validatedDigest(storedDescriptorDigest)
+        let variant = try RuntimeImageLifecycleContract.validatedDigest(variantDigest)
+        let parts = reference.split(separator: "@", omittingEmptySubsequences: false)
+        let descriptor: String
+        if parts.count == 2 {
+            let pinned = try RuntimeImageLifecycleContract.validatedDigest(String(parts[1]))
+            // The SDK wraps a single image manifest in a local index.
+            guard pinned == stored || pinned == variant else { throw RuntimeImageDigestLockError.evidenceMismatch }
+            descriptor = pinned
+        } else {
+            descriptor = stored
+        }
+        return Self(reference: reference, descriptorDigest: descriptor, variantDigest: variant,
+                    architecture: architecture, operatingSystem: operatingSystem)
+    }
+}
+
 public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equatable, Sendable {
     case negotiate
     case observe

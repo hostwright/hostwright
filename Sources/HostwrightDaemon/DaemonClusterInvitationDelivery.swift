@@ -7,7 +7,7 @@ import HostwrightState
 
 enum DaemonClusterInvitationDelivery {
   static func deliver(
-    nodeName: String, address: String, authority: ClusterEnrollmentAuthority,
+    nodeName: String, address: String?, rejoin: Bool, expectedWorkerUUID: UUID?, authority: ClusterEnrollmentAuthority,
     input: OwnedInputDescriptor, peer: UnixPeerIdentity, deadline: ControlTransportDeadline
   ) throws {
     var issued: ClusterEnrollmentInvitation?
@@ -15,7 +15,7 @@ enum DaemonClusterInvitationDelivery {
       try input.writeTerminal(
         peer: peer, maximumBytes: ClusterEnrollmentToken.maximumEncodedBytes + 1, deadline: deadline
       ) {
-        let token = try authority.issue(nodeName: nodeName, address: address)
+        let token = try authority.issue(nodeName: nodeName, address: address, rejoin: rejoin, expectedWorkerUUID: expectedWorkerUUID)
         issued = token.invitation
         return Data((try token.exportForOperator() + "\n").utf8)
       }

@@ -1027,7 +1027,7 @@ final class ClusterCertificateKeychainStore: @unchecked Sendable {
             guard now >= authorityCertificate.notValidBefore else {
                 throw ClusterCertificateLifecycleError.credentialNotYetValid
             }
-            let expires = min(now.addingTimeInterval(7 * 24 * 60 * 60), authorityCertificate.notValidAfter)
+            let expires = min(now.addingTimeInterval(ClusterEnrollmentInvitation.workerLeafValidity), authorityCertificate.notValidAfter)
             guard expires.timeIntervalSince(now) >= 1 else { throw ClusterCertificateLifecycleError.credentialExpired }
             let authorityKey = try resolveKey(
                 reference: record.authority.references.keyPersistentReference,

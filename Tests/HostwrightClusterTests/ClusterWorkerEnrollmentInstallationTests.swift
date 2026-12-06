@@ -321,7 +321,7 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         }
     }
 
-    private static func loopbackPolicy() throws -> ClusterNodeListenerPolicy {
+    static func loopbackPolicy() throws -> ClusterNodeListenerPolicy {
         let socket = Darwin.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
         guard socket >= 0 else { throw POSIXError(.EIO) }
         defer { close(socket) }

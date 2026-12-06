@@ -122,24 +122,26 @@ final class ClusterEnrollmentQUICLink: Sendable {
     let invitation: ClusterEnrollmentInvitation
     let peer: Peer
     let channelBinding: Data
+    let receiptOnly: Bool
     private let connection: QUICGroup
     private let exchangedStream = Mutex(false)
 
     fileprivate init(connection: QUICGroup, invitation: ClusterEnrollmentInvitation, observation: EnrollmentTLSObservation) {
         self.connection = connection
         self.invitation = invitation
+        receiptOnly = observation.receiptOnly
         peer = observation.peer
         channelBinding = observation.channelBinding
     }
 
     static func connect(
         invitation: ClusterEnrollmentInvitation, controlIdentity: ClusterCertificateIdentityHandle,
-        handshakeTimeout: Duration
+        handshakeTimeout: Duration, receiptOnly: Bool = false
     ) async throws -> ClusterEnrollmentQUICLink {
         let endpoint = try ClusterEnrollmentAddress(invitation.nodeAddress)
-        let profile = try QUICEnrollmentTLS(invitation: invitation, identity: .control(controlIdentity)).profile()
+        let tls = QUICEnrollmentTLS(invitation: invitation, identity: .control(controlIdentity), receiptOnly: receiptOnly)
         let (connection, observation) = try await connectQUIC(
-            host: NWEndpoint.Host(endpoint.host), port: endpoint.port, tls: profile, handshakeTimeout: handshakeTimeout
+            host: NWEndpoint.Host(endpoint.host), port: endpoint.port, tls: try tls.profile(), handshakeTimeout: handshakeTimeout
         )
         return ClusterEnrollmentQUICLink(connection: connection, invitation: invitation, observation: observation)
     }
@@ -166,7 +168,6 @@ final class ClusterEnrollmentQUICLink: Sendable {
     }
 
     func cancel() { connection.cancel() }
-
     func waitForShutdown() async { await connection.waitForShutdown() }
 
     deinit { connection.cancel() }
@@ -181,15 +182,15 @@ final class ClusterEnrollmentQUICListener: Sendable {
     }
 
     static func listen(
-        policy: ClusterNodeListenerPolicy, invitation: ClusterEnrollmentInvitation
+        policy: ClusterNodeListenerPolicy, invitation: ClusterEnrollmentInvitation, receiptOnly: Bool = false
     ) async throws -> ClusterEnrollmentQUICListener {
         let endpoint = try ClusterEnrollmentAddress(invitation.nodeAddress)
         guard endpoint.port == policy.port, let port = NWEndpoint.Port(rawValue: policy.port) else {
             throw ClusterQUICLinkError.invalidEndpoint
         }
-        let identity = try ClusterEnrollmentTLSIdentity.prepare(for: invitation)
-        let profile = try QUICEnrollmentTLS(invitation: invitation, identity: .worker(identity)).profile()
-        let (listener, _) = try await QUICListener.start(policy: policy, bindPort: port, tls: profile) { connection, observation in
+        let identity = try ClusterEnrollmentTLSIdentity.prepare(for: invitation, receiptOnly: receiptOnly)
+        let tls = QUICEnrollmentTLS(invitation: invitation, identity: .worker(identity), receiptOnly: receiptOnly)
+        let (listener, _) = try await QUICListener.start(policy: policy, bindPort: port, tls: try tls.profile()) { connection, observation in
             ClusterEnrollmentQUICLink(connection: connection, invitation: invitation, observation: observation)
         }
         return ClusterEnrollmentQUICListener(listener: listener)

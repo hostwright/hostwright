@@ -14,6 +14,7 @@ extension HostwrightDaemonControlService {
     environment.initializeCluster = nil
     environment.issueClusterInvitation = nil
     environment.joinClusterWorker = nil
+    environment.rejoinWorkerUUID = nil
     environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(
       store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
     ) : nil
@@ -41,6 +42,8 @@ extension HostwrightDaemonControlService {
       }
       let endpoints = ClusterWorkerEndpointRepository(store: store)
       environment.clusterWorkerRemovals = removals
+      let invitations = ClusterEnrollmentRepository(store: store)
+      environment.rejoinWorkerUUID = { try invitations.workerUUID(named: $0) }
       let bootstrap: ClusterControlBootstrap
       let enrollment: ClusterEnrollmentAuthority
       if let clusterKeychain {

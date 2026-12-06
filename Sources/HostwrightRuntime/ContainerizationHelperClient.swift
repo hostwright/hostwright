@@ -1279,7 +1279,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         return try await withTaskCancellationHandler {
             let response = try await exchangeLaunchingIfNeeded(
                 frame: frame, deadline: deadline,
-                requiresActivationAuthority: [.create, .start, .restart].contains(operation)
+                requiresActivationAuthority: [.create, .start, .restart].contains(operation) || (payload as? ContainerizationHelperMutationPayload)?.stopWitness != nil
             )
             return try decode(
                 Result.self,

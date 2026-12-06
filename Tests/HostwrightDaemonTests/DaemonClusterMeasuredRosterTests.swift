@@ -221,6 +221,74 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         XCTAssertThrowsError(try afterDisconnect())
     }
 
+    func testEnrolledSourceStopTransportRequiresTheNewerFenceAndExactWorker() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-stop-wire-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let controlStore = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try controlStore.migrate()
+        try workerStore.migrate()
+        let fixture = try MeasuredWorkerLink(controlStore: controlStore)
+        let inputs = try ClusterAssignmentRecoveryInputs(
+            canonicalManifest: "version: 3\nproject: demo\n",
+            canonicalPlacementMapJSON: #"{"replicas":[{"epoch":2}]}"#
+        )
+        let project = UUID()
+        let predecessor = try ClusterAssignmentBinding(
+            assignmentUUID: UUID(), projectUUID: project, generation: 3, fencingToken: UUID(),
+            manifestSHA256: inputs.manifestSHA256, placementMapSHA256: String(repeating: "b", count: 64),
+            nodePlanSHA256: String(repeating: "c", count: 64)
+        )
+        let stop = ClusterWorkerPlanSliceRequest.SupersededStop(predecessor: predecessor, previousOperationUUID: UUID())
+        let operation = UUID()
+        let deadline = 30
+        let next = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 5, fencingToken: UUID(), inputs: inputs)
+        let oldFence = try ClusterAssignmentOffer(
+            assignmentUUID: next.assignmentUUID, projectUUID: project, generation: next.generation, fencingToken: predecessor.fencingToken,
+            inputs: inputs
+        )
+        func request(_ offer: ClusterAssignmentOffer, to node: UUID) throws -> ClusterWorkerPlanSliceRequest {
+            try .init(targetNodeUUID: node, operationUUID: operation, offer: offer, command: .stop,
+                      timeoutSeconds: deadline, parallelism: 1, assignmentGenerations: [node: offer.generation], supersededStop: stop)
+        }
+        XCTAssertThrowsError(try request(oldFence, to: fixture.workerID))
+        let expected = try request(next, to: fixture.workerID)
+        let hash = String(repeating: "d", count: 64)
+        let dispatches = Mutex<[UUID]>([])
+        let exactValidator = Mutex<(@Sendable () throws -> Void)?>(nil)
+        try await fixture.withSession(workerStore: workerStore, planSlice: { request, handoff in
+            XCTAssertEqual(request, expected)
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: fixture.authority.controlNodeUUID))
+            dispatches.withLock { $0.append(request.requestUUID) }
+            return hash
+        }, executeSlice: { request, confirmation, handoff, requireLiveSession in
+            try requireLiveSession()
+            XCTAssertEqual(request, expected)
+            XCTAssertEqual(confirmation, hash)
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: fixture.authority.controlNodeUUID))
+            exactValidator.withLock { $0 = requireLiveSession }
+            dispatches.withLock { $0.append(request.requestUUID) }
+            return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: confirmation)
+        }) { session, timeout in
+            let wrong = try request(next, to: UUID())
+            do {
+                _ = try await session.planSlice(wrong, timeout: timeout)
+                XCTFail("The source worker UUID did not match the enrolled link.")
+            } catch {
+                XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+            }
+            XCTAssertTrue(dispatches.withLock { $0.isEmpty })
+            let plan = try await session.planSlice(expected, timeout: timeout)
+            XCTAssertEqual(plan, hash)
+            let receipt = try await session.executeSlice(expected, confirmation: plan, timeout: timeout)
+            XCTAssertEqual(receipt.status, .succeeded)
+            XCTAssertEqual(dispatches.withLock { $0 }, [expected.requestUUID, expected.requestUUID])
+        }
+        let validate = try XCTUnwrap(exactValidator.withLock { $0 })
+        XCTAssertThrowsError(try validate())
+    }
+
     func testControllerDispatchRequiresTheClusterDigestAndCurrentMembership() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-control-dispatch-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

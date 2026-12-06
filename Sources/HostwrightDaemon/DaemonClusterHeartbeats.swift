@@ -464,6 +464,7 @@ enum DaemonClusterHeartbeats {
             case .up: .up
             case .down: .down
             case .remove: .rm
+            case .stop: .stop
             case .update: .update
             }
             return LifecycleCLIOptions(
@@ -494,6 +495,12 @@ enum DaemonClusterHeartbeats {
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                     let options = sliceOptions(request)
                     if let offer = request.offer {
+                        if let stop = request.supersededStop {
+                            return try await ClusterWorkerSupersededStop(store: store, environment: execution.environment).preview(
+                                offer, operation: request.operationUUID, predecessor: stop.predecessor,
+                                previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: authority
+                            ).planSHA256
+                        }
                         if let down = request.down {
                             return try planning.previewDown(
                                 options: options, offer: offer, operationUUID: request.operationUUID,

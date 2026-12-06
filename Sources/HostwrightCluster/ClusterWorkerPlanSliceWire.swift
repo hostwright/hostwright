@@ -5,7 +5,7 @@ import HostwrightObservability
 import HostwrightState
 
 package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
-    package enum Command: String, Codable, Sendable { case up, down, remove, update }
+    package enum Command: String, Codable, Sendable { case up, down, remove, stop, update }
 
     package struct Down: Codable, Equatable, Sendable {
         package let predecessor: ClusterAssignmentBinding
@@ -18,6 +18,16 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
             self.previousOperationUUID = previousOperationUUID
             self.scheduleSHA256 = scheduleSHA256
             self.wave = wave
+        }
+    }
+
+    package struct SupersededStop: Codable, Equatable, Sendable {
+        package let predecessor: ClusterAssignmentBinding
+        package let previousOperationUUID: UUID
+
+        package init(predecessor: ClusterAssignmentBinding, previousOperationUUID: UUID) {
+            self.predecessor = predecessor
+            self.previousOperationUUID = previousOperationUUID
         }
     }
 
@@ -37,13 +47,15 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package let controlRelease: String
     package let down: Down?
     package let imageTrust: ClusterDelegatedImageTrustBundle?
+    package let supersededStop: SupersededStop?
     private let generations: [Generation]
 
     package init(
         requestUUID: UUID = UUID(), targetNodeUUID: UUID, operationUUID: UUID,
         binding: ClusterAssignmentBinding? = nil, offer: ClusterAssignmentOffer? = nil, command: Command, timeoutSeconds: Int,
         parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version, down: Down? = nil,
-        imageTrust: ClusterDelegatedImageTrustBundle? = nil
+        imageTrust: ClusterDelegatedImageTrustBundle? = nil,
+        supersededStop: SupersededStop? = nil
     ) throws {
         self.requestUUID = requestUUID
         self.targetNodeUUID = targetNodeUUID
@@ -56,6 +68,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         self.controlRelease = controlRelease
         self.down = down
         self.imageTrust = imageTrust
+        self.supersededStop = supersededStop
         generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
             .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
         try validate()
@@ -72,7 +85,17 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
               assignmentGenerations[targetNodeUUID] == (binding?.generation ?? offer?.generation) else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        guard (command == .down) == (down != nil) else { throw ClusterEnrolledLinkError.invalidHandshake }
+        guard (command == .down) == (down != nil), (command == .stop) == (supersededStop != nil) else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        if let stop = supersededStop {
+            let previous = stop.predecessor
+            guard let offer, offer.projectUUID == previous.projectUUID, offer.generation > previous.generation,
+                  offer.assignmentUUID != previous.assignmentUUID, offer.fencingToken != previous.fencingToken,
+                  operationUUID != stop.previousOperationUUID, parallelism == 1, generations.count == 1,
+                  offer.inputs.manifestSHA256 == previous.manifestSHA256, offer.inputs.placementMapSHA256 != previous.placementMapSHA256
+            else { throw ClusterEnrolledLinkError.invalidHandshake }
+        }
         if let imageTrust {
             guard command == .up, offer != nil else { throw ClusterEnrolledLinkError.invalidHandshake }
             try imageTrust.validate()

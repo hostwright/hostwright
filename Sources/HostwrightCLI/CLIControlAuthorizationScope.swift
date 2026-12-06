@@ -108,6 +108,12 @@ public enum CLIControlAuthorizationScopeResolver {
                 throw HostwrightDiagnostic(code: .daemonDenied, message: "The worker or project is unavailable for secret policy.")
             }
         }
+        if case .nodeAdd(let options) = command, options.rejoin, let resolve = environment.rejoinWorkerUUID {
+            guard let worker = try resolve(options.name) else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "The named worker is unavailable for re-enrollment.")
+            }
+            return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker.uuidString.lowercased())
+        }
         if case .nodeMetadata(let options) = command {
             let node = try environment.clusterNodeRoster?.metadata.target(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: node?.uuidString.lowercased())

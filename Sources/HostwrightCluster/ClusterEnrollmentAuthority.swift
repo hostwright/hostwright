@@ -36,8 +36,10 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         keychainService = "dev.hostwright.cluster.enrollment.\(ClusterEnrollmentToken.digest(Data(store.path.utf8)))"
     }
 
-    public func issue(nodeName: String, address: String) throws -> ClusterEnrollmentToken {
-        let endpoint = try ClusterEnrollmentAddress(address)
+    public func issue(
+        nodeName: String, address: String?, rejoin: Bool = false, expectedWorkerUUID: UUID? = nil
+    ) throws -> ClusterEnrollmentToken {
+        let endpoint = try address.map(ClusterEnrollmentAddress.init)
         try pruneExpired()
         let now = clock()
         let tokenID = UUID()
@@ -45,8 +47,8 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         let reference = try keychainReference(for: tokenID)
         let invitation = try repository.reserve(
             tokenID: tokenID, secretSHA256: ClusterEnrollmentToken.digest(secret),
-            nodeName: nodeName.lowercased(), nodeAddress: endpoint.value,
-            nowMilliseconds: ClusterEnrollmentToken.milliseconds(now),
+            nodeName: nodeName.lowercased(), nodeAddress: endpoint?.value,
+            nowMilliseconds: ClusterEnrollmentToken.milliseconds(now), rejoin: rejoin, expectedWorkerUUID: expectedWorkerUUID,
             verifyAuthority: verifyControlCredentials,
             saveSecret: {
                 _ = try keychain.create(
@@ -76,17 +78,28 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         let context = try requests.proofContext(channelBinding: channelBinding, challenge: challenge)
         try token.verify(proof: proof, by: .worker, context: context, now: clock())
         let keys = try requests.validatedPublicKeys(for: token.invitation)
-        let result = try repository.enroll(
-            token.invitation, secretSHA256: digest, nowMilliseconds: { try ClusterEnrollmentToken.milliseconds(clock()) }
-        ) {
-            let certificates = try controlLifecycle().signWorkerKeys(keys, for: token.invitation, now: clock())
-            return try ClusterEnrollmentRepository.SignedWorker(
-                authorityDER: certificates.authorityDER, serverDER: certificates.nodeAgentServerDER,
-                clientDER: certificates.nodeAgentClientDER, leafExpiresAtMilliseconds: certificates.leafExpiresAtMilliseconds()
-            )
+        var removedRejoinSecret = false
+        let result: (worker: ClusterEnrollmentRepository.SignedWorker, membershipEpoch: Int64)
+        do {
+            result = try repository.enroll(
+                token.invitation, secretSHA256: digest, nowMilliseconds: { try ClusterEnrollmentToken.milliseconds(clock()) },
+                consumeRejoinSecret: {
+                    try discardSecret(tokenID)
+                    removedRejoinSecret = true
+                }
+            ) {
+                let certificates = try controlLifecycle().signWorkerKeys(keys, for: token.invitation, now: clock())
+                return try ClusterEnrollmentRepository.SignedWorker(
+                    authorityDER: certificates.authorityDER, serverDER: certificates.nodeAgentServerDER,
+                    clientDER: certificates.nodeAgentClientDER, leafExpiresAtMilliseconds: certificates.leafExpiresAtMilliseconds()
+                )
+            }
+        } catch {
+            if removedRejoinSecret { try? repository.withdraw(token.invitation) {} }
+            throw error
         }
         // SQLite already fences redemption. Expiry cleanup can retry an interrupted Keychain deletion.
-        try? discardSecret(tokenID)
+        if !token.invitation.isRejoin { try? discardSecret(tokenID) }
         return try ClusterWorkerEnrollmentReceipt(
             certificates: ClusterWorkerEnrollmentCertificates(
                 authorityDER: result.worker.authorityDER, nodeAgentServerDER: result.worker.serverDER,
@@ -110,14 +123,15 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         )
     }
 
-    func requireDialInvitation(_ invitation: ClusterEnrollmentInvitation) throws {
+    func receiptOnlyDial(_ invitation: ClusterEnrollmentInvitation) throws -> Bool {
+        let now = try ClusterEnrollmentToken.milliseconds(clock())
         do {
-            let pending = try repository.available(
-                tokenID: invitation.tokenID, nowMilliseconds: ClusterEnrollmentToken.milliseconds(clock())
-            )
+            let pending = try repository.available(tokenID: invitation.tokenID, nowMilliseconds: now)
             guard pending.invitation == invitation else { throw ClusterEnrollmentStateError.unavailableInvitation }
+            return false
         } catch ClusterEnrollmentStateError.unavailableInvitation {
             try requireRecoverableReceipt(for: invitation)
+            return !invitation.isCurrent(at: now)
         }
     }
 

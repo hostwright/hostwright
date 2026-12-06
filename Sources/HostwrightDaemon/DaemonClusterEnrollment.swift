@@ -9,15 +9,67 @@ import HostwrightState
 
 enum DaemonClusterEnrollment {
     actor ListenerHandoff {
+        struct ServingReservation: Sendable {
+            fileprivate let handoff: ListenerHandoff
+            fileprivate let id: UUID
+
+            func cancelWhenRejoinStarts(_ cancel: @escaping @Sendable () -> Void) async {
+                await handoff.registerStop(cancel, id: id)
+            }
+        }
+
         private var occupied = false
+        private var rejoinWaiting = false
+        private var servingID: UUID?
+        private var stopServing: (@Sendable () -> Void)?
 
         func withPort<Result: Sendable>(
             _ operation: @Sendable () async throws -> Result
         ) async rethrows -> Result? {
-            guard !occupied else { return nil }
+            guard !occupied, !rejoinWaiting else { return nil }
             occupied = true
             defer { occupied = false }
             return try await operation()
+        }
+
+        func withServing(
+            _ operation: @Sendable (ServingReservation) async throws -> Void
+        ) async rethrows {
+            guard !occupied, !rejoinWaiting else { return }
+            let id = UUID()
+            occupied = true
+            servingID = id
+            defer {
+                stopServing = nil
+                servingID = nil
+                occupied = false
+            }
+            try await operation(ServingReservation(handoff: self, id: id))
+        }
+
+        func withRejoinPort<Result: Sendable>(
+            until deadline: ContinuousClock.Instant, _ operation: @Sendable () async throws -> Result
+        ) async throws -> Result? {
+            try Task.checkCancellation()
+            guard !rejoinWaiting, !occupied || servingID != nil else { return nil }
+            rejoinWaiting = true
+            defer { rejoinWaiting = false }
+            stopServing?()
+            while occupied {
+                guard ContinuousClock.now < deadline else { throw ControlTransportError.deadlineExceeded }
+                try await Task.sleep(for: .milliseconds(50))
+            }
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw ControlTransportError.deadlineExceeded }
+            occupied = true
+            defer { occupied = false }
+            return try await operation()
+        }
+
+        private func registerStop(_ stop: @escaping @Sendable () -> Void, id: UUID) {
+            guard servingID == id else { return }
+            if rejoinWaiting { stop() }
+            else { stopServing = stop }
         }
     }
 
@@ -31,16 +83,37 @@ enum DaemonClusterEnrollment {
             self.installation = installation
         }
 
-        func join(invitation: Data, deadline: ControlTransportDeadline) async throws -> ClusterWorkerJoinResult {
+        func join(invitation: Data, rejoin: Bool, deadline: ControlTransportDeadline) async throws -> ClusterWorkerJoinResult {
             let requestDeadline = try ContinuousClock.now.advanced(by: .seconds(deadline.remainingTimeInterval()))
-            let token = try ClusterEnrollmentToken(standardInput: invitation)
-            let joined = try await withListenerPort {
-                try await ClusterEnrollmentQUICExchange.join(
-                    using: token, policy: policy, installation: installation, requestDeadline: requestDeadline
-                )
+            let now = Date()
+            let token = try ClusterEnrollmentToken(standardInput: invitation, now: now, recoverExpiredRejoin: rejoin)
+            guard token.invitation.isRejoin == rejoin else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "The invitation does not match the requested enrollment mode.")
             }
-            guard let receipt = try joined ?? installation.installedReceipt(for: token) else {
-                throw HostwrightDiagnostic(code: .daemonDenied, message: "The worker enrollment listener is busy. Try again.")
+            let receiptOnly = try ClusterEnrollmentToken.milliseconds(now) >= token.invitation.expiresAtMilliseconds
+            let receipt: ClusterWorkerEnrollmentReceipt
+            if let installed = try installation.installedReceipt(for: token, now: now, receiptOnly: receiptOnly) {
+                receipt = installed
+            } else {
+                let exchange: @Sendable () async throws -> ClusterWorkerEnrollmentReceipt = {
+                    try await ClusterEnrollmentQUICExchange.join(
+                        using: token, policy: policy, installation: installation, requestDeadline: requestDeadline,
+                        receiptOnly: receiptOnly
+                    )
+                }
+                let joined: ClusterWorkerEnrollmentReceipt?
+                if rejoin {
+                    try installation.requireRejoinInvitation(token, receiptOnly: receiptOnly)
+                    joined = try await handoff.withRejoinPort(
+                        until: min(requestDeadline, ContinuousClock.now + .seconds(10)), exchange
+                    )
+                } else {
+                    joined = try await handoff.withPort(exchange)
+                }
+                guard let completed = try joined ?? installation.installedReceipt(for: token, receiptOnly: receiptOnly) else {
+                    throw HostwrightDiagnostic(code: .daemonDenied, message: "The worker enrollment listener is busy. Try again.")
+                }
+                receipt = completed
             }
             return ClusterWorkerJoinResult(
                 clusterUUID: token.invitation.clusterUUID, nodeUUID: token.invitation.workerNodeUUID,
@@ -48,10 +121,10 @@ enum DaemonClusterEnrollment {
             )
         }
 
-        func withListenerPort<Result: Sendable>(
-            _ operation: @Sendable () async throws -> Result
-        ) async rethrows -> Result? {
-            try await handoff.withPort(operation)
+        func withServingListener(
+            _ operation: @Sendable (ListenerHandoff.ServingReservation) async throws -> Void
+        ) async rethrows {
+            try await handoff.withServing(operation)
         }
     }
 
@@ -91,7 +164,7 @@ enum DaemonClusterEnrollment {
                         }
                     }
                     for await result in group {
-                        if let result { acknowledged[result.tokenID] = result.expiresAtMilliseconds }
+                        if let result { acknowledged[result.tokenID] = result.dialRetryExpiresAtMilliseconds }
                     }
                 }
                 if acknowledged.count > 512 {

@@ -69,18 +69,14 @@ public enum CLIControlCommandExecutor {
             arguments: route.arguments,
             environment: snapshotEnvironment
         )
-        let daemonResolvesTarget: Bool
-        switch command {
-        case .nodeRemove, .nodeMetadata, .nodeDrainPreview, .clusterSecretPolicy:
-            daemonResolvesTarget = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
-        case .image(let options):
-            daemonResolvesTarget = options.clusterNodeIdentifier != nil && route.authorizationScope == CLIControlAuthorizationScope(
-                projectIdentifier: nil, resourceIdentifier: nil
-            )
-        default:
-            daemonResolvesTarget = false
+        let daemonResolvesTarget = switch command {
+        case .nodeRemove, .nodeMetadata, .nodeDrainPreview, .clusterSecretPolicy: true
+        case .nodeAdd(let options): options.rejoin
+        case .image(let options): options.clusterNodeIdentifier != nil
+        default: false
         }
-        guard authoritativeScope == route.authorizationScope || daemonResolvesTarget else {
+        let scopeIsUnbound = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
+        guard authoritativeScope == route.authorizationScope || (daemonResolvesTarget && scopeIsUnbound) else {
             throw HostwrightDiagnostic(
                 code: .controlAPIInvalid,
                 message: "The declared CLI authorization scope does not match the daemon-authoritative target."
@@ -171,9 +167,13 @@ public enum CLIControlCommandExecutor {
             )
             executionEnvironment.authorizedClusterImageWorker = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
         }
-        if case .nodeMetadata = command {
-            executionEnvironment.authorizedClusterNodeMetadataTarget = route.authorizationScope.resourceIdentifier
-                .flatMap(UUID.init(uuidString:))
+        switch command {
+        case .nodeAdd(let options) where options.rejoin:
+            executionEnvironment.authorizedRejoinWorkerUUID = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
+        case .nodeMetadata:
+            executionEnvironment.authorizedClusterNodeMetadataTarget = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
+        default:
+            break
         }
         if case .nodeDrainPreview = command {
             executionEnvironment.authorizedClusterDrainScope = route.authorizationScope

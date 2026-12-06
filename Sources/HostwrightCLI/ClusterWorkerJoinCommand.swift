@@ -18,8 +18,8 @@ package struct ClusterWorkerJoinResult: Sendable {
 enum ClusterWorkerJoinCommand {
     static let nodeHelpText = """
       hostwright cluster policy secrets allow|deny --node <name|uuid> [--project <name|uuid>] [--json]
-      hostwright node add <name> --address <host:port>
-      hostwright node join [--json | --output text|json]
+      hostwright node add <name> (--address <host:port> | --rejoin [--address <host:port>])
+      hostwright node join [--rejoin] [--json | --output text|json]
       hostwright node remove <name|uuid> [--json]
       hostwright node reset (--dry-run | --confirm-plan <sha256>) [--json]
       hostwright node list [--after <name>] [--json|--output text|json]
@@ -53,15 +53,12 @@ enum ClusterWorkerJoinCommand {
                 message: "Run node join through the authenticated local API of a worker daemon with enrollment configured."
             )
         }
-        guard !rejoin else {
-            throw HostwrightDiagnostic(code: .daemonDenied, message: "Expired worker re-enrollment is unavailable.")
-        }
         let membership: ClusterWorkerJoinResult
         do {
             membership = try hostwrightWaitForAsync {
                 var invitation = try environment.readSecretInput()
                 defer { invitation.resetBytes(in: invitation.startIndex..<invitation.endIndex) }
-                return try await join(invitation)
+                return try await join(invitation, rejoin)
             }
         } catch is CancellationError {
             throw HostwrightDiagnostic(code: .secretCancelled, message: "Worker enrollment was cancelled.")
@@ -81,10 +78,11 @@ enum ClusterWorkerJoinCommand {
                 "clusterUUID": cluster,
                 "nodeUUID": node,
                 "membershipEpoch": membership.membershipEpoch,
-                "rejoined": false,
+                "rejoined": rejoin,
             ]))
         }
-        return CLIRunResult(standardOutput: "Joined cluster \(cluster) as \(membership.nodeName) (\(node)).\n")
+        let action = rejoin ? "Rejoined" : "Joined"
+        return CLIRunResult(standardOutput: "\(action) cluster \(cluster) as \(membership.nodeName) (\(node)).\n")
     }
 }
 

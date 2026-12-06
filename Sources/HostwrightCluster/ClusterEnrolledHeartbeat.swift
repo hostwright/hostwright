@@ -157,9 +157,14 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let hash = try await ClusterWorkerPlanSliceWire.send(request, on: stream)
-                try requireUnfenced()
-                return hash
+                do {
+                    let hash = try await ClusterWorkerPlanSliceWire.send(request, on: stream)
+                    try requireUnfenced()
+                    return hash
+                } catch let refusal as ClusterWorkerPlanRefusal {
+                    try requireUnfenced()
+                    throw refusal
+                }
             }
         }
 

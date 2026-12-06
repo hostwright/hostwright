@@ -500,10 +500,16 @@ enum DaemonClusterHeartbeats {
                                 previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: authority
                             ).planSHA256
                         }
-                        return try planning.preview(
-                            options: options, offer: offer, operationUUID: request.operationUUID,
-                            assignmentGenerations: request.assignmentGenerations, authority: authority
-                        ).planSHA256
+                        do {
+                            return try planning.preview(
+                                options: options, offer: offer, operationUUID: request.operationUUID,
+                                assignmentGenerations: request.assignmentGenerations, authority: authority
+                            ).planSHA256
+                        } catch SchedulerAdmissionError.insufficientCapacity(let node, _, _) where node == request.targetNodeUUID {
+                            throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .insufficientCapacity)
+                        } catch LifecycleCommandRunnerError.invalidLocalImageEvidence, LifecycleCommandRunnerError.missingLocalImage {
+                            throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .imageUnavailable)
+                        }
                     }
                     guard let binding = request.binding else { throw ClusterEnrolledLinkError.invalidHandshake }
                     return try planning.plan(

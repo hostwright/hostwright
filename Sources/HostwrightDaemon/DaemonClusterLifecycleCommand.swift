@@ -93,6 +93,19 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let publishedAt: Date
     }
 
+    private struct PendingPreviews: Sendable {
+        var plans: [String: Pending] = [:]
+        var revision: UInt64 = 0
+
+        mutating func invalidate(_ refusal: ClusterWorkerPlanRefusal, project: UUID) -> UInt64 {
+            revision &+= 1
+            plans = plans.filter { _, pending in
+                pending.confirmation.placement.projectUUID != project || pending.placementPins[refusal.nodeUUID] == nil
+            }
+            return revision
+        }
+    }
+
     private struct PreviewIdentity: Encodable {
         struct Worker: Encodable {
             let nodeUUID: UUID
@@ -128,6 +141,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let nodePlans: [ClusterNodePlanReference]?
         let projectUUID: UUID?
         let nodes: [Receipt]?
+        let replannedFrom: ClusterWorkerPlanRefusal?
     }
 
     private let store: SQLiteStateStore
@@ -135,7 +149,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
     private let teardown: DaemonClusterDownCommand
-    private let pending = Mutex<[String: Pending]>([:])
+    private let pending = Mutex(PendingPreviews())
 
     init(
         store: SQLiteStateStore, links: DaemonClusterControlLinks,
@@ -201,6 +215,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         )
         for admission in admissions { try admission.requireRuntimeAdmission() }
         let now = Date()
+        var revision = pending.withLock { $0.revision }
         let roster = try ClusterLifecycleSchedulerNodes(store: store).snapshot(
             input: SchedulerEngineInput(pendingWorkloads: [], nodes: []), identity: identity,
             provider: "unreported", runtime: "unreported", now: now
@@ -208,68 +223,104 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let candidates = roster.input.nodes.filter {
             $0.nodeID != authority.controlNodeUUID && dispatch.links.link(for: $0.nodeID) != nil
         }
-        let constrained = try DaemonClusterVolumePlacement.constrain(
-            manifest: manifest, projectUUID: project, projectID: projectID, store: store, admissions: admissions, candidates: candidates
-        )
-        let placement = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
-                                               candidates: constrained.nodes)
-        do {
-            _ = try placement.volumeBindings(for: manifest)
-        } catch ClusterPlacementError.volumeCoLocationRequired(let volumes) {
-            let names = volumes.map { "'\($0)'" }.joined(separator: ", ")
-            throw HostwrightDiagnostic(code: .unsafeExposure,
-                message: "Named volumes \(names) require all of their workloads to run on one node.")
-        }
-        let workerNodes = Set(placement.replicas.map(\.nodeUUID)).sorted { $0.uuidString < $1.uuidString }
-        let selection = Dictionary(uniqueKeysWithValues: candidates.map { ($0.nodeID, $0) })
-        let selected = try workerNodes.map { node in
-            guard let report = roster.reports[node], let metadata = roster.metadataDigests[node],
-                  let name = selection[node]?.snapshot.labels["hostwright.io/node"] else {
-                throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
+        func candidate(_ nodes: [SchedulerNode]) async throws -> Pending {
+            let constrained = try DaemonClusterVolumePlacement.constrain(
+                manifest: manifest, projectUUID: project, projectID: projectID, store: store, admissions: admissions, candidates: nodes
+            )
+            let placement = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
+                                                   candidates: constrained.nodes)
+            do {
+                _ = try placement.volumeBindings(for: manifest)
+            } catch ClusterPlacementError.volumeCoLocationRequired(let volumes) {
+                let names = volumes.map { "'\($0)'" }.joined(separator: ", ")
+                throw HostwrightDiagnostic(code: .unsafeExposure,
+                    message: "Named volumes \(names) require all of their workloads to run on one node.")
             }
-            return PreviewIdentity.Worker(nodeUUID: node, pin: .init(name: name, metadataDigest: metadata, report: report))
+            let workerNodes = Set(placement.replicas.map(\.nodeUUID)).sorted { $0.uuidString < $1.uuidString }
+            let selection = Dictionary(uniqueKeysWithValues: nodes.map { ($0.nodeID, $0) })
+            let selected = try workerNodes.map { node in
+                guard let report = roster.reports[node], let metadata = roster.metadataDigests[node],
+                      let name = selection[node]?.snapshot.labels["hostwright.io/node"] else {
+                    throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
+                }
+                return PreviewIdentity.Worker(nodeUUID: node, pin: .init(name: name, metadataDigest: metadata, report: report))
+            }
+            let placementPins = Dictionary(uniqueKeysWithValues: selected.map { ($0.nodeUUID, $0.pin) })
+            let previewIdentity = PreviewIdentity(clusterUUID: authority.clusterUUID, certificateGeneration: authority.authorityGeneration,
+                membershipEpoch: authority.membershipEpoch, authoritySHA256: authority.authoritySHA256, placement: placement,
+                workers: selected, manifestSHA256: manifestSHA256, subject: subject, timeoutSeconds: options.timeoutSeconds,
+                parallelism: options.parallelism)
+            let snapshotSHA = SHA256.hash(data: try ControlPlaneCanonicalJSON.encode(previewIdentity)).map { String(format: "%02x", $0) }.joined()
+            let operation = try Self.previewUUID(kind: "cluster-up-operation", identity: snapshotSHA)
+            let workers = try workerNodes.map { node in
+                let identity = "\(operation):\(node)"
+                return try WorkerOffer(nodeUUID: node, assignmentUUID: Self.previewUUID(kind: "cluster-up-assignment", identity: identity),
+                                       fence: Self.previewUUID(kind: "cluster-up-fence", identity: identity))
+            }
+            let offers = try Self.makeOffers(workers: workers, placement: placement, canonical: canonical)
+            let preview = try await dispatch.preview(
+                offers: offers, operationUUID: operation, command: .up,
+                timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
+            )
+            let confirmation = Confirmation(
+                clusterUUID: authority.clusterUUID, membershipEpoch: authority.membershipEpoch,
+                caFingerprint: authority.authoritySHA256, certificateGeneration: authority.authorityGeneration,
+                placement: placement, workers: workers, operationUUID: operation,
+                subject: subject, manifestSHA256: manifestSHA256, commitment: preview.commitment,
+                timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
+            )
+            return Pending(confirmation: confirmation, placementPins: placementPins, publishedAt: now)
         }
-        let placementPins = Dictionary(uniqueKeysWithValues: selected.map { ($0.nodeUUID, $0.pin) })
-        let previewIdentity = PreviewIdentity(clusterUUID: authority.clusterUUID, certificateGeneration: authority.authorityGeneration,
-            membershipEpoch: authority.membershipEpoch, authoritySHA256: authority.authoritySHA256, placement: placement,
-            workers: selected, manifestSHA256: manifestSHA256, subject: subject, timeoutSeconds: options.timeoutSeconds,
-            parallelism: options.parallelism)
-        let snapshotSHA = SHA256.hash(data: try ControlPlaneCanonicalJSON.encode(previewIdentity)).map { String(format: "%02x", $0) }.joined()
-        let operation = try Self.previewUUID(kind: "cluster-up-operation", identity: snapshotSHA)
-        let workers = try workerNodes.map { node in
-            let identity = "\(operation):\(node)"
-            return try WorkerOffer(nodeUUID: node, assignmentUUID: Self.previewUUID(kind: "cluster-up-assignment", identity: identity),
-                                   fence: Self.previewUUID(kind: "cluster-up-fence", identity: identity))
+
+        let selected: Pending
+        let replannedFrom: ClusterWorkerPlanRefusal?
+        do {
+            selected = try await candidate(candidates)
+            replannedFrom = nil
+        } catch let refusal as ClusterWorkerPlanRefusal {
+            revision = pending.withLock { $0.invalidate(refusal, project: project) }
+            guard refusal.reason.excludesNodeFromReplan else {
+                throw HostwrightDiagnostic(code: .daemonUnavailable, message: Self.describe(refusal))
+            }
+            do {
+                selected = try await candidate(candidates.filter { $0.nodeID != refusal.nodeUUID })
+                replannedFrom = refusal
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch let alternate as ClusterWorkerPlanRefusal {
+                _ = pending.withLock { $0.invalidate(alternate, project: project) }
+                throw HostwrightDiagnostic(code: .daemonUnavailable, message: "\(Self.describe(refusal)) \(Self.describe(alternate))")
+            } catch {
+                throw HostwrightDiagnostic(code: .daemonUnavailable,
+                    message: "\(Self.describe(refusal)) No alternate placement could be verified.")
+            }
         }
-        let offers = try Self.makeOffers(workers: workers, placement: placement, canonical: canonical)
-        let preview = try await dispatch.preview(
-            offers: offers, operationUUID: operation, command: .up,
-            timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
-        )
-        let digest = preview.commitment.clusterPlanSHA256
-        let confirmation = Confirmation(
-            clusterUUID: authority.clusterUUID, membershipEpoch: authority.membershipEpoch,
-            caFingerprint: authority.authoritySHA256, certificateGeneration: authority.authorityGeneration,
-            placement: placement, workers: workers, operationUUID: operation,
-            subject: subject, manifestSHA256: manifestSHA256, commitment: preview.commitment,
-            timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
-        )
-        try pending.withLock { entries in
-            entries = entries.filter { now.timeIntervalSince($0.value.publishedAt) < 600 }
-            if let previous = entries[digest] {
-                guard previous.confirmation == confirmation, previous.placementPins == placementPins else {
+        let confirmation = selected.confirmation
+        let digest = confirmation.commitment.clusterPlanSHA256
+        try pending.withLock { state in
+            guard state.revision == revision else {
+                throw HostwrightDiagnostic(code: .daemonConflict, message: "A concurrent worker refusal changed placement. Run a new cluster Up dry run.")
+            }
+            state.plans = state.plans.filter { now.timeIntervalSince($0.value.publishedAt) < 600 }
+            if let previous = state.plans[digest] {
+                guard previous.confirmation == confirmation, previous.placementPins == selected.placementPins else {
                     throw ClusterPlanCommitmentError.confirmationMismatch
                 }
-            } else if entries.count >= 16 {
+            } else if state.plans.count >= 16 {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "There are too many pending cluster plans.")
             }
-            entries[digest] = Pending(confirmation: confirmation, placementPins: placementPins, publishedAt: now)
+            state.plans[digest] = selected
         }
         return try render(
-            digest: digest, operation: operation, status: "planned",
-            nodes: workers.map { NodeOutcome(nodeUUID: $0.nodeUUID, status: "planned") }, options: options,
-            placement: placement, nodePlans: preview.commitment.nodePlans, projectUUID: project
+            digest: digest, operation: confirmation.operationUUID, status: "planned",
+            nodes: confirmation.workers.map { NodeOutcome(nodeUUID: $0.nodeUUID, status: "planned") }, options: options,
+            placement: confirmation.placement, nodePlans: confirmation.commitment.nodePlans, projectUUID: project,
+            replannedFrom: replannedFrom
         )
+    }
+
+    private static func describe(_ refusal: ClusterWorkerPlanRefusal) -> String {
+        "Worker \(refusal.nodeUUID.uuidString.lowercased()) refused the preview (\(refusal.reason.rawValue))."
     }
 
     private func confirm(
@@ -300,7 +351,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 confirmation = try JSONDecoder().decode(LegacyConfirmation.self, from: intent).upgraded(project: project, manifest: manifest)
             }
         } else {
-            guard let saved = pending.withLock({ $0[digest] }), Date().timeIntervalSince(saved.publishedAt) < 600 else {
+            guard let saved = pending.withLock({ $0.plans[digest] }), Date().timeIntervalSince(saved.publishedAt) < 600 else {
                 throw ClusterPlanCommitmentError.confirmationMismatch
             }
             confirmation = saved.confirmation
@@ -348,22 +399,29 @@ final class DaemonClusterLifecycleCommand: Sendable {
             let volumes = try confirmation.placement.volumeBindings(for: manifest)
             let entry: ClusterInitialUpJournal.Entry
             do {
-                entry = try journal.begin(
-                    operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
-                    options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
-                                   parallelism: options.parallelism, recoveryAuthorization: recovery),
-                    assignments: assignments, placementPins: placementPins, authority: authority,
-                    volumeBindings: volumes.isEmpty ? nil : (localProjectID: "project-\(projectName)", owners: volumes)
-                )
+                entry = try pending.withLock { state in
+                    // A refusal and a confirmed journal admission must have a defined order.
+                    guard let approval = state.plans[digest], approval.confirmation == confirmation,
+                          approval.placementPins == placementPins, Date().timeIntervalSince(approval.publishedAt) < 600 else {
+                        throw ClusterPlanCommitmentError.confirmationMismatch
+                    }
+                    return try journal.begin(
+                        operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
+                        options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
+                                       parallelism: options.parallelism, recoveryAuthorization: recovery),
+                        assignments: assignments, placementPins: placementPins, authority: authority,
+                        volumeBindings: volumes.isEmpty ? nil : (localProjectID: "project-\(projectName)", owners: volumes)
+                    )
+                }
             } catch ClusterVolumeTopologyError.conflictingBinding(let volume) {
-                _ = pending.withLock { $0.removeValue(forKey: digest) }
+                _ = pending.withLock { $0.plans.removeValue(forKey: digest) }
                 throw HostwrightDiagnostic(code: .daemonConflict,
                     message: "Named volume '\(volume)' changed ownership. Run a new cluster Up dry run.")
             } catch SchedulerAdmissionError.staleInput(field: "cluster-placement") {
-                _ = pending.withLock { $0.removeValue(forKey: digest) }
+                _ = pending.withLock { $0.plans.removeValue(forKey: digest) }
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "Worker placement changed. Run a new cluster Up dry run.")
             }
-            _ = pending.withLock { $0.removeValue(forKey: digest) }
+            _ = pending.withLock { $0.plans.removeValue(forKey: digest) }
             return try await replay(entry, options: options)
         }
         let progress = if group.checkpoint == "confirmed", group.verificationJSONRedacted == "{}" {
@@ -543,7 +601,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private func render(
         digest: String, operation: UUID, status: String, nodes: [NodeOutcome], options: LifecycleCLIOptions, success: Bool = true,
         placement: ClusterPlacementMap? = nil, nodePlans: [ClusterNodePlanReference]? = nil, projectUUID: UUID? = nil,
-        savedOutcomes: [UUID: ClusterInitialUpJournal.Outcome]? = nil
+        savedOutcomes: [UUID: ClusterInitialUpJournal.Outcome]? = nil, replannedFrom: ClusterWorkerPlanRefusal? = nil
     ) throws -> CLIRunResult {
         let path = "'" + options.manifestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
         var arguments = ["up", options.manifestPath, "--cluster", "--confirm-plan", digest,
@@ -557,7 +615,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             placement: placement, nodePlans: nodePlans, projectUUID: projectUUID,
             nodes: placement == nil ? nodes.map { node in
                 .init(nodeUUID: node.nodeUUID, outcome: savedOutcomes?[node.nodeUUID] ?? node.journalOutcome)
-            } : nil
+            } : nil, replannedFrom: replannedFrom
         )
         let rendered: String
         switch options.output {
@@ -565,7 +623,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
             rendered = try String(decoding: ControlPlaneCanonicalJSON.encode(output), as: UTF8.self)
         case .text:
             let summaries = nodes.map { "Worker \($0.nodeUUID.uuidString.lowercased()) \($0.status)" }
-            rendered = (["Cluster plan \(digest)"] + summaries + [retry]).joined(separator: "\n")
+            let replan = replannedFrom.map { ["\(Self.describe($0)) The plan uses a revised placement."] } ?? []
+            rendered = (replan + ["Cluster plan \(digest)"] + summaries + [retry]).joined(separator: "\n")
         }
         return CLIRunResult(standardOutput: rendered + "\n", exitCode: success ? 0 : 1)
     }

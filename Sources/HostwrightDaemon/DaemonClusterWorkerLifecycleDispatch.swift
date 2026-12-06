@@ -38,8 +38,18 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         var nodePlans: [ClusterNodePlanReference] = []
         for request in requests {
             let link = try currentLink(node: request.targetNodeUUID, authority: authority)
-            let hash = try await link.session.planSlice(request, timeout: .seconds(5))
-            _ = try currentLink(node: request.targetNodeUUID, authority: authority)
+            let hash: String
+            do {
+                hash = try await link.session.planSlice(request, timeout: .seconds(5))
+            } catch let refusal as ClusterWorkerPlanRefusal {
+                guard try currentLink(node: request.targetNodeUUID, authority: authority).id == link.id else {
+                    throw DispatchError.workerUnavailable(request.targetNodeUUID)
+                }
+                throw refusal
+            }
+            guard try currentLink(node: request.targetNodeUUID, authority: authority).id == link.id else {
+                throw DispatchError.workerUnavailable(request.targetNodeUUID)
+            }
             nodePlans.append(try ClusterNodePlanReference(
                 nodeUUID: request.targetNodeUUID, assignmentGeneration: request.assignmentGenerations[request.targetNodeUUID] ?? 0,
                 nodePlanSHA256: hash

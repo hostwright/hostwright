@@ -52,7 +52,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     func execute(
         _ preview: Preview, confirmation: String, completed: Set<UUID> = [], waiting: [UUID: UUID] = [:],
-        requireAuthorization: () throws -> Void = {},
+        requireAuthorization: @escaping @Sendable () throws -> Void = {},
         record: (Outcome) throws -> Void = { _ in }
     ) async throws -> [Outcome] {
         try preview.commitment.requireConfirmation(confirmation)
@@ -91,7 +91,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 try save(.init(status: .interrupted, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256,
                                waitingPlacementID: placement), node: node)
             } else {
-                let result = try await executeSlice(request, binding: binding, preview: preview) { try save($0, node: node) }
+                let result = try await executeSlice(request, binding: binding, preview: preview,
+                    requireAuthorization: requireAuthorization) { try save($0, node: node) }
                 if result == nil { try save(nil, node: node) }
             }
         }
@@ -105,11 +106,12 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                       let request = requests[node], let binding = bindings[node],
                       revisited[node]?.contains(placement) != true else { continue }
                 let gates = preview.gates[node, default: []].filter { $0.waitingPlacementID == placement }
-                guard try await forward(gates, to: request, binding: binding, bindings: bindings, preview: preview,
-                                        requireAuthorization: requireAuthorization) else { continue }
+                guard let participants = try await forward(gates, to: request, binding: binding, bindings: bindings,
+                    preview: preview, requireAuthorization: requireAuthorization) else { continue }
                 revisited[node, default: []].insert(placement)
                 try requireAuthorization()
-                if let result = try await executeSlice(request, binding: binding, preview: preview, record: { try save($0, node: node) }) {
+                if let result = try await executeSlice(request, binding: binding, preview: preview, participants: participants,
+                    requireAuthorization: requireAuthorization, record: { try save($0, node: node) }) {
                     advanced = advanced || result.waitingPlacementID != placement
                 }
             }
@@ -119,6 +121,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     private func executeSlice(
         _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview,
+        participants: [DaemonClusterControlLinks.Link] = [], requireAuthorization: @escaping @Sendable () throws -> Void,
         record: (ClusterWorkerExecuteSliceResult) throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult? {
         let result: ClusterWorkerExecuteSliceResult
@@ -127,11 +130,16 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
             result = try await link.session.executeSlice(
                 request, confirmation: binding.nodePlanSHA256, timeout: .seconds(300)
-            )
+            ) {
+                try requireAuthorization()
+                try requireCurrent(preview)
+                guard links.areCurrent(participants + [link]) else { throw DispatchError.workerUnavailable(request.targetNodeUUID) }
+            }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try requireCurrent(preview)
+            try requireAuthorization()
             return nil
         }
         try requireCurrent(preview)
@@ -139,12 +147,16 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
            preview.gates[request.targetNodeUUID]?.contains(where: { $0.waitingPlacementID == placement }) != true {
             throw DispatchError.invalidOffers
         }
-        let recorded = try links.recordIfCurrent(link) {
+        var recorded = false
+        try links.recordIfCurrent(link, requiring: participants) {
+            do { try link.session.requireUnfenced() }
+            catch ClusterEnrolledLinkError.unauthorizedPeer { return }
             try requireCurrent(preview)
             try repository.requireActiveWorker(
                 request.targetNodeUUID, authority: preview.authority, presentedLeaf: .server(link.session.worker.certificateSHA256)
             )
             try record(result)
+            recorded = true
         }
         if !recorded { try requireCurrent(preview) }
         return recorded ? result : nil
@@ -153,17 +165,19 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     private func forward(
         _ gates: [ClusterLifecycleDependencyGate], to request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding,
         bindings: [UUID: ClusterAssignmentBinding], preview: Preview, requireAuthorization: () throws -> Void
-    ) async throws -> Bool {
+    ) async throws -> [DaemonClusterControlLinks.Link]? {
         guard !gates.isEmpty else { throw DispatchError.invalidOffers }
         try Task.checkCancellation()
         try requireCurrent(preview)
         let targets = Set(gates.map(\.required))
         let grouped = Dictionary(grouping: targets, by: \.nodeUUID)
         var observed: [ClusterDependencyFact] = []
+        var participants: [DaemonClusterControlLinks.Link] = []
         do {
             for source in grouped.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
                 guard let sourceBinding = bindings[source] else { throw DispatchError.invalidOffers }
                 let link = try currentLink(node: source, authority: preview.authority)
+                participants.append(link)
                 let requested = grouped[source, default: []].sorted { $0.placementID.uuidString < $1.placementID.uuidString }
                 for offset in stride(from: 0, to: requested.count, by: 256) {
                     try requireAuthorization()
@@ -171,31 +185,35 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                         targetNodeUUID: source, operationUUID: request.operationUUID, binding: sourceBinding,
                         targets: Array(requested[offset..<min(offset + 256, requested.count)])
                     ), timeout: .seconds(40))
-                    _ = try currentLink(node: source, authority: preview.authority)
+                    guard try currentLink(node: source, authority: preview.authority).id == link.id else { return nil }
                     observed.append(contentsOf: facts)
                 }
             }
             let link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
+            participants.append(link)
             for offset in stride(from: 0, to: observed.count, by: 256) {
                 try requireAuthorization()
+                guard links.areCurrent(participants) else { return nil }
                 try await link.session.deliverReadiness(.init(
                     targetNodeUUID: request.targetNodeUUID, operationUUID: request.operationUUID, binding: binding,
                     facts: Array(observed[offset..<min(offset + 256, observed.count)])
                 ), timeout: .seconds(5))
             }
+            guard links.areCurrent(participants) else { return nil }
         } catch is CancellationError {
             throw CancellationError()
         } catch {
             try requireCurrent(preview)
             try requireAuthorization()
-            return false
+            return nil
         }
         try requireCurrent(preview)
         let byTarget = Dictionary(uniqueKeysWithValues: observed.map { ($0.target, $0) })
-        return try gates.allSatisfy { gate in
+        guard try gates.allSatisfy({ gate in
             guard let fact = byTarget[gate.required] else { return false }
             return try gate.matches(fact, operationUUID: request.operationUUID)
-        }
+        }) else { return nil }
+        return participants
     }
 
     private func requireCurrent(_ preview: Preview) throws {

@@ -417,7 +417,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             return try render(digest: entry.planSHA256, operation: entry.operationUUID, status: "alreadySucceeded",
                               nodes: previous.map { NodeOutcome(nodeUUID: $0.nodeUUID, status: "alreadySucceeded") }, options: options, projectUUID: entry.projectUUID)
         }
-        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, requireAuthorization: {
+        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, requireAuthorization: { [authorization] in
             _ = try authorization?.require(entry)
         }) { reported, _ in
             try journal.record(operation: entry.operationUUID, project: entry.projectUUID, node: reported.nodeUUID,
@@ -437,7 +437,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     private func execute(
         _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome],
-        requireAuthorization: () throws -> Void = {},
+        requireAuthorization: @escaping @Sendable () throws -> Void = {},
         record: (NodeOutcome, [NodeOutcome]) throws -> Void
     ) async throws -> [NodeOutcome] {
         guard Set(previous.map(\.nodeUUID)).count == previous.count else { throw ClusterAssignmentStateError.invalidBinding }

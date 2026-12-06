@@ -64,6 +64,14 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
     }
 
     func testConfirmedDependencyChainRevisitsWorkersAndRestoresExactWait() async throws {
+        try await exerciseDependencyChain(retireAtDispatch: false)
+    }
+
+    func testRetiredDependencyCannotReleasePreviouslyDeliveredReadinessAtDispatch() async throws {
+        try await exerciseDependencyChain(retireAtDispatch: true)
+    }
+
+    private func exerciseDependencyChain(retireAtDispatch: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-gate-chain-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -164,7 +172,11 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
             }
         }, deliverReadiness: { request, _ in
             XCTAssertEqual(request.facts.map(\.target.placementID), [apiID])
-            state.withLock { $0.received[apiID] = request.facts.first?.state }
+            let disconnect = state.withLock { state in
+                state.received[apiID] = request.facts.first?.state
+                return state.disconnectSourceOnReady && state.received[apiID] == .ready
+            }
+            if disconnect { links.discardAbsent([first.workerID]) }
         }, collectReadiness: { request, _ in facts(request, placementID: dbID) }) { firstSession, _ in
             try register(first, firstSession)
             try await second.withSession(workerStore: secondStore, planSlice: { _, _ in secondDigest }, executeSlice: { request, hash, _, _ in
@@ -205,14 +217,47 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 XCTAssertThrowsError(try restore(ClusterPlanCommitment(nodePlans: preview.commitment.nodePlans))) {
                     XCTAssertEqual($0 as? ClusterPlanCommitmentError, .confirmationMismatch)
                 }
-                state.withLock { $0.apiReady = true }
+                state.withLock {
+                    $0.apiReady = true
+                    $0.disconnectSourceOnReady = !retireAtDispatch
+                    $0.disconnectBeforeDispatch = retireAtDispatch
+                }
                 let restored = try restore(preview.commitment)
-                let finished = try await reopened.execute(
-                    restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID]
-                )
-                XCTAssertEqual(state.withLock { $0.actions }, ["db", "api", "web"])
-                XCTAssertEqual(finished.first { $0.nodeUUID == first.workerID }?.result?.status, .succeeded)
-                XCTAssertEqual(finished.first { $0.nodeUUID == second.workerID }?.result?.status, .alreadySucceeded)
+                func resume() async throws -> [DaemonClusterWorkerLifecycleDispatch.Outcome] {
+                    try await reopened.execute(
+                        restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID],
+                        requireAuthorization: {
+                            let retire = state.withLock { state in
+                                guard state.disconnectBeforeDispatch, state.received[apiID] == .ready else { return false }
+                                state.disconnectBeforeDispatch = false
+                                return true
+                            }
+                            if retire { links.discardAbsent([first.workerID]) }
+                        }
+                    )
+                }
+                let disconnected = try await resume()
+                XCTAssertEqual(disconnected.first { $0.nodeUUID == first.workerID }?.result?.waitingPlacementID, webID)
+                XCTAssertEqual(state.withLock { $0.actions }, ["db", "api"])
+
+                state.withLock {
+                    $0.apiReady = false
+                    $0.disconnectSourceOnReady = false
+                }
+                try await second.withSession(workerStore: secondStore, collectReadiness: { request, _ in
+                    facts(request, placementID: apiID)
+                }) { replacement, _ in
+                    try register(second, replacement)
+                    let unhealthy = try await resume()
+                    XCTAssertEqual(unhealthy.first { $0.nodeUUID == first.workerID }?.result?.waitingPlacementID, webID)
+                    XCTAssertEqual(state.withLock { $0.actions }, ["db", "api"])
+
+                    state.withLock { $0.apiReady = true }
+                    let finished = try await resume()
+                    XCTAssertEqual(state.withLock { $0.actions }, ["db", "api", "web"])
+                    XCTAssertEqual(finished.first { $0.nodeUUID == first.workerID }?.result?.status, .succeeded)
+                    XCTAssertEqual(finished.first { $0.nodeUUID == second.workerID }?.result?.status, .alreadySucceeded)
+                }
             }
         }
     }
@@ -222,5 +267,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
         var received: [UUID: ClusterDependencyState] = [:]
         var sequence: Int64 = 0
         var apiReady = false
+        var disconnectSourceOnReady = false
+        var disconnectBeforeDispatch = false
     }
 }

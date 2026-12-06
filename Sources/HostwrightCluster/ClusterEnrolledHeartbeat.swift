@@ -164,7 +164,8 @@ package enum ClusterEnrolledHeartbeat {
         }
 
         package func executeSlice(
-            _ request: ClusterWorkerPlanSliceRequest, confirmation: String, timeout: Duration
+            _ request: ClusterWorkerPlanSliceRequest, confirmation: String, timeout: Duration,
+            authorize: @escaping @Sendable () throws -> Void = {}
         ) async throws -> ClusterWorkerExecuteSliceResult {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
@@ -172,7 +173,10 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let result = try await ClusterWorkerExecuteSliceWire.send(request, confirmation: confirmation, on: stream)
+                let result = try await ClusterWorkerExecuteSliceWire.send(request, confirmation: confirmation, on: stream) {
+                    try requireUnfenced()
+                    try authorize()
+                }
                 try requireUnfenced()
                 return result
             }

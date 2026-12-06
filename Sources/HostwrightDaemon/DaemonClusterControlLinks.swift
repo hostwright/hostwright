@@ -26,17 +26,22 @@ final class DaemonClusterControlLinks: Sendable {
     func link(for node: UUID) -> Link? { links.withLock { $0[node] } }
 
     func areCurrent(_ candidates: [Link]) -> Bool {
-        links.withLock { current in
-            candidates.allSatisfy { current[$0.target.nodeUUID]?.id == $0.id }
-        }
+        links.withLock { Self.areCurrent(candidates, in: $0) }
     }
 
     @discardableResult
-    func recordIfCurrent(_ link: Link, _ record: () throws -> Void) rethrows -> Bool {
+    func recordIfCurrent(_ link: Link, requiring participants: [Link] = [], _ record: () throws -> Void) rethrows -> Bool {
         try links.withLock { current in
-            guard current[link.target.nodeUUID]?.id == link.id else { return false }
+            guard current[link.target.nodeUUID]?.id == link.id,
+                  Self.areCurrent(participants, in: current) else { return false }
             try record()
             return true
+        }
+    }
+
+    private static func areCurrent(_ candidates: [Link], in current: [UUID: Link]) -> Bool {
+        candidates.allSatisfy { link in
+            current[link.target.nodeUUID]?.id == link.id && (try? link.session.requireUnfenced()) != nil
         }
     }
 

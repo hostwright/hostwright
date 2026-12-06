@@ -18,12 +18,17 @@ extension HostwrightDaemonControlService {
       store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
     ) : nil
     environment.runClusterLifecycle = nil
+    environment.pullClusterImage = nil
     environment.clusterNodeRoster = nil
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil
     let enrollmentAuthority: ClusterEnrollmentAuthority?
     let lifecycle = role == .control ? DaemonClusterLifecycleCommand(store: store, links: links, authorization: authorization) : nil
     if let lifecycle {
+      let images = DaemonClusterWorkerImagePull(store: store, links: links)
+      environment.pullClusterImage = { options, worker, caller in
+        try await images.run(options, worker: worker, authorize: authorization.imagePullFence(options, worker: worker, caller: caller))
+      }
       environment.clusterNodeRoster = ClusterNodeRepository(store: store)
       environment.runClusterLifecycle = { options, manifest, subject, caller in
         try await lifecycle.run(options, text: manifest, subject: subject, caller: caller)

@@ -169,11 +169,11 @@ public struct AppleContainerImageLifecycleAdapter: RuntimeImageLifecycleProvidin
                 disposition: .unchanged
             )
         }
-
         try Task.checkCancellation()
         try await emitter.send(stage: progressStage(for: request.operation))
         let spec = try mutationSpec(request, executable: executable)
         try RuntimeCommandPolicy.validateImageLifecycleMutation(spec)
+        try RuntimeActivationAuthority.validate()
         let mutationOutput: RuntimeCommandResult
         do {
             mutationOutput = try await processRunner.run(spec)

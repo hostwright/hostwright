@@ -1,3 +1,5 @@
+import Foundation
+
 import HostwrightCore
 import HostwrightNetworking
 
@@ -158,8 +160,15 @@ public extension RuntimeAdapter {
 public enum RuntimeCreateSubsetPolicy {
     public static func validate(
         _ service: DesiredRuntimeService,
-        providerID: RuntimeProviderID
+        providerID: RuntimeProviderID,
+        clusterNodeUUID: UUID? = nil
     ) throws {
+        guard clusterNodeUUID == nil || service.imageLock != nil else {
+            throw RuntimeAdapterError.commandRejected(
+                classification: .mutating,
+                message: "Cluster create requires a confirmed node-bound image lock."
+            )
+        }
         try validateHostAccess(service)
         if providerID == .appleContainerCLI {
             try validateAppleContainerCLI(service)

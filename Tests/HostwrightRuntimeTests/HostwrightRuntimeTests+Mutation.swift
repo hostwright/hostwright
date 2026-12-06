@@ -131,13 +131,32 @@ extension HostwrightRuntimeTests {
     }
 
     func testAppleContainerApplyAdapterCreatesFromExactLockedDigest() async throws {
+        try await assertAppleContainerImageLock(lockNode: nil, mutationNode: nil, expectsCreate: true)
+    }
+
+    func testAppleContainerApplyAdapterRequiresExactNodeForClusterImageLock() async throws {
+        let worker = UUID()
+        try await assertAppleContainerImageLock(lockNode: worker, mutationNode: worker, expectsCreate: true)
+        try await assertAppleContainerImageLock(lockNode: worker, mutationNode: UUID(), expectsCreate: false)
+        try await assertAppleContainerImageLock(lockNode: worker, mutationNode: nil, expectsCreate: false)
+        try await assertAppleContainerImageLock(lockNode: nil, mutationNode: worker, expectsCreate: false)
+        try await assertAppleContainerImageLock(lockNode: nil, mutationNode: worker, expectsCreate: false, includesLock: false)
+    }
+
+    private func assertAppleContainerImageLock(
+        lockNode: UUID?,
+        mutationNode: UUID?,
+        expectsCreate: Bool,
+        includesLock: Bool = true
+    ) async throws {
+        let context = makeProofObservationMutationContext(clusterNodeUUID: mutationNode)
         let imageFixture = try fixture(
             "apple-container-1.1.0-image-list.json"
         )
         let createdFixture = try containerListOutput(
             identity: proofIdentity,
             state: "stopped",
-            context: proofObservationMutationContext
+            context: context
         )
         let runner = RoutingRuntimeProcessRunner { spec in
             switch spec.arguments {
@@ -182,13 +201,13 @@ extension HostwrightRuntimeTests {
             operatingSystem: "linux",
             architecture: "arm64",
             providerID: .appleContainerCLI,
-            capabilitySHA256:
-                proofObservationMutationContext.capabilitySHA256
+            capabilitySHA256: context.capabilitySHA256,
+            nodeUUID: lockNode
         )
         let service = DesiredRuntimeService(
             identity: proofIdentity,
             image: resolved,
-            imageLock: lock,
+            imageLock: includesLock ? lock : nil,
             ports: [
                 RuntimePortMapping(
                     hostPort: 18080,
@@ -201,20 +220,33 @@ extension HostwrightRuntimeTests {
             processRunner: runner
         )
 
-        _ = try await adapter.execute(
-            PlannedRuntimeAction(
-                kind: .create,
-                identity: proofIdentity,
-                resourceIdentifier:
-                    proofIdentity.managedResourceIdentifier,
-                isDestructive: false,
-                summary: "create exact digest",
-                desiredService: service
-            ),
-            confirmation: mutationConfirmation(
-                context: proofObservationMutationContext
-            )
+        let action = PlannedRuntimeAction(
+            kind: .create,
+            identity: proofIdentity,
+            resourceIdentifier: proofIdentity.managedResourceIdentifier,
+            isDestructive: false,
+            summary: "create exact digest",
+            desiredService: service
         )
+        let confirmation = mutationConfirmation(context: context)
+        if !expectsCreate {
+            do {
+                _ = try await adapter.execute(action, confirmation: confirmation)
+                XCTFail("Expected image-lock rejection")
+            } catch {
+                guard case RuntimeAdapterError.commandRejected(classification: .mutating, message: let message) = error else {
+                    return XCTFail("Expected image-lock rejection, got \(error)")
+                }
+                XCTAssertTrue(message.contains(includesLock ? "descriptor and platform-variant lock" : "requires a confirmed node-bound image lock"))
+            }
+            XCTAssertFalse(runner.calls.contains { $0.arguments.first == "create" })
+            if !includesLock {
+                XCTAssertFalse(runner.calls.contains { $0.arguments.first == "image" })
+            }
+            return
+        }
+
+        _ = try await adapter.execute(action, confirmation: confirmation)
 
         let create = try XCTUnwrap(
             runner.calls.first { $0.arguments.first == "create" }

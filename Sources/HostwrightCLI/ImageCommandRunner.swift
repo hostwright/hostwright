@@ -7,6 +7,13 @@ struct ImageCommandRunner {
     let environment: CLIEnvironment
 
     func run() throws -> CLIRunResult {
+        if options.clusterNodeIdentifier != nil {
+            guard let node = environment.authorizedClusterImageWorker,
+                  let caller = environment.clusterLifecycleCaller, let pull = environment.pullClusterImage else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "Node image pulls require an authorized worker on the control daemon.")
+            }
+            return try hostwrightWaitForAsync { try await pull(options, node, caller) }
+        }
         switch options.action {
         case .prune, .cacheStatus, .pin, .unpin:
             return try ImageCacheCommandRunner(

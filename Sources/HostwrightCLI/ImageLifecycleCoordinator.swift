@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import HostwrightCluster
 import HostwrightCore
 import HostwrightRuntime
 import HostwrightState
@@ -81,18 +82,13 @@ struct ImageLifecycleCoordinator {
     }
 
     func executeAsyncForCache(
-        input: ImageLifecycleInput,
-        selection: RuntimeProviderSelection
+        input: ImageLifecycleInput, selection: RuntimeProviderSelection, allowPinnedVariantPull: Bool = false
     ) async throws -> ImageLifecycleExecution {
-        try await executeAsync(
-            input: input,
-            selection: selection
-        )
+        try await executeAsync(input: input, selection: selection, allowPinnedVariantPull: allowPinnedVariantPull)
     }
 
     private func executeAsync(
-        input: ImageLifecycleInput,
-        selection: RuntimeProviderSelection
+        input: ImageLifecycleInput, selection: RuntimeProviderSelection, allowPinnedVariantPull: Bool = false
     ) async throws -> ImageLifecycleExecution {
         let selected = try await selectProvider(
             operation: input.operation,
@@ -149,13 +145,15 @@ struct ImageLifecycleCoordinator {
         let store = SQLiteStateStore(configuration: stateStoreConfiguration)
         try store.migrate()
         let inventory = try await selected.provider.inventory()
+        try RuntimeActivationAuthority.validate()
         let projection = try store.imageOwnership.load()
         let prepared = try prepare(
             input: input,
             providerID: selected.providerID,
             capability: selected.capability,
             inventory: inventory,
-            projection: projection
+            projection: projection,
+            allowPinnedVariantPull: allowPinnedVariantPull
         )
         try await ensurePreparedContentAccounting(
             prepared: prepared,
@@ -166,6 +164,8 @@ struct ImageLifecycleCoordinator {
             capability: selected.capability,
             store: store
         )
+        try RuntimeActivationAuthority.validate()
+        let canRollBack = input.operation != .pull || selected.capability.status(for: .delete).state == .available
         let group = try acquireGroup(
             prepared: prepared,
             providerID: selected.providerID,
@@ -179,6 +179,12 @@ struct ImageLifecycleCoordinator {
         )
         defer {
             releaseContentLeases(contentLeases, store: store)
+        }
+        do {
+            try RuntimeActivationAuthority.validate()
+        } catch {
+            try finishFailed(group: group, checkpoint: "failed-before-observed-effect", direction: .forward, store: store)
+            throw error
         }
         do {
             let result: RuntimeImageOperationResult
@@ -265,57 +271,12 @@ struct ImageLifecycleCoordinator {
         }
     }
 
-    func selectProvider(
-        operation: RuntimeImageLifecycleOperation,
-        selection: RuntimeProviderSelection
-    ) async throws -> SelectedImageProvider {
-        let candidates = selection.explicitProviderID.map { [$0] } ?? [
-            RuntimeProviderID.appleContainerCLI,
-            .appleContainerization
-        ]
-        var explicitUnavailableReason: RuntimeImageOperationCapabilityReason?
-        for providerID in candidates {
-            do {
-                let adapter = try environment.runtimeAdapterForProvider(providerID)
-                guard let provider = adapter as? any RuntimeImageLifecycleProviding else {
-                    continue
-                }
-                let capability = try await provider.imageOperationCapabilities()
-                guard capability.providerID == providerID else {
-                    continue
-                }
-                let status = capability.status(for: operation)
-                guard status.state == .available,
-                      status.reason == .implemented else {
-                    explicitUnavailableReason = status.reason
-                    continue
-                }
-                return SelectedImageProvider(
-                    providerID: providerID,
-                    provider: provider,
-                    capability: capability
-                )
-            } catch {
-                continue
-            }
-        }
-        let detail = explicitUnavailableReason.map {
-            " (\($0.rawValue))"
-        } ?? ""
-        throw HostwrightDiagnostic(
-            code: .imageUnavailable,
-            message:
-                "No selected runtime provider implements image " +
-                "\(operation.rawValue)\(detail); no effects were attempted."
-        )
-    }
-
     private func prepare(
         input: ImageLifecycleInput,
         providerID: RuntimeProviderID,
         capability: RuntimeImageOperationCapabilityContract,
         inventory: RuntimeInventory,
-        projection: ImageOwnershipProjection
+        projection: ImageOwnershipProjection, allowPinnedVariantPull: Bool
     ) throws -> PreparedImageLifecycle {
         let current = try currentReferences(inventory)
         let referenced = referencedContent(inventory: inventory, current: current)
@@ -328,7 +289,11 @@ struct ImageLifecycleCoordinator {
         case .push, .save, .inspect, .delete, .prune:
             createdReferences = []
         }
-        let collisions = createdReferences.filter { current[$0] != nil }
+        let collisions = createdReferences.filter { reference in
+            guard let existing = current[reference] else { return false }
+            guard allowPinnedVariantPull, input.operation == .pull else { return true }
+            return (try? ClusterWorkerImagePullRequest.pinnedDigest(for: reference)) != existing
+        }
         guard collisions.isEmpty else {
             throw HostwrightDiagnostic(
                 code: .imageConflict,
@@ -523,7 +488,7 @@ struct ImageLifecycleCoordinator {
         ).sorted()
         return PreparedImageLifecycle(
             request: request,
-            createdReferences: createdReferences.sorted(),
+            createdReferences: createdReferences.filter { current[$0] == nil }.sorted(),
             priorReferences: input.sourceReferences.compactMap { reference in
                 current[reference].map {
                     ImageIntentReference(reference: reference, digest: $0)
@@ -1641,12 +1606,6 @@ struct ImageLifecycleCoordinator {
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         return String(decoding: try encoder.encode(value), as: UTF8.self)
     }
-}
-
-struct SelectedImageProvider: Sendable {
-    let providerID: RuntimeProviderID
-    let provider: any RuntimeImageLifecycleProviding
-    let capability: RuntimeImageOperationCapabilityContract
 }
 
 private struct PreparedImageLifecycle: Sendable {

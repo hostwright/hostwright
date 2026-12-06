@@ -69,25 +69,6 @@ public enum ImageCLIAction: Equatable, Sendable {
     case unpin(reference: String)
 }
 
-public struct ImageCLIOptions: Equatable, Sendable {
-    public let action: ImageCLIAction
-    public let stateDatabasePath: String?
-    public let runtimeProvider: RuntimeProviderSelection
-    public let output: CLIOutputFormat
-
-    public init(
-        action: ImageCLIAction,
-        stateDatabasePath: String?,
-        runtimeProvider: RuntimeProviderSelection,
-        output: CLIOutputFormat
-    ) {
-        self.action = action
-        self.stateDatabasePath = stateDatabasePath
-        self.runtimeProvider = runtimeProvider
-        self.output = output
-    }
-}
-
 enum ImageCLIParser {
     static func parse(arguments: [String]) throws -> ImageCLIOptions {
         guard arguments.count >= 2 else {
@@ -96,6 +77,8 @@ enum ImageCLIParser {
         switch arguments[1] {
         case "inspect":
             return try inspect(arguments: arguments)
+        case "pull" where arguments.contains("--node"):
+            return try ImageCLIOptions.parseWorkerPull(arguments)
         case "pull":
             return try pull(arguments: arguments)
         case "push":

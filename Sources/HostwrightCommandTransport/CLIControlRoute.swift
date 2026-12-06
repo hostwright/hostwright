@@ -35,8 +35,15 @@ public struct CLIControlRoute: Equatable, Sendable {
         try validateArguments(arguments)
         let command = try CLICommand.parse(arguments: arguments)
         let output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
-        let operation = normalizedOperation(arguments)
-        let subcommand = semanticSubcommand(arguments)
+        let operation: String
+        let subcommand: String
+        if case .image(let options) = command, options.clusterNodeIdentifier != nil {
+            operation = "cluster.image.pull"
+            subcommand = "pull"
+        } else {
+            operation = normalizedOperation(arguments)
+            subcommand = semanticSubcommand(arguments)
+        }
         let transport: CLIControlTransportKind
         let execution: CLIControlExecutionKind
 

@@ -60,8 +60,15 @@ extension LifecycleLiveEffects {
         let desiredService: DesiredRuntimeService?
         if let service = await state.desiredService(for: node.key) {
             if kind == .create {
+                let lockedService: DesiredRuntimeService
+                if let placement = node.clusterPlacement {
+                    guard let lock = service.imageLock else { throw RuntimeImageDigestLockError.evidenceMismatch }
+                    lockedService = LifecycleImageLockBinder.withLock(service, lock: try lock.bound(to: placement.nodeUUID))
+                } else {
+                    lockedService = service
+                }
                 desiredService = try resolveSecretReferences(
-                    service,
+                    lockedService,
                     workload: try lifecycleSecretWorkloadScope(
                         projectResourceUUID: plan.projectResourceUUID,
                         resourceUUID: node.resourceUUID,
@@ -103,7 +110,8 @@ extension LifecycleLiveEffects {
             projectResourceUUID: context.plan.projectResourceUUID,
             projectGeneration: context.plan.projectGeneration,
             providerGeneration: context.plan.providerGeneration,
-            fencingToken: context.fencingToken
+            fencingToken: context.fencingToken,
+            clusterNodeUUID: node.clusterPlacement?.nodeUUID
         )
     }
 

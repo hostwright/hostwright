@@ -30,6 +30,12 @@ package struct ClusterWorkerAssignmentAuthority: Sendable {
         self.expiresAt = expiresAt
     }
 
+    package func requireCurrent(store: SQLiteStateStore) throws {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try require(on: connection)
+        }
+    }
+
     func require(on connection: SQLiteConnection) throws {
         try sessionMode.require(.assignment)
         guard Date() < expiresAt, try connection.query(

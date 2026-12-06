@@ -60,6 +60,10 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
   ) throws -> RBACDecision {
     try subject.validate()
     let requested = try Self.target(for: request)
+    if request.operation == "cluster.image.pull" {
+      guard let authoritativeResourceIdentifier, requested.resourceIdentifier == authoritativeResourceIdentifier,
+        authoritativeProjectIdentifier == nil else { throw RBACAuthorizationError.invalidTarget }
+    }
     guard requested.projectIdentifier == nil || authoritativeProjectIdentifier == nil
       || requested.projectIdentifier == authoritativeProjectIdentifier,
       requested.resourceIdentifier == nil || authoritativeResourceIdentifier == nil
@@ -192,12 +196,14 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     } else {
       fields = [:]
     }
-    let projectKeys = request.operation == "explain.placement"
+    let workerScoped = request.operation == "cluster.image.pull"
+    let projectKeys = workerScoped || request.operation == "explain.placement"
       ? ["authorizationProjectID"] : ["projectUUID", "projectID", "project"]
-    let project = try string(in: fields, keys: projectKeys)
+    let project = workerScoped && fields["authorizationProjectID"] == .null
+      ? nil : try string(in: fields, keys: projectKeys)
     let resource = try string(
       in: fields,
-      keys: ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
+      keys: workerScoped ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
     let profileHash = try string(in: fields, keys: ["profileHash"])
     let subcommand = try string(in: fields, keys: ["subcommand", "action", "verb"])
     let commandOperation = try string(in: fields, keys: ["commandOperation"])
@@ -239,6 +245,11 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       (resourceKind, verb) = (.project, .update)
     case "status": (resourceKind, verb) = (.project, .get)
     case "events": (resourceKind, verb) = (.observability, .list)
+    case "cluster.image.pull":
+      guard commandOperation == request.operation, subcommand == "pull", declaredMutation == true,
+        project == nil, let resource, UUID(uuidString: resource)?.uuidString.lowercased() == resource,
+        profileHash == nil else { throw RBACAuthorizationError.invalidTarget }
+      (resourceKind, verb) = (.image, .create)
     case "recovery":
       (resourceKind, verb) = (.state, mappedVerb(subcommand, default: .update))
     case "doctor", "capabilities", "observability": (resourceKind, verb) = (.daemon, .get)

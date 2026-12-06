@@ -54,38 +54,6 @@ public struct ContainerizationHelperImageRequest: Codable, Equatable, Sendable {
     }
 }
 
-public struct ContainerizationHelperImageEvidence: Codable, Equatable, Sendable {
-    public let reference: String
-    public let descriptorDigest: String
-    public let variantDigest: String
-    public let architecture: String
-    public let operatingSystem: String
-
-    public init(
-        reference: String,
-        descriptorDigest: String,
-        variantDigest: String,
-        architecture: String,
-        operatingSystem: String
-    ) {
-        self.reference = reference
-        self.descriptorDigest = descriptorDigest
-        self.variantDigest = variantDigest
-        self.architecture = architecture
-        self.operatingSystem = operatingSystem
-    }
-
-    public init(_ evidence: RuntimeLocalImageEvidence) {
-        self.init(
-            reference: evidence.reference,
-            descriptorDigest: evidence.descriptorDigest,
-            variantDigest: evidence.variantDigest,
-            architecture: evidence.architecture,
-            operatingSystem: evidence.operatingSystem
-        )
-    }
-}
-
 public struct ContainerizationHelperResourceRequest: Codable, Equatable, Sendable {
     public let resourceIdentifier: String
 

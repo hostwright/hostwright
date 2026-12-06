@@ -73,6 +73,39 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return options
     }
 
+    func imagePullFence(
+        _ options: ImageCLIOptions, worker: UUID, caller: ClusterLifecycleCaller
+    ) throws -> @Sendable () throws -> Void {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Node image pulls require current authorization for the exact worker.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == "cluster.image.pull",
+              case .image(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options,
+              scoped.clusterNodeIdentifier != nil else { throw denial }
+        return try liveFence(caller, route: route, mutating: true, project: nil, resource: worker, denial: denial)
+    }
+
+    private func liveFence(
+        _ caller: ClusterLifecycleCaller, route: CLIControlRoute, mutating: Bool, project: UUID?, resource: UUID?,
+        denial: HostwrightDiagnostic
+    ) throws -> @Sendable () throws -> Void {
+        let projectID = project?.uuidString.lowercased()
+        let resourceID = resource?.uuidString.lowercased()
+        guard route.mutating == mutating, route.authorizationScope.projectIdentifier == projectID,
+              route.authorizationScope.resourceIdentifier == resourceID,
+              let initial = try? activeIdentity(caller.actor.identifier, now: Date()) else { throw denial }
+        return {
+            let now = Date()
+            guard let current = try? activeIdentity(caller.actor.identifier, now: now), current.generation == initial.generation,
+                  current.userID == caller.actor.userID, current.credentialID == caller.actor.credentialID,
+                  current.codeIdentity.codeDirectoryHash == caller.actor.codeIdentityHash else { throw denial }
+            let decision = try rbac.authorize(
+                subject: caller.actor, request: caller.request, authoritativeProjectIdentifier: projectID,
+                authoritativeResourceIdentifier: resourceID, at: now
+            )
+            let policy = try admission.evaluate(subjectID: caller.actor.identifier, request: caller.request, at: now)
+            guard decision.effect == .allow, policy.allowed, !policy.dryRun, policy.effectiveRequest == caller.request else { throw denial }
+        }
+    }
+
     private func activeIdentity(_ subject: String, now: Date) throws -> ControlPeerIdentityRecord {
         guard let identity = try store.controlIdentities.loadIdentity(subject), identity.revokedAt == nil else { throw Self.denied }
         if let expires = identity.credentialExpiresAt {

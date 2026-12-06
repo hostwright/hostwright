@@ -41,6 +41,8 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var clusterLifecycleSubjectID: String?
     package var clusterLifecycleCaller: ClusterLifecycleCaller?
     package var runClusterLifecycle: (@Sendable (LifecycleCLIOptions, String, String, ClusterLifecycleCaller?) async throws -> CLIRunResult)?
+    package var authorizedClusterImageWorker: UUID?
+    package var pullClusterImage: (@Sendable (ImageCLIOptions, UUID, ClusterLifecycleCaller) async throws -> CLIRunResult)?
     package var clusterNodeRoster: ClusterNodeRepository?
     package var clusterWorkerRemovals: ClusterWorkerRemovalRepository?
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?

@@ -7,6 +7,31 @@ final class RuntimeImageLifecycleTests: XCTestCase {
     private let idempotencyKey = String(repeating: "a", count: 64)
     private let capabilitySHA256 = String(repeating: "b", count: 64)
 
+    func testNativeImageEvidencePreservesExactManifestAndIndexPins() throws {
+        let index = "sha256:\(digestBody("c"))"
+        let manifest = "sha256:\(digestBody("d"))"
+        for expected in [index, manifest] {
+            let reference = "registry.example/team/app@\(expected)"
+            let evidence = try ContainerizationHelperImageEvidence.verifiedLocalImage(
+                reference: reference, storedDescriptorDigest: index, variantDigest: manifest, architecture: "arm64", operatingSystem: "linux"
+            )
+            XCTAssertEqual(evidence.reference, reference)
+            XCTAssertEqual(evidence.descriptorDigest, expected)
+            XCTAssertEqual(evidence.variantDigest, manifest)
+        }
+        let tagged = try ContainerizationHelperImageEvidence.verifiedLocalImage(
+            reference: "registry.example/team/app:stable", storedDescriptorDigest: index,
+            variantDigest: manifest, architecture: "arm64", operatingSystem: "linux"
+        )
+        XCTAssertEqual(tagged.descriptorDigest, index)
+        XCTAssertThrowsError(try ContainerizationHelperImageEvidence.verifiedLocalImage(
+            reference: "registry.example/team/app@sha256:\(digestBody("e"))", storedDescriptorDigest: index,
+            variantDigest: manifest, architecture: "arm64", operatingSystem: "linux"
+        )) {
+            XCTAssertEqual($0 as? RuntimeImageDigestLockError, .evidenceMismatch)
+        }
+    }
+
     func testDigestLockBindsRequestedReferencePlatformAndProviderEvidence() throws {
         let descriptor = "sha256:\(digestBody("c"))"
         let variant = "sha256:\(digestBody("d"))"
@@ -119,6 +144,32 @@ final class RuntimeImageLifecycleTests: XCTestCase {
                 capabilitySHA256: String(repeating: "f", count: 64)
             )
         )
+    }
+
+    func testDecodedDigestLockRejectsInvalidSavedFields() throws {
+        let digest = "sha256:\(digestBody("c"))"
+        let reference = "registry.example/team/app@\(digest)"
+        let lock = try RuntimeImageDigestLock(
+            requestedReference: reference, resolvedReference: reference, descriptorDigest: digest,
+            variantDigest: "sha256:\(digestBody("d"))", operatingSystem: "linux", architecture: "arm64",
+            providerID: .appleContainerCLI, capabilitySHA256: capabilitySHA256
+        )
+        let valid = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(lock)) as? [String: Any])
+        let invalid: [(String, Any, RuntimeImageDigestLockError)] = [
+            ("resolvedReference", "registry.example/team/app:stable", .invalidReference),
+            ("variantDigest", "not-a-digest", .invalidDigest),
+            ("architecture", "unknown", .invalidPlatform),
+            ("capabilitySHA256", "not-a-capability", .invalidCapability),
+            ("schemaVersion", 2, .unsupportedSchemaVersion(2)),
+        ]
+        for (field, value, expected) in invalid {
+            var document = valid
+            document[field] = value
+            let bytes = try JSONSerialization.data(withJSONObject: document)
+            XCTAssertThrowsError(try JSONDecoder().decode(RuntimeImageDigestLock.self, from: bytes), field) {
+                XCTAssertEqual($0 as? RuntimeImageDigestLockError, expected, field)
+            }
+        }
     }
 
     func testEveryOperationHasOneStrictValidRequestShape() throws {

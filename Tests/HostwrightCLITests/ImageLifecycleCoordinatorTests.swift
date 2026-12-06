@@ -1,9 +1,11 @@
 import CryptoKit
 import Foundation
+import HostwrightCluster
 import HostwrightCore
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
-import HostwrightState
+@testable import HostwrightState
 import XCTest
 @testable import HostwrightCLI
 
@@ -35,6 +37,56 @@ final class ImageLifecycleCoordinatorTests: XCTestCase {
                     providerID: RuntimeProviderID.appleContainerCLI.rawValue
                 )
             )
+        }
+    }
+
+    func testWorkerPullBindsFreshImageEvidenceAndReusesAnExactCacheHit() throws {
+        try withCoordinator { _, provider, store, environment in
+            try store.migrate()
+            let cluster = UUID()
+            let node = UUID()
+            let control = UUID()
+            let caPin = String(repeating: "c", count: 64)
+            try store.withValidatedConnection { connection in
+                try connection.run("""
+                    INSERT INTO cluster_membership
+                        (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                         certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, 1, 1)
+                    """, bindings: [cluster, node, control].map { .text($0.uuidString.lowercased()) } + [.text(caPin)])
+            }
+            let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: node, controlNodeUUID: control,
+                caSHA256: caPin, certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
+                expiresAt: Date().addingTimeInterval(60))
+            let statePath = store.path
+            let resolver = environment.localPathResolution
+            var configured = environment
+            configured.localPathResolution = { _ in try resolver(statePath) }
+            let workerEnvironment = configured
+            let digest = "sha256:" + String(repeating: "e", count: 64)
+            let reference = "registry.invalid/worker-image@\(digest)"
+            let request = try ClusterWorkerImagePullRequest(nodeUUID: node, reference: reference, platform: "linux/arm64", provider: .appleCLI)
+            func run(_ authorize: @escaping @Sendable () throws -> Void = {}) throws -> RuntimeImageDigestLock {
+                try hostwrightWaitForAsync {
+                    try await ClusterWorkerImagePreparation.pull(request, authority: authority, store: store,
+                        environment: workerEnvironment, requireLiveSession: authorize)
+                }
+            }
+            XCTAssertThrowsError(try run { throw ClusterAssignmentStateError.invalidAuthority })
+            XCTAssertEqual(awaitValue { await provider.operations() }, [])
+            XCTAssertTrue(try store.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }.isEmpty)
+            let prepared = try run()
+            XCTAssertEqual(prepared.nodeUUID, node)
+            XCTAssertEqual(prepared.descriptorDigest, digest)
+            XCTAssertEqual(try run(), prepared)
+            XCTAssertEqual(awaitValue { await provider.operations() }, [.pull])
+            let events = try store.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }
+            XCTAssertEqual(events.count, 1)
+            let event = try XCTUnwrap(events.first)
+            let context = try JSONDecoder().decode(ClusterOperationContext.self, from: Data(event.payloadJSONRedacted.utf8))
+            XCTAssertEqual(context.clusterOperationUUID, request.requestUUID)
+            XCTAssertTrue(try store.imageOwnership.load().ownsExact(
+                reference: reference, digest: digest, providerID: RuntimeProviderID.appleContainerCLI.rawValue
+            ))
         }
     }
 
@@ -964,6 +1016,21 @@ private actor ImageCoordinatorProvider: RuntimeImageLifecycleProviding {
         [.readOnlyObservation, .lifecycleMutation]
     }
 
+    func capabilitySnapshot() async throws -> RuntimeCapabilitySnapshot {
+        .init(
+            descriptor: .init(providerID: .appleContainerCLI, components: [],
+                minimumMacOSVersion: RuntimeProviderCapabilityContract.minimumMacOSVersion, supportedArchitectures: [.arm64]),
+            host: .init(macOSVersion: .init(major: 26, minor: 0, patch: 0), macOSBuild: "fixture", architecture: .arm64),
+            features: []
+        )
+    }
+
+    func localImageEvidence(for imageReference: String) async throws -> RuntimeLocalImageEvidence {
+        guard let digest = digestsByReference[imageReference] else { throw RuntimeImageDigestLockError.evidenceMismatch }
+        return .init(reference: imageReference, descriptorDigest: digest, variantDigest: Self.variantDigest,
+                     architecture: "arm64", operatingSystem: "linux")
+    }
+
     func inventory() async throws -> RuntimeInventory {
         if inventoryFailurePending {
             inventoryFailurePending = false
@@ -1083,6 +1150,7 @@ private actor ImageCoordinatorProvider: RuntimeImageLifecycleProviding {
     }
 
     private static func digest(for reference: String) -> String {
+        if let pin = try? ClusterWorkerImagePullRequest.pinnedDigest(for: reference) { return pin }
         let value = SHA256.hash(data: Data(reference.utf8))
             .map { String(format: "%02x", $0) }
             .joined()

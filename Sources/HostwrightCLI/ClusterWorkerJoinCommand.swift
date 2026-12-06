@@ -23,6 +23,8 @@ enum ClusterWorkerJoinCommand {
       hostwright node reset (--dry-run | --confirm-plan <sha256>) [--json]
       hostwright node list [--after <name>] [--json|--output text|json]
       hostwright node show <name|uuid> [--json|--output text|json]
+      hostwright node cordon|uncordon <name|uuid> [--json]
+      hostwright node drain <name|uuid> --project <uuid> --dry-run [--json]
       hostwright node label <name|uuid> set <key> <value> [--json]
       hostwright node label <name|uuid> remove <key> [--json]
       hostwright node taint <name|uuid> set <key> <effect> [--value <value>] [--json]
@@ -34,6 +36,7 @@ enum ClusterWorkerJoinCommand {
         case .nodeAdd(let options): return try options.run(environment: environment)
         case .nodeJoin(let rejoin, let output): return try run(rejoin: rejoin, output: output, environment: environment)
         case .nodeMetadata(let options): return try options.run(environment: environment)
+        case .nodeDrainPreview(let options): return try options.run(environment: environment)
         case .nodeStatus(let action, let output):
             return try NodeStatusCommand.run(action, output: output, environment: environment)
         default:
@@ -90,7 +93,8 @@ extension CLICommand {
         case "join": return try nodeJoinCommand(arguments: arguments)
         case "remove": return .nodeRemove(try ClusterNodeRemoveOptions.parse(arguments))
         case "reset": return .nodeReset(try ClusterWorkerResetOptions.parse(arguments))
-        case "label", "taint": return .nodeMetadata(try ClusterNodeMetadataOptions.parse(arguments))
+        case "drain": return .nodeDrainPreview(try ClusterNodeDrainPreviewOptions.parse(arguments))
+        case "label", "taint", "cordon", "uncordon": return .nodeMetadata(try ClusterNodeMetadataOptions.parse(arguments))
         default: return try nodeStatusCommand(arguments: arguments)
         }
     }

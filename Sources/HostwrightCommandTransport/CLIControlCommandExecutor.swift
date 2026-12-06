@@ -70,7 +70,7 @@ public enum CLIControlCommandExecutor {
         )
         let daemonResolvesNode: Bool
         switch command {
-        case .nodeRemove, .nodeMetadata:
+        case .nodeRemove, .nodeMetadata, .nodeDrainPreview:
             daemonResolvesNode = true
         case .image(let options):
             daemonResolvesNode = options.clusterNodeIdentifier != nil
@@ -168,6 +168,9 @@ public enum CLIControlCommandExecutor {
         if case .nodeMetadata = command {
             executionEnvironment.authorizedClusterNodeMetadataTarget = route.authorizationScope.resourceIdentifier
                 .flatMap(UUID.init(uuidString:))
+        }
+        if case .nodeDrainPreview = command {
+            executionEnvironment.authorizedClusterDrainScope = route.authorizationScope
         }
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(
             command: command,

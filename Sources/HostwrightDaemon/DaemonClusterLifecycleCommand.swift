@@ -208,7 +208,18 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let candidates = roster.input.nodes.filter {
             $0.nodeID != authority.controlNodeUUID && dispatch.links.link(for: $0.nodeID) != nil
         }
-        let placement = try Self.makePlacement(project: project, admissions: admissions, candidates: candidates)
+        let constrained = try DaemonClusterVolumePlacement.constrain(
+            manifest: manifest, projectUUID: project, projectID: projectID, store: store, admissions: admissions, candidates: candidates
+        )
+        let placement = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
+                                               candidates: constrained.nodes)
+        do {
+            _ = try placement.volumeBindings(for: manifest)
+        } catch ClusterPlacementError.volumeCoLocationRequired(let volumes) {
+            let names = volumes.map { "'\($0)'" }.joined(separator: ", ")
+            throw HostwrightDiagnostic(code: .unsafeExposure,
+                message: "Named volumes \(names) require all of their workloads to run on one node.")
+        }
         let workerNodes = Set(placement.replicas.map(\.nodeUUID)).sorted { $0.uuidString < $1.uuidString }
         let selection = Dictionary(uniqueKeysWithValues: candidates.map { ($0.nodeID, $0) })
         let selected = try workerNodes.map { node in
@@ -334,14 +345,20 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 caller, subject: subject, project: project, digest: digest,
                 timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
             )
+            let volumes = try confirmation.placement.volumeBindings(for: manifest)
             let entry: ClusterInitialUpJournal.Entry
             do {
                 entry = try journal.begin(
                     operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
                     options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
                                    parallelism: options.parallelism, recoveryAuthorization: recovery),
-                    assignments: assignments, placementPins: placementPins, authority: authority
+                    assignments: assignments, placementPins: placementPins, authority: authority,
+                    volumeBindings: volumes.isEmpty ? nil : (localProjectID: "project-\(projectName)", owners: volumes)
                 )
+            } catch ClusterVolumeTopologyError.conflictingBinding(let volume) {
+                _ = pending.withLock { $0.removeValue(forKey: digest) }
+                throw HostwrightDiagnostic(code: .daemonConflict,
+                    message: "Named volume '\(volume)' changed ownership. Run a new cluster Up dry run.")
             } catch SchedulerAdmissionError.staleInput(field: "cluster-placement") {
                 _ = pending.withLock { $0.removeValue(forKey: digest) }
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "Worker placement changed. Run a new cluster Up dry run.")
@@ -473,14 +490,13 @@ final class DaemonClusterLifecycleCommand: Sendable {
     }
 
     private static func makePlacement(
-        project: UUID, admissions: [ManifestSchedulerAdmission], candidates: [SchedulerNode]
+        project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode]
     ) throws -> ClusterPlacementMap {
-        let work = admissions.map(\.workload)
-        guard !work.isEmpty, !candidates.isEmpty else {
+        guard !workloads.isEmpty, !candidates.isEmpty else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "No enrolled worker is available for this project.")
         }
         for candidate in candidates {
-            let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: work, nodes: [candidate]))
+            let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: workloads, nodes: [candidate]))
             if plan.workloadDecisions.allSatisfy({ $0.chosenNodeID == candidate.nodeID }) {
                 return ClusterPlacementMap(projectUUID: project, replicas: admissions.map {
                     ClusterReplicaPlacement(serviceName: $0.serviceName, replicaIndex: $0.replicaIndex, nodeUUID: candidate.nodeID, epoch: 1)
@@ -488,7 +504,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             }
         }
 
-        let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: work, nodes: candidates))
+        let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: workloads, nodes: candidates))
         let byWorkload = Dictionary(uniqueKeysWithValues: plan.workloadDecisions.compactMap { decision in
             decision.chosenNodeID.map { (decision.workloadID, $0) }
         })

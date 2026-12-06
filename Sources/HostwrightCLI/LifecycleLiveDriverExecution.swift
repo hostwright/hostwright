@@ -210,7 +210,8 @@ extension LifecycleLiveDriver {
                         planSHA256: compiled.plan.planSHA256,
                         timeoutSeconds: options.timeoutSeconds,
                         store: store,
-                        environment: environment
+                        environment: environment,
+                        cluster: cluster
                     )
             }
         } else {

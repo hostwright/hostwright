@@ -9,3 +9,15 @@ extension CLICommand {
         return output
     }
 }
+
+public struct CLIRunResult: Equatable, Sendable {
+    public let standardOutput: String
+    public let standardError: String
+    public let exitCode: Int32
+
+    public init(standardOutput: String = "", standardError: String = "", exitCode: Int32 = 0) {
+        self.standardOutput = standardOutput
+        self.standardError = standardError
+        self.exitCode = exitCode
+    }
+}

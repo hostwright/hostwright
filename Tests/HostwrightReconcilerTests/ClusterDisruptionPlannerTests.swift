@@ -60,6 +60,17 @@ final class ClusterDisruptionPlannerTests: XCTestCase {
         XCTAssertEqual(wave.held.map(\.availableAfterDisruption), [1, 1])
     }
 
+    func testPromotionCannotExemptAReplicaSelectedForDisruption() throws {
+        let replicas = placements(for: "web")
+        let planner = try planner(replicas: replicas, mode: .rollout, manifest: manifest(budget: "minAvailable: 2", updateMaxUnavailable: 2))
+        XCTAssertThrowsError(try planner.nextWave(
+            orderedCandidates: Array(replicas.prefix(2)), freshAvailable: Set(replicas),
+            disruptionsInFlight: [], promotedReplacements: [replicas[0]]
+        )) {
+            XCTAssertEqual($0 as? ClusterDisruptionPlanningError, .invalidAvailability)
+        }
+    }
+
     func testDrainAppliesDeclaredMaxUnavailableToOnlySourceReplicas() throws {
         let replicas = placements(for: "web")
         let remote = replicas[0]
@@ -111,6 +122,26 @@ final class ClusterDisruptionPlannerTests: XCTestCase {
         )) {
             XCTAssertEqual($0 as? ClusterDisruptionPlanningError, .invalidAvailability)
         }
+    }
+
+    func testDrainRefusesServiceWithWorkerSecretAndAdmitsStatelessService() throws {
+        var definition = try manifest(names: ["api", "web"], budget: "minAvailable: 0", updateMaxUnavailable: 1)
+        let api = try XCTUnwrap(definition.services.firstIndex { $0.name == "api" })
+        definition.services[api].secretEnv["API_TOKEN"] = try .init(service: "hostwright.api", account: "api-token")
+        let protected = placements(for: "api")[1]
+        let stateless = placements(for: "web")[1]
+        let drain = try planner(replicas: placements(for: "api") + placements(for: "web"),
+                                mode: .drain(nodeUUID: worker), manifest: definition)
+        XCTAssertThrowsError(try drain.nextWave(
+            orderedCandidates: [stateless, protected], freshAvailable: [], disruptionsInFlight: [], promotedReplacements: []
+        )) {
+            XCTAssertEqual($0 as? ClusterDisruptionPlanningError, .statefulDrainBlocked(["api"]))
+        }
+        let wave = try drain.nextWave(
+            orderedCandidates: [stateless], freshAvailable: [], disruptionsInFlight: [], promotedReplacements: []
+        )
+        XCTAssertEqual(wave.admitted, [stateless])
+        XCTAssertTrue(wave.held.isEmpty)
     }
 
     private func placements(for service: String) -> [ClusterReplicaPlacement] {

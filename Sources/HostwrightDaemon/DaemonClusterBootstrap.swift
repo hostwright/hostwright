@@ -19,6 +19,7 @@ extension HostwrightDaemonControlService {
     ) : nil
     environment.runClusterLifecycle = nil
     environment.pullClusterImage = nil
+    environment.previewClusterDrain = nil
     environment.clusterNodeRoster = nil
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil
@@ -34,6 +35,10 @@ extension HostwrightDaemonControlService {
         try await lifecycle.run(options, text: manifest, subject: subject, caller: caller)
       }
       let removals = ClusterWorkerRemovalRepository(store: store)
+      let drain = DaemonClusterDrainAdmission(store: store, links: links)
+      environment.previewClusterDrain = { project, node, output in
+        try await drain.preview(project: project, node: node, output: output)
+      }
       let endpoints = ClusterWorkerEndpointRepository(store: store)
       environment.clusterWorkerRemovals = removals
       let bootstrap: ClusterControlBootstrap

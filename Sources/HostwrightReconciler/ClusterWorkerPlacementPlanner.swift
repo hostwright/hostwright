@@ -62,6 +62,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
     package func withPlacement<Result>(
         binding expected: ClusterAssignmentBinding, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode,
+        namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] },
         _ compile: (ClusterAssignedPlacement) throws -> Result
     ) throws -> Result {
         guard let assignment = try assignments.current(project: expected.projectUUID),
@@ -69,7 +70,8 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let placement = try Self.placement(
-            for: ClusterAssignmentPlanningInput(accepted: assignment), assignmentGenerations: assignmentGenerations, mode: mode
+            for: ClusterAssignmentPlanningInput(accepted: assignment), assignmentGenerations: assignmentGenerations,
+            mode: mode, namedVolumeSources: namedVolumeSources
         )
         let result = try compile(placement)
         guard try assignments.current(project: expected.projectUUID) == assignment else {
@@ -80,7 +82,8 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
 
     package static func placement(
         for input: ClusterAssignmentPlanningInput, assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode,
-        down: ClusterLifecyclePlanScope.Down? = nil
+        down: ClusterLifecyclePlanScope.Down? = nil,
+        namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] }
     ) throws -> ClusterAssignedPlacement {
         let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
         let placements = try JSONDecoder().decode(
@@ -97,7 +100,8 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         }
 
         let slice = try ManifestRuntimeMapper.mapClusterSlice(
-            manifest, placements: placements, nodeUUID: input.nodeUUID, controlNodeUUID: input.controlNodeUUID
+            manifest, placements: placements, nodeUUID: input.nodeUUID, controlNodeUUID: input.controlNodeUUID,
+            namedVolumeSources: namedVolumeSources(manifest, input.projectUUID)
         )
         if let issue = slice.mapping.issues.first(where: { $0.severity == .blocker || $0.severity == .error }) {
             throw ClusterWorkerPlacementPlanError.mappingBlocked(issue.message)

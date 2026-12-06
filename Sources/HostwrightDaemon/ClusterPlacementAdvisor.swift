@@ -19,14 +19,21 @@ struct ClusterPlacementAdvisor {
         let admissions = try ManifestSchedulerAdmissionBridge.map(
             manifest: manifest, subjectID: subjectID, controlHostNodeID: identity.nodeUUID
         )
-        let workloads = try admissions.map {
-            try LifecycleSchedulerWorkloads.providerWorkload($0.workload, providerID: provider)
+        guard let name = manifest.project,
+              let project = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(name)")) else {
+            throw ClusterPlanCommitmentError.invalidNodeSet
         }
-        let input = try SchedulerEngineInput(pendingWorkloads: workloads, nodes: [])
         let snapshot = try ClusterLifecycleSchedulerNodes(store: store).snapshot(
-            input: input, identity: identity, provider: provider.rawValue, runtime: runtime, now: now, refreshControl: false
+            input: SchedulerEngineInput(pendingWorkloads: [], nodes: []),
+            identity: identity, provider: provider.rawValue, runtime: runtime, now: now, refreshControl: false
         )
-        let decision = try SchedulerEngine().plan(snapshot.input)
+        let constrained = try DaemonClusterVolumePlacement.constrain(
+            manifest: manifest, projectUUID: project, projectID: "project-\(name)", store: store,
+            admissions: admissions, candidates: snapshot.input.nodes
+        )
+        let workloads = try constrained.workloads.map { try LifecycleSchedulerWorkloads.providerWorkload($0, providerID: provider) }
+        let input = try SchedulerEngineInput(pendingWorkloads: workloads, nodes: constrained.nodes, snapshotQuality: snapshot.input.snapshotQuality)
+        let decision = try SchedulerEngine().plan(input)
         return PlacementExplanation(decision: decision, admissions: admissions, exclusions: snapshot.exclusions)
     }
 }

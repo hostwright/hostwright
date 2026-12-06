@@ -470,6 +470,44 @@ final class RBACAuthorizationEngineTests: XCTestCase {
     }
   }
 
+  func testCordonRequiresTheDaemonBoundNodeAndCordonPermission() throws {
+    try withSystem(subjects: ["viewer", "operator", "member"]) { repository, engine in
+      let node = UUID().uuidString.lowercased()
+      let neighbor = UUID().uuidString.lowercased()
+      let scope = RBACScope(kind: .resource, identifier: node)
+      try bind("viewer", role: "viewer", id: "cordon-viewer", repository: repository)
+      try bind("operator", role: "operator", id: "cordon-operator", repository: repository)
+      try createRole("node-cordon", rules: [
+        rule("node-cordon", resources: [.clusterNode], verbs: [.cordon], scope: scope)
+      ], repository: repository)
+      try bind("member", role: "node-cordon", id: "scoped-cordon", scope: scope, repository: repository)
+      for subcommand in ["cordon", "uncordon"] {
+        let operation = "node.\(subcommand)"
+        let fields: [String: ControlPlaneJSONValue] = [
+          "commandOperation": .string(operation), "subcommand": .string(subcommand), "mutating": .bool(true),
+          "authorizationProjectID": .null, "authorizationResourceID": .string(node)
+        ]
+        let valid = request(operation, body: .object(fields))
+        XCTAssertEqual(try engine.authorize(subject: subject("operator"), request: valid, at: evaluationDate).effect, .allow)
+        XCTAssertEqual(try engine.authorize(subject: subject("member"), request: valid, at: evaluationDate).effect, .allow)
+        XCTAssertEqual(try engine.authorize(subject: subject("viewer"), request: valid, at: evaluationDate).effect, .deny)
+        XCTAssertThrowsError(try engine.authorize(
+          subject: subject("member"), request: valid, authoritativeResourceIdentifier: neighbor, at: evaluationDate
+        ))
+        var otherNode = fields
+        otherNode["authorizationResourceID"] = .string(neighbor)
+        XCTAssertEqual(try engine.authorize(
+          subject: subject("member"), request: request(operation, body: .object(otherNode)), at: evaluationDate
+        ).effect, .deny)
+        var noTarget = fields
+        noTarget["authorizationResourceID"] = .null
+        XCTAssertThrowsError(try engine.authorize(
+          subject: subject("member"), request: request(operation, body: .object(noTarget)), at: evaluationDate
+        ))
+      }
+    }
+  }
+
   func testClusterNodeMetadataRequiresExactUpdateScope() throws {
     try withSystem(subjects: ["viewer", "operator", "member"]) { repository, engine in
       let node = UUID().uuidString.lowercased()

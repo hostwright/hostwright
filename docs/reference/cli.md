@@ -552,6 +552,11 @@ JSON receipts include
 `retryArguments` to pass directly to `hostwright` with the original
 confirmation, timeout, and parallelism.
 
+Services sharing a named volume must run on the same node. An existing volume
+binding restricts placement to its enrolled owner. A confirmed Up records new
+bindings together with its assignments, and refuses a preview if ownership
+changed before confirmation.
+
 ## `hostwright down --cluster`
 
 Run on the control node with the same complete manifest used for a successful

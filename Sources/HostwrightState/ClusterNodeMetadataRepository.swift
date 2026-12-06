@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightObservability
 import HostwrightScheduler
 
 package enum ClusterNodeMetadataChange: Equatable, Sendable {
@@ -73,7 +74,10 @@ package struct ClusterNodeMetadataRepository: Sendable {
     static func requirePlacementMetadata(_ binding: SchedulerDecisionWorkloadBinding, on connection: SQLiteConnection) throws {
         guard let digest = binding.nodeMetadataDigest else { return }
         let row = try connection.query(
-            "SELECT labels_json, taints_json FROM cluster_nodes WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0",
+            """
+            SELECT labels_json, taints_json FROM cluster_nodes
+            WHERE node_uuid = ? AND revoked_at_ms IS NULL AND requires_reauthorization = 0 AND cordoned = 0
+            """,
             bindings: [.text(binding.nodeID.uuidString.lowercased())]
         ).first
         guard let labels = row?[0], let taints = row?[1],
@@ -97,6 +101,30 @@ package struct ClusterNodeMetadataRepository: Sendable {
                     WHERE target.node_uuid = ? OR target.name = ? ORDER BY target.node_uuid = ? DESC LIMIT 1
                     """, bindings: [uuid, .text(identifier), uuid]).first
                 return row?[0].flatMap(UUID.init(uuidString:))
+            }
+        }
+    }
+
+    package func setCordoned(_ cordoned: Bool, to nodeUUID: UUID) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let node = SQLiteValue.text(nodeUUID.uuidString.lowercased())
+                guard let previous = try connection.query("""
+                    WITH control AS (\(ClusterNodeRepository.localControlIdentityQuery))
+                    SELECT target.cordoned FROM cluster_nodes AS target CROSS JOIN control
+                    WHERE target.node_uuid = ? AND target.revoked_at_ms IS NULL AND target.requires_reauthorization = 0
+                        AND (target.role = 'worker' OR target.node_uuid = control.node_uuid)
+                        AND target.certificate_generation = control.certificate_generation
+                    """, bindings: [node]).first?[0], ["0", "1"].contains(previous) else {
+                    throw ClusterNodeMetadataError.targetUnavailable
+                }
+                guard (previous == "1") != cordoned else { return }
+                try connection.run("UPDATE cluster_nodes SET cordoned = ? WHERE node_uuid = ?",
+                                   bindings: [.int(cordoned ? 1 : 0), node])
+                let event = try EventLedger.clusterRecord(
+                    cordoned ? .nodeCordoned : .nodeUncordoned, operation: ClusterOperationContext(), nodeUUID: nodeUUID
+                )
+                try EventLedger.insert(event.redacted(), on: connection)
             }
         }
     }

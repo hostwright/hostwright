@@ -7,6 +7,7 @@ import CryptoKit
 import HostwrightCLI
 import HostwrightDaemonCore
 import HostwrightCluster
+import HostwrightPolicy
 @testable import HostwrightDaemon
 @testable import HostwrightState
 #endif
@@ -167,6 +168,8 @@ final class TestRuntimeFlavorTests: XCTestCase {
         var environment = node.environment
         _ = HostwrightDaemonControlService.configureClusterControl(
             role: node.configuration.role, store: store, clusterKeychain: nil, links: DaemonClusterControlLinks(),
+            authorization: .init(store: store, rbac: RBACAuthorizationEngine(repository: store.rbac),
+                                 admission: AdmissionPolicyEngine(repository: store.admission)),
             environment: &environment
         )
         let reset = try XCTUnwrap(environment.clusterWorkerReset)

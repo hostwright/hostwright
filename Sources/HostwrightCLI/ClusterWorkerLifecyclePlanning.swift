@@ -371,6 +371,14 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         scheduler: LifecycleSchedulerContext, assignment: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority,
         requireCurrent: @escaping @Sendable () throws -> Void, recovering: Bool = false, downWave: ClusterAssignedDownWave? = nil
     ) throws -> LifecycleSagaExecutionResult {
+        if compiled.plan.command == .up || compiled.plan.command == .update {
+            let requiresSecretDelivery = preparation.desiredState.services.contains { service in
+                service.environment.contains { $0.secretReference != nil }
+            }
+            guard !requiresSecretDelivery else {
+                throw HostwrightDiagnostic(code: .secretDenied, message: "A worker assignment requires verified delivery before resolving secrets.")
+            }
+        }
         var worker = environment
         worker.lifecycleScheduler = LifecycleSchedulerContext(
             subjectID: scheduler.subjectID, authorize: scheduler.authorize,

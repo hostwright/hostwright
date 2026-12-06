@@ -968,6 +968,15 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             }.sorted { $0.project.uuidString < $1.project.uuidString }
             XCTAssertEqual(try journal.currentProjects().first, heldProject)
             XCTAssertEqual(try fixture.store.operationGroups.loadAll().count, 3)
+            let heldAssignment = try XCTUnwrap(journal.current(project: heldProject))
+            let heldOptions = fixture.options(command: .up, dryRun: false, confirmation: heldAssignment.binding.nodePlanSHA256)
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.executeAccepted(options: heldOptions, binding: heldAssignment.binding,
+                    operationUUID: heldAssignment.clusterOperationUUID, assignmentGenerations: [worker.worker: 1], authority: authority)
+            }) {
+                XCTAssertEqual(($0 as? HostwrightDiagnostic)?.code, .secretDenied)
+            }
+            XCTAssertEqual(secretSentinel.count, 0)
             let heldBeforeRecovery = try XCTUnwrap(fixture.store.operationGroups.load(id: held.id))
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
 

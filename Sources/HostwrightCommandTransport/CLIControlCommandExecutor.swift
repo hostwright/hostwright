@@ -3,6 +3,7 @@ import HostwrightCLI
 import HostwrightControlPlane
 import HostwrightManifest
 import HostwrightCore
+import HostwrightState
 
 public struct CLIControlPreparedCommand: @unchecked Sendable {
     public let request: ControlRequestEnvelope
@@ -68,19 +69,18 @@ public enum CLIControlCommandExecutor {
             arguments: route.arguments,
             environment: snapshotEnvironment
         )
-        let daemonResolvesNode: Bool
+        let daemonResolvesTarget: Bool
         switch command {
-        case .nodeRemove, .nodeMetadata, .nodeDrainPreview:
-            daemonResolvesNode = true
+        case .nodeRemove, .nodeMetadata, .nodeDrainPreview, .clusterSecretPolicy:
+            daemonResolvesTarget = route.authorizationScope == CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
         case .image(let options):
-            daemonResolvesNode = options.clusterNodeIdentifier != nil
+            daemonResolvesTarget = options.clusterNodeIdentifier != nil && route.authorizationScope == CLIControlAuthorizationScope(
+                projectIdentifier: nil, resourceIdentifier: nil
+            )
         default:
-            daemonResolvesNode = false
+            daemonResolvesTarget = false
         }
-        let undeclaredNode = daemonResolvesNode && route.authorizationScope == CLIControlAuthorizationScope(
-            projectIdentifier: nil, resourceIdentifier: nil
-        )
-        guard authoritativeScope == route.authorizationScope || undeclaredNode else {
+        guard authoritativeScope == route.authorizationScope || daemonResolvesTarget else {
             throw HostwrightDiagnostic(
                 code: .controlAPIInvalid,
                 message: "The declared CLI authorization scope does not match the daemon-authoritative target."
@@ -156,6 +156,12 @@ public enum CLIControlCommandExecutor {
             )
         } else {
             executionEnvironment = prepared.environment
+        }
+        if case .clusterSecretPolicy = command,
+           let node = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:)) {
+            executionEnvironment.authorizedClusterSecretPolicyScope = ClusterSecretPolicyScope(
+                nodeUUID: node, projectUUID: route.authorizationScope.projectIdentifier.flatMap(UUID.init(uuidString:))
+            )
         }
         executionEnvironment.interactiveOutputByteLimit = CLIControlResultContract.maximumCombinedOutputBytes
         if case .image(let options) = command, options.clusterNodeIdentifier != nil,

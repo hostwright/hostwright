@@ -17,6 +17,7 @@ package struct ClusterWorkerJoinResult: Sendable {
 
 enum ClusterWorkerJoinCommand {
     static let nodeHelpText = """
+      hostwright cluster policy secrets allow|deny --node <name|uuid> [--project <name|uuid>] [--json]
       hostwright node add <name> --address <host:port>
       hostwright node join [--json | --output text|json]
       hostwright node remove <name|uuid> [--json]
@@ -37,6 +38,7 @@ enum ClusterWorkerJoinCommand {
         case .nodeJoin(let rejoin, let output): return try run(rejoin: rejoin, output: output, environment: environment)
         case .nodeMetadata(let options): return try options.run(environment: environment)
         case .nodeDrainPreview(let options): return try options.run(environment: environment)
+        case .clusterSecretPolicy(let options): return try options.run(environment: environment)
         case .nodeStatus(let action, let output):
             return try NodeStatusCommand.run(action, output: output, environment: environment)
         default:

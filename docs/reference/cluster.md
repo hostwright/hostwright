@@ -155,6 +155,21 @@ A taint is identified by its key and effect. Setting the same key and effect
 replaces the value. Use `no-schedule` or `no-execute` as the effect. The
 `hostwright.io/` namespace is reserved for system labels and taints.
 
+## Authorize worker secret delivery
+
+Run the policy command against the control daemon. Use the exact enrolled
+worker and an existing project by name or UUID.
+
+```bash
+hostwright cluster policy secrets allow --node build-worker --project build
+hostwright cluster policy secrets deny --node build-worker --project build
+```
+
+Worker delivery requires an explicit grant. An exact project rule takes
+precedence over a worker-wide rule. Omitting `--project` requires a global
+grant to update cluster policy. A worker-wide denial clears the worker’s
+project grants as well. These commands update the authorization policy.
+
 ## Back up the control store
 
 With the daemon available, run:

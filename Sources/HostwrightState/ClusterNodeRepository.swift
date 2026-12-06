@@ -112,6 +112,7 @@ package struct ClusterNodeRepository: Sendable {
     package static let pageSize = 64
     private static let maximumAgeMilliseconds: Int64 = 30_000
     private let store: SQLiteStateStore
+    package var secretPolicy: ClusterSecretPolicyRepository { ClusterSecretPolicyRepository(store: store) }
     package var metadata: ClusterNodeMetadataRepository { ClusterNodeMetadataRepository(store: store) }
 
     private static let rosterProjection = ClusterHeartbeatRepository.conditionQuery + "\n" + """

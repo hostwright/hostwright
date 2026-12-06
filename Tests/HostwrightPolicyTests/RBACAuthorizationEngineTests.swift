@@ -508,6 +508,38 @@ final class RBACAuthorizationEngineTests: XCTestCase {
     }
   }
 
+  func testClusterOperationsDenyByDefaultAndKeepResourceGrantsSeparate() throws {
+    let members = ["unbound", "cluster-admin", "node-admin", "node-reader", "project-admin"]
+    try withSystem(subjects: members) { repository, engine in
+      let grants: [(String, RBACResource, [RBACVerb])] = [
+        ("cluster-admin", .cluster, [.admin]),
+        ("node-admin", .clusterNode, [.admin]),
+        ("node-reader", .clusterNode, [.get, .list]),
+        ("project-admin", .project, [.admin]),
+      ]
+      for (member, resource, verbs) in grants {
+        let role = "\(member)-scoped"
+        try createRole(role, rules: [rule(role, resources: [resource], verbs: verbs)], repository: repository)
+        try bind(member, role: role, id: role, repository: repository)
+      }
+      let operations: [(String, String, Bool, String)] = [
+        ("cluster.init", "init", true, "cluster-admin"),
+        ("node.remove", "remove", true, "node-admin"),
+        ("node.list", "list", false, "node-reader"),
+        ("node.show", "show", false, "node-reader"),
+      ]
+      for (operation, subcommand, mutating, authorized) in operations {
+        let routed = request(operation, body: .object([
+          "commandOperation": .string(operation), "subcommand": .string(subcommand), "mutating": .bool(mutating),
+        ]))
+        for member in members {
+          let decision = try engine.authorize(subject: subject(member), request: routed, at: evaluationDate)
+          XCTAssertEqual(decision.effect, member == authorized ? .allow : .deny, "\(member) exercising \(operation)")
+        }
+      }
+    }
+  }
+
   func testClusterNodeMetadataRequiresExactUpdateScope() throws {
     try withSystem(subjects: ["viewer", "operator", "member"]) { repository, engine in
       let node = UUID().uuidString.lowercased()

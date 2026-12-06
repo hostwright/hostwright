@@ -123,6 +123,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let status: String
         let nodeOutcomes: [NodeOutcome]
         let retryCommand: String
+        let retryArguments: [String]?
         let placement: ClusterPlacementMap?
         let nodePlans: [ClusterNodePlanReference]?
         let projectUUID: UUID?
@@ -529,10 +530,15 @@ final class DaemonClusterLifecycleCommand: Sendable {
         savedOutcomes: [UUID: ClusterInitialUpJournal.Outcome]? = nil
     ) throws -> CLIRunResult {
         let path = "'" + options.manifestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let retry = "hostwright up \(path) --cluster --confirm-plan \(digest) --timeout \(options.timeoutSeconds) --parallelism \(options.parallelism)"
+        var arguments = ["up", options.manifestPath, "--cluster", "--confirm-plan", digest,
+                         "--timeout", String(options.timeoutSeconds), "--parallelism", String(options.parallelism)]
+        if options.output == .json { arguments += ["--output", "json"] }
+        let retry = "hostwright up \(path) " + arguments.dropFirst(2).joined(separator: " ")
         let output = Output(
             clusterPlanSHA256: digest, operationUUID: operation, nodeUUID: nodes.count == 1 ? nodes[0].nodeUUID : nil,
-            status: status, nodeOutcomes: nodes, retryCommand: retry, placement: placement, nodePlans: nodePlans, projectUUID: projectUUID,
+            status: status, nodeOutcomes: nodes, retryCommand: retry,
+            retryArguments: placement == nil ? arguments : nil,
+            placement: placement, nodePlans: nodePlans, projectUUID: projectUUID,
             nodes: placement == nil ? nodes.map { node in
                 .init(nodeUUID: node.nodeUUID, outcome: savedOutcomes?[node.nodeUUID] ?? node.journalOutcome)
             } : nil

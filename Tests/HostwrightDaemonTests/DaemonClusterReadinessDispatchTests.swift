@@ -9,6 +9,60 @@ import Synchronization
 import XCTest
 
 final class DaemonClusterReadinessDispatchTests: XCTestCase {
+    func testClusterUpRefusesRemoteLegacyHealthBeforeWorkerPlanning() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-remote-health-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        try store.migrate()
+        let workers = try MeasuredWorkerLink.makeWorkers(controlStore: store, count: 2)
+        let project = UUID()
+        let placements = ClusterPlacementMap(projectUUID: project, replicas: [
+            .init(serviceName: "api", replicaIndex: 0, nodeUUID: workers[0].workerID, epoch: 1),
+            .init(serviceName: "web", replicaIndex: 0, nodeUUID: workers[1].workerID, epoch: 1)
+        ])
+        let manifest = try ManifestValidator.validated("""
+            version: 3
+            project: legacy-health
+            services:
+              api:
+                image: local/api:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                health:
+                  command: ["/bin/check-ready"]
+                  interval: 10s
+              web:
+                image: local/web:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                dependsOn: {api: ready}
+            """)
+        let inputs = try ClusterAssignmentRecoveryInputs(
+            canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+            canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(placements), as: UTF8.self)
+        )
+        let offers = try Dictionary(uniqueKeysWithValues: workers.map {
+            ($0.workerID, try ClusterAssignmentOffer(
+                assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(), inputs: inputs
+            ))
+        })
+        let dispatch = DaemonClusterWorkerLifecycleDispatch(
+            repository: ClusterWorkerRemovalRepository(store: store), links: DaemonClusterControlLinks()
+        )
+        do {
+            _ = try await dispatch.preview(
+                offers: offers, operationUUID: UUID(), command: .up, timeoutSeconds: 30, parallelism: 2
+            )
+            XCTFail("The remote legacy health dependency must be refused before reaching a worker.")
+        } catch {
+            XCTAssertEqual(error as? ClusterPlanCommitmentError, .crossNodeDependency(dependent: "web", prerequisite: "api"))
+        }
+        XCTAssertNil(try ClusterInitialUpJournal(store: store).load(project: project))
+    }
+
     func testConfirmedDependencyChainRevisitsWorkersAndRestoresExactWait() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-gate-chain-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

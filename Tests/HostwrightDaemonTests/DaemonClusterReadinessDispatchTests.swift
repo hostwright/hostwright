@@ -64,6 +64,14 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
     }
 
     func testConfirmedDependencyChainRevisitsWorkersAndRestoresExactWait() async throws {
+        try await exerciseDependencyChain(retireAtDispatch: false)
+    }
+
+    func testRetiredDependencyCannotReleasePreviouslyDeliveredReadinessAtDispatch() async throws {
+        try await exerciseDependencyChain(retireAtDispatch: true)
+    }
+
+    private func exerciseDependencyChain(retireAtDispatch: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-gate-chain-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -211,12 +219,21 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 }
                 state.withLock {
                     $0.apiReady = true
-                    $0.disconnectSourceOnReady = true
+                    $0.disconnectSourceOnReady = !retireAtDispatch
+                    $0.disconnectBeforeDispatch = retireAtDispatch
                 }
                 let restored = try restore(preview.commitment)
                 func resume() async throws -> [DaemonClusterWorkerLifecycleDispatch.Outcome] {
                     try await reopened.execute(
-                        restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID]
+                        restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID],
+                        requireAuthorization: {
+                            let retire = state.withLock { state in
+                                guard state.disconnectBeforeDispatch, state.received[apiID] == .ready else { return false }
+                                state.disconnectBeforeDispatch = false
+                                return true
+                            }
+                            if retire { links.discardAbsent([first.workerID]) }
+                        }
                     )
                 }
                 let disconnected = try await resume()
@@ -251,5 +268,6 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
         var sequence: Int64 = 0
         var apiReady = false
         var disconnectSourceOnReady = false
+        var disconnectBeforeDispatch = false
     }
 }

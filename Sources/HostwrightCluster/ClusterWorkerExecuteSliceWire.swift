@@ -49,12 +49,16 @@ enum ClusterWorkerExecuteSliceWire {
     ) async throws -> ClusterWorkerExecuteSliceResult
 
     static func send(
-        _ slice: ClusterWorkerPlanSliceRequest, confirmation: String, on stream: ClusterQUICStream
+        _ slice: ClusterWorkerPlanSliceRequest, confirmation: String, on stream: ClusterQUICStream,
+        beforeSending: () throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult {
         let request = Request(slice: slice, confirmation: confirmation)
         try request.validate()
+        let encoded = try ControlPlaneCanonicalJSON.encode(request)
+        try beforeSending()
         try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(request), maximumPayloadBytes: ClusterLinkFrame.maximumPayloadBytes)
+        try beforeSending()
+        try await stream.sendFrame(encoded, maximumPayloadBytes: ClusterLinkFrame.maximumPayloadBytes)
         try await stream.finishSending()
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {

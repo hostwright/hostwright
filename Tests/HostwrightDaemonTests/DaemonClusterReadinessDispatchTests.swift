@@ -97,7 +97,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
             ), repository: repository)
         }
 
-        try await first.withSession(workerStore: firstStore, planSlice: { _, _ in firstDigest }, executeSlice: { request, hash, _ in
+        try await first.withSession(workerStore: firstStore, planSlice: { _, _ in firstDigest }, executeSlice: { request, hash, _, _ in
             XCTAssertEqual(request.operationUUID, operation)
             XCTAssertEqual(hash, firstDigest)
             return state.withLock { state in
@@ -113,7 +113,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
             state.withLock { $0.received[apiID] = request.facts.first?.state }
         }, collectReadiness: { request, _ in facts(request, placementID: dbID) }) { firstSession, _ in
             try register(first, firstSession)
-            try await second.withSession(workerStore: secondStore, planSlice: { _, _ in secondDigest }, executeSlice: { request, hash, _ in
+            try await second.withSession(workerStore: secondStore, planSlice: { _, _ in secondDigest }, executeSlice: { request, hash, _, _ in
                 XCTAssertEqual(request.operationUUID, operation)
                 XCTAssertEqual(hash, secondDigest)
                 return state.withLock { state in

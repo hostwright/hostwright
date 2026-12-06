@@ -43,7 +43,9 @@ enum ClusterWorkerExecuteSliceWire {
         let result: ClusterWorkerExecuteSliceResult
     }
 
-    typealias Handler = @Sendable (ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff) async throws -> ClusterWorkerExecuteSliceResult
+    typealias Handler = @Sendable (
+        ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterWorkerExecuteSliceResult
 
     static func send(
         _ slice: ClusterWorkerPlanSliceRequest, confirmation: String, on stream: ClusterQUICStream
@@ -67,7 +69,7 @@ enum ClusterWorkerExecuteSliceWire {
         return reply.result
     }
 
-    static func serve(on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, handler: Handler) async throws {
+    static func serve(on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, handler: Handler) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: ClusterLinkFrame.maximumPayloadBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
@@ -77,10 +79,11 @@ enum ClusterWorkerExecuteSliceWire {
         try request.validate()
         guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.slice.controlRelease).require(.assignment)
-        let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let result = try await handler(request.slice, request.confirmation, handoff)
-        try Task.checkCancellation()
-        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let now = try ClusterEnrolledLinkHandshake.milliseconds()
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
+        let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        let result = try await handler(request.slice, request.confirmation, handoff, requireLiveSession)
+        try requireLiveSession()
         guard result.operationUUID == request.slice.operationUUID, result.nodePlanSHA256 == request.confirmation,
               result.waitingPlacementID == nil || result.status == .interrupted else {
             throw ClusterEnrolledLinkError.invalidHandshake

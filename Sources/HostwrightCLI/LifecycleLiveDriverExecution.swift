@@ -15,6 +15,7 @@ import HostwrightStorage
 struct ClusterLifecycleExecutionContext: Sendable {
     let assignment: ClusterAcceptedAssignment
     let sessionAuthority: ClusterWorkerAssignmentAuthority
+    var requireRecoveryAuthority: (@Sendable () throws -> Void)? = nil
 }
 
 extension LifecycleLiveDriver {
@@ -120,6 +121,7 @@ extension LifecycleLiveDriver {
         } else {
             recoverySnapshot = nil
         }
+        try cluster?.requireRecoveryAuthority?()
         let now = hostwrightTimestamp()
         try store.desiredStates.saveManifestSnapshot(
             projectID: preparation.projectID,
@@ -137,7 +139,8 @@ extension LifecycleLiveDriver {
             compiled.plan.command
         ) {
             networkReconciliation = try hostwrightWaitForAsync {
-                try await NetworkLifecycleCoordinator.reconcile(
+                try cluster?.requireRecoveryAuthority?()
+                return try await NetworkLifecycleCoordinator.reconcile(
                     preparation: preparation,
                     planSHA256: compiled.plan.planSHA256,
                     store: store,
@@ -172,7 +175,8 @@ extension LifecycleLiveDriver {
             ) {
                 projectDNSReconciliation =
                     try hostwrightWaitForAsync {
-                        try await ProjectDNSLifecycleCoordinator
+                        try cluster?.requireRecoveryAuthority?()
+                        return try await ProjectDNSLifecycleCoordinator
                             .reconcile(
                                 preparation: preparation,
                                 planSHA256:
@@ -196,7 +200,8 @@ extension LifecycleLiveDriver {
             compiled.plan.command
         ) {
             storageReconciliation = try hostwrightWaitForAsync {
-                try await StorageLifecycleCoordinator
+                try cluster?.requireRecoveryAuthority?()
+                return try await StorageLifecycleCoordinator
                     .reconcileNamedVolumes(
                         manifest: validated.manifest,
                         preparation: preparation,

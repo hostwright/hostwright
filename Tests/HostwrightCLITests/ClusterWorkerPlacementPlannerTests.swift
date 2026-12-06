@@ -1,9 +1,11 @@
+import CryptoKit
 import Foundation
 @testable import HostwrightCLI
 import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
+import Synchronization
 @testable import HostwrightState
 import XCTest
 
@@ -74,14 +76,17 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             let previous = try fixture.plan(first).slice.mapping.desiredState
             let placement = try XCTUnwrap(fixture.plan(first).localPlan.nodes.first { $0.action == .create }?.clusterPlacement)
             let current = try fixture.storeStoppedRevision(placement: placement)
-            let updated = try fixture.accept(generation: 2, webTag: "next")
-            let plan = try fixture.compile(updated, remoteGeneration: 7, stoppedRevision: current, previous: previous)
+            let updateOperation = UUID()
+            let updated = try fixture.accept(generation: 2, webTag: "next", operation: updateOperation)
+            let plan = try fixture.compile(updated, remoteGeneration: 7, stoppedRevision: current, previous: previous,
+                                           operation: updateOperation)
             let scope = try XCTUnwrap(plan.clusterScope)
             let candidate = try XCTUnwrap(plan.nodes.first { $0.action == .create })
             let retired = try XCTUnwrap(plan.nodes.first { $0.action == .retire })
 
             XCTAssertEqual(plan.command, .update)
             XCTAssertEqual(scope.assignmentGeneration, 2)
+            XCTAssertEqual(scope.operationUUID, updateOperation)
             XCTAssertEqual(scope.remoteGates.first?.required.nodeUUID, fixture.control)
             XCTAssertEqual(scope.remoteGates.first?.waitingPlacementID, placement.placementID)
             XCTAssertTrue(plan.nodes.allSatisfy { $0.clusterPlacement == placement })
@@ -406,7 +411,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
 
     func testConfirmedAssignmentExecutesThroughWorkerRuntimeOnlyOnce() throws {
         try withFixture { fixture in
-            let worker = try Worker(store: fixture.store)
+            let worker = try Worker(store: fixture.store, credentialDER: Data([1, 2, 3]))
             try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
             let environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
             let engine = ClusterWorkerLifecyclePlanning(environment: environment)
@@ -435,13 +440,110 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertNil(try journal.current(project: worker.project))
 
             let options = fixture.options(command: .up, dryRun: false, confirmation: preview.planSHA256)
-            let waiting = try fixture.wait {
+            enum SessionFailure: Error { case linkClosed }
+            let events = try worker.store.events.loadAll()
+            XCTAssertThrowsError(try fixture.wait {
                 try await engine.executeOffer(
                     options: options, offer: offer, operationUUID: worker.operation,
-                    assignmentGenerations: generations, authority: authority
+                    assignmentGenerations: generations, authority: authority,
+                    requireLiveSession: { throw SessionFailure.linkClosed }
+                )
+            }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
+            XCTAssertNil(try journal.current(project: worker.project))
+            XCTAssertEqual(try worker.store.events.loadAll(), events)
+            XCTAssertTrue(try worker.store.operationGroups.loadAll().isEmpty)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let handoffChecks = Mutex(0)
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.executeOffer(
+                    options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority, requireLiveSession: {
+                        let count = handoffChecks.withLock { value in value += 1; return value }
+                        if count > 1 { throw SessionFailure.linkClosed }
+                    }
+                )
+            }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
+            let retained = try XCTUnwrap(worker.store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256))
+            XCTAssertEqual(retained.checkpoint, "intent-persisted")
+            XCTAssertEqual(retained.status, .interrupted)
+            XCTAssertEqual(try journal.current(project: worker.project)?.binding, binding)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let checks = Mutex(0)
+            let interrupted = try fixture.wait {
+                try await engine.executeOffer(
+                    options: options, offer: offer, operationUUID: worker.operation,
+                    assignmentGenerations: generations, authority: authority,
+                    requireLiveSession: {
+                        let count = checks.withLock { value in value += 1; return value }
+                        if count > 2 { throw SessionFailure.linkClosed }
+                    }
                 )
             }
+            XCTAssertEqual(interrupted.status, .interrupted)
+            XCTAssertEqual(interrupted.groupID, retained.id)
+            XCTAssertGreaterThan(checks.withLock { $0 }, 2)
+            XCTAssertEqual(try journal.current(project: worker.project)?.binding, binding)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let originalGroup = try XCTUnwrap(worker.store.operationGroups.load(id: interrupted.groupID))
+            for action in [LifecyclePersistedRecoveryAction.resume, .rollback] {
+                XCTAssertThrowsError(try LifecyclePersistedRecoveryDriver(environment: environment).execute(.init(
+                    action: action, groupID: originalGroup.id, confirmationPlanSHA256: preview.planSHA256,
+                    stateStoreConfiguration: worker.store.configuration, timeoutSeconds: 30
+                ))) {
+                    guard case .invalidRequest(let message)? = $0 as? LifecyclePersistedRecoveryError else {
+                        return XCTFail("Expected cluster recovery refusal, got \($0).")
+                    }
+                    XCTAssertTrue(message.contains("current cluster assignment"))
+                }
+                XCTAssertEqual(try worker.store.operationGroups.load(id: originalGroup.id), originalGroup)
+                XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+            }
+
+            let reopened = SQLiteStateStore(configuration: worker.store.configuration)
+            let accepted = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: reopened).current(project: worker.project))
+            let credential = try ClusterWorkerMembershipRepository(store: reopened).workerCredential()
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.resumePersistedUp(accepted: accepted, credential: credential) { throw SessionFailure.linkClosed }
+            }) { XCTAssertEqual($0 as? SessionFailure, .linkClosed) }
+            XCTAssertEqual(try reopened.operationGroups.load(id: originalGroup.id), originalGroup)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+            let poisoned = UUID(uuidString: "00000000-0000-4000-8000-000000000001")!
+            let poisonedBinding = try ClusterAssignmentBinding(
+                assignmentUUID: UUID(), projectUUID: poisoned, generation: 1, fencingToken: UUID(),
+                manifestSHA256: accepted.binding.manifestSHA256, placementMapSHA256: accepted.binding.placementMapSHA256,
+                nodePlanSHA256: String(repeating: "f", count: 64)
+            )
+            _ = try journal.accept(poisonedBinding, inputs: accepted.inputs, operationUUID: UUID(), authority: authority)
+            try reopened.withValidatedConnection {
+                try $0.run("UPDATE cluster_assignment_recovery_inputs SET canonical_manifest = 'corrupt' WHERE assignment_uuid = ?",
+                           bindings: [.text(poisonedBinding.assignmentUUID.uuidString.lowercased())])
+            }
+            let reopenedJournal = ClusterWorkerAssignmentJournal(store: reopened)
+            XCTAssertThrowsError(try reopenedJournal.current(project: poisoned))
+            XCTAssertEqual(try reopenedJournal.currentProjects(), [poisoned, worker.project])
+            let next = try fixture.wait {
+                try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                    store: reopened, after: nil, credential: credential, requireOrdinaryMode: {}
+                ) { digest in
+                    XCTAssertEqual(digest, binding.nodePlanSHA256)
+                    return engine
+                }
+            }
+            XCTAssertEqual(next, worker.project)
+            let waiting = try XCTUnwrap(reopened.operationGroups.load(id: originalGroup.id))
             XCTAssertEqual(waiting.status, .interrupted)
+            XCTAssertTrue(waiting.checkpoint.hasSuffix(":remote-dependency-wait"))
+            XCTAssertNil(try fixture.wait {
+                try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                    store: reopened, after: next, credential: credential, requireOrdinaryMode: {}
+                ) { _ in
+                    XCTFail("The continuation should skip both earlier projects.")
+                    return engine
+                }
+            })
             let beforeGate = try fixture.adapterSnapshot()
             XCTAssertEqual(beforeGate.mutations, [.create, .start])
             XCTAssertEqual(beforeGate.completionRequirements, [false, true])
@@ -477,7 +579,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 )
             }
             XCTAssertEqual(first.status, .succeeded, first.recoveryHintRedacted)
-            XCTAssertEqual(first.groupID, waiting.groupID)
+            XCTAssertEqual(first.groupID, waiting.id)
             let runtime = try fixture.adapterSnapshot()
             XCTAssertEqual(runtime.mutations, [.create, .start, .create, .start])
             let ownership = try worker.store.ownership.clusterContainers(projectUUID: worker.project, nodeUUID: worker.worker)
@@ -514,7 +616,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertThrowsError(try fixture.plan(binding, operation: UUID())) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
-            _ = try fixture.accept(generation: 2)
+            _ = try fixture.accept(generation: 2, operation: UUID())
             XCTAssertThrowsError(try fixture.plan(binding)) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
@@ -544,15 +646,17 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         let worker: UUID
         let control: UUID
         let operation: UUID
-        let ca = String(repeating: "a", count: 64)
+        let ca: String
 
-        init(store: SQLiteStateStore, matching source: Worker? = nil) throws {
+        init(store: SQLiteStateStore, matching source: Worker? = nil, credentialDER: Data? = nil) throws {
             self.store = store
             project = source?.project ?? UUID()
             cluster = source?.cluster ?? UUID()
             worker = source?.worker ?? UUID()
             control = source?.control ?? UUID()
             operation = source?.operation ?? UUID()
+            ca = credentialDER.map { SHA256.hash(data: $0).map { String(format: "%02x", $0) }.joined() }
+                ?? source?.ca ?? String(repeating: "a", count: 64)
             try store.migrate()
             try store.withValidatedConnection { connection in
                 try connection.run("""
@@ -564,20 +668,35 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                         .text(cluster.uuidString.lowercased()), .text(worker.uuidString.lowercased()),
                         .text(control.uuidString.lowercased()), .text(ca)
                     ])
+                if let credentialDER {
+                    let owner = UUID().uuidString.lowercased()
+                    try connection.run("""
+                        INSERT INTO cluster_worker_credential_owners (owner_uuid, cluster_uuid, node_uuid, authority_generation)
+                        VALUES (?, ?, ?, 1)
+                        """, bindings: [.text(owner), .text(cluster.uuidString.lowercased()), .text(worker.uuidString.lowercased())])
+                    try connection.run("""
+                        UPDATE cluster_membership SET credential_owner_uuid = ?, server_certificate_sha256 = ?,
+                            client_certificate_sha256 = ?, leaf_expires_at_ms = ?, ca_der_base64 = ? WHERE singleton = 1
+                        """, bindings: [
+                            .text(owner), .text(String(repeating: "b", count: 64)), .text(String(repeating: "c", count: 64)),
+                            .int64(Int64(Date().addingTimeInterval(180).timeIntervalSince1970 * 1_000)),
+                            .text(credentialDER.base64EncodedString())
+                        ])
+                }
             }
         }
 
         func accept(
             generation: Int64, includeRemoteService: Bool = true, webTag: String = "latest",
             fence: UUID = UUID(), nodePlanSHA256: String = String(repeating: "b", count: 64), webImage: String? = nil,
-            includeIndependentService: Bool = false, configureReadiness: Bool = false
+            includeIndependentService: Bool = false, configureReadiness: Bool = false, operation: UUID? = nil
         ) throws -> ClusterAssignmentBinding {
             let offer = try offer(generation: generation, includeRemoteService: includeRemoteService, webTag: webTag,
                                   fence: fence, webImage: webImage, includeIndependentService: includeIndependentService,
                                   configureReadiness: configureReadiness)
             let binding = try offer.confirmed(nodePlanSHA256: nodePlanSHA256)
             _ = try ClusterWorkerAssignmentJournal(store: store).accept(
-                binding, inputs: offer.inputs, operationUUID: operation, authority: sessionAuthority()
+                binding, inputs: offer.inputs, operationUUID: operation ?? self.operation, authority: sessionAuthority()
             )
             return binding
         }
@@ -687,7 +806,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         func compile(
             _ binding: ClusterAssignmentBinding, remoteGeneration: Int64,
             stoppedRevision: LifecycleResourceBinding? = nil, previous: DesiredRuntimeState? = nil,
-            confirmation: String? = nil, parallelism: Int = 1
+            confirmation: String? = nil, parallelism: Int = 1, operation: UUID? = nil
         ) throws -> LifecyclePlan {
             let digest = String(repeating: "c", count: 64)
             let metadata = RuntimeAdapterMetadata(
@@ -719,7 +838,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             )
             return try LifecycleCommandPlanCompiler().compileAssigned(
                 options: options, preparation: preparation, store: store, binding: binding,
-                operationUUID: operation, assignmentGenerations: [worker: binding.generation, control: remoteGeneration]
+                operationUUID: operation ?? self.operation, assignmentGenerations: [worker: binding.generation, control: remoteGeneration]
             ).plan
         }
 

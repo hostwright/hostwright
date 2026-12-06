@@ -425,10 +425,12 @@ enum DaemonClusterHeartbeats {
                         assignmentGenerations: request.assignmentGenerations
                     ).planSHA256
                 },
-                executeSlice: { request, confirmation, handoff in
+                executeSlice: { request, confirmation, handoff, requireLiveSession in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
-                    return try await execution.execute(request, confirmation: confirmation,
-                                                       options: sliceOptions(request, confirmation: confirmation), authority: authority)
+                    return try await execution.execute(
+                        request, confirmation: confirmation, options: sliceOptions(request, confirmation: confirmation),
+                        authority: authority, requireLiveSession: requireLiveSession
+                    )
                 },
                 deliverReadiness: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)

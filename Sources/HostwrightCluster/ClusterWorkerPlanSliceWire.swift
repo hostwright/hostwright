@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 import HostwrightState
 
 package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
@@ -83,6 +84,16 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     }
 }
 
+package struct ClusterWorkerPlanRefusal: Error, Encodable, Equatable, Sendable {
+    package let nodeUUID: UUID
+    package let reason: ClusterAssignmentRefusalReason
+
+    package init(nodeUUID: UUID, reason: ClusterAssignmentRefusalReason) {
+        self.nodeUUID = nodeUUID
+        self.reason = reason
+    }
+}
+
 enum ClusterWorkerPlanSliceWire {
     static let marker = Data([45])
     static let offerMarker = Data([46])
@@ -91,7 +102,8 @@ enum ClusterWorkerPlanSliceWire {
 
     private struct Reply: Codable {
         let requestUUID: UUID
-        let nodePlanSHA256: String
+        let nodePlanSHA256: String?
+        let refusal: ClusterAssignmentRefusalReason?
     }
 
     static func send(_ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream) async throws -> String {
@@ -109,11 +121,17 @@ enum ClusterWorkerPlanSliceWire {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard reply.requestUUID == request.requestUUID, validDigest(reply.nodePlanSHA256),
-              try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        return reply.nodePlanSHA256
+        switch (reply.nodePlanSHA256, reply.refusal) {
+        case (let hash?, nil) where validDigest(hash):
+            return hash
+        case (nil, let refusal?) where request.command == .up && offer:
+            throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: refusal)
+        default:
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
     }
 
     static func serve(
@@ -134,12 +152,19 @@ enum ClusterWorkerPlanSliceWire {
         }
         try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.controlRelease).require(.assignment)
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let hash = try await planner(request, handoff)
+        let reply: Reply
+        do {
+            let hash = try await planner(request, handoff)
+            guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
+            reply = Reply(requestUUID: request.requestUUID, nodePlanSHA256: hash, refusal: nil)
+        } catch let refusal as ClusterWorkerPlanRefusal
+            where isOffer && request.command == .up && refusal.nodeUUID == request.targetNodeUUID {
+            reply = Reply(requestUUID: request.requestUUID, nodePlanSHA256: nil, refusal: refusal.reason)
+        }
         try Task.checkCancellation()
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
         try await stream.sendFrame(
-            ControlPlaneCanonicalJSON.encode(Reply(requestUUID: request.requestUUID, nodePlanSHA256: hash)),
+            ControlPlaneCanonicalJSON.encode(reply),
             maximumPayloadBytes: maximumResponseBytes
         )
         try await stream.finishSending()

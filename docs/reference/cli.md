@@ -557,6 +557,11 @@ binding restricts placement to its enrolled owner. A confirmed Up records new
 bindings together with its assignments, and refuses a preview if ownership
 changed before confirmation.
 
+If a worker refuses the preview because an image or capacity is unavailable,
+the control daemon tries one alternate placement and names the refusing worker
+and reason. Confirm the revised hash. The previous preview cannot be confirmed
+after its worker refused.
+
 ## `hostwright down --cluster`
 
 Run on the control node with the same complete manifest used for a successful

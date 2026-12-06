@@ -48,6 +48,7 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
     var labels: [RuntimeInventoryLabel]
     var workingDirectory: String?
     var user: String?
+    let desiredNetworks: [RuntimeDesiredNetworkAttachment]?
     var networkPolicy: HostwrightServiceNetworkPolicy?
     var networkPolicyGeneration: Int?
     var networkPolicySHA256: String?
@@ -55,6 +56,9 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
     var mutationContext: RuntimeMutationContext
     var previousMutationContexts: [RuntimeMutationContext]?
     var runtimeInstanceID: String?
+    var hasStartedInstance: Bool?
+    var startOperationID: String?
+    var initExit: RuntimeInventoryInitExit?
     var phase: ContainerizationHelperPersistedPhase
     var failureCategory: String?
 
@@ -75,6 +79,7 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
         labels = request.labels
         workingDirectory = nil
         user = nil
+        desiredNetworks = request.networks
         networkPolicy = request.networkPolicy
         networkPolicyGeneration = nil
         networkPolicySHA256 = nil
@@ -82,9 +87,23 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
         mutationContext = context
         previousMutationContexts = nil
         runtimeInstanceID = UUID().uuidString.lowercased()
+        hasStartedInstance = nil
+        startOperationID = nil
+        initExit = nil
         phase = .preparedCreate
         failureCategory = nil
     }
+    func startRuntimeInstanceID(expectedExit: RuntimeExitedInstance?, context: RuntimeMutationContext) throws -> String {
+        if let expectedExit {
+            guard let successor = expectedExit.restartSuccessorID(resourceUUID: resourceUUID, operationID: context.operationID) else {
+                throw ContainerizationHelperBackendError.conflict("the exited restart successor could not be derived")
+            }
+            return successor
+        }
+        if hasStartedInstance != true, let runtimeInstanceID { return runtimeInstanceID }
+        return UUID().uuidString.lowercased()
+    }
+
 }
 
 final class ContainerizationHelperStateStore: @unchecked Sendable {
@@ -110,7 +129,13 @@ final class ContainerizationHelperStateStore: @unchecked Sendable {
     }
 
     private static func validMutationHistory(_ record: ContainerizationHelperPersistedRecord) -> Bool {
-        guard record.mutationContext.validationIssue == nil else { return false }
+        guard record.mutationContext.validationIssue == nil,
+              record.startOperationID.map(RuntimeInventoryInitExit.isValidOperationID) ?? true else { return false }
+        if let exit = record.initExit {
+            guard let instance = record.runtimeInstanceID, record.phase == .stopped, record.hasStartedInstance == true,
+                  exit.operationID == record.startOperationID,
+                  RuntimeExitedInstance(runtimeInstanceID: instance, initExit: exit).isValid else { return false }
+        }
         let history = record.previousMutationContexts ?? []
         guard history.count <= maximumPreviousMutationContexts,
               Set(history.map(\.fencingToken)).count == history.count,

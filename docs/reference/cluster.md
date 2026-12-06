@@ -127,6 +127,15 @@ records `daemon.sleep_wake_resumed`. A fresh heartbeat from the current
 enrolled worker can restore `Ready`. On the control Mac, use
 `hostwright node show build-worker --json` to verify the condition.
 
+If the control Mac is temporarily unreachable, an enrolled worker with current
+credentials can use a verified, persisted assignment to restart a stateless
+replica after the runtime proves its init process exited. Its restart policy
+and budget still apply. The worker holds replicas that require a remote
+dependency, mounted data, or secrets until the control path can reconcile
+them. It also skips replicas with an opened disruption permit for that
+resource. If the restart reply is lost, the worker requires inventory evidence
+of the exact replacement instance before treating the attempt as successful.
+
 ## Inspect named-volume placement
 
 `hostwright explain placement <service>` includes the recorded volume owner

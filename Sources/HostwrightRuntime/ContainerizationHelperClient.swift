@@ -1058,7 +1058,12 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         _ payload: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        try await mutation(.start, payload: payload, context: context)
+        let result = try await mutation(.start, payload: payload, context: context)
+        if payload.expectedExitedInstance != nil,
+           result.resourceIdentifier != payload.resourceIdentifier || result.lifecycle != .running {
+            throw ContainerizationHelperClientError.invalidResponse
+        }
+        return result
     }
 
     public func restart(
@@ -1685,6 +1690,7 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
               confirmation?.planHash?.isEmpty == false,
               let context = confirmation?.context,
               context.providerID == .appleContainerization,
+              action.expectedExitedInstance == nil || action.kind == .start,
               context.validationIssue == nil else {
             throw RuntimeAdapterError.commandRejected(
                 classification: .mutating,
@@ -1807,43 +1813,6 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                 "Runtime action '\(action.kind.rawValue)' is unavailable."
             )
         }
-    }
-
-    private func mutationPayload(
-        _ action: PlannedRuntimeAction,
-        context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationPayload {
-        guard RuntimeManagedResourceIdentity.isCurrentIdentifier(action.resourceIdentifier) else {
-            throw RuntimeAdapterError.mutationUnavailableByPolicy(
-                "Containerization mutation requires an exact v2 Hostwright resource identifier."
-            )
-        }
-        let inventory = try await self.inventory()
-        let candidates = inventory.containers.filter {
-            $0.name == action.resourceIdentifier || $0.ownership?.resourceUUID == context.resourceUUID
-        }
-        guard candidates.count == 1, let container = candidates.first,
-              container.name == action.resourceIdentifier,
-              let prior = container.ownership,
-              prior.resourceUUID == context.resourceUUID,
-              prior.projectUUID == context.projectResourceUUID,
-              prior.resourceGeneration == context.resourceGeneration,
-              prior.projectGeneration == context.projectGeneration,
-              prior.providerID == context.providerID,
-              prior.providerGeneration == context.providerGeneration else {
-            throw RuntimeAdapterError.outputParseFailed("Containerization mutation requires exact prior ownership evidence.")
-        }
-        let labels = Dictionary(uniqueKeysWithValues: container.labels.map { ($0.key, $0.value) })
-        guard RuntimeManagedResourceIdentity.identity(from: labels) == action.identity,
-              RuntimeManagedResourceIdentity.labelsMatch(labels, identity: action.identity,
-                resourceIdentifier: action.resourceIdentifier) else {
-            throw RuntimeAdapterError.outputParseFailed("Containerization prior ownership identity changed.")
-        }
-        return ContainerizationHelperMutationPayload(
-            resourceIdentifier: action.resourceIdentifier,
-            resourceUUID: context.resourceUUID,
-            expectedOwnership: prior
-        )
     }
 
     private func event(

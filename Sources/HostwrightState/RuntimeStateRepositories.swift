@@ -400,7 +400,7 @@ public struct RestartAttemptHistoryRepository: Sendable {
     }
 }
 
-private func saveRestartPolicyState(
+func saveRestartPolicyState(
     _ state: RestartPolicyStateRecord,
     on connection: SQLiteConnection
 ) throws {
@@ -446,7 +446,7 @@ private func saveRestartPolicyState(
     )
 }
 
-private func requireCurrentRestartReleaseGeneration(
+func requireCurrentRestartReleaseGeneration(
     _ state: RestartPolicyStateRecord,
     on connection: SQLiteConnection
 ) throws {
@@ -469,7 +469,7 @@ private func requireCurrentRestartReleaseGeneration(
     }
 }
 
-private func insertRestartAttempt(
+func insertRestartAttempt(
     _ record: RestartAttemptHistoryRecord,
     on connection: SQLiteConnection
 ) throws {

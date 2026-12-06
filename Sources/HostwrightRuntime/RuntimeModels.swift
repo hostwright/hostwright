@@ -877,34 +877,6 @@ public enum PlannedRuntimeActionKind: String, Equatable, Sendable {
     case noOp
 }
 
-public struct PlannedRuntimeAction: Equatable, Sendable {
-    public let kind: PlannedRuntimeActionKind
-    public let identity: RuntimeServiceIdentity
-    public let resourceIdentifier: String
-    public let isDestructive: Bool
-    public let requiresProcessCompletion: Bool
-    public let summary: String
-    public let desiredService: DesiredRuntimeService?
-
-    public init(
-        kind: PlannedRuntimeActionKind,
-        identity: RuntimeServiceIdentity,
-        resourceIdentifier: String,
-        isDestructive: Bool,
-        requiresProcessCompletion: Bool = false,
-        summary: String,
-        desiredService: DesiredRuntimeService? = nil
-    ) {
-        self.kind = kind
-        self.identity = identity
-        self.resourceIdentifier = resourceIdentifier
-        self.isDestructive = isDestructive
-        self.requiresProcessCompletion = requiresProcessCompletion
-        self.summary = summary
-        self.desiredService = desiredService
-    }
-}
-
 public struct RuntimePlan: Equatable, Sendable {
     public let actions: [PlannedRuntimeAction]
     public let warnings: [String]

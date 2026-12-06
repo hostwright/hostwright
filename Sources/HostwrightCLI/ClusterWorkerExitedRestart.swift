@@ -1,0 +1,261 @@
+import Foundation
+import HostwrightDaemonCore
+import HostwrightCore
+import HostwrightManifest
+import HostwrightReconciler
+import HostwrightRuntime
+import HostwrightState
+
+package struct ClusterWorkerExitedRestart: Sendable {
+    private struct Replica {
+        let desired: DesiredRuntimeService
+        let owner: OwnershipRecord
+        let native: RuntimeInventoryContainer
+    }
+
+    private let store: SQLiteStateStore
+    private let environment: CLIEnvironment
+    private let journal: ClusterWorkerAssignmentJournal
+    private let admission: ClusterWorkerRestartAdmission
+
+    package init(store: SQLiteStateStore, environment: CLIEnvironment) {
+        self.store = store
+        self.environment = environment
+        journal = ClusterWorkerAssignmentJournal(store: store)
+        admission = ClusterWorkerRestartAdmission(store: store)
+    }
+
+    package func reconcile(
+        project: UUID, credential: ClusterWorkerMembershipRepository.Credential,
+        requireOrdinaryMode: @escaping @Sendable () throws -> Void
+    ) async throws -> Bool {
+        guard try hostwrightStateStoreConfiguration(explicitPath: nil, environment: environment).databasePath == store.path else {
+            throw ClusterAssignmentStateError.invalidAuthority
+        }
+        guard let assignment = try journal.current(project: project),
+              let group = try store.operationGroups.latest(groupIdempotencyKey: assignment.binding.nodePlanSHA256),
+              group.status == .succeeded else { return false }
+
+        return try await journal.withPersistedCurrent(assignment) { current in
+            try Task.checkCancellation()
+            try requireOrdinaryMode()
+            guard current.nodeUUID == credential.nodeUUID, current.controlNodeUUID == credential.controlNodeUUID,
+                  Double(credential.expiresAtMilliseconds) > Date().timeIntervalSince1970 * 1_000,
+                  try ClusterWorkerMembershipRepository(store: store).workerCredential() == credential,
+                  try store.operationGroups.latest(groupIdempotencyKey: current.binding.nodePlanSHA256) == group,
+                  group.groupKind == "lifecycle-v1", group.plannedActionType == LifecycleCommand.up.rawValue,
+                  group.checkpoint == "verified", group.planHash == current.binding.nodePlanSHA256,
+                  group.operationID == current.clusterOperationUUID.uuidString.lowercased(),
+                  group.fencingToken == current.binding.fencingToken.uuidString.lowercased() else {
+                throw ClusterAssignmentStateError.invalidAuthority
+            }
+            let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            guard plan.providerID == .appleContainerization, plan.projectID == group.projectID,
+                  !plan.nodes.contains(where: { $0.action == .promote || $0.action == .retire }) else { return false }
+            let manifest = try ManifestValidator.validated(current.inputs.canonicalManifest)
+            let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(current.inputs.canonicalPlacementMapJSON.utf8))
+            guard let scope = plan.clusterScope, placements.projectUUID == project,
+                  plan.projectResourceUUID == project.uuidString.lowercased(), plan.command == .up,
+                  plan.planSHA256 == current.binding.nodePlanSHA256, plan.manifestSHA256 == current.binding.manifestSHA256,
+                  scope.nodeUUID == current.nodeUUID, scope.operationUUID == current.clusterOperationUUID,
+                  scope.assignmentGeneration == current.binding.generation, scope.fencingToken == current.binding.fencingToken,
+                  scope.placementMapSHA256 == current.binding.placementMapSHA256 else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            let slice = try ManifestRuntimeMapper.mapClusterSlice(
+                manifest, placements: placements, nodeUUID: current.nodeUUID,
+                controlNodeUUID: current.controlNodeUUID, schedulerAdmissionValidated: true
+            )
+            let steps = try store.operationGroupSteps.load(groupID: group.id).filter { $0.direction == .forward }
+            let verified = Dictionary(grouping: steps, by: \.stepKey).compactMapValues(\.last)
+            let starts = plan.nodes.filter { $0.action == .start && verified[$0.key]?.status == .succeeded }
+            guard !starts.isEmpty else { return false }
+            let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
+            let capability = try await runtime.capabilitySnapshot()
+            let inventory = try await runtime.inventory()
+            guard capability.descriptor.providerID == .appleContainerization,
+                  capability.canonicalSHA256 == plan.capabilitySHA256,
+                  inventory.authority == .appleContainerizationRuntimeList else { return false }
+            let owners = try store.ownership.clusterContainers(projectUUID: project, nodeUUID: current.nodeUUID)
+            let ownershipPlacements = try slice.ownershipPlacements()
+            let replicas = slice.mapping.desiredState.services.compactMap {
+                Self.replica(desired: $0, placement: ownershipPlacements[$0.identity], plan: plan, owners: owners, inventory: inventory)
+            }
+            let definitions = Dictionary(uniqueKeysWithValues: manifest.services.map { ($0.name, $0) })
+            let ordered = replicas.sorted { lhs, rhs in
+                let left = definitions[lhs.desired.logicalServiceName]?.restart?.priority ?? 0
+                let right = definitions[rhs.desired.logicalServiceName]?.restart?.priority ?? 0
+                if left != right { return left > right }
+                return (lhs.desired.logicalServiceName, lhs.desired.replicaIndex)
+                    < (rhs.desired.logicalServiceName, rhs.desired.replicaIndex)
+            }
+            for replica in ordered {
+                let service = replica.desired.logicalServiceName
+                guard let definition = definitions[service], definition.secretEnv.isEmpty,
+                      definition.mounts.isEmpty, definition.volumes.isEmpty, replica.desired.mounts.isEmpty,
+                      !slice.completionServices.contains(service),
+                      let exit = Self.eligibleExit(native: replica.native, policy: replica.desired.restartPolicy),
+                      starts.contains(where: { Self.matches($0, replica: replica) }),
+                      Self.dependenciesAreReady(for: replica, slice: slice, replicas: replicas) else { continue }
+                let scope = ClusterWorkerRestartAdmission.Scope(
+                    credential: credential, assignment: current, group: group, owner: replica.owner, exit: exit
+                )
+                guard try !admission.isPlacementHeld(scope) else { continue }
+                let policy = RestartBudgetPolicy(service: definition.restart, project: manifest.restartBudget)
+                if try await restart(
+                    replica, using: runtime, scope: scope, assignment: current, plan: plan,
+                    exit: exit, budget: policy, requireOrdinaryMode: requireOrdinaryMode
+                ) { return true }
+            }
+            return false
+        }
+    }
+
+    private func restart(
+        _ replica: Replica, using runtime: any RuntimeAdapter, scope: ClusterWorkerRestartAdmission.Scope,
+        assignment: ClusterAcceptedAssignment, plan: LifecyclePlan, exit: RuntimeExitedInstance, budget: RestartBudgetPolicy,
+        requireOrdinaryMode: @escaping @Sendable () throws -> Void
+    ) async throws -> Bool {
+        let operation = scope.operationID
+        try requireOrdinaryMode()
+        let reserved = try admission.hasAttempt(operation)
+        guard try reserved || reserveBudget(for: replica, scope: scope, projectID: plan.projectID, budget: budget)
+        else { return false }
+        try Task.checkCancellation()
+        try requireOrdinaryMode()
+        guard try admission.claim(scope) else { return false }
+
+        let owner = replica.owner
+        let context = RuntimeMutationContext(
+            providerID: plan.providerID, capabilitySHA256: plan.capabilitySHA256, operationID: operation,
+            resourceUUID: owner.resourceUUID, resourceGeneration: owner.resourceGeneration,
+            projectResourceUUID: plan.projectResourceUUID, projectGeneration: owner.projectGeneration,
+            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken, clusterNodeUUID: assignment.nodeUUID
+        )
+        do {
+            try await RuntimeActivationAuthority.$validator.withValue({
+                try Task.checkCancellation()
+                try requireOrdinaryMode()
+                try admission.requireClaimed(scope)
+            }) {
+                try RuntimeActivationAuthority.validate()
+                _ = try await runtime.execute(
+                    PlannedRuntimeAction(
+                        kind: .start, identity: replica.desired.identity, resourceIdentifier: owner.resourceIdentifier,
+                        isDestructive: false, expectedExitedInstance: exit, summary: "Restart the exact exited assigned replica."
+                    ),
+                    confirmation: RuntimeMutationConfirmation(
+                        confirmed: true, reason: "Current persisted worker assignment restart",
+                        planHash: plan.planSHA256, manifestHash: plan.manifestSHA256, context: context
+                    )
+                )
+            }
+        } catch {
+            try Task.checkCancellation()
+            let evidence = try? await runtime.inventory()
+            try Task.checkCancellation()
+            guard let expected = exit.restartSuccessorID(resourceUUID: owner.resourceUUID, operationID: operation),
+                  let evidence, evidence.authority == .appleContainerizationRuntimeList,
+                  let restarted = Self.replica(desired: replica.desired, placement: owner.clusterPlacement,
+                                               plan: plan, owners: [owner], inventory: evidence),
+                  restarted.native.runtimeID == expected, restarted.native.lifecycle == .running else {
+                throw error
+            }
+            try requireOrdinaryMode()
+            try admission.requireClaimed(scope)
+        }
+        return true
+    }
+
+    private func reserveBudget(
+        for replica: Replica, scope: ClusterWorkerRestartAdmission.Scope, projectID: String, budget: RestartBudgetPolicy
+    ) throws -> Bool {
+        let service = replica.desired.logicalServiceName
+        let formatter = ISO8601DateFormatter()
+        let now = Date()
+        let timestamp = formatter.string(from: now)
+        let windowStart = formatter.string(from: now.addingTimeInterval(-TimeInterval(budget.projectWindowSeconds)))
+        let count = try store.restartAttempts.admittedCount(projectID: projectID, since: windowStart)
+        let previous = try store.restartPolicies.load(projectID: projectID, serviceName: service)
+        let state = RestartPolicyEvaluator.preparedState(
+            id: previous?.id ?? UUID().uuidString.lowercased(), projectID: projectID, serviceName: service,
+            restartPolicy: replica.desired.restartPolicy, policy: budget, observedLifecycle: .exited, observedHealth: nil,
+            previous: previous, projectCapacityAvailable: count < budget.projectMaxAttempts, timestamp: timestamp
+        )
+        guard state.status == .active, state.attemptCount < budget.maxAttempts else {
+            if state.status != previous?.status, state.status == .crashLoopBlocked || state.status == .projectBudgetBlocked {
+                try store.restartPolicies.recordTransition(
+                    state: state,
+                    history: RestartAttemptHistoryRecord(
+                        id: UUID().uuidString.lowercased(), projectID: projectID, serviceName: service,
+                        reasonClass: state.reasonClass, decision: state.status == .crashLoopBlocked ? .hold : .denied,
+                        attemptNumber: state.attemptCount, projectAttemptNumber: count, admitted: false, holdToken: state.holdToken,
+                        releaseGeneration: state.releaseGeneration, occurredAt: timestamp, policySHA256: state.policySHA256,
+                        metadataJSONRedacted: state.metadataJSONRedacted
+                    )
+                )
+            }
+            return false
+        }
+        let attempt = RestartPolicyEvaluator.admittedAttempt(
+            state: state, projectAttemptNumber: count + 1, operationID: scope.operationID, failed: false,
+            reasonOverride: .processExit, timestamp: timestamp, historyID: scope.operationID
+        )
+        return try admission.reserve(scope, state: attempt.state, history: attempt.history, projectWindowStart: windowStart)
+    }
+
+    private static func matches(_ start: LifecyclePlanNode, replica: Replica) -> Bool {
+        let owner = replica.owner
+        return start.resourceUUID == owner.resourceUUID && start.resourceIdentifier == owner.resourceIdentifier
+            && start.resourceGeneration == owner.resourceGeneration && start.fencingToken == owner.fencingToken
+            && start.clusterPlacement == owner.clusterPlacement && start.serviceName == replica.desired.identity.displayName
+    }
+
+    private static func replica(
+        desired: DesiredRuntimeService, placement: ClusterOwnershipPlacement?, plan: LifecyclePlan,
+        owners: [OwnershipRecord], inventory: RuntimeInventory
+    ) -> Replica? {
+        guard let placement else { return nil }
+        let matches = owners.filter { $0.clusterPlacement == placement && $0.serviceName == desired.logicalServiceName }
+        guard matches.count == 1, let owner = matches.first, owner.projectID == plan.projectID,
+              owner.projectResourceUUID == plan.projectResourceUUID, owner.projectGeneration == plan.projectGeneration,
+              owner.providerGeneration == plan.providerGeneration, owner.fencingToken == plan.clusterScope?.fencingToken.uuidString.lowercased(),
+              RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == .appleContainerization else { return nil }
+        let candidates = inventory.containers.filter { $0.name == owner.resourceIdentifier || $0.ownership?.resourceUUID == owner.resourceUUID }
+        let expected = RuntimeInventoryOwnershipEvidence(
+            resourceUUID: owner.resourceUUID, projectUUID: plan.projectResourceUUID, resourceGeneration: owner.resourceGeneration,
+            projectGeneration: owner.projectGeneration, providerID: plan.providerID,
+            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken
+        )
+        guard candidates.count == 1, let container = candidates.first, container.name == owner.resourceIdentifier,
+              container.ownership == expected,
+              RuntimeManagedResourceIdentity.labelsMatch(
+                  Dictionary(uniqueKeysWithValues: container.labels.map { ($0.key, $0.value) }),
+                  identity: desired.identity, resourceIdentifier: owner.resourceIdentifier
+              ) else { return nil }
+        return Replica(desired: desired, owner: owner, native: container)
+    }
+
+    static func eligibleExit(native: RuntimeInventoryContainer, policy: RuntimeRestartPolicy) -> RuntimeExitedInstance? {
+        guard native.lifecycle == .exited, let exit = native.initExit,
+              policy == .unlessStopped || (policy == .onFailure && exit.exitCode != 0) else { return nil }
+        let proof = RuntimeExitedInstance(runtimeInstanceID: native.runtimeID, initExit: exit)
+        return proof.isValid ? proof : nil
+    }
+
+    private static func dependenciesAreReady(for replica: Replica, slice: ClusterPlacementSlice, replicas: [Replica]) -> Bool {
+        guard !slice.remoteDependencies.contains(where: { $0.dependent == replica.desired.identity }) else { return false }
+        return replica.desired.dependencies.allSatisfy { dependency in
+            let expected = slice.replicas.filter { $0.serviceName == dependency.serviceName }
+            let observed = replicas.filter { $0.desired.logicalServiceName == dependency.serviceName }
+            guard !expected.isEmpty, observed.count == expected.count else { return false }
+            return observed.allSatisfy { prerequisite in
+                switch dependency.condition {
+                case .started: prerequisite.native.lifecycle == .running
+                case .ready: prerequisite.native.lifecycle == .running && prerequisite.native.health.state == .healthy
+                case .completed: prerequisite.native.lifecycle == .exited && prerequisite.native.initExit?.exitCode == 0
+                }
+            }
+        }
+    }
+}

@@ -10,11 +10,13 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
     package let down: Down?
 
     package struct Down: Codable, Equatable, Sendable {
+        package let assignmentUUID: UUID
         package let previousAssignmentUUID: UUID
         package let previousOperationUUID: UUID
         package let scheduleSHA256: String
 
-        package init(previousAssignmentUUID: UUID, previousOperationUUID: UUID, scheduleSHA256: String) {
+        package init(assignmentUUID: UUID, previousAssignmentUUID: UUID, previousOperationUUID: UUID, scheduleSHA256: String) {
+            self.assignmentUUID = assignmentUUID
             self.previousAssignmentUUID = previousAssignmentUUID
             self.previousOperationUUID = previousOperationUUID
             self.scheduleSHA256 = scheduleSHA256
@@ -48,6 +50,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         }
         if let down {
             guard command == .down, assignmentGeneration > 1, down.previousOperationUUID != operationUUID,
+                  down.assignmentUUID != down.previousAssignmentUUID,
                   down.scheduleSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
                 throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent cluster teardown scope.")
             }

@@ -123,8 +123,8 @@ enum LifecycleCLIParser {
                 )
                 index += 2
             case "--cluster":
-                guard command == .up, !cluster else {
-                    throw CLIUsageError("--cluster is available once on up.")
+                guard (command == .up || command == .down), !cluster else {
+                    throw CLIUsageError("--cluster is available once on up and down.")
                 }
                 cluster = true
                 index += 1

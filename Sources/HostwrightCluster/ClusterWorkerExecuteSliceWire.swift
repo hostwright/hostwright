@@ -32,6 +32,7 @@ enum ClusterWorkerExecuteSliceWire {
         func validate() throws {
             try slice.validate()
             guard confirmation.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+                  slice.down == nil || slice.down?.wave != nil,
                   slice.binding.map({ $0.nodePlanSHA256 == confirmation }) ?? true else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }

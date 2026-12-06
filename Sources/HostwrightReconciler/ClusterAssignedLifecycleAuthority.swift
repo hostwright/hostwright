@@ -1,16 +1,29 @@
 import Foundation
+import HostwrightManifest
 import HostwrightState
+
+package struct ClusterAssignedDownWave: Sendable {
+    package let predecessor: ClusterAssignmentBinding
+    package let index: Int
+
+    package init(predecessor: ClusterAssignmentBinding, index: Int) {
+        self.predecessor = predecessor
+        self.index = index
+    }
+}
 
 struct ClusterAssignedLifecycleAuthority: Sendable {
     private let journal: ClusterWorkerAssignmentJournal
     private let assignment: ClusterAcceptedAssignment
     private let session: ClusterWorkerAssignmentAuthority
+    private let wavePlacements: [UUID: ClusterOwnershipPlacement]?
+    private let earlierPlacements: [UUID: ClusterOwnershipPlacement]
     let facts: ClusterDependencyFactRepository
     let factScope: ClusterDependencyFactScope
 
     init(
         assignment: ClusterAcceptedAssignment, session: ClusterWorkerAssignmentAuthority,
-        store: SQLiteStateStore, plan: LifecyclePlan
+        store: SQLiteStateStore, plan: LifecyclePlan, downWave: ClusterAssignedDownWave? = nil
     ) throws {
         let binding = assignment.binding
         guard let scope = plan.clusterScope,
@@ -21,7 +34,31 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
               scope.nodeUUID == assignment.nodeUUID, scope.operationUUID == assignment.clusterOperationUUID else {
             throw ClusterAssignmentStateError.invalidBinding
         }
-        journal = ClusterWorkerAssignmentJournal(store: store)
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        if let downWave {
+            guard let down = scope.down, down.assignmentUUID == binding.assignmentUUID,
+                  down.previousAssignmentUUID == downWave.predecessor.assignmentUUID else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            let previous = try journal.predecessorForDown(downWave.predecessor, operationUUID: down.previousOperationUUID,
+                                                          successor: assignment, authority: session)
+            let manifest = try ManifestValidator.validated(previous.inputs.canonicalManifest)
+            let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(previous.inputs.canonicalPlacementMapJSON.utf8))
+            let schedule = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: previous.controlNodeUUID)
+                .downReplicaSchedule()
+            guard try schedule.sha256() == down.scheduleSHA256, schedule.waves.indices.contains(downWave.index) else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            let wave = schedule.waves[downWave.index].filter { $0.nodeUUID == assignment.nodeUUID }
+            guard !wave.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+            wavePlacements = Dictionary(uniqueKeysWithValues: wave.map { ($0.placementID, $0) })
+            earlierPlacements = Dictionary(uniqueKeysWithValues: schedule.waves.prefix(downWave.index).joined()
+                .filter { $0.nodeUUID == assignment.nodeUUID }.map { ($0.placementID, $0) })
+        } else {
+            wavePlacements = nil
+            earlierPlacements = [:]
+        }
+        self.journal = journal
         self.assignment = assignment
         self.session = session
         facts = ClusterDependencyFactRepository(store: store)
@@ -32,12 +69,40 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         try journal.requireCurrent(assignment, authority: session)
     }
 
+    func isOutsideDownWave(_ node: LifecyclePlanNode) -> Bool {
+        guard let wavePlacements else { return false }
+        return node.clusterPlacement.map { wavePlacements[$0.placementID] != $0 } ?? true
+    }
+
+    func firstUnverifiedEarlierDownNode(in plan: LifecyclePlan, completed: Set<String>) -> LifecyclePlanNode? {
+        guard !earlierPlacements.isEmpty else { return nil }
+        return plan.nodes.first { node in
+            !completed.contains(node.key) && node.clusterPlacement.map { earlierPlacements[$0.placementID] == $0 } == true
+        }
+    }
+
+    func executionWave(
+        from ready: [LifecyclePlanNode], plan: LifecyclePlan, loadSteps: () throws -> [OperationGroupStepRecord]
+    ) throws -> [LifecyclePlanNode] {
+        let blocked = try blockedNodes(in: ready, plan: plan, now: Date())
+        guard let firstBlocked = blocked.first else { return Array(ready.prefix(plan.parallelism)) }
+        let blockedKeys = Set(blocked.map(\.key))
+        let steps = try loadSteps().filter { $0.direction == .forward }
+        let latest = Dictionary(grouping: steps, by: \.stepKey).compactMapValues(\.last)
+        // Reobserve work already in flight before starting an independent effect.
+        let recovery = ready.filter { latest[$0.key]?.status == .started || latest[$0.key]?.status == .failed }
+        if !recovery.isEmpty { return Array(recovery.prefix(plan.parallelism)) }
+        let eligible = ready.filter { !blockedKeys.contains($0.key) }
+        return eligible.isEmpty ? [firstBlocked] : Array(eligible.prefix(plan.parallelism))
+    }
+
     func blockedNodes(in nodes: [LifecyclePlanNode], plan: LifecyclePlan, now: Date) throws -> [LifecyclePlanNode] {
         guard let scope = plan.clusterScope else { throw ClusterAssignmentStateError.invalidBinding }
         try requireCurrent()
         let gatesByPlacement = Dictionary(grouping: scope.remoteGates, by: \.waitingPlacementID)
         return try nodes.filter { node in
             guard let placement = node.clusterPlacement else { throw ClusterAssignmentStateError.invalidBinding }
+            if isOutsideDownWave(node) { return true }
             for gate in gatesByPlacement[placement.placementID, default: []] {
                 guard let fact = try facts.freshFact(target: gate.required, scope: factScope, now: now),
                       try gate.matches(fact, operationUUID: scope.operationUUID) else { return true }

@@ -95,6 +95,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
+    private let teardown: DaemonClusterDownCommand
     private let pending = Mutex<[String: Pending]>([:])
 
     init(
@@ -105,11 +106,15 @@ final class DaemonClusterLifecycleCommand: Sendable {
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
         dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
+        teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization)
     }
 
     func run(
         _ options: LifecycleCLIOptions, text: String, subject: String, caller: ClusterLifecycleCaller? = nil
     ) async throws -> CLIRunResult {
+        if options.command == .down {
+            return try await teardown.run(options, text: text, subject: subject, caller: caller)
+        }
         guard options.command == .up, options.cluster, options.serviceNames.isEmpty, options.stateDatabasePath == nil,
               options.runtimeProvider == .automatic, options.workloadProfileID == nil,
               options.dryRun == (options.confirmationPlanSHA256 == nil),

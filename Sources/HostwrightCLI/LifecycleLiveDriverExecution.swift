@@ -16,6 +16,7 @@ struct ClusterLifecycleExecutionContext: Sendable {
     let assignment: ClusterAcceptedAssignment
     let sessionAuthority: ClusterWorkerAssignmentAuthority
     var requireRecoveryAuthority: (@Sendable () throws -> Void)? = nil
+    var downWave: ClusterAssignedDownWave? = nil
 }
 
 extension LifecycleLiveDriver {
@@ -327,7 +328,7 @@ extension LifecycleLiveDriver {
             if let cluster {
                 return try await executor.executeAssigned(
                     plan: compiled.plan, binding: cluster.assignment.binding, authority: cluster.sessionAuthority,
-                    groupID: groupID, lockOwner: "hostwright-worker:\(operationID)"
+                    groupID: groupID, lockOwner: "hostwright-worker:\(operationID)", downWave: cluster.downWave
                 )
             }
             return try await executor.execute(

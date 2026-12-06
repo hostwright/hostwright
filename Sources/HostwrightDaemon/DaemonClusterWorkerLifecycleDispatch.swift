@@ -291,7 +291,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         return (slices, graph)
     }
 
-    private func currentLink(node: UUID, authority: ClusterWorkerRemovalAuthority) throws -> DaemonClusterControlLinks.Link {
+    func currentLink(node: UUID, authority: ClusterWorkerRemovalAuthority) throws -> DaemonClusterControlLinks.Link {
         guard let link = links.link(for: node), link.authority == authority else { throw DispatchError.workerUnavailable(node) }
         try repository.requireActiveWorker(node, authority: authority, presentedLeaf: .server(link.session.worker.certificateSHA256))
         return link

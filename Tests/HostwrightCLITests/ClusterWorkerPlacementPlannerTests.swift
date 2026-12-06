@@ -69,7 +69,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             let generations: [UUID: Int64] = [fixture.control: 8, fixture.worker: 2]
             func scope(previousOperation: UUID, digest: String, mode: MultiServiceReconciliationMode = .down) throws -> ClusterLifecyclePlanScope {
                 try ClusterWorkerPlacementPlanner.placement(for: input, assignmentGenerations: generations, mode: mode,
-                    down: .init(previousAssignmentUUID: previous.assignmentUUID, previousOperationUUID: previousOperation,
+                    down: .init(assignmentUUID: down.assignmentUUID, previousAssignmentUUID: previous.assignmentUUID, previousOperationUUID: previousOperation,
                                 scheduleSHA256: digest)).scope
             }
             func plan(_ scope: ClusterLifecyclePlanScope, command: LifecycleCommand = .down) throws -> LifecyclePlan {
@@ -293,6 +293,82 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         let unverifiedExit = try await collect(lifecycle: .exited, exactOwner: true, health: noNativeProbes)
         XCTAssertEqual(unverifiedExit.state, .unavailable)
         XCTAssertNil(unverifiedExit.resourceUUID)
+    }
+
+    func testAssignedDownRunsOnlyTheConfirmedWaveAndResumesWithoutRepeatingStops() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("cluster-down-wave-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = root.appendingPathComponent("worker.sqlite").path
+        let worker = try Worker(store: SQLiteStateStore(path: database))
+        try worker.registerProject()
+        let authority = try worker.sessionAuthority()
+        let journal = ClusterWorkerAssignmentJournal(store: worker.store)
+        let before = try worker.offer(generation: 1, includeIndependentService: true, independentJob: true)
+        let previous = try before.confirmed(nodePlanSHA256: String(repeating: "a", count: 64))
+        _ = try journal.accept(previous, inputs: before.inputs, operationUUID: worker.operation, authority: authority)
+        let manifest = try ManifestValidator.validated(before.inputs.canonicalManifest)
+        let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(before.inputs.canonicalPlacementMapJSON.utf8))
+        let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: worker.control)
+        let schedule = try graph.downReplicaSchedule()
+        let digest = try schedule.sha256()
+        let first = try XCTUnwrap(schedule.waves[0].first { $0.nodeUUID == worker.worker })
+        let second = try XCTUnwrap(schedule.waves[1].first { $0.nodeUUID == worker.worker })
+        let operation = UUID()
+        let assignment = UUID()
+        let fence = UUID()
+        let actions = try [("stop-web", first), ("stop-audit", second)].map { key, placement in
+            try LifecyclePlanNode(key: key, action: .stop, resourceUUID: placement.placementID.uuidString.lowercased(),
+                                  resourceGeneration: 1, fencingToken: fence.uuidString.lowercased(), clusterPlacement: placement)
+        }
+        let plan = try LifecyclePlan(
+            command: .down, projectID: "project-demo", projectName: "demo", projectResourceUUID: worker.project.uuidString.lowercased(),
+            projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+            manifestSHA256: before.inputs.manifestSHA256, observationSHA256: digest, capabilitySHA256: digest,
+            nodes: actions, clusterScope: .init(nodeUUID: worker.worker, assignmentGeneration: 2,
+                placementMapSHA256: before.inputs.placementMapSHA256, fencingToken: fence, operationUUID: operation, remoteGates: [],
+                down: .init(assignmentUUID: assignment, previousAssignmentUUID: previous.assignmentUUID,
+                            previousOperationUUID: worker.operation, scheduleSHA256: digest))
+        )
+        let binding = try ClusterAssignmentBinding(
+            assignmentUUID: assignment, projectUUID: worker.project, generation: 2, fencingToken: fence,
+            manifestSHA256: before.inputs.manifestSHA256, placementMapSHA256: before.inputs.placementMapSHA256, nodePlanSHA256: plan.planSHA256
+        )
+        let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+        _ = try journal.acceptDown(binding, replacing: previous, previousOperation: worker.operation, inputs: before.inputs,
+                                   operationUUID: operation, authority: authority, intent: intent, requireLiveSession: {})
+        let effects = RecordingGateEffects()
+        func execute(_ wave: ClusterAssignedDownWave?) async throws -> LifecycleSagaExecutionResult {
+            try await LifecycleSagaExecutor(store: SQLiteStateStore(path: database), effects: effects, validator: effects).executeAssigned(
+                plan: plan, binding: binding, authority: authority, groupID: intent.id, lockOwner: "worker-down-test", downWave: wave
+            )
+        }
+        let invalidWaves: [ClusterAssignedDownWave?] = [nil, .init(predecessor: previous, index: schedule.waves.count)]
+        for wave in invalidWaves {
+            do {
+                _ = try await execute(wave)
+                XCTFail("A missing or invalid wave must be refused before any stop.")
+            } catch {
+                XCTAssertEqual(error as? ClusterAssignmentStateError, .invalidBinding)
+            }
+        }
+        let premature = try await execute(.init(predecessor: previous, index: 1))
+        XCTAssertEqual(premature.status, .interrupted)
+        XCTAssertTrue(premature.completedNodeKeys.isEmpty)
+        let prematureEffects = await effects.applied
+        XCTAssertTrue(prematureEffects.isEmpty)
+        let outcome = try await execute(.init(predecessor: previous, index: 0))
+        XCTAssertEqual(outcome.status, .interrupted)
+        XCTAssertTrue(outcome.checkpoint.hasSuffix(":cluster-teardown-wave-wait"))
+        let replay = try await execute(.init(predecessor: previous, index: 0))
+        XCTAssertEqual(replay.completedNodeKeys, outcome.completedNodeKeys)
+        let firstEffects = await effects.applied
+        XCTAssertEqual(firstEffects, ["stop-web"])
+        let completed = try await execute(.init(predecessor: previous, index: 1))
+        XCTAssertEqual(completed.status, .succeeded)
+        XCTAssertEqual(completed.groupID, outcome.groupID)
+        let allEffects = await effects.applied
+        XCTAssertEqual(allEffects, ["stop-web", "stop-audit"])
     }
 
     func testRemoteGateDoesNotHoldIndependentWorkInTheSameWorkerSlice() async throws {
@@ -671,6 +747,64 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertEqual(replay.status, .alreadySucceeded)
             XCTAssertEqual(replay.groupID, first.groupID)
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, runtime.mutations)
+
+            try fixture.wait { await fixture.adapter.setPreserveExistingOwnershipFenceOnMutation(true) }
+            let downOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: worker.project, generation: 2,
+                                                       fencingToken: UUID(), inputs: offer.inputs)
+            let manifest = try ManifestValidator.validated(offer.inputs.canonicalManifest)
+            let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(offer.inputs.canonicalPlacementMapJSON.utf8))
+            let schedule = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: worker.control)
+                .downReplicaSchedule()
+            let scheduleDigest = try schedule.sha256()
+            let downOperation = UUID()
+            let nextGenerations: [UUID: Int64] = [worker.worker: 2, worker.control: 8]
+            let downPreview = try engine.previewDown(options: fixture.options(command: .down, dryRun: true), offer: downOffer,
+                operationUUID: downOperation, assignmentGenerations: nextGenerations, predecessor: binding,
+                previousOperation: worker.operation, scheduleSHA256: scheduleDigest, authority: authority)
+            let downOptions = fixture.options(command: .down, dryRun: false, confirmation: downPreview.planSHA256)
+            let stopWave = try XCTUnwrap(schedule.waves.firstIndex { $0.contains { $0.placementID == gate.waitingPlacementID } })
+            let downBinding = try downOffer.confirmed(nodePlanSHA256: downPreview.planSHA256)
+            func executeDown() throws -> LifecycleSagaExecutionResult {
+                try fixture.wait {
+                    try await engine.executeDownOffer(options: downOptions, offer: downOffer, operationUUID: downOperation,
+                        assignmentGenerations: nextGenerations, previousOperation: worker.operation, scheduleSHA256: scheduleDigest,
+                        wave: .init(predecessor: binding, index: stopWave), authority: authority, requireLiveSession: {})
+                }
+            }
+            let downResult = try executeDown()
+            let downTarget = try ClusterDependencyTarget(projectUUID: worker.project, nodeUUID: worker.worker, placementID: gate.waitingPlacementID,
+                placementEpoch: XCTUnwrap(dependent.clusterPlacement?.epoch), assignmentGeneration: 2)
+            let stopped = try fixture.wait {
+                try await collection.collect([downTarget], binding: downBinding, operationUUID: downOperation, authority: authority)
+            }
+            let stepStatuses = try worker.store.operationGroupSteps.load(groupID: downResult.groupID).map { "\($0.stepKey)=\($0.status.rawValue)" }
+            XCTAssertEqual(stopped.map(\.state), [.stopped],
+                "\(downResult.status) \(downResult.checkpoint) \(downResult.recoveryHintRedacted) \(stepStatuses)")
+            XCTAssertEqual(stopped.map(\.resourceUUID), [gate.waitingPlacementID])
+            let stoppedRuntime = try fixture.adapterSnapshot()
+            XCTAssertEqual(stoppedRuntime.mutations, runtime.mutations + [.stop])
+            _ = try executeDown()
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, stoppedRuntime.mutations)
+            let nativeOwner = RuntimeInventoryOwnershipEvidence(resourceUUID: dependent.resourceUUID, projectUUID: worker.project.uuidString.lowercased(),
+                resourceGeneration: dependent.resourceGeneration, projectGeneration: dependent.projectGeneration,
+                providerID: .appleContainerCLI, providerGeneration: dependent.providerGeneration, fencingToken: dependent.fencingToken)
+            try fixture.wait {
+                await fixture.adapter.seedRecoveryResource(
+                    desired: .init(identity: .init(projectName: "demo", serviceName: "web", instanceName: "replica-1"), image: "local/web:latest"),
+                    resourceIdentifier: dependent.resourceIdentifier, lifecycle: .running, ownership: nativeOwner
+                )
+            }
+            _ = try executeDown()
+            let runningAgain = try fixture.wait {
+                try await collection.collect([downTarget], binding: downBinding, operationUUID: downOperation, authority: authority)
+            }
+            XCTAssertEqual(runningAgain.map(\.state), [.ready])
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, stoppedRuntime.mutations)
+            try fixture.wait { await fixture.adapter.removeRuntimeResource(resourceUUID: dependent.resourceUUID) }
+            let absent = try fixture.wait {
+                try await collection.collect([downTarget], binding: downBinding, operationUUID: downOperation, authority: authority)
+            }
+            XCTAssertEqual(absent.map(\.state), [.unavailable])
         }
     }
 

@@ -106,7 +106,8 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
             manifest: manifest, placements: placements, controlNodeUUID: input.controlNodeUUID
         )
         if let down {
-            guard mode == .down, try graph.downReplicaSchedule().sha256() == down.scheduleSHA256 else {
+            guard mode == .down, down.assignmentUUID == input.assignmentUUID,
+                  try graph.downReplicaSchedule().sha256() == down.scheduleSHA256 else {
                 throw ClusterPlanCommitmentError.confirmationMismatch
             }
         }

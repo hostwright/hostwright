@@ -4,7 +4,9 @@ import HostwrightState
 
 extension LifecycleSagaExecutor {
     package static func acceptedWorkerIntent(_ plan: LifecyclePlan) throws -> OperationGroupRecord {
-        guard plan.command == .up, let scope = plan.clusterScope else { throw ClusterAssignmentStateError.invalidBinding }
+        guard let scope = plan.clusterScope, plan.command == .up || (plan.command == .down && scope.down != nil) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
         return try intentRecord(
             plan: plan, operationID: scope.operationUUID.uuidString.lowercased(),
             groupID: HostwrightResourceUUID.legacy(kind: "lifecycle-group", identifier: plan.planSHA256),

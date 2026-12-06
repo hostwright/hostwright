@@ -39,6 +39,7 @@ package struct ClusterAssignmentOffer: Codable, Equatable, Sendable {
 }
 
 package struct ClusterAssignmentPlanningInput: Sendable {
+    package let assignmentUUID: UUID
     package let projectUUID: UUID
     package let generation: Int64
     package let fencingToken: UUID
@@ -48,6 +49,7 @@ package struct ClusterAssignmentPlanningInput: Sendable {
     package let operationUUID: UUID
 
     package init(accepted: ClusterAcceptedAssignment) {
+        assignmentUUID = accepted.binding.assignmentUUID
         projectUUID = accepted.binding.projectUUID
         generation = accepted.binding.generation
         fencingToken = accepted.binding.fencingToken
@@ -58,6 +60,7 @@ package struct ClusterAssignmentPlanningInput: Sendable {
     }
 
     init(offer: ClusterAssignmentOffer, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority) {
+        assignmentUUID = offer.assignmentUUID
         projectUUID = offer.projectUUID
         generation = offer.generation
         fencingToken = offer.fencingToken

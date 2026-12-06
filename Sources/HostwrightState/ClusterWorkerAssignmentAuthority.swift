@@ -3,8 +3,8 @@ import HostwrightCore
 
 package struct ClusterWorkerAssignmentAuthority: Sendable {
     let clusterUUID: UUID
-    let nodeUUID: UUID
-    let controlNodeUUID: UUID
+    package let nodeUUID: UUID
+    package let controlNodeUUID: UUID
     let caSHA256: String
     let certificateGeneration: Int64
     let membershipEpoch: Int64

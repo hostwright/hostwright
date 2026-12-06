@@ -160,7 +160,7 @@ package enum ClusterEnrolledHeartbeat {
             link.cancel()
         }
 
-        private func requireUnfenced() throws {
+        package func requireUnfenced() throws {
             guard admission.fenced.withLock({ !$0 }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         }
 

@@ -22,7 +22,13 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult {
         let lifecycle = try planner(target: request.targetNodeUUID, confirmation: confirmation)
-        let result = if let offer = request.offer {
+        let result = if let down = request.down, let wave = down.wave, let offer = request.offer {
+            try await lifecycle.executeDownOffer(
+                options: options, offer: offer, operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
+                previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256,
+                wave: .init(predecessor: down.predecessor, index: wave), authority: authority, requireLiveSession: requireLiveSession
+            )
+        } else if let offer = request.offer, request.down == nil {
             try await lifecycle.executeOffer(
                 options: options, offer: offer, operationUUID: request.operationUUID,
                 assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession

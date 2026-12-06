@@ -71,13 +71,16 @@ public enum CLIControlCommandExecutor {
         let daemonResolvesNode: Bool
         switch command {
         case .nodeRemove, .nodeMetadata:
-            daemonResolvesNode = route.authorizationScope == CLIControlAuthorizationScope(
-                projectIdentifier: nil, resourceIdentifier: nil
-            )
+            daemonResolvesNode = true
+        case .image(let options):
+            daemonResolvesNode = options.clusterNodeIdentifier != nil
         default:
             daemonResolvesNode = false
         }
-        guard authoritativeScope == route.authorizationScope || daemonResolvesNode else {
+        let undeclaredNode = daemonResolvesNode && route.authorizationScope == CLIControlAuthorizationScope(
+            projectIdentifier: nil, resourceIdentifier: nil
+        )
+        guard authoritativeScope == route.authorizationScope || undeclaredNode else {
             throw HostwrightDiagnostic(
                 code: .controlAPIInvalid,
                 message: "The declared CLI authorization scope does not match the daemon-authoritative target."

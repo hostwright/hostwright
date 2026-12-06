@@ -72,11 +72,15 @@ final class DaemonClusterImagePullTests: XCTestCase {
             var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: subject, caller: .init(request: authorized, actor: actor))
             _ = HostwrightDaemonControlService.configureClusterControl(role: .control, store: store, clusterKeychain: nil,
                 links: links, authorization: authorization, environment: &environment)
+            let unscoped = ControlRequestEnvelope(protocolRevision: .current, requestID: "prepare-worker-image",
+                operation: route.operation, timeoutMilliseconds: 30_000, body: route.requestBody())
+            let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: unscoped, environment: environment))
+            XCTAssertEqual(prepared.route.authorizationScope.resourceIdentifier, worker.workerID.uuidString.lowercased())
             XCTAssertThrowsError(try CLIControlCommandExecutor.prepare(request: request(UUID()), environment: environment))
             XCTAssertTrue(captured.withLock { $0.isEmpty })
 
             let result = try CLIControlResultContract.result(
-                from: XCTUnwrap(CLIControlCommandExecutor.execute(request: authorized, environment: environment))
+                from: CLIControlCommandExecutor.execute(prepared: prepared)
             )
             XCTAssertEqual(result.exitCode, 0, result.standardError)
             struct Receipt: Decodable {

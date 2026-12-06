@@ -115,7 +115,13 @@ public enum CLIControlAuthorizationScopeResolver {
             projectStateID = explicitProject.hasPrefix("project-")
                 ? explicitProject : "project-\(explicitProject)"
         } else if let manifestPath, !isComposeAuthorizationCommand(command) {
-            let text = try environment.readTextFile(manifestPath)
+            let text = if case .explainPlacement = command {
+                try hostwrightReadBoundedManifestText(
+                    path: manifestPath, maximumBytes: ManifestParser.maximumUTF8Bytes, environment: environment
+                )
+            } else {
+                try environment.readTextFile(manifestPath)
+            }
             guard let project = try ManifestValidator.validated(text).project, !project.isEmpty else {
                 throw HostwrightDiagnostic(
                     code: .manifestValidationFailed,
@@ -196,6 +202,7 @@ public enum CLIControlAuthorizationScopeResolver {
 
     public static func manifestPath(for command: CLICommand) -> String? {
         switch command {
+        case .explainPlacement(let options): return options.manifestPath
         case .runtimeMigrate(let options): return options.manifestPath
         case .exportStack(let path, _), .validate(let path, _),
              .plan(let path, _, _), .status(let path, _, _, _),
@@ -298,6 +305,7 @@ public enum CLIControlAuthorizationScopeResolver {
         let explicit: String?
         switch command {
         case .runtimeMigrate(let options): explicit = options.stateDatabasePath
+        case .explainPlacement: explicit = nil
         case .status(_, let path, _, _), .apply(_, let path, _, _, _, _),
              .logs(_, _, _, let path, _), .events(let path, _, _, _, _),
              .recovery(_, let path, _, _), .cleanup(_, let path, _, _, _),

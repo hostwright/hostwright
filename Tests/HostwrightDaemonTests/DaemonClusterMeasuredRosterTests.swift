@@ -493,7 +493,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subjectID, timestamp: timestamp)
         let actor = LocalSubject(identifier: subjectID, userID: 501, codeIdentityHash: signingIdentity.codeDirectoryHash)
         let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-two-workers")))
-        func lifecycle(_ state: SQLiteStateStore) -> DaemonClusterLifecycleCommand {
+        @Sendable func lifecycle(_ state: SQLiteStateStore) -> DaemonClusterLifecycleCommand {
             DaemonClusterLifecycleCommand(store: state, links: links, authorization: .init(
                 store: state, rbac: RBACAuthorizationEngine(repository: state.rbac), admission: AdmissionPolicyEngine(repository: state.admission)
             ))
@@ -547,7 +547,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             ), repository: repository)
         }
 
-        func options(_ digest: String? = nil) -> LifecycleCLIOptions {
+        @Sendable func options(_ digest: String? = nil) -> LifecycleCLIOptions {
             LifecycleCLIOptions(
                 command: .up, manifestPath: "two-workers.yaml", confirmationPlanSHA256: digest,
                 dryRun: digest == nil, cluster: true, output: .json
@@ -560,6 +560,12 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         }, executeSlice: { request, confirmation, _, _ in
             firstRequests.withLock { $0.append(request) }
             XCTAssertEqual(confirmation, firstDigest)
+            if request.offer?.projectUUID == project {
+                let snapshot = try await lifecycle(store).run(options(), text: manifest, subject: subjectID)
+                let result = try JSONDecoder().decode(ClusterUpResult.self, from: Data(snapshot.standardOutput.utf8))
+                XCTAssertEqual(result.nodes?.first { $0.nodeUUID == first.workerID }?.outcome, .init(status: .pending))
+                XCTAssertEqual(result.nodeOutcomes.first { $0.nodeUUID == first.workerID }?.status, "pending")
+            }
             return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
         }, pressureProbe: NominalWorkerPressure()) { firstSession, firstTimeout in
             try await register(first, session: firstSession, timeout: firstTimeout)

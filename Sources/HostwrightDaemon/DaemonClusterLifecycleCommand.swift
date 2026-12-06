@@ -184,12 +184,12 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 throw ClusterPlanCommitmentError.confirmationMismatch
             }
             let outcomes = saved.outcomes.map { node, outcome in
-                NodeOutcome(nodeUUID: node, status: outcome.result ?? (outcome.status == .executed ? "alreadySucceeded" : "unconfirmed"),
+                NodeOutcome(nodeUUID: node, status: outcome.result ?? (outcome.status == .executed ? "alreadySucceeded" : outcome.status.rawValue),
                             waitingPlacementID: outcome.waitingPlacementID)
             }.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
             let complete = saved.outcomes.values.allSatisfy { $0.status == .executed }
             return try render(digest: saved.planSHA256, operation: saved.operationUUID, status: complete ? "alreadySucceeded" : "incomplete",
-                              nodes: outcomes, options: options, success: complete, projectUUID: project)
+                              nodes: outcomes, options: options, success: complete, projectUUID: project, savedOutcomes: saved.outcomes)
         }
         guard try store.operationGroups.latest(groupIdempotencyKey: key) == nil else {
             throw HostwrightDiagnostic(code: .daemonConflict, message: "This project already has a confirmed cluster up. Retry its exact plan digest.")
@@ -525,14 +525,17 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     private func render(
         digest: String, operation: UUID, status: String, nodes: [NodeOutcome], options: LifecycleCLIOptions, success: Bool = true,
-        placement: ClusterPlacementMap? = nil, nodePlans: [ClusterNodePlanReference]? = nil, projectUUID: UUID? = nil
+        placement: ClusterPlacementMap? = nil, nodePlans: [ClusterNodePlanReference]? = nil, projectUUID: UUID? = nil,
+        savedOutcomes: [UUID: ClusterInitialUpJournal.Outcome]? = nil
     ) throws -> CLIRunResult {
         let path = "'" + options.manifestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
         let retry = "hostwright up \(path) --cluster --confirm-plan \(digest) --timeout \(options.timeoutSeconds) --parallelism \(options.parallelism)"
         let output = Output(
             clusterPlanSHA256: digest, operationUUID: operation, nodeUUID: nodes.count == 1 ? nodes[0].nodeUUID : nil,
             status: status, nodeOutcomes: nodes, retryCommand: retry, placement: placement, nodePlans: nodePlans, projectUUID: projectUUID,
-            nodes: placement == nil ? nodes.map { .init(nodeUUID: $0.nodeUUID, outcome: $0.journalOutcome) } : nil
+            nodes: placement == nil ? nodes.map { node in
+                .init(nodeUUID: node.nodeUUID, outcome: savedOutcomes?[node.nodeUUID] ?? node.journalOutcome)
+            } : nil
         )
         let rendered: String
         switch options.output {

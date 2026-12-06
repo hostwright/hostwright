@@ -13,7 +13,7 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
 
     func capture(
         _ caller: ClusterLifecycleCaller?, subject: String, project: UUID, digest: String,
-        timeoutSeconds: Int, parallelism: Int
+        timeoutSeconds: Int, parallelism: Int, command: LifecycleCommandKind = .up
     ) throws -> ClusterInitialUpJournal.RecoveryAuthorization {
         guard let caller, caller.actor.identifier == subject else { throw Self.denied }
         let now = Date()
@@ -28,8 +28,17 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         guard try ControlPlaneCanonicalJSON.encode(request).count <= 12_288 else { throw Self.denied }
         let saved = ClusterInitialUpJournal.RecoveryAuthorization(request: request, identityGeneration: identity.generation)
         _ = try require(saved, identity: identity, project: project, digest: digest,
-                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now)
+                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now, command: command)
         return saved
+    }
+
+    func requireDown(
+        _ saved: ClusterInitialUpJournal.RecoveryAuthorization, subject: String, project: UUID, digest: String,
+        timeoutSeconds: Int, parallelism: Int
+    ) throws {
+        let now = Date()
+        _ = try require(saved, identity: activeIdentity(subject, now: now), project: project, digest: digest,
+                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now, command: .down)
     }
 
     func require(_ entry: ClusterInitialUpJournal.Entry) throws -> LifecycleCLIOptions {
@@ -42,16 +51,16 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
 
     private func require(
         _ saved: ClusterInitialUpJournal.RecoveryAuthorization, identity: ControlPeerIdentityRecord, project: UUID,
-        digest: String, timeoutSeconds: Int, parallelism: Int, now: Date
+        digest: String, timeoutSeconds: Int, parallelism: Int, now: Date, command: LifecycleCommandKind = .up
     ) throws -> LifecycleCLIOptions {
         let request = saved.request
         try request.validate()
         let projectID = project.uuidString.lowercased()
-        guard saved.identityGeneration == identity.generation, request.idempotencyKey == nil, request.operation == "up",
+        guard saved.identityGeneration == identity.generation, request.idempotencyKey == nil, request.operation == command.rawValue,
               let route = try CLIControlRoute.validate(request: request), route.mutating,
               route.authorizationScope.projectIdentifier == projectID, route.authorizationScope.resourceIdentifier == nil,
               case .lifecycle(let options) = try CLICommand.parse(arguments: route.arguments),
-              options.command == .up, options.cluster, !options.dryRun, options.confirmationPlanSHA256 == digest,
+              options.command == command, options.cluster, !options.dryRun, options.confirmationPlanSHA256 == digest,
               options.serviceNames.isEmpty, options.stateDatabasePath == nil, options.runtimeProvider == .automatic,
               options.workloadProfileID == nil, options.workloadProfileSHA256 == nil,
               options.timeoutSeconds == timeoutSeconds, options.parallelism == parallelism else { throw Self.denied }
@@ -73,6 +82,6 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
     }
 
     private static var denied: HostwrightDiagnostic {
-        HostwrightDiagnostic(code: .daemonDenied, message: "Cluster Up recovery requires current authorization for the confirmed project.")
+        HostwrightDiagnostic(code: .daemonDenied, message: "Cluster lifecycle execution requires current authorization for the confirmed project.")
     }
 }

@@ -31,6 +31,35 @@ final class ClusterReplicaActionGraphTests: XCTestCase {
         XCTAssertThrowsError(try graph.readyReplicas(direction: .start, completed: [fixture.db], inFlight: [fixture.db]))
     }
 
+    func testDownScheduleBindsReverseReplicaWavesAcrossReturningNode() throws {
+        let fixture = try Fixture()
+        let schedule = try fixture.graph().downReplicaSchedule()
+        let reversed = try fixture.graph(reversed: true).downReplicaSchedule()
+        XCTAssertEqual(schedule, reversed)
+        XCTAssertEqual(try schedule.sha256(), try reversed.sha256())
+        XCTAssertEqual(schedule.waves.map { $0.map(\.nodeUUID) }, [[fixture.control], [fixture.worker], [fixture.control]])
+        XCTAssertEqual(schedule.waves.flatMap { $0.map { $0.placementID.uuidString.lowercased() } },
+                       [fixture.web, fixture.api, fixture.db].map { $0.placementID(projectUUID: fixture.project) })
+
+        let encoded = try JSONEncoder().encode(schedule)
+        let reopened = try JSONDecoder().decode(ClusterDownReplicaSchedule.self, from: encoded)
+        let inputs = try ClusterAssignmentRecoveryInputs(
+            canonicalManifest: ManifestCanonicalEncoder.encode(fixture.manifest),
+            canonicalPlacementMapJSON: String(decoding: JSONEncoder().encode(fixture.placements), as: UTF8.self)
+        )
+        let nodes: Set<UUID> = [fixture.control, fixture.worker]
+        XCTAssertNoThrow(try reopened.requireMatchingPlacements(in: inputs, project: fixture.project, nodes: nodes))
+        XCTAssertThrowsError(try reopened.requireMatchingPlacements(in: inputs, project: fixture.project, nodes: [fixture.control]))
+        XCTAssertThrowsError(try ClusterDownReplicaSchedule(projectUUID: fixture.project, waves: schedule.waves + schedule.waves))
+
+        var waves = schedule.waves
+        let exact = waves[0][0]
+        waves[0] = [try ClusterOwnershipPlacement(nodeUUID: exact.nodeUUID, placementID: exact.placementID, epoch: exact.epoch + 1)]
+        let refenced = try ClusterDownReplicaSchedule(projectUUID: fixture.project, waves: waves)
+        XCTAssertNotEqual(try refenced.sha256(), try reopened.sha256())
+        XCTAssertThrowsError(try refenced.requireMatchingPlacements(in: inputs, project: fixture.project, nodes: nodes))
+    }
+
     func testRemoteGateRequiresExactOperationPlacementAndAssignmentGeneration() throws {
         let fixture = try Fixture()
         let graph = try fixture.graph()

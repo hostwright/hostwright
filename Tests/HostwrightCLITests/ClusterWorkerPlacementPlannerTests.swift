@@ -50,6 +50,46 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertEqual(try fixture.compile(binding, remoteGeneration: 7).planSHA256, first.planSHA256)
             XCTAssertNotEqual(try fixture.compile(binding, remoteGeneration: 8).planSHA256, first.planSHA256)
             XCTAssertEqual(try JSONDecoder().decode(LifecyclePlan.self, from: Data(first.canonicalJSON().utf8)), first)
+            XCTAssertFalse(try first.canonicalJSON().contains("\"down\""))
+        }
+    }
+
+    func testDownPlanBindsThePreviousOperationAndRecomputedSchedule() throws {
+        try withWorker { fixture in
+            let previous = try fixture.accept(generation: 1)
+            let operation = UUID()
+            let down = try fixture.accept(generation: 2, operation: operation)
+            let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
+            let current = try XCTUnwrap(journal.current(project: fixture.project))
+            let input = ClusterAssignmentPlanningInput(accepted: current)
+            let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
+            let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(input.inputs.canonicalPlacementMapJSON.utf8))
+            let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: fixture.control)
+            let digest = try graph.downReplicaSchedule().sha256()
+            let generations: [UUID: Int64] = [fixture.control: 8, fixture.worker: 2]
+            func scope(previousOperation: UUID, digest: String, mode: MultiServiceReconciliationMode = .down) throws -> ClusterLifecyclePlanScope {
+                try ClusterWorkerPlacementPlanner.placement(for: input, assignmentGenerations: generations, mode: mode,
+                    down: .init(previousAssignmentUUID: previous.assignmentUUID, previousOperationUUID: previousOperation,
+                                scheduleSHA256: digest)).scope
+            }
+            func plan(_ scope: ClusterLifecyclePlanScope, command: LifecycleCommand = .down) throws -> LifecyclePlan {
+                try LifecyclePlan(command: command, projectID: "project-demo", projectName: "demo",
+                                  projectResourceUUID: fixture.project.uuidString.lowercased(), projectGeneration: 2,
+                                  providerID: .appleContainerCLI, providerGeneration: 1,
+                                  manifestSHA256: down.manifestSHA256, observationSHA256: digest, capabilitySHA256: digest,
+                                  parallelism: 1, nodes: [], clusterScope: scope)
+            }
+            let confirmedScope = try scope(previousOperation: fixture.operation, digest: digest)
+            let confirmed = try plan(confirmedScope)
+            XCTAssertEqual(confirmedScope.down?.previousAssignmentUUID, previous.assignmentUUID)
+            XCTAssertEqual(try JSONDecoder().decode(LifecyclePlan.self, from: Data(confirmed.canonicalJSON().utf8)), confirmed)
+            XCTAssertNotEqual(try plan(scope(previousOperation: UUID(), digest: digest)).planSHA256, confirmed.planSHA256)
+            XCTAssertThrowsError(try scope(previousOperation: fixture.operation, digest: String(repeating: "c", count: 64))) {
+                XCTAssertEqual($0 as? ClusterPlanCommitmentError, .confirmationMismatch)
+            }
+            XCTAssertThrowsError(try scope(previousOperation: fixture.operation, digest: digest, mode: .up))
+            XCTAssertThrowsError(try plan(confirmedScope, command: .up))
+            XCTAssertThrowsError(try plan(scope(previousOperation: operation, digest: digest)))
         }
     }
 
@@ -406,6 +446,41 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             )) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
+        }
+    }
+
+    func testDownPreviewRequiresTheCurrentPredecessorAndLeavesTheFenceUnchanged() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store)
+            let prior = try worker.accept(generation: 1)
+            let offer = try worker.offer(generation: 2)
+            let manifest = try ManifestValidator.validated(offer.inputs.canonicalManifest)
+            let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(offer.inputs.canonicalPlacementMapJSON.utf8))
+            let schedule = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: worker.control)
+                .downReplicaSchedule().sha256()
+            let planner = ClusterWorkerLifecyclePlanning(environment: fixture.environment)
+            let authority = try worker.sessionAuthority()
+            let options = fixture.options(command: .down, dryRun: true)
+            let operation = UUID()
+            func preview(_ previousOperation: UUID, scheduleSHA256: String) throws -> LifecyclePlan {
+                try planner.previewDown(
+                    options: options, offer: offer, operationUUID: operation,
+                    assignmentGenerations: [worker.worker: 2, worker.control: 8], predecessor: prior,
+                    previousOperation: previousOperation, scheduleSHA256: scheduleSHA256, authority: authority
+                )
+            }
+            XCTAssertThrowsError(try preview(UUID(), scheduleSHA256: schedule)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try preview(worker.operation, scheduleSHA256: String(repeating: "a", count: 64))) {
+                XCTAssertEqual($0 as? ClusterPlanCommitmentError, .confirmationMismatch)
+            }
+            let prepared = try preview(worker.operation, scheduleSHA256: schedule)
+            XCTAssertEqual(prepared.clusterScope?.down?.scheduleSHA256, schedule)
+            XCTAssertEqual(prepared.clusterScope?.assignmentGeneration, 2)
+            XCTAssertEqual(prepared.clusterScope?.fencingToken, offer.fencingToken)
+            XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: fixture.store).current(project: worker.project)?.binding, prior)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
         }
     }
 

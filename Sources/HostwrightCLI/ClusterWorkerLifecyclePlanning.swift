@@ -57,6 +57,41 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         }
     }
 
+    package func previewDown(
+        options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
+        assignmentGenerations: [UUID: Int64], predecessor: ClusterAssignmentBinding, previousOperation: UUID,
+        scheduleSHA256: String, authority: ClusterWorkerAssignmentAuthority
+    ) throws -> LifecyclePlan {
+        guard options.command == .down, options.dryRun, options.confirmationPlanSHA256 == nil,
+              offer.projectUUID == predecessor.projectUUID, predecessor.generation < Int64.max,
+              offer.generation == predecessor.generation + 1, operationUUID != previousOperation else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let store = SQLiteStateStore(configuration: try hostwrightStateStoreConfiguration(
+            explicitPath: options.stateDatabasePath, environment: environment
+        ))
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        guard let previous = try journal.current(project: predecessor.projectUUID), previous.binding == predecessor,
+              previous.clusterOperationUUID == previousOperation, previous.inputs == offer.inputs else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        try journal.requireCurrent(previous, authority: authority)
+        let plan = try journal.preview(offer, operationUUID: operationUUID, authority: authority) { input in
+            let assigned = try ClusterWorkerPlacementPlanner.placement(
+                for: input, assignmentGenerations: assignmentGenerations, mode: .down,
+                down: .init(previousAssignmentUUID: predecessor.assignmentUUID, previousOperationUUID: previousOperation,
+                            scheduleSHA256: scheduleSHA256)
+            )
+            return try prepare(options: options, input: input) { preparation in
+                try LifecycleCommandPlanCompiler().compileOffered(
+                    options: options, preparation: preparation, store: store, input: input, assigned: assigned
+                )
+            }.compiled.plan
+        }
+        try journal.requireCurrent(previous, authority: authority)
+        return plan
+    }
+
     package func executeOffer(
         options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], authority: ClusterWorkerAssignmentAuthority,

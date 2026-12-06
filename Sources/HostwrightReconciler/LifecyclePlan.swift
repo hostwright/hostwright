@@ -193,7 +193,7 @@ public struct LifecyclePlan: Codable, Equatable, Sendable {
             )
         }
         if let clusterScope {
-            try clusterScope.validate(project: projectResourceUUID, nodes: nodes)
+            try clusterScope.validate(command: command, project: projectResourceUUID, nodes: nodes)
         } else if nodes.contains(where: { $0.clusterPlacement != nil }) {
             throw LifecyclePlanError.invalidField("Placement-bound nodes require a cluster scope.")
         }

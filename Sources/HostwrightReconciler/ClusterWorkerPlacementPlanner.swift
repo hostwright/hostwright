@@ -79,7 +79,8 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
     }
 
     package static func placement(
-        for input: ClusterAssignmentPlanningInput, assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode
+        for input: ClusterAssignmentPlanningInput, assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode,
+        down: ClusterLifecyclePlanScope.Down? = nil
     ) throws -> ClusterAssignedPlacement {
         let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
         let placements = try JSONDecoder().decode(
@@ -104,6 +105,11 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         let graph = try ClusterReplicaActionGraph(
             manifest: manifest, placements: placements, controlNodeUUID: input.controlNodeUUID
         )
+        if let down {
+            guard mode == .down, try graph.downReplicaSchedule().sha256() == down.scheduleSHA256 else {
+                throw ClusterPlanCommitmentError.confirmationMismatch
+            }
+        }
         let gates = try graph.lifecycleGates(
             for: input.nodeUUID, projectUUID: input.projectUUID, generations: assignmentGenerations,
             direction: mode == .up ? .start : .teardown, requireRemoteRemoval: mode == .remove
@@ -111,7 +117,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         let scope = ClusterLifecyclePlanScope(
             nodeUUID: input.nodeUUID, assignmentGeneration: input.generation,
             placementMapSHA256: input.inputs.placementMapSHA256, fencingToken: input.fencingToken,
-            operationUUID: input.operationUUID, remoteGates: gates
+            operationUUID: input.operationUUID, remoteGates: gates, down: down
         )
         return ClusterAssignedPlacement(slice: slice, scope: scope)
     }

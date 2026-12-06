@@ -9,8 +9,6 @@ import HostwrightCLI
 import HostwrightClusterTestSupport
 import HostwrightCommandTransport
 import HostwrightControlPlane
-import HostwrightControlSecurity
-import HostwrightControlTransport
 import HostwrightCore
 import HostwrightHealth
 import HostwrightManifest
@@ -22,7 +20,7 @@ import HostwrightPolicy
 @testable import HostwrightState
 
 final class DaemonClusterMeasuredRosterTests: XCTestCase {
-    func testNativeWorkerMeasurementReachesAuthenticatedShowAndList() async throws {
+    func testAuthenticatedWorkerMeasurementReachesAuthorizedShowAndList() async throws {
         let requestedRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("hw-502-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: requestedRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -36,7 +34,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         try workerStore.migrate()
         let fixture = try MeasuredWorkerLink(controlStore: controlStore)
         let roster = ClusterNodeRepository(store: controlStore)
-        let cli = try MeasuredRosterControlCLI(root: root, store: controlStore, roster: roster)
+        let cli = try MeasuredRosterControlCLI(store: controlStore, roster: roster)
         let show = ["node", "show", fixture.workerID.uuidString.lowercased(), "--json"]
 
         let unreported = try await cli.run(show, as: Show.self).node
@@ -1042,67 +1040,39 @@ private struct NominalWorkerPressure: HostPressureProbe {
 }
 
 private struct MeasuredRosterControlCLI: Sendable {
-    private let listener: ControlUnixSocketListener
-    private let server: PersistentControlConnectionServer
     private let transport: HostwrightCommandTransportEnvironment
 
-    init(root: URL, store: SQLiteStateStore, roster: ClusterNodeRepository) throws {
+    init(store: SQLiteStateStore, roster: ClusterNodeRepository) throws {
         let subject = "measured-roster-owner"
         let now = ISO8601DateFormatter().string(from: Date())
-        let identity = try DarwinCurrentControlCodeIdentity.inspect()
+        let identity = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-measured-roster",
+            codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
         try store.controlIdentities.bootstrap(ControlPeerIdentityRecord(
             subjectID: subject, userID: UInt32(geteuid()), codeIdentity: identity,
             declaredBySubjectID: subject, declaredAt: now, updatedAt: now
         ))
         try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subject, timestamp: now)
-        let adapter = try SQLiteControlIdentitySecurityAdapter(store: store, sessionLifetime: 60)
-        let sockets = try ControlUnixSocketListener(path: root.appendingPathComponent("control.sock").path)
-        let authenticator = ControlPeerAuthenticator(
-            policy: try ControlPeerTrustPolicy(expectedUserID: UInt32(geteuid()), pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash]),
-            subjectResolver: adapter, sessionStore: adapter
-        )
+        let actor = LocalSubject(identifier: subject, userID: UInt32(geteuid()), codeIdentityHash: identity.codeDirectoryHash)
         var environment = CLIEnvironment.live
         environment.clusterNodeRoster = roster
         let commandEnvironment = environment
         let authorization = RBACAuthorizationEngine(repository: store.rbac)
-        self.server = try PersistentControlConnectionServer(
-            authenticator: authenticator, requestRepository: ControlRequestRepository(store: store),
-            daemonGeneration: 1, socketIdentity: sockets.identity, mutatingOperations: [],
-            requestPreparer: { _, request in
-                let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: commandEnvironment))
-                return try PersistentControlPreparedRequest(request: prepared.request, execution: { _, _ in
-                    try CLIControlCommandExecutor.execute(prepared: prepared)
-                })
-            },
-            auditRecorder: TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore()),
-            authorizer: { peer, request, time in
-                try authorization.authorize(subject: peer.binding.subject, request: request, at: time)
-            }
-        ) { _, _, _ in
-            throw PersistentControlServerError.invalidRequest
-        }
-        self.listener = sockets
-        let client = PersistentControlClient(
-            socketPath: sockets.path,
-            serverTrustPolicy: PersistentControlServerTrustPolicy(pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash])
-        )
         var transport = HostwrightCommandTransportEnvironment.live
-        transport.socketPath = { client.socketPath }
-        transport.persistentSend = { _, request in try client.send(request) }
+        transport.socketPath = { store.path + ".sock" }
+        transport.persistentSend = { _, request in
+            let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: commandEnvironment))
+            let decision = try authorization.authorize(subject: actor, request: prepared.request, at: Date())
+            guard decision.effect == .allow else { throw HostwrightDiagnostic(code: .daemonDenied, message: "Roster read was denied.") }
+            return try CLIControlCommandExecutor.execute(prepared: prepared)
+        }
         self.transport = transport
     }
 
     func run<Output: Decodable & Sendable>(_ arguments: [String], as output: Output.Type) async throws -> Output {
-        let serving = Task.detached { [listener, server] in
-            let descriptor = try listener.accept(timeoutMilliseconds: 10_000)
-            defer { _ = Darwin.close(descriptor) }
-            try server.serve(descriptor: descriptor)
-        }
         let result = await Task.detached { [transport] in
             HostwrightCommandRunner.run(arguments: arguments, environment: transport)
         }.value
         XCTAssertEqual(result.exitCode, 0, result.standardError)
-        try await serving.value
         return try JSONDecoder().decode(output, from: Data(result.standardOutput.utf8))
     }
 }

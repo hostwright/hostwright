@@ -13,7 +13,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     struct Preview: Sendable {
         let commitment: ClusterPlanCommitment
-        fileprivate let authority: ClusterWorkerRemovalAuthority
+        let authority: ClusterWorkerRemovalAuthority
         fileprivate let requests: [ClusterWorkerPlanSliceRequest]
         fileprivate let gates: [UUID: [ClusterLifecycleDependencyGate]]
     }
@@ -52,6 +52,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     func execute(
         _ preview: Preview, confirmation: String, completed: Set<UUID> = [], waiting: [UUID: UUID] = [:],
+        requireAuthorization: () throws -> Void = {},
         record: (Outcome) throws -> Void = { _ in }
     ) async throws -> [Outcome] {
         try preview.commitment.requireConfirmation(confirmation)
@@ -72,6 +73,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
         var outcomes: [UUID: Outcome] = [:]
         func save(_ result: ClusterWorkerExecuteSliceResult?, node: UUID) throws {
+            try requireAuthorization()
             let outcome = Outcome(nodeUUID: node, result: result)
             try record(outcome)
             outcomes[node] = outcome
@@ -82,6 +84,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             guard let binding = bindings[node] else { throw DispatchError.invalidOffers }
             try Task.checkCancellation()
             try requireCurrent(preview)
+            try requireAuthorization()
             if completed.contains(node) {
                 try save(.init(status: .alreadySucceeded, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256), node: node)
             } else if let placement = waiting[node] {
@@ -102,8 +105,10 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                       let request = requests[node], let binding = bindings[node],
                       revisited[node]?.contains(placement) != true else { continue }
                 let gates = preview.gates[node, default: []].filter { $0.waitingPlacementID == placement }
-                guard try await forward(gates, to: request, binding: binding, bindings: bindings, preview: preview) else { continue }
+                guard try await forward(gates, to: request, binding: binding, bindings: bindings, preview: preview,
+                                        requireAuthorization: requireAuthorization) else { continue }
                 revisited[node, default: []].insert(placement)
+                try requireAuthorization()
                 if let result = try await executeSlice(request, binding: binding, preview: preview, record: { try save($0, node: node) }) {
                     advanced = advanced || result.waitingPlacementID != placement
                 }
@@ -147,7 +152,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     private func forward(
         _ gates: [ClusterLifecycleDependencyGate], to request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding,
-        bindings: [UUID: ClusterAssignmentBinding], preview: Preview
+        bindings: [UUID: ClusterAssignmentBinding], preview: Preview, requireAuthorization: () throws -> Void
     ) async throws -> Bool {
         guard !gates.isEmpty else { throw DispatchError.invalidOffers }
         try Task.checkCancellation()
@@ -161,6 +166,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 let link = try currentLink(node: source, authority: preview.authority)
                 let requested = grouped[source, default: []].sorted { $0.placementID.uuidString < $1.placementID.uuidString }
                 for offset in stride(from: 0, to: requested.count, by: 256) {
+                    try requireAuthorization()
                     let facts = try await link.session.collectReadiness(.init(
                         targetNodeUUID: source, operationUUID: request.operationUUID, binding: sourceBinding,
                         targets: Array(requested[offset..<min(offset + 256, requested.count)])
@@ -171,6 +177,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             }
             let link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
             for offset in stride(from: 0, to: observed.count, by: 256) {
+                try requireAuthorization()
                 try await link.session.deliverReadiness(.init(
                     targetNodeUUID: request.targetNodeUUID, operationUUID: request.operationUUID, binding: binding,
                     facts: Array(observed[offset..<min(offset + 256, observed.count)])
@@ -180,6 +187,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             throw CancellationError()
         } catch {
             try requireCurrent(preview)
+            try requireAuthorization()
             return false
         }
         try requireCurrent(preview)
@@ -203,10 +211,22 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         guard let authority = try repository.controlAuthority(), authority.clusterUUID == clusterUUID,
               authority.membershipEpoch == membershipEpoch, authority.authoritySHA256 == authoritySHA256,
               authority.authorityGeneration == authorityGeneration else { throw DispatchError.controlUnavailable }
+        return try restore(offers: offers, operationUUID: operationUUID, timeoutSeconds: timeoutSeconds,
+                           parallelism: parallelism, nodePlans: commitment.nodePlans,
+                           expectedClusterSHA256: expectedClusterSHA256, authority: authority)
+    }
+
+    func restore(
+        offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
+        nodePlans: [ClusterNodePlanReference], expectedClusterSHA256: String, authority: ClusterWorkerRemovalAuthority
+    ) throws -> Preview {
         let (requests, graph) = try prepare(
             offers: offers, operationUUID: operationUUID, command: .up,
             timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority
         )
+        let edges = graph.dependencies.filter { $0.dependent.nodeUUID != $0.prerequisite.nodeUUID }
+        let commitment = try ClusterPlanCommitment(nodePlans: nodePlans, crossNodeDependencyEdges: Array(edges))
+        try commitment.requireConfirmation(expectedClusterSHA256)
         guard commitment.nodePlans.count == requests.count,
               zip(commitment.nodePlans, requests).allSatisfy({ entry, request in
                   entry.nodeUUID == request.targetNodeUUID && entry.assignmentGeneration == request.offer?.generation

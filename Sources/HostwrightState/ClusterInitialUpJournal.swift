@@ -1,0 +1,259 @@
+import Foundation
+import HostwrightControlPlane
+
+package struct ClusterInitialUpJournal: Sendable {
+    package struct Options: Codable, Equatable, Sendable {
+        let initialUpVersion: Int
+        package let clusterUUID: UUID
+        package let controlNodeUUID: UUID
+        package let membershipEpoch: Int64
+        package let certificateGeneration: Int64
+        package let authoritySHA256: String
+        package let subject: String
+        package let timeoutSeconds: Int
+        package let parallelism: Int
+        package let recoveryAuthorization: RecoveryAuthorization?
+
+        package init(
+            authority: ClusterWorkerRemovalAuthority, subject: String, timeoutSeconds: Int, parallelism: Int,
+            recoveryAuthorization: RecoveryAuthorization? = nil
+        ) {
+            initialUpVersion = 1
+            clusterUUID = authority.clusterUUID
+            controlNodeUUID = authority.controlNodeUUID
+            membershipEpoch = authority.membershipEpoch
+            certificateGeneration = authority.authorityGeneration
+            authoritySHA256 = authority.authoritySHA256
+            self.subject = subject
+            self.timeoutSeconds = timeoutSeconds
+            self.parallelism = parallelism
+            self.recoveryAuthorization = recoveryAuthorization
+        }
+
+        package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
+            initialUpVersion == 1 && clusterUUID == authority.clusterUUID && controlNodeUUID == authority.controlNodeUUID
+                && membershipEpoch == authority.membershipEpoch && certificateGeneration == authority.authorityGeneration
+                && authoritySHA256 == authority.authoritySHA256
+        }
+    }
+
+    package struct RecoveryAuthorization: Codable, Equatable, Sendable {
+        package let request: ControlRequestEnvelope
+        package let identityGeneration: Int
+
+        package init(request: ControlRequestEnvelope, identityGeneration: Int) {
+            self.request = request
+            self.identityGeneration = identityGeneration
+        }
+    }
+
+    package struct Outcome: Codable, Equatable, Sendable {
+        package enum Status: String, Codable, Sendable { case pending, executed, failed, unreachable, held }
+
+        package let status: Status
+        package let result: String?
+        package let waitingPlacementID: UUID?
+
+        package init(status: Status, result: String? = nil, waitingPlacementID: UUID? = nil) {
+            self.status = status
+            self.result = result
+            self.waitingPlacementID = waitingPlacementID
+        }
+    }
+
+    package struct Entry: Equatable, Sendable {
+        package let operationUUID: UUID
+        package let projectUUID: UUID
+        package let planSHA256: String
+        package let inputs: ClusterAssignmentRecoveryInputs
+        package let options: Options
+        package let assignments: [UUID: ClusterAssignmentBinding]
+        package let outcomes: [UUID: Outcome]
+    }
+
+    private let store: SQLiteStateStore
+
+    package init(store: SQLiteStateStore) { self.store = store }
+
+    package func begin(
+        operation: UUID, project: UUID, planSHA256: String, inputs: ClusterAssignmentRecoveryInputs,
+        options: Options, assignments: [UUID: ClusterAssignmentBinding],
+        placementPins: [UUID: ClusterNodeRepository.PlacementPin], authority: ClusterWorkerRemovalAuthority
+    ) throws -> Entry {
+        guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == Set(assignments.keys),
+              assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }),
+              assignments[authority.controlNodeUUID] == nil else { throw ClusterAssignmentStateError.invalidBinding }
+        let manifestHash = inputs.manifestSHA256
+        let placementHash = inputs.placementMapSHA256
+        guard assignments.values.allSatisfy({ $0.manifestSHA256 == manifestHash && $0.placementMapSHA256 == placementHash }) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let outcomes = assignments.mapValues { _ in Outcome(status: .pending) }
+        return try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try Self.requireAuthority(authority, on: connection)
+                try ClusterNodeRepository.requirePlacementPins(placementPins, on: connection)
+                guard try connection.query(
+                    "SELECT 1 FROM cluster_operation_groups WHERE project_uuid = ? LIMIT 1", bindings: [Self.key(project)]
+                ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
+                try connection.run("""
+                    INSERT INTO cluster_operation_groups (
+                        cluster_operation_uuid, project_uuid, cluster_plan_sha256, direction, lifecycle_command,
+                        canonical_manifest, placement_map_json, execution_options_json, node_outcomes_json
+                    ) VALUES (?, ?, ?, 'start', 'up', ?, ?, ?, ?)
+                    """, bindings: [
+                        Self.key(operation), Self.key(project), .text(planSHA256), .text(inputs.canonicalManifest),
+                        .text(inputs.canonicalPlacementMapJSON), .text(try Self.encode(options)),
+                        .text(try Self.encodeOutcomes(outcomes))
+                    ])
+                for (node, binding) in assignments {
+                    try connection.run("""
+                        INSERT INTO cluster_assignments (
+                            assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation, fencing_token,
+                            slice_sha256, manifest_sha256, node_plan_sha256, state
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending')
+                        """, bindings: [
+                            Self.key(binding.assignmentUUID), Self.key(operation), Self.key(project), Self.key(node),
+                            .int64(binding.generation), Self.key(binding.fencingToken), .text(binding.placementMapSHA256),
+                            .text(binding.manifestSHA256), .text(binding.nodePlanSHA256)
+                        ])
+                }
+                return Entry(operationUUID: operation, projectUUID: project, planSHA256: planSHA256,
+                             inputs: inputs, options: options, assignments: assignments, outcomes: outcomes)
+            }
+        }
+    }
+
+    package func load(project: UUID) throws -> Entry? {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction { try Self.load(project: project, on: connection) }
+        }
+    }
+
+    package func recoveryProjects(after cursor: UUID?, authority: ClusterWorkerRemovalAuthority) throws -> (projects: [UUID], hasMore: Bool) {
+        let pageSize = 8
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try Self.requireAuthority(authority, on: connection)
+                let projects = try connection.query("""
+                    SELECT project_uuid FROM cluster_operation_groups AS operation
+                    WHERE direction = 'start' AND lifecycle_command = 'up' AND project_uuid > ?
+                        AND json_extract(execution_options_json, '$.initialUpVersion') = 1
+                        AND json_type(execution_options_json, '$.recoveryAuthorization') = 'object'
+                        AND lower(json_extract(execution_options_json, '$.clusterUUID')) = ?
+                        AND json_extract(execution_options_json, '$.authoritySHA256') = ?
+                        AND json_extract(execution_options_json, '$.certificateGeneration') = ?
+                        AND json_extract(execution_options_json, '$.membershipEpoch') = ?
+                        AND EXISTS (
+                            SELECT 1 FROM cluster_assignments AS assignment
+                            WHERE assignment.cluster_operation_uuid = operation.cluster_operation_uuid AND assignment.state <> 'executed'
+                        )
+                    ORDER BY project_uuid LIMIT ?
+                    """, bindings: [
+                        .text(cursor?.uuidString.lowercased() ?? ""), Self.key(authority.clusterUUID),
+                        .text(authority.authoritySHA256), .int64(authority.authorityGeneration), .int64(authority.membershipEpoch),
+                        .int(pageSize + 1)
+                    ]).map { row in
+                        guard let project = Self.uuid(row[0]) else { throw ClusterAssignmentStateError.invalidBinding }
+                        return project
+                    }
+                return (Array(projects.prefix(pageSize)), projects.count > pageSize)
+            }
+        }
+    }
+
+    package func record(
+        operation: UUID, project: UUID, node: UUID, outcome: Outcome, authority: ClusterWorkerRemovalAuthority
+    ) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try Self.requireAuthority(authority, on: connection)
+                guard let row = try connection.query("""
+                    SELECT execution_options_json, node_outcomes_json FROM cluster_operation_groups
+                    WHERE cluster_operation_uuid = ? AND project_uuid = ? AND direction = 'start' AND lifecycle_command = 'up'
+                    """, bindings: [Self.key(operation), Self.key(project)]).first,
+                      let optionsJSON = row[0], let outcomesJSON = row[1],
+                      try JSONDecoder().decode(Options.self, from: Data(optionsJSON.utf8)).matches(authority) else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+                var outcomes = try JSONDecoder().decode([String: Outcome].self, from: Data(outcomesJSON.utf8))
+                let nodeID = node.uuidString.lowercased()
+                guard let existing = outcomes[nodeID], try connection.query("""
+                    SELECT state FROM cluster_assignments WHERE cluster_operation_uuid = ? AND node_uuid = ?
+                    """, bindings: [Self.key(operation), Self.key(node)]) == [[existing.status.rawValue]] else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+                guard existing.status != .executed || outcome.status == .executed else {
+                    throw ClusterAssignmentStateError.conflictingReplay
+                }
+                if existing == outcome || existing.status == .executed { return }
+                outcomes[nodeID] = outcome
+                try connection.run("""
+                    UPDATE cluster_assignments SET state = ? WHERE cluster_operation_uuid = ? AND node_uuid = ?
+                    """, bindings: [.text(outcome.status.rawValue), Self.key(operation), Self.key(node)])
+                try connection.run("""
+                    UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?
+                    """, bindings: [.text(try Self.encode(outcomes)), Self.key(operation)])
+            }
+        }
+    }
+
+    private static func load(project: UUID, on connection: SQLiteConnection) throws -> Entry? {
+        let rows = try connection.query("""
+            SELECT cluster_operation_uuid, cluster_plan_sha256, canonical_manifest, placement_map_json,
+                execution_options_json, node_outcomes_json
+            FROM cluster_operation_groups WHERE project_uuid = ? AND direction = 'start' AND lifecycle_command = 'up'
+                AND json_extract(execution_options_json, '$.initialUpVersion') = 1
+            LIMIT 2
+            """, bindings: [key(project)])
+        guard let row = rows.first else { return nil }
+        guard rows.count == 1, let operation = uuid(row[0]), let hash = row[1], let manifest = row[2],
+              let placement = row[3], let optionsJSON = row[4], let outcomesJSON = row[5] else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest, canonicalPlacementMapJSON: placement)
+        let manifestHash = inputs.manifestSHA256
+        let placementHash = inputs.placementMapSHA256
+        let options = try JSONDecoder().decode(Options.self, from: Data(optionsJSON.utf8))
+        let savedOutcomes = try JSONDecoder().decode([String: Outcome].self, from: Data(outcomesJSON.utf8))
+        var assignments: [UUID: ClusterAssignmentBinding] = [:]
+        var outcomes: [UUID: Outcome] = [:]
+        for assignment in try connection.query("""
+            SELECT node_uuid, assignment_uuid, fencing_token, generation, manifest_sha256, slice_sha256, node_plan_sha256, state
+            FROM cluster_assignments WHERE cluster_operation_uuid = ? AND project_uuid = ?
+            """, bindings: [key(operation), key(project)]) {
+            guard let node = uuid(assignment[0]), let identifier = uuid(assignment[1]), let fence = uuid(assignment[2]),
+                  let generation = assignment[3].flatMap(Int64.init), let manifestSHA = assignment[4], let sliceSHA = assignment[5],
+                  let planSHA = assignment[6], let outcome = savedOutcomes[node.uuidString.lowercased()],
+                  outcome.status.rawValue == assignment[7], manifestSHA == manifestHash, sliceSHA == placementHash else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            let binding = try ClusterAssignmentBinding(
+                assignmentUUID: identifier, projectUUID: project, generation: generation, fencingToken: fence,
+                manifestSHA256: manifestSHA, placementMapSHA256: sliceSHA, nodePlanSHA256: planSHA
+            )
+            assignments[node] = binding
+            outcomes[node] = outcome
+        }
+        guard !assignments.isEmpty, outcomes.count == savedOutcomes.count else { throw ClusterAssignmentStateError.invalidBinding }
+        return Entry(operationUUID: operation, projectUUID: project, planSHA256: hash,
+                     inputs: inputs, options: options, assignments: assignments, outcomes: outcomes)
+    }
+
+    private static func requireAuthority(_ authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection) throws {
+        guard try ClusterWorkerRemovalRepository.controlAuthority(connection) == authority else {
+            throw ClusterAssignmentStateError.invalidAuthority
+        }
+    }
+
+    private static func encodeOutcomes(_ outcomes: [UUID: Outcome]) throws -> String {
+        try encode(Dictionary(uniqueKeysWithValues: outcomes.map { ($0.key.uuidString.lowercased(), $0.value) }))
+    }
+
+    private static func encode<T: Encodable>(_ value: T) throws -> String {
+        try String(decoding: ControlPlaneCanonicalJSON.encode(value), as: UTF8.self)
+    }
+
+    private static func key(_ value: UUID) -> SQLiteValue { .text(value.uuidString.lowercased()) }
+    private static func uuid(_ value: String?) -> UUID? { value.flatMap(UUID.init(uuidString:)) }
+}

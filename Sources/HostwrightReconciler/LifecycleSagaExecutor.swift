@@ -1273,50 +1273,10 @@ public struct LifecycleSagaExecutor: Sendable {
             }
         }
 
-        let compensationJSON = try jsonArray(
-            plan.nodes.compactMap { node -> [String: Any]? in
-                guard let compensation = node.compensation else { return nil }
-                return [
-                    "nodeKey": node.key,
-                    "action": compensation.action.rawValue,
-                    "timeoutSeconds": compensation.timeoutSeconds
-                ]
-            }
-        )
-        let record = OperationGroupRecord(
-            id: groupID,
-            operationID: operationID,
-            groupKind: "lifecycle-v1",
-            projectID: plan.projectID,
-            serviceName: nil,
-            plannedActionType: plan.command.rawValue,
-            status: .active,
-            groupIdempotencyKey: groupIdempotencyKey,
-            planHash: plan.planSHA256,
-            checkpoint: "intent-persisted",
-            lockOwner: lockOwner,
-            lockExpiresAt: renewedLease,
-            rollbackAvailable: plan.nodes.contains { $0.compensation != nil },
-            manualRecoveryHintRedacted: "",
-            createdAt: now,
-            updatedAt: now,
-            metadataJSONRedacted: try jsonObject([
-                "lifecyclePlanSchemaVersion": LifecyclePlan.currentSchemaVersion,
-                "providerID": plan.providerID.rawValue,
-                "providerGeneration": plan.providerGeneration,
-                "capabilitySHA256": plan.capabilitySHA256,
-                "parallelism": plan.parallelism
-            ]),
-            fencingToken: fencingToken,
-            intentJSONRedacted: try LifecyclePersistedIntentCodec.encode(
-                plan,
-                recoveryStateJSONRedacted: recoveryStateJSONRedacted
-            ),
-            compensationJSONRedacted: compensationJSON,
-            verificationJSONRedacted: try jsonObject([
-                "checkpoint": "intent-persisted",
-                "completedNodeKeys": []
-            ])
+        let record = try Self.intentRecord(
+            plan: plan, operationID: operationID, groupID: groupID, fencingToken: fencingToken,
+            groupIdempotencyKey: groupIdempotencyKey, lockOwner: lockOwner, lockExpiresAt: renewedLease,
+            recoveryStateJSONRedacted: recoveryStateJSONRedacted, now: now
         )
         let acquired = try store.operationGroups.acquire(record, currentTimestamp: now)
         if let group = acquired.acquired {
@@ -1969,21 +1929,7 @@ public struct LifecycleSagaExecutor: Sendable {
     }
 
     private func jsonObject(_ object: [String: Any]) throws -> String {
-        try json(object)
+        try Self.json(object)
     }
 
-    private func jsonArray(_ array: [[String: Any]]) throws -> String {
-        try json(array)
-    }
-
-    private func json(_ value: Any) throws -> String {
-        guard JSONSerialization.isValidJSONObject(value) else {
-            throw LifecycleSagaError.stateFailure("Lifecycle saga metadata was not valid JSON.")
-        }
-        let data = try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys])
-        guard let string = String(data: data, encoding: .utf8) else {
-            throw LifecycleSagaError.stateFailure("Lifecycle saga metadata was not UTF-8.")
-        }
-        return string
-    }
 }

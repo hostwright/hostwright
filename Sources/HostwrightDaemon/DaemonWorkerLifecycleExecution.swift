@@ -19,40 +19,18 @@ struct DaemonWorkerLifecycleExecution: Sendable {
 
     func execute(
         _ request: ClusterWorkerPlanSliceRequest, confirmation: String, options: LifecycleCLIOptions,
-        authority: ClusterWorkerAssignmentAuthority
+        authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult {
-        let owner = try ownerSubjectID()
-        let sampler = ClusterControlCapacitySampler(store: store)
-        let target = request.targetNodeUUID
-        var worker = environment
-        worker.lifecycleScheduler = LifecycleSchedulerContext(
-            subjectID: owner,
-            authorize: { plan in
-                guard plan.planSHA256 == confirmation, plan.clusterScope?.nodeUUID == target else {
-                    throw ClusterAssignmentStateError.invalidAuthority
-                }
-            },
-            refresh: {
-                let now = Date()
-                let report = try sampler.measure(nodeID: target, now: now)
-                let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
-                let profileDigest = SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined()
-                return LifecycleSchedulerHostSnapshot(
-                    capacity: report.capacity, pressure: report.pressure, configDigest: confirmation,
-                    profileDigest: profileDigest, labels: ["hostwright.io/architecture": "arm64"], observedAt: Date()
-                )
-            }
-        )
-        let lifecycle = ClusterWorkerLifecyclePlanning(environment: worker)
+        let lifecycle = try planner(target: request.targetNodeUUID, confirmation: confirmation)
         let result = if let offer = request.offer {
             try await lifecycle.executeOffer(
                 options: options, offer: offer, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority
+                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
             )
         } else if let binding = request.binding {
             try await lifecycle.executeAccepted(
                 options: options, binding: binding, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority
+                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
             )
         } else {
             throw ClusterAssignmentStateError.invalidBinding
@@ -81,6 +59,50 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         return ClusterWorkerExecuteSliceResult(
             status: status, operationUUID: request.operationUUID, nodePlanSHA256: result.planSHA256, waitingPlacementID: waitingPlacementID
         )
+    }
+
+    func runRecovery(removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation) async {
+        var lastCredential: ClusterWorkerMembershipRepository.Credential?
+        let membership = ClusterWorkerMembershipRepository(store: store)
+        await DaemonClusterRecoveryLoop.run { cursor in
+            let credential = try membership.workerCredential()
+            let after = lastCredential == credential ? cursor : nil
+            lastCredential = credential
+            return try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                store: store, after: after, credential: credential, requireOrdinaryMode: {
+                    guard !removal.isAcknowledging, try !rotation.isAwaitingProof(credential: credential) else {
+                        throw ClusterAssignmentStateError.invalidAuthority
+                    }
+                }
+            ) { confirmation in
+                try planner(target: credential.nodeUUID, confirmation: confirmation)
+            }
+        }
+    }
+
+    private func planner(target: UUID, confirmation: String) throws -> ClusterWorkerLifecyclePlanning {
+        let owner = try ownerSubjectID()
+        let sampler = ClusterControlCapacitySampler(store: store)
+        var worker = environment
+        worker.lifecycleScheduler = LifecycleSchedulerContext(
+            subjectID: owner,
+            authorize: { plan in
+                guard plan.planSHA256 == confirmation, plan.clusterScope?.nodeUUID == target else {
+                    throw ClusterAssignmentStateError.invalidAuthority
+                }
+            },
+            refresh: {
+                let now = Date()
+                let report = try sampler.measure(nodeID: target, now: now)
+                let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
+                let profileDigest = SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined()
+                return LifecycleSchedulerHostSnapshot(
+                    capacity: report.capacity, pressure: report.pressure, configDigest: confirmation,
+                    profileDigest: profileDigest, labels: ["hostwright.io/architecture": "arm64"], observedAt: Date()
+                )
+            }
+        )
+        return ClusterWorkerLifecyclePlanning(environment: worker)
     }
 
     private func ownerSubjectID() throws -> String {

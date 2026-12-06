@@ -667,42 +667,67 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(saved.outcomes[first.workerID]?.status, .executed)
                 XCTAssertEqual(saved.outcomes[second.workerID]?.status, .held)
                 XCTAssertEqual(try reopened.operationGroups.loadAll().count, 0)
-                let corruptProject = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000001"))
-                let corruptOperation = UUID()
+                let corruptProjects = try (1...8).map { index in
+                    try XCTUnwrap(UUID(uuidString: String(format: "00000000-0000-4000-8000-%012d", index)))
+                }
                 let sourceOperation = saved.operationUUID.uuidString.lowercased()
-                let corruptProjectKey = SQLiteValue.text(corruptProject.uuidString.lowercased())
-                let corruptOperationKey = SQLiteValue.text(corruptOperation.uuidString.lowercased())
                 try reopened.withValidatedConnection { connection in
                     try connection.transaction {
-                        try connection.run("""
-                            INSERT INTO cluster_operation_groups (cluster_operation_uuid, project_uuid, cluster_plan_sha256, direction,
-                                lifecycle_command, canonical_manifest, placement_map_json, execution_options_json, node_outcomes_json)
-                            SELECT ?, ?, cluster_plan_sha256, direction, lifecycle_command, 'invalid retained manifest', placement_map_json,
-                                execution_options_json, node_outcomes_json
-                            FROM cluster_operation_groups WHERE cluster_operation_uuid = ?
-                            """, bindings: [corruptOperationKey, corruptProjectKey, .text(sourceOperation)])
-                        try connection.run("""
-                            INSERT INTO cluster_assignments (assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation,
-                                fencing_token, slice_sha256, manifest_sha256, node_plan_sha256, state)
-                            SELECT ?, ?, ?, node_uuid, generation, ?, slice_sha256, manifest_sha256, node_plan_sha256, state
-                            FROM cluster_assignments WHERE cluster_operation_uuid = ? AND node_uuid = ?
-                            """, bindings: [.text(UUID().uuidString.lowercased()), corruptOperationKey, corruptProjectKey,
-                                .text(UUID().uuidString.lowercased()), .text(sourceOperation), .text(second.workerID.uuidString.lowercased())])
+                        for project in corruptProjects {
+                            let corruptProjectKey = SQLiteValue.text(project.uuidString.lowercased())
+                            let corruptOperationKey = SQLiteValue.text(UUID().uuidString.lowercased())
+                            try connection.run("""
+                                INSERT INTO cluster_operation_groups (cluster_operation_uuid, project_uuid, cluster_plan_sha256, direction,
+                                    lifecycle_command, canonical_manifest, placement_map_json, execution_options_json, node_outcomes_json)
+                                SELECT ?, ?, cluster_plan_sha256, direction, lifecycle_command, 'invalid retained manifest', placement_map_json,
+                                    execution_options_json, node_outcomes_json
+                                FROM cluster_operation_groups WHERE cluster_operation_uuid = ?
+                                """, bindings: [corruptOperationKey, corruptProjectKey, .text(sourceOperation)])
+                            try connection.run("""
+                                INSERT INTO cluster_assignments (assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation,
+                                    fencing_token, slice_sha256, manifest_sha256, node_plan_sha256, state)
+                                SELECT ?, ?, ?, node_uuid, generation, ?, slice_sha256, manifest_sha256, node_plan_sha256, state
+                                FROM cluster_assignments WHERE cluster_operation_uuid = ? AND node_uuid = ?
+                                """, bindings: [.text(UUID().uuidString.lowercased()), corruptOperationKey, corruptProjectKey,
+                                    .text(UUID().uuidString.lowercased()), .text(sourceOperation), .text(second.workerID.uuidString.lowercased())])
+                        }
                     }
                 }
-                XCTAssertEqual(try journal.recoveryProjects(after: nil, authority: first.authority).projects.first, corruptProject)
-                XCTAssertThrowsError(try journal.load(project: corruptProject))
+                let invalidPage = try journal.recoveryProjects(after: nil, authority: first.authority)
+                XCTAssertEqual(invalidPage.projects, corruptProjects)
+                XCTAssertTrue(invalidPage.hasMore)
+                for project in corruptProjects {
+                    XCTAssertThrowsError(try journal.load(project: project))
+                }
+                let lastInvalid = try XCTUnwrap(corruptProjects.last)
                 let restarted = lifecycle(reopened)
                 try reopened.withValidatedConnection {
                     try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subjectID)])
                 }
-                _ = try await restarted.recover(after: nil)
+                let staleContinuation = try await restarted.recover(after: nil)
+                XCTAssertEqual(staleContinuation, lastInvalid)
+                let staleFinalPage = try await restarted.recover(after: lastInvalid)
+                XCTAssertNil(staleFinalPage)
                 XCTAssertEqual(secondRequests.withLock { $0.count }, 2)
                 XCTAssertEqual(try journal.load(project: project), saved)
                 try reopened.withValidatedConnection {
                     try $0.run("UPDATE peer_identities SET generation = 1 WHERE subject_id = ?", bindings: [.text(subjectID)])
                 }
-                _ = try await restarted.recover(after: nil)
+                var cursors: [UUID?] = []
+                var delays: [Int] = []
+                await DaemonClusterRecoveryLoop.run(wait: { delay in
+                    delays.append(delay)
+                    switch delays.count {
+                    case 1: return .systemWake
+                    case 2: return .scheduled
+                    default: return .shutdownRequested
+                    }
+                }, reconcile: { cursor in
+                    cursors.append(cursor)
+                    return try await restarted.recover(after: cursor)
+                })
+                XCTAssertEqual(cursors, [nil, nil, lastInvalid])
+                XCTAssertEqual(delays, [1, 1, 5])
                 XCTAssertEqual(try journal.load(project: project)?.outcomes[second.workerID]?.status, .executed)
                 let other = try XCTUnwrap(journal.load(project: secondProject))
                 XCTAssertEqual(other.operationUUID, secondPreview.operationUUID)

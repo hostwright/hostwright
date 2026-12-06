@@ -909,14 +909,15 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
-        pressureProbe: (any HostPressureProbe)? = nil,
+        pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
     ) async throws -> Result {
         try await withTransport(
             workerStore: workerStore, planSlice: planSlice, executeSlice: executeSlice,
-            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, pressureProbe: pressureProbe, prepareImage: prepareImage
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, pressureProbe: pressureProbe,
+            workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage
         ) { session, timeout, _, _ in
             try await body(session, timeout)
         }
@@ -930,7 +931,7 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
-        pressureProbe: (any HostPressureProbe)? = nil,
+        pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
@@ -954,7 +955,7 @@ struct MeasuredWorkerLink: Sendable {
             guard case .client(let peer) = servingLink.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
             let serving = Task {
                 try await ClusterEnrolledHeartbeat.serve(
-                    on: servingLink, timeout: timeout, authorityForEpoch: { proposed in
+                    on: servingLink, timeout: workerExchangeTimeout ?? timeout, authorityForEpoch: { proposed in
                         guard proposed == epoch else { throw ClusterEnrolledLinkError.unauthorizedPeer }
                         return try ClusterSessionAuthority(
                             clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,

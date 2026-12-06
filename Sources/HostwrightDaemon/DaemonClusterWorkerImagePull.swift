@@ -35,7 +35,7 @@ struct DaemonClusterWorkerImagePull: Sendable {
         }
         let request = try ClusterWorkerImagePullRequest(nodeUUID: worker, reference: reference,
             platform: platform ?? "linux/arm64", provider: options.runtimeProvider)
-        let lock = try await link.session.prepareImage(request, timeout: .seconds(90)) {
+        let lock = try await link.session.prepareImage(request, timeout: ClusterWorkerImagePullRequest.timeout) {
             guard links.link(for: worker)?.id == link.id else { throw unavailable }
             try verifyAuthority()
         }

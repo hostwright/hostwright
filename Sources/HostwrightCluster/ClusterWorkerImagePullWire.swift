@@ -5,6 +5,8 @@ import HostwrightRuntime
 import HostwrightState
 
 package struct ClusterWorkerImagePullRequest: Codable, Equatable, Sendable {
+    package static let timeout = Duration.seconds(90)
+
     package let requestUUID: UUID
     package let nodeUUID: UUID
     package let reference: String

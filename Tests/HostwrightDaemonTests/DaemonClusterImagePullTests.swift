@@ -43,7 +43,9 @@ final class DaemonClusterImagePullTests: XCTestCase {
         XCTAssertTrue(route.mutating)
         let captured = Mutex<[ClusterWorkerImagePullRequest]>([])
         let changeOperator = Mutex(false)
-        try await worker.withSession(workerStore: workerStore, prepareImage: { request, handoff, requireLiveSession in
+        try await worker.withSession(workerStore: workerStore, workerExchangeTimeout: .seconds(1), prepareImage: { request, handoff, requireLiveSession in
+            try requireLiveSession()
+            try await Task.sleep(for: .milliseconds(1_250))
             try requireLiveSession()
             XCTAssertEqual(request.nodeUUID, worker.workerID)
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: worker.authority.controlNodeUUID))

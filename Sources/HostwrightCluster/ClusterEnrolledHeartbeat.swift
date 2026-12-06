@@ -419,6 +419,7 @@ package enum ClusterEnrolledHeartbeat {
                             let deadline: Duration = switch marker {
                             case ClusterWorkerExecuteSliceWire.marker: .seconds(300)
                             case ClusterWorkerReadinessCollectionWire.marker: .seconds(40)
+                            case ClusterWorkerImagePullWire.marker: ClusterWorkerImagePullRequest.timeout
                             default: timeout
                             }
                             try await withQUICTimeout(deadline) {

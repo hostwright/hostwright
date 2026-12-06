@@ -287,12 +287,46 @@ and the pre-restore backup ID reported after confirmation.
 
 A restored control store enters recovery hold. Stored join tokens and cluster
 secret grants are cleared, workers require explicit reauthorization, and
-uncertain dispatches are fenced. Check the state report and reconcile affected
-resources before admitting new work.
+uncertain dispatches are fenced. When the control daemon starts with the
+original credentials, it contacts reachable workers over a read-only recovery
+connection and records their accepted assignment generations. The recovery hold
+remains in place during collection. Check the state report and reconcile
+affected resources before admitting new work.
 
-If the original CA key is lost, preserve the backup and the public identity
-record. Recovering SQLite cannot recreate that key. Recovery requires a new
-cluster authority and worker re-enrollment, tracked under [control recovery](https://github.com/hostwright/hostwright/issues/548).
+```sh
+hostwright cluster recover status --json
+hostwright cluster recover release --confirm-recovery "$RECOVERY_UUID" \
+  --acknowledge-offline "$OFFLINE_WORKER_UUID"
+hostwright cluster recover reauthorize --recovery "$RECOVERY_UUID" --node "$WORKER_UUID"
+```
+
+Read the recovery UUID and worker lists from the status report. Omit the
+offline flag when every worker has finished inventory. Otherwise repeat the
+flag once per worker with no inventory. A partially collected inventory must
+finish before release. Release advances the membership epoch and keeps
+every worker fenced. Reauthorize workers individually after reviewing their
+completed inventory. Workers without completed inventory stay fenced.
+Reauthorizing a worker leaves its secret grants cleared. Grant secret access
+separately for the intended worker and project.
+
+## Re-enroll after loss of the control CA key
+
+Preserve the original store, backup, and public identity record. The backup
+contains the public authority. Initialize a new cluster with a clean state
+directory and separate daemon credentials using the
+[control setup](#initialize-a-control-node) and
+[local path controls](local-paths.md#state-override-precedence). Record the
+new cluster UUID and CA fingerprint.
+
+On each former worker, preview and confirm the [local reset](#revoke-a-worker)
+against its old membership and wait for cleanup to finish. Issue a fresh
+invitation from the replacement control, [enroll the worker](#enroll-a-worker),
+and verify its new node UUID and readiness. Recreate any needed secret
+delivery grants explicitly.
+
+The replacement control can assign a project with the same name starting at
+generation 1. The worker retains the old assignment records for inspection
+and fences them to the retired cluster identity.
 
 ## Rehearsal scope
 

@@ -416,8 +416,8 @@ public enum HostwrightCLI {
             return CLIRunResult(standardOutput: helpText)
         case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus, .nodeDrainPreview, .clusterSecretPolicy:
             return try ClusterWorkerJoinCommand.run(command, environment: environment)
-        case .clusterInit(let output):
-            return try ClusterInitCommand.run(output: output, environment: environment)
+        case .clusterInit, .clusterRecoveryStatus, .clusterRecoveryChange:
+            return try ClusterRecoveryStatusCommand.run(command, environment: environment)
         case .nodeRemove(let options):
             return try options.run(environment: environment)
         case .nodeReset(let options):
@@ -660,7 +660,7 @@ public enum HostwrightCLI {
       hostwright image cache pin|unpin <managed-reference> [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--json|--output text|json]
       hostwright migrate preview <path> [--json|--output text|json]
       hostwright init
-      hostwright cluster init [--json | --output text|json]
+    \(ClusterRecoveryStatusCommand.helpText)
     \(ClusterWorkerJoinCommand.nodeHelpText)
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]

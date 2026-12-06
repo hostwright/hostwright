@@ -29,7 +29,7 @@ public enum ControlProtocolCompatibility {
     case "scheduler.status", "scheduler.plan", "scheduler.simulate",
       "scheduler.explain", "scheduler.apply", "scheduler.release":
       return .scheduler
-    case "cluster.init", "cluster.image.pull", "cluster.policy.secrets", "node.add", "node.join", "node.list", "node.show",
+    case "cluster.init", "cluster.recovery", "cluster.image.pull", "cluster.policy.secrets", "node.add", "node.join", "node.list", "node.show",
       "node.remove", "node.reset", "node.reset.preview", "node.label", "node.taint", "node.cordon", "node.uncordon", "node.drain":
       return .current
     default:

@@ -430,6 +430,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         case "--version": return "version"
         case "--help", "-h": return "help"
         case "explain": return "explain.placement"
+        case "cluster" where arguments.dropFirst().first == "recover": return "cluster.recovery"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
         case "cluster" where arguments.dropFirst().first == "policy": return "cluster.policy.secrets"
         case "cluster" where arguments.dropFirst().first == "events": return "events"
@@ -458,6 +459,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         }
         switch operation {
         case "cluster" where value(1) == "policy": return value(3) ?? operation
+        case "cluster" where value(1) == "recover": return value(2) ?? operation
         case "cluster" where value(1) == "events":
             return normalizedOperation(arguments)
         case "extension":
@@ -504,10 +506,10 @@ public struct CLIControlRoute: Equatable, Sendable {
             return options.confirmation != nil
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
-             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus:
+             .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
-             .initManifest, .clusterInit, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata:
+             .initManifest, .clusterInit, .clusterRecoveryChange, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata:
             return true
         case .plugin(let options):
             switch options.action {

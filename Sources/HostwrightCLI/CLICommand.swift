@@ -239,6 +239,8 @@ public enum CLICommand: Equatable, Sendable {
     case daemon(options: DaemonCLIOptions)
     case clusterInit(output: CLIOutputFormat)
     case clusterSecretPolicy(ClusterSecretPolicyOptions)
+    case clusterRecoveryStatus(output: CLIOutputFormat)
+    case clusterRecoveryChange(ClusterRecoveryChange)
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeRemove(ClusterNodeRemoveOptions)
@@ -2175,132 +2177,6 @@ public enum CLICommand: Equatable, Sendable {
             stateDatabasePath: stateDatabasePath,
             output: output
         ))
-    }
-
-    private static func recoveryCommand(arguments: [String]) throws -> CLICommand {
-        var stateDatabasePath: String?
-        var projectName: String?
-        var output: CLIOutputFormat = .text
-        var groupID: String?
-        var confirmationPlanSHA256: String?
-        var timeoutSeconds = 120
-        let operation: String?
-        var index: Int
-
-        if arguments.count > 1, ["resume", "rollback"].contains(arguments[1]) {
-            operation = arguments[1]
-            index = 2
-        } else {
-            operation = nil
-            index = 1
-        }
-
-        while index < arguments.count {
-            switch arguments[index] {
-            case "--state-db":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("recovery requires a value after --state-db.")
-                }
-                stateDatabasePath = arguments[index + 1]
-                index += 2
-            case "--project":
-                guard index + 1 < arguments.count else {
-                    throw CLIUsageError("recovery requires a value after --project.")
-                }
-                projectName = arguments[index + 1]
-                index += 2
-            case "--json":
-                output = .json
-                index += 1
-            case "--output":
-                output = try parseOutputValue(arguments: arguments, index: index, commandName: "recovery")
-                index += 2
-            case "--group":
-                guard operation != nil, groupID == nil, index + 1 < arguments.count else {
-                    throw CLIUsageError(
-                        "recovery resume/rollback requires exactly one value after --group."
-                    )
-                }
-                let candidate = arguments[index + 1].lowercased()
-                guard HostwrightResourceUUID.isValid(candidate) else {
-                    throw CLIUsageError(
-                        "recovery --group requires the exact lifecycle operation-group UUID."
-                    )
-                }
-                groupID = candidate
-                index += 2
-            case "--confirm-plan":
-                guard operation != nil,
-                      confirmationPlanSHA256 == nil,
-                      index + 1 < arguments.count else {
-                    throw CLIUsageError(
-                        "recovery resume/rollback requires exactly one value after --confirm-plan."
-                    )
-                }
-                let digest = arguments[index + 1].lowercased()
-                guard digest.count == 64,
-                      digest.allSatisfy({ $0.isHexDigit }) else {
-                    throw CLIUsageError(
-                        "recovery --confirm-plan requires the exact 64-character SHA-256 shown by recovery status."
-                    )
-                }
-                confirmationPlanSHA256 = digest
-                index += 2
-            case "--timeout":
-                guard operation != nil,
-                      index + 1 < arguments.count,
-                      let parsed = Int(arguments[index + 1]),
-                      (1...RuntimeCommandTimeout.maximumSeconds).contains(parsed) else {
-                    throw CLIUsageError(
-                        "recovery resume/rollback --timeout must be between 1 and " +
-                            "\(RuntimeCommandTimeout.maximumSeconds) seconds."
-                    )
-                }
-                timeoutSeconds = parsed
-                index += 2
-            default:
-                throw CLIUsageError(
-                    "recovery supports inspection or the confirmed resume/rollback operations."
-                )
-            }
-        }
-
-        let action: RecoveryCLIAction
-        switch operation {
-        case nil:
-            action = .inspect
-        case "resume":
-            guard let groupID, let confirmationPlanSHA256 else {
-                throw CLIUsageError(
-                    "recovery resume requires --group <uuid> and --confirm-plan <sha256>."
-                )
-            }
-            action = .resume(
-                groupID: groupID,
-                confirmationPlanSHA256: confirmationPlanSHA256,
-                timeoutSeconds: timeoutSeconds
-            )
-        case "rollback":
-            guard let groupID, let confirmationPlanSHA256 else {
-                throw CLIUsageError(
-                    "recovery rollback requires --group <uuid> and --confirm-plan <sha256>."
-                )
-            }
-            action = .rollback(
-                groupID: groupID,
-                confirmationPlanSHA256: confirmationPlanSHA256,
-                timeoutSeconds: timeoutSeconds
-            )
-        default:
-            preconditionFailure("Recovery parser admitted an unknown operation.")
-        }
-
-        return .recovery(
-            action: action,
-            stateDatabasePath: stateDatabasePath,
-            projectName: projectName,
-            output: output
-        )
     }
 
     private static func doctorCommand(arguments: [String]) throws -> CLICommand {

@@ -189,6 +189,23 @@ instance fence and restart history. If the restart reply is lost, the worker
 requires inventory evidence of the exact replacement instance before treating
 the attempt as successful.
 
+## Inspect replicas on workers
+
+Run `hostwright status --cluster --project <uuid> --json` from the control
+Mac. Each record identifies the replica placement, assignment generation,
+and native instance when the worker can verify it. Use `nextReplicaOffset`
+with `--from-replica` to advance. A cached observation for the same assignment
+and enrolled credential keeps its original timestamp and appears as
+`last-known` while the worker is disconnected.
+
+Run `hostwright logs <service> --cluster --project <name-or-uuid> --replica 0
+--tail 100 --json` to read a bounded, redacted tail from the current native
+instance. A confirmed cluster Down makes the prior workload's logs unavailable.
+The worker refuses the read when it cannot redact a declared secret exactly.
+
+For a live read, each daemon's audit identifies the assignment operation and
+the exact request UUID and digest. Log text stays out of the audit.
+
 ## Inspect named-volume placement
 
 `hostwright explain placement <service>` includes the recorded volume owner

@@ -70,7 +70,7 @@ public enum CLIControlCommandExecutor {
             environment: snapshotEnvironment
         )
         let daemonResolvesTarget = switch command {
-        case .nodeRemove, .nodeMetadata, .nodeDrainPreview, .clusterSecretPolicy: true
+        case .nodeRemove, .nodeMetadata, .nodeDrainPreview, .clusterSecretPolicy, .clusterReplicaLogs: true
         case .nodeAdd(let options): options.rejoin
         case .image(let options): options.clusterNodeIdentifier != nil
         default: false
@@ -174,6 +174,11 @@ public enum CLIControlCommandExecutor {
             executionEnvironment.authorizedClusterNodeMetadataTarget = route.authorizationScope.resourceIdentifier.flatMap(UUID.init(uuidString:))
         default:
             break
+        }
+        if case .clusterReplicaLogs = command, let caller = executionEnvironment.clusterLifecycleCaller {
+            executionEnvironment = executionEnvironment.authorizingClusterLifecycle(
+                as: caller.actor.identifier, caller: .init(request: request, actor: caller.actor)
+            )
         }
         if case .nodeDrainPreview = command {
             if let caller = executionEnvironment.clusterLifecycleCaller {

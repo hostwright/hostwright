@@ -85,6 +85,20 @@ final class DaemonClusterDownTests: XCTestCase {
             var retireSourceOnDelivery = false
         }
         let observed = Mutex(WorkerEvidence(retireSourceOnDelivery: retireSourceDuringDelivery))
+        let nativeInstances = [UUID(), UUID()]
+        let logRequests = Mutex<[UUID]>([])
+        let readAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAuditKeys = workers.map { _ in InMemoryAuditSigningKeyStore() }
+        func workerAudit(_ index: Int) -> TamperEvidentAuditTrail {
+            let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker-\(index).sqlite").path)
+            return TamperEvidentAuditTrail(store: workerStore, keyStore: workerAuditKeys[index])
+        }
+        func observedRecords(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+            let export = try trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+            return try JSONDecoder().decode(AuditExportBundle.self, from: export).records
+                .map(\.record).filter { $0.reasonCode == "cluster.status.observe.observed" }
+        }
         enum LostReply: Error { case firstWave }
         func withWorker<Result>(
             _ index: Int, body: (ClusterEnrolledHeartbeat.ControlSession) async throws -> Result
@@ -148,7 +162,20 @@ final class DaemonClusterDownTests: XCTestCase {
                                  state: stopped ? .stopped : .unavailable, observedAtMilliseconds: stale ? now - 60_000 : now,
                                  resourceUUID: stopped ? target.placementID : nil, restartVerified: nil)
                 }
-            }) { session, _ in
+            }, observeReplicas: { request, _ in
+                return request.targets.map { target in
+                    let observation: ClusterReplicaObservation.Native? = request.operationUUID == previousOperation
+                        ? .init(lifecycle: .running, resourceUUID: target.placementID, health: .init(availability: .notConfigured),
+                                observedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1_000), runtimeInstanceUUID: nativeInstances[index])
+                        : nil
+                    return .init(target: target, observation: observation)
+                }
+            }, readReplicaLogs: { query, _ in
+                XCTAssertEqual(query.target.operationUUID, previousOperation)
+                XCTAssertEqual(query.target.targetNodeUUID, worker.workerID)
+                logRequests.withLock { $0.append(query.target.operationUUID) }
+                return .tail(try ClusterReplicaLogTail(lineLimit: query.lineLimit, raw: "web ready\n"))
+            }, workerExecutionAudit: workerAudit(index)) { session, _ in
                 try links.register(.init(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
                     serverSHA256: session.worker.certificateSHA256), authority: authority, session: session),
                     repository: ClusterWorkerRemovalRepository(store: store))
@@ -157,10 +184,18 @@ final class DaemonClusterDownTests: XCTestCase {
         }
 
         func environment(_ state: SQLiteStateStore) -> CLIEnvironment {
-            let lifecycle = DaemonClusterLifecycleCommand(store: state, links: links, authorization: .init(
-                store: state, rbac: RBACAuthorizationEngine(repository: state.rbac), admission: AdmissionPolicyEngine(repository: state.admission)
-            ))
+            let authorization = DaemonClusterInitialUpAuthorization(store: state, rbac: RBACAuthorizationEngine(repository: state.rbac),
+                admission: AdmissionPolicyEngine(repository: state.admission))
+            let lifecycle = DaemonClusterLifecycleCommand(store: state, links: links, authorization: authorization)
+            let status = DaemonClusterProjectStatus(store: state, links: links, auditRecorder: readAudit)
+            let logs = DaemonClusterReplicaLogs(store: state, links: links, authorization: authorization, audit: readAudit)
             var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: subject)
+            environment.clusterProjectStatus = { options, caller in
+                try await status.run(options, subject: caller.actor.identifier,
+                                     authorize: authorization.projectStatusFence(options, caller: caller))
+            }
+            environment.clusterReplicaLogScope = { try logs.scope($0) }
+            environment.readClusterReplicaLogs = { try await logs.read($0, caller: $1) }
             environment.readBoundedTextFile = { _, _ in manifestText }
             environment.runClusterLifecycle = { options, text, subject, _ in
                 let caller = try options.confirmationPlanSHA256.map { digest in
@@ -175,6 +210,31 @@ final class DaemonClusterDownTests: XCTestCase {
             }
             return environment
         }
+        func read(_ arguments: [String], state: SQLiteStateStore) throws -> CLIRunResult {
+            let route = try CLIControlRoute.classify(arguments: arguments + ["--cluster", "--project", project.uuidString, "--json"])
+            let request = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
+                operation: route.operation, timeoutMilliseconds: 10_000, body: route.requestBody())
+            let scoped = environment(state).authorizingClusterLifecycle(as: subject, caller: .init(request: request, actor: actor))
+            let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: scoped))
+            return try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepared))
+        }
+        func projectStatus(_ state: SQLiteStateStore) throws -> [String: Any] {
+            let result = try read(["status"], state: state)
+            XCTAssertEqual(result.exitCode, 0, result.standardError)
+            return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+        }
+        func requireDownReadScope(_ state: SQLiteStateStore, operation: UUID) throws {
+            let status = try projectStatus(state)
+            XCTAssertEqual(status["operationKind"] as? String, "down")
+            XCTAssertEqual((status["operationUUID"] as? String).flatMap(UUID.init(uuidString:)), operation)
+            let replicas = try XCTUnwrap(status["replicas"] as? [[String: Any]])
+            XCTAssertEqual(replicas.count, 2)
+            XCTAssertTrue(replicas.allSatisfy { $0["observation"] is NSNull })
+            let logs = try read(["logs", "web"], state: state)
+            XCTAssertNotEqual(logs.exitCode, 0)
+            XCTAssertEqual(logs.standardOutput, "")
+            XCTAssertEqual(logRequests.withLock { $0 }, [previousOperation])
+        }
         let arguments = ["down", "cluster-down.yaml", "--cluster", "--output", "json", "--timeout", "67", "--parallelism", "2"]
         let originalUp = ["up", "cluster-down.yaml", "--cluster", "--confirm-plan", previousDigest,
                           "--timeout", "60", "--parallelism", "1", "--output", "json"]
@@ -184,6 +244,22 @@ final class DaemonClusterDownTests: XCTestCase {
                 let beforeTeardown = HostwrightCLI.run(arguments: originalUp, environment: cli)
                 XCTAssertEqual(beforeTeardown.exitCode, 0, beforeTeardown.standardError)
                 XCTAssertTrue(beforeTeardown.standardOutput.contains("alreadySucceeded"), beforeTeardown.standardOutput)
+                let activeStatus = try projectStatus(store)
+                XCTAssertEqual(activeStatus["operationKind"] as? String, "up")
+                let activeReplicas = try XCTUnwrap(activeStatus["replicas"] as? [[String: Any]])
+                XCTAssertEqual(Set(activeReplicas.compactMap { ($0["observation"] as? [String: Any])?["runtimeInstanceUUID"] as? String }
+                    .compactMap(UUID.init(uuidString:))), Set(nativeInstances))
+                let controlObservations = try observedRecords(readAudit)
+                let workerObservations = try workers.indices.flatMap { try observedRecords(workerAudit($0)) }
+                XCTAssertEqual(controlObservations.count, 2)
+                XCTAssertEqual(Set(controlObservations.compactMap(\.operationRef)), [previousOperation.uuidString.lowercased()])
+                func receipt(_ record: AuditRecord) throws -> [String] {
+                    [try XCTUnwrap(record.requestID), try XCTUnwrap(record.operationRef), record.payloadDigest]
+                }
+                XCTAssertEqual(try Set(controlObservations.map(receipt)), try Set(workerObservations.map(receipt)))
+                let activeLogs = try read(["logs", "web"], state: store)
+                XCTAssertEqual(activeLogs.exitCode, 0, activeLogs.standardError)
+                XCTAssertTrue(activeLogs.standardOutput.contains("web ready"))
                 let preview = HostwrightCLI.run(arguments: arguments + ["--dry-run"], environment: cli)
                 XCTAssertEqual(preview.exitCode, 0, preview.standardError)
                 let plan = try JSONDecoder().decode(Output.self, from: Data(preview.standardOutput.utf8))
@@ -209,6 +285,7 @@ final class DaemonClusterDownTests: XCTestCase {
                         .compactMap(ClusterEventPayload.decode).filter { $0.clusterOperationUUID == plan.operationUUID }
                 }
                 XCTAssertTrue(try completionEvents().isEmpty)
+                try requireDownReadScope(reopened, operation: plan.operationUUID)
                 let saved = try XCTUnwrap(journal.loadTeardown(project: project, schedule: schedule, authority: authority))
                 XCTAssertEqual(saved.nextWave, 0)
                 func requireSupersededUpRefusal() {
@@ -261,6 +338,7 @@ final class DaemonClusterDownTests: XCTestCase {
                         XCTAssertEqual(events.count, 2)
                         XCTAssertEqual(Set(events.map(\.nodeUUID)), Set(workers.map(\.workerID)))
                         XCTAssertTrue(events.allSatisfy { $0.assignmentLatencyMilliseconds != nil })
+                        try requireDownReadScope(reopened, operation: plan.operationUUID)
                     }
                     return
                 }
@@ -277,6 +355,7 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertTrue(events.allSatisfy { $0.assignmentLatencyMilliseconds != nil })
                 XCTAssertEqual(HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened)).exitCode, 0)
                 XCTAssertEqual(try completionEvents().count, 2)
+                try requireDownReadScope(reopened, operation: plan.operationUUID)
                 requireSupersededUpRefusal()
             }
         }

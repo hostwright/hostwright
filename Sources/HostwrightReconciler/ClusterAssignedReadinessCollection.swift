@@ -216,23 +216,9 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         let unavailable = Observation(state: .unavailable, resource: nil)
         let projectID = project.uuidString.lowercased()
         guard owner.projectResourceUUID == projectID, let resource = UUID(uuidString: owner.resourceUUID) else { return unavailable }
-        let evidence = RuntimeInventoryOwnershipEvidence(
-            resourceUUID: owner.resourceUUID, projectUUID: projectID, resourceGeneration: owner.resourceGeneration,
-            projectGeneration: owner.projectGeneration, providerID: provider,
-            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken
-        )
         func ownedContainer(in snapshot: RuntimeInventory) -> RuntimeInventoryContainer? {
             guard snapshot.authority == inventory.authority else { return nil }
-            let matches = snapshot.containers.filter {
-                $0.ownership?.resourceUUID == owner.resourceUUID || $0.name == owner.resourceIdentifier || $0.runtimeID == owner.resourceIdentifier
-            }
-            guard matches.count == 1, let container = matches.first, container.ownership == evidence,
-                  container.name == owner.resourceIdentifier || container.runtimeID == owner.resourceIdentifier else { return nil }
-            if let promoted {
-                guard promoted.ownership == evidence, promoted.resourceIdentifier == owner.resourceIdentifier,
-                      UUID(uuidString: container.runtimeID) == promoted.instanceUUID else { return nil }
-            }
-            return container
+            return Self.ownedContainer(in: snapshot, owner: owner, provider: provider, promoted: promoted)
         }
         func allowsReady(_ container: RuntimeInventoryContainer) -> Bool {
             [.notConfigured, .unsupported].contains(container.health.availability) || container.health.state == .healthy
@@ -279,5 +265,191 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         default:
             return unavailable
         }
+    }
+}
+
+extension ClusterAssignedReadinessCollection {
+    package func observeReplicas(
+        _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding, operationUUID: UUID,
+        authority: ClusterWorkerAssignmentAuthority
+    ) async throws -> [ClusterReplicaObservation] {
+        guard (1...4).contains(targets.count), Set(targets).count == targets.count else {
+            throw ClusterDependencyFactError.invalidFact
+        }
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        return try await journal.withCurrent(binding, operationUUID: operationUUID, authority: authority) { assignment in
+            try await observeReplicas(targets, assignment: assignment, journal: journal, authority: authority)
+        }
+    }
+
+    private func observeReplicas(
+        _ targets: [ClusterDependencyTarget], assignment: ClusterAcceptedAssignment, journal: ClusterWorkerAssignmentJournal,
+        authority: ClusterWorkerAssignmentAuthority
+    ) async throws -> [ClusterReplicaObservation] {
+        let binding = assignment.binding
+        let operationUUID = assignment.clusterOperationUUID
+        guard let group = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256),
+              group.status == .succeeded, group.checkpoint == "verified", group.lockOwner == nil, group.lockExpiresAt == nil,
+              group.operationID == operationUUID.uuidString.lowercased(), group.planHash == binding.nodePlanSHA256,
+              group.fencingToken == binding.fencingToken.uuidString.lowercased() else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        let currentPlan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+        let accepted = try ClusterAssignedLifecycleAuthority(assignment: assignment, session: authority, store: store, plan: currentPlan)
+        let retained = try retainedReadinessEvidence(currentPlan: currentPlan, group: group, assignment: assignment,
+                                                     journal: journal, authority: authority)
+        let plan = retained?.plan ?? currentPlan
+        let placements = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: binding.projectUUID)
+        let local = Dictionary(grouping: placements.replicas.filter { $0.nodeUUID == assignment.nodeUUID }) {
+            $0.placementID(projectUUID: binding.projectUUID)
+        }
+        let expected = try targets.map { target in
+            guard target.projectUUID == binding.projectUUID, target.nodeUUID == assignment.nodeUUID,
+                  target.assignmentGeneration == binding.generation,
+                  let replicas = local[target.placementID.uuidString.lowercased()],
+                  replicas.count == 1, let replica = replicas.first, replica.epoch == target.placementEpoch else {
+                throw ClusterDependencyFactError.unauthorizedSource
+            }
+            return replica
+        }
+        guard let projectName = try ManifestValidator.validated(assignment.inputs.canonicalManifest).project else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let owners = try store.ownership.clusterContainers(projectUUID: binding.projectUUID, nodeUUID: assignment.nodeUUID)
+        let adapter = try runtime(plan.providerID)
+        let snapshot = try await passiveInventory(adapter, provider: plan.providerID)
+        let timestamp = Int64(Date().timeIntervalSince1970 * 1_000)
+        let candidates = Dictionary(grouping: plan.nodes, by: { $0.clusterPlacement?.placementID })
+        let rollouts = ClusterWorkerRolloutPreparationRepository(store: store)
+        let observations = try zip(targets, expected).map { target, replica in
+            try Task.checkCancellation()
+            let planned = candidates[target.placementID, default: []]
+            let promoted = try retained == nil ? rollouts.promotedCandidate(for: target, assignment: assignment, authority: authority) : nil
+            let matching = try owners.filter { owner in
+                guard owner.clusterPlacement?.placementID == target.placementID,
+                      owner.clusterPlacement?.epoch == target.placementEpoch, owner.serviceName == replica.serviceName,
+                      owner.identityVersion == RuntimeManagedResourceIdentity.currentVersion,
+                      owner.projectResourceUUID == binding.projectUUID.uuidString.lowercased(),
+                      owner.providerGeneration == plan.providerGeneration,
+                      RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID,
+                      try OwnershipAuthorityMetadata.decode(from: owner.metadataJSONRedacted)?.deletionTimestamp == nil else { return false }
+                if let retained { return retained.matches(owner) }
+                if let promoted, promoted.ownership.resourceUUID == owner.resourceUUID { return true }
+                return owner.fencingToken == plan.clusterScope?.fencingToken.uuidString.lowercased() ||
+                    planned.contains {
+                        $0.resourceUUID == owner.resourceUUID && $0.resourceGeneration == owner.resourceGeneration &&
+                            $0.resourceIdentifier == owner.resourceIdentifier && $0.fencingToken == owner.fencingToken
+                    }
+            }
+            guard matching.count == 1, let owner = matching.first, let resource = UUID(uuidString: owner.resourceUUID),
+                  let native = Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID, promoted: promoted) else {
+                return ClusterReplicaObservation(target: target, observation: nil)
+            }
+            let identity = RuntimeServiceIdentity(projectName: projectName, serviceName: replica.serviceName,
+                instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)")
+            let labels = Dictionary(native.labels.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
+            guard labels.count == native.labels.count,
+                  RuntimeManagedResourceIdentity.labelsMatch(labels, identity: identity, resourceIdentifier: owner.resourceIdentifier) else {
+                return ClusterReplicaObservation(target: target, observation: nil)
+            }
+            return ClusterReplicaObservation(target: target, observation: .init(
+                lifecycle: native.lifecycle, resourceUUID: resource, health: native.health,
+                observedAtMilliseconds: timestamp, runtimeInstanceUUID: UUID(uuidString: native.runtimeID)
+            ))
+        }
+        try accepted.requireCurrent()
+        return observations
+    }
+
+    package func replicaLogs(
+        _ target: ClusterDependencyTarget, binding: ClusterAssignmentBinding, operationUUID: UUID, lineLimit: Int,
+        authority: ClusterWorkerAssignmentAuthority
+    ) async throws -> ClusterReplicaLogRead {
+        guard (1...ClusterReplicaLogTail.maximumLines).contains(lineLimit) else { throw ClusterAssignmentStateError.invalidBinding }
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        return try await journal.withCurrent(binding, operationUUID: operationUUID, authority: authority) { assignment in
+            let placement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: target.projectUUID)
+            let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
+            guard let projectName = manifest.project, let replica = placement.replicas.first(where: {
+                $0.nodeUUID == target.nodeUUID && $0.epoch == target.placementEpoch
+                    && $0.placementID(projectUUID: target.projectUUID) == target.placementID.uuidString.lowercased()
+            }), let service = manifest.services.first(where: { $0.name == replica.serviceName }) else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            guard service.secretEnv.isEmpty else { return .exactRedactionUnavailable }
+            let samples = try await observeReplicas([target], assignment: assignment, journal: journal, authority: authority)
+            guard let observed = samples.first?.observation, let instance = observed.runtimeInstanceUUID else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            let owners = try store.ownership.clusterContainers(projectUUID: target.projectUUID, nodeUUID: target.nodeUUID).filter {
+                $0.clusterPlacement?.placementID == target.placementID && $0.clusterPlacement?.epoch == target.placementEpoch &&
+                    $0.serviceName == replica.serviceName && UUID(uuidString: $0.resourceUUID) == observed.resourceUUID
+            }
+            guard owners.count == 1, let owner = owners.first, let provider = RuntimeProviderBinding.stableID(for: owner.runtimeAdapter),
+                  try OwnershipAuthorityMetadata.decode(from: owner.metadataJSONRedacted)?.deletionTimestamp == nil else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            let adapter = try runtime(provider)
+            let identity = RuntimeServiceIdentity(projectName: projectName, serviceName: replica.serviceName,
+                instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)")
+            let before = try await passiveInventory(adapter, provider: provider)
+            guard let native = Self.ownedContainer(in: before, owner: owner, provider: provider, promoted: nil),
+                  UUID(uuidString: native.runtimeID) == instance,
+                  native.labels.count == Set(native.labels.map(\.key)).count,
+                  RuntimeManagedResourceIdentity.labelsMatch(Dictionary(uniqueKeysWithValues: native.labels.map { ($0.key, $0.value) }),
+                      identity: identity, resourceIdentifier: owner.resourceIdentifier) else { throw ClusterAssignmentStateError.staleAssignment }
+            try Task.checkCancellation()
+            let result = try await adapter.logs(
+                for: ObservedRuntimeService(identity: identity, resourceIdentifier: owner.resourceIdentifier, ownership: native.ownership),
+                tail: lineLimit
+            )
+            try Task.checkCancellation()
+            let after = try await passiveInventory(adapter, provider: provider)
+            guard let current = Self.ownedContainer(in: after, owner: owner, provider: provider, promoted: nil),
+                  current.runtimeID == native.runtimeID, current.name == native.name, result.identity == identity,
+                  (1...lineLimit).contains(result.lineLimit) else { throw ClusterAssignmentStateError.staleAssignment }
+            try journal.requireCurrent(assignment, authority: authority)
+            return .tail(try ClusterReplicaLogTail(lineLimit: result.lineLimit, raw: result.text))
+        }
+    }
+
+    private func passiveInventory(_ adapter: any RuntimeAdapter, provider: RuntimeProviderID) async throws -> RuntimeInventory {
+        let snapshot: RuntimeInventory
+        switch provider {
+        case .appleContainerization:
+            guard let native = adapter as? AppleContainerizationRuntimeAdapter else { throw RuntimeInventoryError.invalidAuthority }
+            let capability = try await native.capabilitySnapshot()
+            guard capability.descriptor.providerID == provider else { throw RuntimeInventoryError.invalidAuthority }
+            snapshot = try await native.passiveInventory(expectedCapabilitySHA256: capability.canonicalSHA256)
+            guard snapshot.authority == .appleContainerizationRuntimeList else { throw RuntimeInventoryError.invalidAuthority }
+        case .appleContainerCLI:
+            snapshot = try await adapter.inventory()
+            guard snapshot.authority == .appleContainerCLIRuntimeList else { throw RuntimeInventoryError.invalidAuthority }
+        default:
+            throw RuntimeInventoryError.invalidAuthority
+        }
+        return snapshot
+    }
+
+    private static func ownedContainer(
+        in inventory: RuntimeInventory, owner: OwnershipRecord, provider: RuntimeProviderID,
+        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?
+    ) -> RuntimeInventoryContainer? {
+        guard let project = owner.projectResourceUUID else { return nil }
+        let evidence = RuntimeInventoryOwnershipEvidence(
+            resourceUUID: owner.resourceUUID, projectUUID: project, resourceGeneration: owner.resourceGeneration,
+            projectGeneration: owner.projectGeneration, providerID: provider,
+            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken
+        )
+        let matches = inventory.containers.filter {
+            $0.ownership?.resourceUUID == owner.resourceUUID || $0.name == owner.resourceIdentifier || $0.runtimeID == owner.resourceIdentifier
+        }
+        guard matches.count == 1, let container = matches.first, container.ownership == evidence,
+              container.name == owner.resourceIdentifier || container.runtimeID == owner.resourceIdentifier else { return nil }
+        if let promoted {
+            guard promoted.ownership == evidence, promoted.resourceIdentifier == owner.resourceIdentifier,
+                  UUID(uuidString: container.runtimeID) == promoted.instanceUUID else { return nil }
+        }
+        return container
     }
 }

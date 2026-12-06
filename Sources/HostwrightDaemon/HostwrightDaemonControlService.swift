@@ -151,15 +151,8 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     let profileEngine = WorkloadProfilePolicyEngine(repository: store.workloadProfiles)
     let admissionEngine = AdmissionPolicyEngine(
       repository: store.admission, workloadProfileResolver: { try profileEngine.resolve(id: $0) })
-    let (enrollmentAuthority, clusterLifecycle) = Self.configureClusterControl(
-      role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
-      authorization: .init(store: store, rbac: rbacAuthorizer, admission: admissionEngine), environment: &mutableCommandEnvironment
-    )
-    let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
-    let commandEnvironment = mutableCommandEnvironment
-    let auditService = MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: authoritativeStatePath)
-    let auditKeys = try auditSigningKeyStore ?? MacOSAuditSigningKeyStore(service: auditService)
-    let auditTrail = TamperEvidentAuditTrail(store: store, keyStore: auditKeys)
+    let auditTrail = TamperEvidentAuditTrail(store: store, keyStore: try auditSigningKeyStore ?? MacOSAuditSigningKeyStore(
+      service: MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: authoritativeStatePath)))
     _ = try auditTrail.recoverPendingKeyRotation()
     switch auditTrail.verify().health {
     case .healthy:
@@ -169,6 +162,13 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     case .degraded, .tampered:
       throw PersistentControlServerError.persistenceFailed
     }
+    let (enrollmentAuthority, clusterLifecycle) = Self.configureClusterControl(
+      role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
+      authorization: .init(store: store, rbac: rbacAuthorizer, admission: admissionEngine), auditRecorder: auditTrail,
+      environment: &mutableCommandEnvironment
+    )
+    let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
+    let commandEnvironment = mutableCommandEnvironment
     let cursorService = ControlStreamCursorCodec.keychainServiceName(stateDatabasePath: authoritativeStatePath)
     let streamCursorCodec = try ControlStreamCursorCodec(keyStore: MacOSAuditSigningKeyStore(service: cursorService))
     let streamSources = DaemonControlStreamSourceFactory(
@@ -591,7 +591,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     stopped = false
     clusterLinkTask = Self.clusterHeartbeats(
       store: store, control: enrollmentAuthority, worker: workerEnrollment, links: clusterControlLinks,
-      lifecycle: clusterLifecycle, environment: commandEnvironment, keychain: clusterKeychain
+      lifecycle: clusterLifecycle, environment: commandEnvironment, keychain: clusterKeychain, auditRecorder: auditTrail
     )
     if configuration.role == .control {
       let sampler = ClusterControlCapacitySampler(store: store)

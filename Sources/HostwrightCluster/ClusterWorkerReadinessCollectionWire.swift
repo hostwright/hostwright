@@ -23,7 +23,7 @@ package struct ClusterWorkerReadinessCollection: Codable, Sendable {
         self.controlRelease = controlRelease
     }
 
-    fileprivate func validate() throws {
+    func validate() throws {
         guard (1...256).contains(targets.count), Set(targets).count == targets.count,
               targets.allSatisfy({
                   $0.projectUUID == binding.projectUUID && $0.nodeUUID == targetNodeUUID &&

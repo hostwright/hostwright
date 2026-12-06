@@ -43,6 +43,14 @@ public struct CLIControlRoute: Equatable, Sendable {
             operation = "cluster.image.pull"
             subcommand = "pull"
             scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
+        case .clusterProjectStatus(let options):
+            operation = ClusterProjectStatusOptions.operation
+            subcommand = "status"
+            scope = .init(projectIdentifier: options.project.uuidString.lowercased(), resourceIdentifier: nil)
+        case .clusterReplicaLogs:
+            operation = ClusterReplicaLogOptions.operation
+            subcommand = "cluster"
+            scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
         case .clusterWorkerEvents(let options):
             operation = ClusterWorkerEventsOptions.operation
             subcommand = "events"
@@ -512,7 +520,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
              .planStackUpdate, .validate, .plan, .explainPlacement, .status, .clusterWorkerEvents,
-             .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
+             .clusterProjectStatus, .clusterReplicaLogs, .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
              .initManifest, .clusterInit, .clusterRecoveryChange, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata:

@@ -107,6 +107,22 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return try liveFence(caller, route: route, mutating: true, project: project, resource: node, denial: denial)
     }
 
+    func replicaLogsFence(
+        _ options: ClusterReplicaLogOptions, project: UUID, placement: UUID, caller: ClusterLifecycleCaller
+    ) throws -> @Sendable () throws -> Void {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Replica logs require current access to the exact project and placement.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == ClusterReplicaLogOptions.operation,
+              case .clusterReplicaLogs(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        return try liveFence(caller, route: route, mutating: false, project: project, resource: placement, denial: denial).validate
+    }
+
+    func projectStatusFence(_ options: ClusterProjectStatusOptions, caller: ClusterLifecycleCaller) throws -> @Sendable () throws -> Void {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster project status requires current access to the exact project.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == ClusterProjectStatusOptions.operation,
+              case .clusterProjectStatus(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        return try liveFence(caller, route: route, mutating: false, project: options.project, resource: nil, denial: denial).validate
+    }
+
     func workerEventsFence(_ options: ClusterWorkerEventsOptions, caller: ClusterLifecycleCaller) throws -> @Sendable () throws -> Void {
         let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Worker events require current access to the exact worker.")
         guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == ClusterWorkerEventsOptions.operation,

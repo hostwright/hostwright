@@ -71,6 +71,12 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
         authoritativeProjectIdentifier.map(isCanonicalUUID) ?? true
       else { throw RBACAuthorizationError.invalidTarget }
     }
+    if request.operation == "cluster.logs" {
+      guard let authoritativeProjectIdentifier, requested.projectIdentifier == authoritativeProjectIdentifier,
+            let authoritativeResourceIdentifier, requested.resourceIdentifier == authoritativeResourceIdentifier else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+    }
     guard requested.projectIdentifier == nil || authoritativeProjectIdentifier == nil
       || requested.projectIdentifier == authoritativeProjectIdentifier,
       requested.resourceIdentifier == nil || authoritativeResourceIdentifier == nil
@@ -206,13 +212,15 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     let workerScoped = request.operation == "cluster.image.pull"
     let isDrain = request.operation == "node.drain"
     let workerEvents = request.operation == "cluster.events.worker"
-    let projectKeys = workerScoped || isDrain || workerEvents || request.operation == "explain.placement"
+    let replicaLogs = request.operation == "cluster.logs"
+    let projectKeys = workerScoped || isDrain || workerEvents || replicaLogs
+      || request.operation == "explain.placement" || request.operation == "status.cluster.project"
       ? ["authorizationProjectID"] : ["projectUUID", "projectID", "project"]
     let project = (workerScoped || workerEvents) && fields["authorizationProjectID"] == .null
       ? nil : try string(in: fields, keys: projectKeys)
     let resource = try string(
       in: fields,
-      keys: workerScoped || isDrain || workerEvents ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
+      keys: workerScoped || isDrain || workerEvents || replicaLogs ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
     let profileHash = try string(in: fields, keys: ["profileHash"])
     let subcommand = try string(in: fields, keys: ["subcommand", "action", "verb"])
     let commandOperation = try string(in: fields, keys: ["commandOperation"])
@@ -252,7 +260,21 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     case "scheduler.status", "scheduler.explain": (resourceKind, verb) = (.project, .get)
     case "scheduler.apply", "scheduler.release":
       (resourceKind, verb) = (.project, .update)
+    case "status.cluster.project":
+      guard commandOperation == request.operation, subcommand == "status", declaredMutation == false,
+            let project, UUID(uuidString: project)?.uuidString.lowercased() == project, resource == nil,
+            fields["authorizationResourceID"] == .null, profileHash == nil else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      (resourceKind, verb) = (.project, .get)
     case "status": (resourceKind, verb) = (.project, .get)
+    case "cluster.logs":
+      guard commandOperation == request.operation, subcommand == "cluster", declaredMutation == false, profileHash == nil,
+            let project, UUID(uuidString: project)?.uuidString.lowercased() == project,
+            let resource, UUID(uuidString: resource)?.uuidString.lowercased() == resource else {
+        throw RBACAuthorizationError.invalidTarget
+      }
+      (resourceKind, verb) = (.observability, .watch)
     case "cluster.events.worker":
       guard commandOperation == request.operation, subcommand == "events", declaredMutation == false, profileHash == nil,
             let resource, UUID(uuidString: resource)?.uuidString.lowercased() == resource,

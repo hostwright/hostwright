@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightCLI
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightObservability
 import HostwrightReconciler
 import HostwrightState
@@ -320,7 +321,7 @@ enum DaemonClusterHeartbeats {
 
     static func worker(
         store: SQLiteStateStore, enrollment: DaemonClusterEnrollment.Worker, removal: ClusterWorkerRemovalHandler,
-        rotation: ClusterWorkerCertificateRotation, environment: CLIEnvironment
+        rotation: ClusterWorkerCertificateRotation, environment: CLIEnvironment, auditRecorder: any ControlSecurityAuditRecording
     ) async {
         let planning = ClusterWorkerLifecyclePlanning(environment: environment)
         let execution = DaemonWorkerLifecycleExecution(store: store, environment: environment)
@@ -338,7 +339,7 @@ enum DaemonClusterHeartbeats {
                     if transport.proofRotation != nil { await reservation.cancelWhenRejoinStarts { listener.cancel() } }
                     await supervise(listener, membership: membership, transport: transport,
                                     sampler: sampler, removal: removal, rotation: rotation, planning: planning, execution: execution, store: store,
-                                    restoreInventory: restoreInventory)
+                                    restoreInventory: restoreInventory, auditRecorder: auditRecorder)
                 }
             } catch {}
             do { try await Task.sleep(for: interval) }
@@ -398,7 +399,7 @@ enum DaemonClusterHeartbeats {
         _ listener: ClusterQUICListener, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
         sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
         planning: ClusterWorkerLifecyclePlanning, execution: DaemonWorkerLifecycleExecution, store: SQLiteStateStore,
-        restoreInventory: DaemonClusterRestoreInventory
+        restoreInventory: DaemonClusterRestoreInventory, auditRecorder: any ControlSecurityAuditRecording
     ) async {
         await withTaskGroup(of: Void.self) { tasks in
             tasks.addTask {
@@ -407,7 +408,7 @@ enum DaemonClusterHeartbeats {
                         peers.addTask {
                             await serve(link, membership: membership, transport: transport, sampler: sampler,
                                         removal: removal, rotation: rotation, planning: planning, execution: execution, store: store,
-                                        restoreInventory: restoreInventory)
+                                        restoreInventory: restoreInventory, auditRecorder: auditRecorder)
                         }
                     }
                     peers.cancelAll()
@@ -445,7 +446,7 @@ enum DaemonClusterHeartbeats {
         _ link: ClusterQUICLink, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
         sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
         planning: ClusterWorkerLifecyclePlanning, execution: DaemonWorkerLifecycleExecution, store: SQLiteStateStore,
-        restoreInventory: DaemonClusterRestoreInventory
+        restoreInventory: DaemonClusterRestoreInventory, auditRecorder: any ControlSecurityAuditRecording
     ) async {
         defer { link.cancel() }
         let credential = transport.credential
@@ -604,6 +605,20 @@ enum DaemonClusterHeartbeats {
                         request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority
                     )
                 },
+                observeReplicas: { request, handoff in
+                    let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                    return try await ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider)
+                        .observeReplicas(request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority)
+                },
+                readReplicaLogs: { request, handoff in
+                    let target = request.target
+                    let authority = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
+                    let collector = ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider)
+                    return try await DaemonClusterReplicaLogs.workerRead(request, authority: authority, collector: collector,
+                                                                         audit: auditRecorder) {
+                        _ = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
+                    }
+                },
                 collectEvents: { request, handoff in
                     guard request.targetNodeUUID == credential.nodeUUID,
                           handoff.clusterID == ClusterID(uuid: credential.clusterUUID),
@@ -630,7 +645,7 @@ enum DaemonClusterHeartbeats {
                             try requireLiveSession()
                             _ = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
                         })
-                }, onOrdinaryLinkState: { state, operationUUID in
+                }, executionAuditRecorder: auditRecorder, onOrdinaryLinkState: { state, operationUUID in
                     recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: credential.nodeUUID, events: store.events)
                 }
             )

@@ -9,7 +9,8 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
 
     func snapshot(
         input: SchedulerEngineInput, identity: ClusterNodeRepository.ControlIdentity,
-        provider: String, runtime: String, now: Date, pressure: SchedulerPressureAuthorityCoordinator? = nil
+        provider: String, runtime: String, now: Date, refreshControl: Bool = true,
+        pressure: SchedulerPressureAuthorityCoordinator? = nil
     ) throws -> SchedulerPlanningSnapshot {
         guard input.pendingWorkloads.allSatisfy({ workload in
             workload.requirements.controlHostNodeID.map { $0 == identity.nodeUUID } ?? true
@@ -17,10 +18,12 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
             throw SchedulerAdmissionError.staleInput(field: "cluster-control-identity")
         }
         let roster = ClusterNodeRepository(store: store)
-        let control = try ClusterControlCapacitySampler(store: store).measure(
-            nodeID: identity.nodeUUID, now: now, pressure: pressure
-        )
-        try roster.recordLocalControlReport(control, identity: identity, now: now)
+        if refreshControl {
+            let control = try ClusterControlCapacitySampler(store: store).measure(
+                nodeID: identity.nodeUUID, now: now, pressure: pressure
+            )
+            try roster.recordLocalControlReport(control, identity: identity, now: now)
+        }
 
         var reports: [UUID: ClusterNodeCapacityReport] = [:]
         var metadataDigests: [UUID: String] = [:]

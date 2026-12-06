@@ -9,6 +9,65 @@ import HostwrightObservability
 
 final class DaemonClusterHeartbeatTelemetryTests: XCTestCase {
     func testRetiredHeartbeatCannotRefreshRosterOrMetricsAfterSameCertificateReconnect() async throws {
+        try await withStores { control, worker in
+            let fixture = try MeasuredWorkerLink(controlStore: control)
+            let roster = ClusterNodeRepository(store: control)
+            let membership = ClusterWorkerRemovalRepository(store: control)
+            let links = DaemonClusterControlLinks()
+            let timeout = Duration.seconds(5)
+            let identifier = fixture.workerID.uuidString
+            let start = ContinuousClock.now
+
+            try await fixture.withLink(from: worker, into: control) { original, _, _ in
+                _ = try await DaemonClusterHeartbeats.registerMeasuredLink(
+                    original, repository: membership, roster: roster, links: links, events: control.events,
+                    timeout: timeout, sampleAt: start
+                )
+                let delayed = try await original.session.readMeasuredCompatibleCapacity(timeout: timeout)
+                try await fixture.withLink(from: worker, into: control) { replacement, _, _ in
+                    try links.register(replacement, repository: membership)
+                    defer { links.discard(replacement) }
+                    XCTAssertNotEqual(original.id, replacement.id)
+                    XCTAssertEqual(original.session.worker.certificateSHA256, replacement.session.worker.certificateSHA256)
+                    let before = try XCTUnwrap(roster.load(nameOrUUID: identifier))
+                    XCTAssertEqual(delayed.report.capacity.generation, try XCTUnwrap(before.capacity).capacity.generation)
+                    let events = try control.events.loadAll()
+
+                    XCTAssertThrowsError(try DaemonClusterHeartbeats.recordCurrentHeartbeat(
+                        delayed, from: original, roster: roster, links: links, events: control.events, sampleAt: start.advanced(by: .seconds(62))
+                    )) {
+                        XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+                    }
+                    let unchanged = try XCTUnwrap(roster.load(nameOrUUID: identifier))
+                    XCTAssertEqual(unchanged.condition, before.condition)
+                    XCTAssertEqual(unchanged.capacity, before.capacity)
+                    XCTAssertEqual(unchanged.lastHeartbeatAtMilliseconds, before.lastHeartbeatAtMilliseconds)
+                    XCTAssertEqual(unchanged.capacityReceivedAtMilliseconds, before.capacityReceivedAtMilliseconds)
+                    XCTAssertEqual(try control.events.loadAll(), events)
+
+                    let latest = try await DaemonClusterHeartbeats.receiveHeartbeat(
+                        replacement, roster: roster, links: links, events: control.events, timeout: timeout,
+                        sampleAt: start.advanced(by: .seconds(63))
+                    )
+                    let current = try XCTUnwrap(roster.load(nameOrUUID: identifier))
+                    XCTAssertEqual(current.capacity, latest)
+                    XCTAssertEqual(current.condition, "Ready")
+                    let sample = try XCTUnwrap(control.events.loadAll().last(where: { $0.type == ClusterEventKind.linkHeartbeat.rawValue }))
+                    XCTAssertEqual(ClusterEventPayload.decode(sample)?.clusterOperationUUID, replacement.session.clusterOperationUUID)
+                }
+            }
+        }
+    }
+
+    func testAuthenticatedHeartbeatRecordsExactPayloadAndLinkEvents() async throws {
+        try await withStores { control, worker in
+            let fixture = try MeasuredWorkerLink(controlStore: control)
+            let measured = try await fixture.ingestMeasurement(from: worker, into: control)
+            XCTAssertEqual(measured.capacity.nodeID, fixture.workerID)
+        }
+    }
+
+    private func withStores(_ run: (SQLiteStateStore, SQLiteStateStore) async throws -> Void) async throws {
         let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath()
             .appendingPathComponent("hw-heartbeat-\(UUID().uuidString.prefix(8))")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -17,52 +76,7 @@ final class DaemonClusterHeartbeatTelemetryTests: XCTestCase {
         let worker = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try control.migrate()
         try worker.migrate()
-        let fixture = try MeasuredWorkerLink(controlStore: control)
-        let roster = ClusterNodeRepository(store: control)
-        let membership = ClusterWorkerRemovalRepository(store: control)
-        let links = DaemonClusterControlLinks()
-        let timeout = Duration.seconds(5)
-        let identifier = fixture.workerID.uuidString
-        let start = ContinuousClock.now
-
-        try await fixture.withLink(from: worker, into: control) { original, _, _ in
-            _ = try await DaemonClusterHeartbeats.registerMeasuredLink(
-                original, repository: membership, roster: roster, links: links, events: control.events,
-                timeout: timeout, sampleAt: start
-            )
-            let delayed = try await original.session.readMeasuredCompatibleCapacity(timeout: timeout)
-            try await fixture.withLink(from: worker, into: control) { replacement, _, _ in
-                try links.register(replacement, repository: membership)
-                defer { links.discard(replacement) }
-                XCTAssertNotEqual(original.id, replacement.id)
-                XCTAssertEqual(original.session.worker.certificateSHA256, replacement.session.worker.certificateSHA256)
-                let before = try XCTUnwrap(roster.load(nameOrUUID: identifier))
-                XCTAssertEqual(delayed.report.capacity.generation, try XCTUnwrap(before.capacity).capacity.generation)
-                let events = try control.events.loadAll()
-
-                XCTAssertThrowsError(try DaemonClusterHeartbeats.recordCurrentHeartbeat(
-                    delayed, from: original, roster: roster, links: links, events: control.events, sampleAt: start.advanced(by: .seconds(62))
-                )) {
-                    XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
-                }
-                let unchanged = try XCTUnwrap(roster.load(nameOrUUID: identifier))
-                XCTAssertEqual(unchanged.condition, before.condition)
-                XCTAssertEqual(unchanged.capacity, before.capacity)
-                XCTAssertEqual(unchanged.lastHeartbeatAtMilliseconds, before.lastHeartbeatAtMilliseconds)
-                XCTAssertEqual(unchanged.capacityReceivedAtMilliseconds, before.capacityReceivedAtMilliseconds)
-                XCTAssertEqual(try control.events.loadAll(), events)
-
-                let latest = try await DaemonClusterHeartbeats.receiveHeartbeat(
-                    replacement, roster: roster, links: links, events: control.events, timeout: timeout,
-                    sampleAt: start.advanced(by: .seconds(63))
-                )
-                let current = try XCTUnwrap(roster.load(nameOrUUID: identifier))
-                XCTAssertEqual(current.capacity, latest)
-                XCTAssertEqual(current.condition, "Ready")
-                let sample = try XCTUnwrap(control.events.loadAll().last(where: { $0.type == ClusterEventKind.linkHeartbeat.rawValue }))
-                XCTAssertEqual(ClusterEventPayload.decode(sample)?.clusterOperationUUID, replacement.session.clusterOperationUUID)
-            }
-        }
+        try await run(control, worker)
     }
 }
 

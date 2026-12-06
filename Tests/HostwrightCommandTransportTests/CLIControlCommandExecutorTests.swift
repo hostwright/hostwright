@@ -9,6 +9,38 @@ import HostwrightObservability
 import HostwrightRuntime
 
 final class CLIControlCommandExecutorTests: XCTestCase {
+    func testPlacementExplanationIsReadOnlyAndRequiresTheExactManifestProject() throws {
+        let route = try CLIControlRoute.classify(arguments: ["explain", "placement", "web", "--config", "/qualified/manifest.yaml"])
+        XCTAssertEqual(route.operation, "explain.placement")
+        XCTAssertEqual(route.subcommand, "placement")
+        XCTAssertFalse(route.mutating)
+        let environment = environment(logSink: LogCapture(), readTextFile: { _ in
+            """
+            version: 3
+            project: actual
+            services:
+              web:
+                image: ghcr.io/example/web:1
+                resources:
+                  requests: {cpus: 1, memory: 512MiB}
+                  limits: {cpus: 1, memory: 512MiB}
+            """
+        })
+        func request(_ scope: CLIControlAuthorizationScope) -> ControlRequestEnvelope {
+            ControlRequestEnvelope(requestID: "explain-placement", operation: route.operation,
+                                   body: route.withAuthorizationScope(scope).requestBody())
+        }
+        XCTAssertThrowsError(try CLIControlCommandExecutor.prepare(
+            request: request(route.authorizationScope), environment: environment
+        ))
+        let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(
+            request: request(projectScope("another")), environment: environment
+        ))
+        XCTAssertThrowsError(try CLIControlCommandExecutor.execute(prepared: prepared)) {
+            XCTAssertEqual(($0 as? HostwrightDiagnostic)?.code, .controlAPIInvalid)
+        }
+    }
+
     func testDockerReadEnvelopeCannotExecuteMutatingCLIArguments() throws {
         let capture = LogCapture()
         let environment = environment(logSink: capture, readTextFile: { _ in

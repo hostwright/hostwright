@@ -41,6 +41,22 @@ public struct RuntimeExitedInstance: Codable, Equatable, Hashable, Sendable {
     }
 }
 
+public struct RuntimeStopWitness: Codable, Equatable, Sendable {
+    public let runtimeInstanceID: String
+    public let sourceFencingToken: String
+
+    public init(runtimeInstanceID: String, sourceFencingToken: String) {
+        self.runtimeInstanceID = runtimeInstanceID
+        self.sourceFencingToken = sourceFencingToken
+    }
+
+    package var isValid: Bool {
+        [runtimeInstanceID, sourceFencingToken].allSatisfy {
+            UUID(uuidString: $0)?.uuidString.lowercased() == $0
+        }
+    }
+}
+
 public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable {
     public let runtimeID: String
     public let name: String

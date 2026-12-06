@@ -1077,7 +1077,12 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         _ payload: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        try await mutation(.stop, payload: payload, context: context)
+        let result = try await mutation(.stop, payload: payload, context: context)
+        if payload.stopWitness != nil,
+           result.resourceIdentifier != payload.resourceIdentifier || result.lifecycle != .stopped {
+            throw ContainerizationHelperClientError.invalidResponse
+        }
+        return result
     }
 
     public func delete(
@@ -1691,6 +1696,7 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
               let context = confirmation?.context,
               context.providerID == .appleContainerization,
               action.expectedExitedInstance == nil || action.kind == .start,
+              action.stopWitness == nil || action.kind == .stop,
               context.validationIssue == nil else {
             throw RuntimeAdapterError.commandRejected(
                 classification: .mutating,
@@ -1813,18 +1819,6 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                 "Runtime action '\(action.kind.rawValue)' is unavailable."
             )
         }
-    }
-
-    private func event(
-        _ action: PlannedRuntimeAction,
-        result: ContainerizationHelperMutationResult,
-        verb: String
-    ) -> RuntimeEvent {
-        RuntimeEvent(
-            identity: action.identity,
-            message: "\(verb) and verified managed service \(action.identity.displayName).",
-            resourceIdentifier: result.resourceIdentifier
-        )
     }
 
     private func observedServices(

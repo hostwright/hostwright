@@ -93,6 +93,18 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
         phase = .preparedCreate
         failureCategory = nil
     }
+    func requireStopWitness(
+        _ witness: RuntimeStopWitness, prior: RuntimeInventoryOwnershipEvidence,
+        expectedOwnership: RuntimeInventoryOwnershipEvidence?, context: RuntimeMutationContext, allowed: Bool
+    ) throws {
+        let isRetry = mutationContext == context && previousMutationContexts?.last?.fencingToken == witness.sourceFencingToken
+        guard allowed, witness.isValid, phase == .running, runtimeInstanceID == witness.runtimeInstanceID,
+              expectedOwnership == prior, context.fencingToken != witness.sourceFencingToken,
+              prior.fencingToken == witness.sourceFencingToken || isRetry else {
+            throw ContainerizationHelperBackendError.conflict("the exact running container instance changed before stop")
+        }
+    }
+
     func startRuntimeInstanceID(expectedExit: RuntimeExitedInstance?, context: RuntimeMutationContext) throws -> String {
         if let expectedExit {
             guard let successor = expectedExit.restartSuccessorID(resourceUUID: resourceUUID, operationID: context.operationID) else {

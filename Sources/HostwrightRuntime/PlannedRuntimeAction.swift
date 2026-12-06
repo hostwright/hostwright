@@ -5,6 +5,7 @@ public struct PlannedRuntimeAction: Equatable, Sendable {
     public let isDestructive: Bool
     public let requiresProcessCompletion: Bool
     public let expectedExitedInstance: RuntimeExitedInstance?
+    public let stopWitness: RuntimeStopWitness?
     public let summary: String
     public let desiredService: DesiredRuntimeService?
 
@@ -15,6 +16,7 @@ public struct PlannedRuntimeAction: Equatable, Sendable {
         isDestructive: Bool,
         requiresProcessCompletion: Bool = false,
         expectedExitedInstance: RuntimeExitedInstance? = nil,
+        stopWitness: RuntimeStopWitness? = nil,
         summary: String,
         desiredService: DesiredRuntimeService? = nil
     ) {
@@ -24,6 +26,7 @@ public struct PlannedRuntimeAction: Equatable, Sendable {
         self.isDestructive = isDestructive
         self.requiresProcessCompletion = requiresProcessCompletion
         self.expectedExitedInstance = expectedExitedInstance
+        self.stopWitness = stopWitness
         self.summary = summary
         self.desiredService = desiredService
     }

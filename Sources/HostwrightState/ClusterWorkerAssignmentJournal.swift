@@ -34,10 +34,37 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                           predecessor: (previous, previousOperation), imageTrust: nil, requireLiveSession: requireLiveSession)
     }
 
+    package func acceptSupersededStop(
+        _ binding: ClusterAssignmentBinding, replacing previous: ClusterAssignmentBinding, previousOperation: UUID,
+        inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        intent: OperationGroupRecord, requireLiveSession: () throws -> Void
+    ) throws -> Admission {
+        guard previous.projectUUID == binding.projectUUID, binding.generation > previous.generation,
+              binding.assignmentUUID != previous.assignmentUUID, binding.fencingToken != previous.fencingToken,
+              binding.manifestSHA256 == previous.manifestSHA256, binding.placementMapSHA256 != previous.placementMapSHA256,
+              operationUUID != previousOperation else { throw ClusterAssignmentStateError.invalidBinding }
+        let stop = SupersededStop(predecessor: previous, operation: previousOperation, groupID: intent.id)
+        return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+                          predecessor: (previous, previousOperation), imageTrust: nil, stop: stop, requireLiveSession: requireLiveSession)
+    }
+
+    private struct SupersededStop: Codable {
+        let predecessor: ClusterAssignmentBinding
+        let operation: UUID
+        let groupID: String
+
+        func encode() throws -> String {
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.sortedKeys]
+            return String(decoding: try encoder.encode(self), as: UTF8.self)
+        }
+    }
+
     private func accept(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord?,
         predecessor: (binding: ClusterAssignmentBinding, operation: UUID)?, imageTrust: ClusterDelegatedImageTrustBundle?,
+        stop: SupersededStop? = nil,
         requireLiveSession: () throws -> Void
     ) throws -> Admission {
         try inputs.requireMatching(binding)
@@ -49,13 +76,14 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             ), expectedPolicySHA256: bundle.policySHA256)
         }
         if let intent {
-            let command = predecessor == nil ? "up" : "down"
+            let command = stop != nil ? "stop" : (predecessor != nil ? "down" : "up")
             guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
                   intent.plannedActionType == command, intent.checkpoint == "intent-persisted", intent.status == .interrupted,
                   intent.lockOwner == nil, intent.lockExpiresAt == nil, intent.planHash == binding.nodePlanSHA256,
                   intent.groupIdempotencyKey == binding.nodePlanSHA256, intent.fencingToken == binding.fencingToken.uuidString.lowercased()
             else { throw ClusterAssignmentStateError.invalidBinding }
         }
+        let stopJSON = try stop?.encode()
         return try StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
             try store.withValidatedConnection { connection in
                 try Self.commitAdmission(on: connection, requireLiveSession: requireLiveSession) {
@@ -65,7 +93,8 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                     if let predecessor {
                         guard current == predecessor.binding || current == binding,
                               let prior = try load(predecessor.binding, on: connection),
-                              prior.clusterOperationUUID == predecessor.operation, prior.inputs == inputs else {
+                              prior.clusterOperationUUID == predecessor.operation,
+                              stop == nil ? prior.inputs == inputs : prior.inputs.canonicalManifest == inputs.canonicalManifest else {
                             throw ClusterAssignmentStateError.staleAssignment
                         }
                         try prior.requireStored(latest: current == predecessor.binding, on: connection)
@@ -79,8 +108,11 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                                 throw ClusterAssignmentStateError.conflictingReplay
                             }
                             try retained.requireCurrent(on: connection)
+                            guard try Self.stopMarker(for: binding, on: connection) == stopJSON else {
+                                throw ClusterAssignmentStateError.conflictingReplay
+                            }
                             if predecessor != nil, let intent {
-                                let rows = try Self.downIntents(for: retained, on: connection)
+                                let rows = try Self.predecessorIntents(for: retained, command: intent.plannedActionType, on: connection)
                                 guard rows == [[intent.id, intent.redacted().intentJSONRedacted]] else {
                                     throw ClusterAssignmentStateError.conflictingReplay
                                 }
@@ -97,7 +129,7 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                         assignment: binding.assignmentUUID, project: binding.projectUUID, fence: binding.fencingToken,
                         cluster: authority.clusterUUID, operation: operationUUID, on: connection
                     )
-                    try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
+                    try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, stopJSON: stopJSON, on: connection)
                     if let imageTrust, let trustedScope {
                         guard intent != nil else { throw ClusterDelegatedImageTrustError.bindingMismatch }
                         try ClusterDelegatedImageTrustRepository(store: store).receiveFromControl(
@@ -118,16 +150,18 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         }
     }
 
-    private static func downIntents(for assignment: ClusterAcceptedAssignment, on connection: SQLiteConnection) throws -> [[String?]] {
+    private static func predecessorIntents(
+        for assignment: ClusterAcceptedAssignment, command: String, on connection: SQLiteConnection
+    ) throws -> [[String?]] {
         try connection.query(
             """
             SELECT id, intent_json_redacted FROM operation_groups
-            WHERE operation_id = ? AND group_kind = 'lifecycle-v1' AND planned_action_type = 'down'
+            WHERE operation_id = ? AND group_kind = 'lifecycle-v1' AND planned_action_type = ?
                 AND plan_hash = ? AND group_idempotency_key = ? AND fencing_token = ?
             LIMIT 2
             """,
-            bindings: [.text(assignment.clusterOperationUUID.uuidString.lowercased()), .text(assignment.binding.nodePlanSHA256),
-                       .text(assignment.binding.nodePlanSHA256), .text(assignment.binding.fencingToken.uuidString.lowercased())]
+            bindings: [.text(assignment.clusterOperationUUID.uuidString.lowercased()), .text(command),
+                       .text(assignment.binding.nodePlanSHA256), .text(assignment.binding.nodePlanSHA256), .text(assignment.binding.fencingToken.uuidString.lowercased())]
         )
     }
 
@@ -294,10 +328,40 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                 guard let prior = try load(previous, on: connection), prior.clusterOperationUUID == operationUUID,
                       prior.inputs == successor.inputs else { throw ClusterAssignmentStateError.staleAssignment }
                 try prior.requireStored(latest: false, on: connection)
-                guard try Self.downIntents(for: successor, on: connection).count == 1 else { throw ClusterAssignmentStateError.staleAssignment }
+                guard try Self.predecessorIntents(for: successor, command: "down", on: connection).count == 1 else { throw ClusterAssignmentStateError.staleAssignment }
                 return prior
             }
         }
+    }
+
+    package func predecessorForSupersededStop(
+        successor: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority
+    ) throws -> ClusterAcceptedAssignment {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                try successor.requireCurrent(on: connection)
+                guard let encoded = try Self.stopMarker(for: successor.binding, on: connection),
+                      let stop = try? JSONDecoder().decode(SupersededStop.self, from: Data(encoded.utf8)),
+                      let prior = try load(stop.predecessor, on: connection), prior.clusterOperationUUID == stop.operation,
+                      prior.binding.projectUUID == successor.binding.projectUUID,
+                      prior.binding.generation < successor.binding.generation,
+                      prior.binding.fencingToken != successor.binding.fencingToken,
+                      prior.inputs.canonicalManifest == successor.inputs.canonicalManifest
+                else { throw ClusterAssignmentStateError.staleAssignment }
+                let intents = try Self.predecessorIntents(for: successor, command: "stop", on: connection)
+                guard intents.count == 1, intents[0][0] == stop.groupID else { throw ClusterAssignmentStateError.staleAssignment }
+                try prior.requireStored(latest: false, on: connection)
+                return prior
+            }
+        }
+    }
+
+    private static func stopMarker(for binding: ClusterAssignmentBinding, on connection: SQLiteConnection) throws -> String? {
+        try connection.query(
+            "SELECT superseded_stop_plan_json FROM cluster_assignment_recovery_inputs WHERE assignment_uuid = ?",
+            bindings: [.text(binding.assignmentUUID.uuidString.lowercased())]
+        ).first?.first ?? nil
     }
 
     package func withCurrent<Result>(
@@ -341,7 +405,7 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
 
     private func insert(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID,
-        authority: ClusterWorkerAssignmentAuthority, on connection: SQLiteConnection
+        authority: ClusterWorkerAssignmentAuthority, stopJSON: String?, on connection: SQLiteConnection
     ) throws {
         let assignment = binding.assignmentUUID.uuidString.lowercased()
         let cluster = authority.clusterUUID.uuidString.lowercased()
@@ -362,13 +426,14 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             """
             INSERT INTO cluster_assignment_recovery_inputs (
                 assignment_uuid, cluster_uuid, node_uuid, control_node_uuid, authority_sha256, accepted_release,
-                cluster_operation_uuid, canonical_manifest, placement_map_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                cluster_operation_uuid, canonical_manifest, placement_map_json, superseded_stop_plan_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             bindings: [
                 .text(assignment), .text(cluster), .text(authority.nodeUUID.uuidString.lowercased()),
                 .text(authority.controlNodeUUID.uuidString.lowercased()), .text(authority.caSHA256), .text(HostwrightIdentity.version),
-                .text(operationUUID.uuidString.lowercased()), .text(inputs.canonicalManifest), .text(inputs.canonicalPlacementMapJSON)
+                .text(operationUUID.uuidString.lowercased()), .text(inputs.canonicalManifest), .text(inputs.canonicalPlacementMapJSON),
+                stopJSON.map(SQLiteValue.text) ?? .null
             ]
         )
     }

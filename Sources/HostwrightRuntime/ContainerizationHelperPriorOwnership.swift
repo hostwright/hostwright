@@ -36,11 +36,31 @@ extension AppleContainerizationRuntimeAdapter {
                 throw RuntimeAdapterError.outputParseFailed("The exact exited container instance changed before start.")
             }
         }
+        if let witness = action.stopWitness {
+            guard action.kind == .stop, witness.isValid,
+                  context.fencingToken != witness.sourceFencingToken,
+                  container.runtimeID == witness.runtimeInstanceID, container.lifecycle == .running,
+                  prior.fencingToken == witness.sourceFencingToken || prior.fencingToken == context.fencingToken else {
+                throw RuntimeAdapterError.outputParseFailed("The exact running container instance changed before stop.")
+            }
+        }
         return ContainerizationHelperMutationPayload(
             resourceIdentifier: action.resourceIdentifier,
             resourceUUID: context.resourceUUID,
             expectedOwnership: prior,
-            expectedExitedInstance: action.expectedExitedInstance
+            expectedExitedInstance: action.expectedExitedInstance, stopWitness: action.stopWitness
+        )
+    }
+
+    func event(
+        _ action: PlannedRuntimeAction,
+        result: ContainerizationHelperMutationResult,
+        verb: String
+    ) -> RuntimeEvent {
+        RuntimeEvent(
+            identity: action.identity,
+            message: "\(verb) and verified managed service \(action.identity.displayName).",
+            resourceIdentifier: result.resourceIdentifier
         )
     }
 }

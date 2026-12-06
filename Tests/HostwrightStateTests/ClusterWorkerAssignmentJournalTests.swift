@@ -315,6 +315,91 @@ extension HostwrightStateTests {
         }
     }
 
+    func testSupersededStopPersistsTheExactPredecessorAndRejectsOtherAdmissions() throws {
+        enum Closed: Error { case handoff }
+
+        try withTemporaryStore { store, database in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let project = UUID()
+            let before = try member.assignment(project: project, generation: 1)
+            let newInputs = try ClusterAssignmentRecoveryInputs(
+                canonicalManifest: before.inputs.canonicalManifest,
+                canonicalPlacementMapJSON: before.inputs.canonicalPlacementMapJSON
+                    .replacingOccurrences(of: member.worker.uuidString, with: member.control.uuidString)
+                    .replacingOccurrences(of: #""epoch":1"#, with: #""epoch":2"#)
+            )
+            let upOperation = UUID()
+            let stopOperation = UUID()
+            let stop = try ClusterAssignmentBinding(
+                assignmentUUID: UUID(), projectUUID: project, generation: 3, fencingToken: UUID(),
+                manifestSHA256: newInputs.manifestSHA256, placementMapSHA256: newInputs.placementMapSHA256,
+                nodePlanSHA256: String(repeating: "c", count: 64)
+            )
+            let groupID = UUID().uuidString.lowercased()
+            func intent(_ json: String) -> OperationGroupRecord {
+                OperationGroupRecord(
+                    id: groupID, operationID: stopOperation.uuidString.lowercased(), groupKind: "lifecycle-v1", projectID: "project-demo",
+                    serviceName: nil, plannedActionType: "stop", status: .interrupted, groupIdempotencyKey: stop.nodePlanSHA256,
+                    planHash: stop.nodePlanSHA256, checkpoint: "intent-persisted", lockOwner: nil, lockExpiresAt: nil,
+                    rollbackAvailable: false, manualRecoveryHintRedacted: "", createdAt: "2026-12-06T01:00:00Z",
+                    updatedAt: "2026-12-06T01:00:00Z", metadataJSONRedacted: "{}", fencingToken: stop.fencingToken.uuidString.lowercased(),
+                    intentJSONRedacted: json
+                )
+            }
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            XCTAssertEqual(try journal.accept(before.binding, inputs: before.inputs, operationUUID: upOperation, authority: authority), .accepted)
+            let source = try XCTUnwrap(journal.current(project: project))
+            let originalEvents = try store.events.loadAll()
+
+            func accept(_ journal: ClusterWorkerAssignmentJournal, requested: ClusterAssignmentBinding = stop,
+                        previousOperation: UUID = upOperation, json: String = "{}",
+                        live: () throws -> Void = {}) throws -> ClusterWorkerAssignmentJournal.Admission {
+                try journal.acceptSupersededStop(requested, replacing: before.binding, previousOperation: previousOperation,
+                    inputs: newInputs, operationUUID: stopOperation, authority: authority, intent: intent(json), requireLiveSession: live)
+            }
+
+            let repeatedFence = try ClusterAssignmentBinding(
+                assignmentUUID: stop.assignmentUUID, projectUUID: project, generation: stop.generation, fencingToken: before.binding.fencingToken,
+                manifestSHA256: stop.manifestSHA256, placementMapSHA256: stop.placementMapSHA256, nodePlanSHA256: stop.nodePlanSHA256
+            )
+            XCTAssertThrowsError(try accept(journal, requested: repeatedFence)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding)
+            }
+            XCTAssertThrowsError(try accept(journal, previousOperation: UUID())) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try accept(journal, live: { throw Closed.handoff })) { XCTAssertEqual($0 as? Closed, .handoff) }
+            let reopenedStore = try SQLiteStateStore(path: database.path)
+            let reopened = ClusterWorkerAssignmentJournal(store: reopenedStore)
+            XCTAssertEqual(try reopened.current(project: project), source)
+            XCTAssertNil(try reopenedStore.operationGroups.load(id: groupID))
+            XCTAssertEqual(try reopenedStore.events.loadAll(), originalEvents)
+
+            XCTAssertEqual(try accept(reopened), .accepted)
+            let restarted = ClusterWorkerAssignmentJournal(store: try SQLiteStateStore(path: database.path))
+            XCTAssertEqual(try accept(restarted), .replayed)
+            let successor = try XCTUnwrap(restarted.current(project: project))
+            XCTAssertEqual(successor.binding, stop)
+            XCTAssertEqual(try restarted.predecessorForSupersededStop(successor: successor, authority: authority), source)
+            XCTAssertEqual(try reopenedStore.operationGroups.load(id: groupID), intent("{}"))
+            XCTAssertThrowsError(try accept(restarted, json: #"{"changed":true}"#)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
+            XCTAssertThrowsError(try restarted.accept(stop, inputs: newInputs, operationUUID: stopOperation, authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .conflictingReplay)
+            }
+            XCTAssertEqual(try reopenedStore.events.loadAll().count, originalEvents.count + 1)
+
+            let newer = try member.assignment(project: project, generation: 4)
+            XCTAssertEqual(try reopened.accept(newer.binding, inputs: newer.inputs, operationUUID: UUID(), authority: authority), .accepted)
+            XCTAssertThrowsError(try restarted.predecessorForSupersededStop(successor: successor, authority: authority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+        }
+    }
+
     func testWorkerAssignmentJournalStartsSameProjectAtNewAuthorityAndRefusesOldSession() throws {
         try withTemporaryStore { store, _ in
             let former = AssignmentMember()

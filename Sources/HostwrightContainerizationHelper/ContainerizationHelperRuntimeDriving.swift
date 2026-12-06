@@ -1,3 +1,4 @@
+import Containerization
 import Foundation
 import HostwrightNetworking
 import HostwrightRuntime
@@ -109,5 +110,18 @@ extension ContainerizationHelperRuntimeDriving {
         records: [ContainerizationHelperPersistedRecord]
     ) async throws -> [String: ContainerizationGuestNetworkPolicyEvidence] {
         [:]
+    }
+}
+
+enum ContainerizationHelperSDKResourceConfiguration {
+    static func make(cpuCount: Int?, memoryBytes: UInt64?) throws -> LinuxContainer.Configuration {
+        guard let cpuCount, let memoryBytes,
+              ContainerizationHelperResourceAllocation.isValid(cpuCount: cpuCount, memoryBytes: memoryBytes) else {
+            throw ContainerizationHelperBackendError.rejected("stored allocation is missing or invalid")
+        }
+        var configuration = LinuxContainer.Configuration()
+        configuration.cpus = cpuCount
+        configuration.memoryInBytes = memoryBytes
+        return configuration
     }
 }

@@ -14,10 +14,11 @@ package struct ClusterInitialUpJournal: Sendable {
         package let timeoutSeconds: Int
         package let parallelism: Int
         package let recoveryAuthorization: RecoveryAuthorization?
+        package let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
 
         package init(
             authority: ClusterWorkerRemovalAuthority, subject: String, timeoutSeconds: Int, parallelism: Int,
-            recoveryAuthorization: RecoveryAuthorization? = nil
+            recoveryAuthorization: RecoveryAuthorization? = nil, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil
         ) {
             initialUpVersion = 1
             clusterUUID = authority.clusterUUID
@@ -29,6 +30,7 @@ package struct ClusterInitialUpJournal: Sendable {
             self.timeoutSeconds = timeoutSeconds
             self.parallelism = parallelism
             self.recoveryAuthorization = recoveryAuthorization
+            self.delegatedImageTrust = delegatedImageTrust
         }
 
         package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
@@ -85,6 +87,10 @@ package struct ClusterInitialUpJournal: Sendable {
         guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == Set(assignments.keys),
               assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }),
               assignments[authority.controlNodeUUID] == nil else { throw ClusterAssignmentStateError.invalidBinding }
+        if let delegated = options.delegatedImageTrust {
+            guard Set(delegated.keys) == Set(assignments.keys.map { $0.uuidString.lowercased() }) else { throw ClusterAssignmentStateError.invalidBinding }
+            for bundle in delegated.values { try bundle.validate() }
+        }
         let manifestHash = inputs.manifestSHA256
         let placementHash = inputs.placementMapSHA256
         guard assignments.values.allSatisfy({ $0.manifestSHA256 == manifestHash && $0.placementMapSHA256 == placementHash }) else {

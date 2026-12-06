@@ -24,22 +24,7 @@ func lifecyclePreflightImageTrust(
     let mapping = try ImageTrustPolicyMapping.map(manifest)
     let now = Date()
     let timestamp = hostwrightTimestamp()
-    let rootSHA256 =
-        mapping.material.trustedRootSHA256 ?? lifecycleSHA256(Data())
-    let activeAuthorityIDs = Set(
-        mapping.policy.authorities.filter { authority in
-            if let notBefore = authority.notBefore, now < notBefore {
-                return false
-            }
-            if let notAfter = authority.notAfter, now > notAfter {
-                return false
-            }
-            if let revokedAt = authority.revokedAt, now >= revokedAt {
-                return false
-            }
-            return true
-        }.map(\.id)
-    )
+    let activeAuthorityIDs = lifecycleImageTrustAuthorities(mapping.policy, at: now)
     let services = Dictionary(
         grouping: desiredState.services,
         by: \.logicalServiceName
@@ -57,42 +42,11 @@ func lifecyclePreflightImageTrust(
             serviceName: serviceName,
             descriptorDigest: lock.descriptorDigest
         )
-        var verified = false
-        for record in verifications.reversed() {
-            let matched = Set(record.matchedAuthorityIDs)
-            guard record.policySHA256 == mapping.material.policySHA256,
-                  record.trustedRootSHA256 == rootSHA256,
-                  record.outcome ==
-                    ImageTrustVerificationOutcome.passed.rawValue,
-                  record.threshold == mapping.policy.threshold,
-                  matched.count >= record.threshold,
-                  matched.isSubset(of: activeAuthorityIDs),
-                  let discovery = try store.ociReferrers.loadDiscovery(
-                      id: record.evidenceDiscoveryID
-                  ),
-                  discovery.complete,
-                  discovery.graphSHA256 == record.evidenceGraphSHA256,
-                  discovery.subjectDigest == lock.descriptorDigest,
-                  let graph = try store.ociReferrers.loadGraph(
-                      discoveryID: record.evidenceDiscoveryID
-                  ),
-                  graph.discovery.subjectDigest.canonicalValue ==
-                    lock.descriptorDigest,
-                  let subject = try store.imageTrust.loadSubjectManifest(
-                      endpoint: discovery.registryEndpoint,
-                      repository: discovery.repository,
-                      descriptorDigest: lock.descriptorDigest
-                  ),
-                  subject.payloadSHA256 ==
-                    String(lock.descriptorDigest.dropFirst(7)),
-                  lifecycleSHA256(subject.payload) ==
-                    subject.payloadSHA256,
-                  (try? ImageTrustEvidenceExtractor.bundles(
-                      from: graph
-                  )) != nil else {
-                continue
-            }
-            verified = true
+        if let record = try verifications.reversed().first(where: { record in
+            try lifecycleVerifiedImageEvidence(
+                record, policy: mapping.policy, material: mapping.material, activeAuthorityIDs: activeAuthorityIDs, store: store
+            )
+        }) {
             try lifecycleRecordTrustAuthorization(
                 store: store,
                 timestamp: timestamp,
@@ -106,9 +60,8 @@ func lifecyclePreflightImageTrust(
                 verification: record,
                 exception: nil
             )
-            break
+            continue
         }
-        if verified { continue }
 
         if let exception = try store.imageTrust.activeException(
             projectID: projectID,
@@ -159,6 +112,36 @@ func lifecyclePreflightImageTrust(
             "No current image trust verification or exact active exception matches service '\(RuntimeRedactionPolicy.default.redact(serviceName))'. No runtime mutation was attempted."
         )
     }
+}
+
+func lifecycleImageTrustAuthorities(_ policy: ImageTrustVerificationPolicy, at now: Date) -> Set<String> {
+    Set(policy.authorities.filter { authority in
+        (authority.notBefore.map { now >= $0 } ?? true) &&
+            (authority.notAfter.map { now <= $0 } ?? true) &&
+            (authority.revokedAt.map { now < $0 } ?? true)
+    }.map(\.id))
+}
+
+func lifecycleVerifiedImageEvidence(
+    _ record: ImageTrustVerificationRecord, policy: ImageTrustVerificationPolicy, material: ImageTrustPolicyMaterial,
+    activeAuthorityIDs: Set<String>, store: SQLiteStateStore
+) throws -> Bool {
+    let matched = Set(record.matchedAuthorityIDs)
+    guard record.policySHA256 == material.policySHA256,
+          record.trustedRootSHA256 == (material.trustedRootSHA256 ?? lifecycleSHA256(Data())),
+          record.outcome == ImageTrustVerificationOutcome.passed.rawValue, record.threshold == policy.threshold,
+          matched.count >= record.threshold, matched.isSubset(of: activeAuthorityIDs),
+          let discovery = try store.ociReferrers.loadDiscovery(id: record.evidenceDiscoveryID), discovery.complete,
+          discovery.graphSHA256 == record.evidenceGraphSHA256, discovery.subjectDigest == record.descriptorDigest,
+          let graph = try store.ociReferrers.loadGraph(discoveryID: record.evidenceDiscoveryID),
+          graph.discovery.subjectDigest.canonicalValue == record.descriptorDigest,
+          let subject = try store.imageTrust.loadSubjectManifest(
+              endpoint: discovery.registryEndpoint, repository: discovery.repository, descriptorDigest: record.descriptorDigest
+          ),
+          subject.payloadSHA256 == String(record.descriptorDigest.dropFirst(7)),
+          lifecycleSHA256(subject.payload) == subject.payloadSHA256,
+          (try? ImageTrustEvidenceExtractor.bundles(from: graph)) != nil else { return false }
+    return true
 }
 
 func lifecyclePreflightImageSBOM(

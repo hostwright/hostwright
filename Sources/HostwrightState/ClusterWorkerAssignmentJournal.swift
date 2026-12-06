@@ -13,10 +13,11 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
     package func accept(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord? = nil,
+        imageTrust: ClusterDelegatedImageTrustBundle? = nil,
         requireLiveSession: () throws -> Void = {}
     ) throws -> Admission {
         try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
-                   predecessor: nil, requireLiveSession: requireLiveSession)
+                   predecessor: nil, imageTrust: imageTrust, requireLiveSession: requireLiveSession)
     }
 
     package func acceptDown(
@@ -30,15 +31,23 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
               previousOperation != operationUUID else { throw ClusterAssignmentStateError.invalidBinding }
         try inputs.requireMatching(previous)
         return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
-                          predecessor: (previous, previousOperation), requireLiveSession: requireLiveSession)
+                          predecessor: (previous, previousOperation), imageTrust: nil, requireLiveSession: requireLiveSession)
     }
 
     private func accept(
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord?,
-        predecessor: (binding: ClusterAssignmentBinding, operation: UUID)?, requireLiveSession: () throws -> Void
+        predecessor: (binding: ClusterAssignmentBinding, operation: UUID)?, imageTrust: ClusterDelegatedImageTrustBundle?,
+        requireLiveSession: () throws -> Void
     ) throws -> Admission {
         try inputs.requireMatching(binding)
+        try imageTrust?.validate()
+        let trustedScope = try imageTrust.map { bundle in
+            try ClusterWorkerImageTrustScope(assignment: ClusterAcceptedAssignment(
+                binding: binding, inputs: inputs, nodeUUID: authority.nodeUUID, controlNodeUUID: authority.controlNodeUUID,
+                clusterOperationUUID: operationUUID
+            ), expectedPolicySHA256: bundle.policySHA256)
+        }
         if let intent {
             let command = predecessor == nil ? "up" : "down"
             guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
@@ -76,6 +85,11 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                                     throw ClusterAssignmentStateError.conflictingReplay
                                 }
                             }
+                            if let imageTrust, let trustedScope {
+                                try ClusterDelegatedImageTrustRepository(store: store).receiveFromControl(
+                                    imageTrust.records, scope: trustedScope, now: Date(), on: connection, requireExisting: true
+                                )
+                            }
                             return .replayed
                         }
                     }
@@ -84,6 +98,12 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                         cluster: authority.clusterUUID, operation: operationUUID, on: connection
                     )
                     try insert(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, on: connection)
+                    if let imageTrust, let trustedScope {
+                        guard intent != nil else { throw ClusterDelegatedImageTrustError.bindingMismatch }
+                        try ClusterDelegatedImageTrustRepository(store: store).receiveFromControl(
+                            imageTrust.records, scope: trustedScope, now: Date(), on: connection
+                        )
+                    }
                     if let intent {
                         try store.operationGroups.insert(intent.redacted(), on: connection)
                     }

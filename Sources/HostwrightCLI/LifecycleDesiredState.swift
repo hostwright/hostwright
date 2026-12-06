@@ -200,7 +200,7 @@ func lifecyclePreflightDesiredExecution(
     environment: CLIEnvironment,
     adapter: any RuntimeAdapter,
     store: SQLiteStateStore,
-    manifest: HostwrightManifest
+    manifest: HostwrightManifest, clusterAssignment: ClusterAcceptedAssignment? = nil
 ) throws {
     let executesDesiredFields = compiled.plan.nodes.contains {
         $0.action == .create ||
@@ -314,14 +314,25 @@ func lifecyclePreflightDesiredExecution(
             capabilities: networkCapabilities
         )
     }
-    try lifecyclePreflightImageTrust(
-        planSHA256: compiled.plan.planSHA256,
-        projectID: preparation.projectID,
-        providerID: preparation.providerID,
-        desiredState: preparation.desiredState,
-        store: store,
-        manifest: manifest
-    )
+    if let clusterAssignment {
+        if manifest.imageTrust != nil {
+            let localNames = Set(preparation.desiredState.services.map(\.logicalServiceName))
+            try ClusterWorkerImageTrust.requireCurrent(
+                services: manifest.services.filter { localNames.contains($0.name) },
+                assignment: clusterAssignment, plan: compiled.plan, store: store
+            )
+            try ClusterWorkerImageTrust.requirePlanLocks(compiled.plan)
+        }
+    } else {
+        try lifecyclePreflightImageTrust(
+            planSHA256: compiled.plan.planSHA256,
+            projectID: preparation.projectID,
+            providerID: preparation.providerID,
+            desiredState: preparation.desiredState,
+            store: store,
+            manifest: manifest
+        )
+    }
     try lifecyclePreflightImageSBOM(
         planSHA256: compiled.plan.planSHA256,
         projectID: preparation.projectID,

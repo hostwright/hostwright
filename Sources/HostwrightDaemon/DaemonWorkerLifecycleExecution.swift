@@ -31,7 +31,8 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         } else if let offer = request.offer, request.down == nil {
             try await lifecycle.executeOffer(
                 options: options, offer: offer, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
+                assignmentGenerations: request.assignmentGenerations, authority: authority,
+                imageTrust: request.imageTrust, requireLiveSession: requireLiveSession
             )
         } else if let binding = request.binding {
             try await lifecycle.executeAccepted(

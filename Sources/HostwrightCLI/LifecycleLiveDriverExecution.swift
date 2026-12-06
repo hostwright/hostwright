@@ -81,7 +81,7 @@ extension LifecycleLiveDriver {
             environment: environment,
             adapter: adapter,
             store: store,
-            manifest: validated.manifest
+            manifest: validated.manifest, clusterAssignment: cluster?.assignment
         )
         let schedulerSession: LifecycleSchedulerSession?
         if let context = environment.lifecycleScheduler {
@@ -280,6 +280,15 @@ extension LifecycleLiveDriver {
             probeStore: probeStore,
             environment: environment,
             schedulerActivationValidator: { node in
+                if let cluster, validated.manifest.imageTrust != nil {
+                    let name = compiled.desiredServicesByNodeKey[node.key]?.logicalServiceName ?? node.serviceName
+                    guard let service = validated.manifest.services.first(where: { $0.name == name }) else {
+                        throw ClusterDelegatedImageTrustError.bindingMismatch
+                    }
+                    try ClusterWorkerImageTrust.requireCurrent(
+                        services: [service], assignment: cluster.assignment, plan: compiled.plan, store: store
+                    )
+                }
                 if let schedulerSession {
                     try schedulerSession.validate(node: node)
                 } else if hasExplicitSchedulerAuthorityValidator {

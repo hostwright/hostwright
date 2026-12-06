@@ -116,6 +116,19 @@ when evaluating where its workloads can run. If connected volumes are bound
 to different nodes, both placement explanation and cluster Up refuse the
 request with diagnostic `HW-SECURITY-001` and exit code 71.
 
+## Delegate image verification
+
+For a project that declares `imageTrust`, verify each digest-pinned image on
+the control Mac before previewing cluster Up. Prepare the exact digest on its
+assigned worker with `hostwright image pull <digest-pinned-reference> --node <name>`.
+
+The control daemon sends each worker the matching verified records for its
+assignment. The worker checks the image digest, policy, and operation against
+the confirmed plan and verifies its local image lock before creation. It uses
+the delegated material digests to check trust before activation. Keep the
+public keys and trust roots on the control Mac. Missing evidence, an unsigned
+image, or an exception without a passing verification blocks worker activation.
+
 ## Revoke a worker
 
 On the control Mac, run `hostwright node remove build-worker --json` with the

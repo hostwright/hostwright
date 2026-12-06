@@ -47,6 +47,17 @@ public struct ClusterAcceptedAssignment: Equatable, Sendable {
     public let controlNodeUUID: UUID
     public let clusterOperationUUID: UUID
 
+    package init(
+        binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
+        nodeUUID: UUID, controlNodeUUID: UUID, clusterOperationUUID: UUID
+    ) {
+        self.binding = binding
+        self.inputs = inputs
+        self.nodeUUID = nodeUUID
+        self.controlNodeUUID = controlNodeUUID
+        self.clusterOperationUUID = clusterOperationUUID
+    }
+
     func requireCurrent(on connection: SQLiteConnection) throws {
         try requireStored(latest: true, on: connection)
     }

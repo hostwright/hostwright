@@ -91,6 +91,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let confirmation: Confirmation
         let placementPins: [UUID: ClusterNodeRepository.PlacementPin]
         let publishedAt: Date
+        let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
     }
 
     private struct PendingPreviews: Sendable {
@@ -158,7 +159,9 @@ final class DaemonClusterLifecycleCommand: Sendable {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
-        dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
+        dispatch = DaemonClusterWorkerLifecycleDispatch(
+            repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store
+        )
         teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization)
     }
 
@@ -269,7 +272,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 subject: subject, manifestSHA256: manifestSHA256, commitment: preview.commitment,
                 timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
             )
-            return Pending(confirmation: confirmation, placementPins: placementPins, publishedAt: now)
+            return Pending(confirmation: confirmation, placementPins: placementPins, publishedAt: now,
+                           delegatedImageTrust: preview.delegatedImageTrust)
         }
 
         let selected: Pending
@@ -309,7 +313,10 @@ final class DaemonClusterLifecycleCommand: Sendable {
             } else if state.plans.count >= 16 {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "There are too many pending cluster plans.")
             }
-            state.plans[digest] = selected
+            state.plans[digest] = Pending(
+                confirmation: confirmation, placementPins: selected.placementPins, publishedAt: now,
+                delegatedImageTrust: state.plans[digest]?.delegatedImageTrust ?? selected.delegatedImageTrust
+            )
         }
         return try render(
             digest: digest, operation: confirmation.operationUUID, status: "planned",
@@ -337,9 +344,11 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let groups = store.operationGroups
         let existing = try groups.latest(groupIdempotencyKey: key)
         let confirmation: Confirmation
+        let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
         let placementPins: [UUID: ClusterNodeRepository.PlacementPin]
         if let existing {
             placementPins = [:]
+            delegatedImageTrust = nil
             guard existing.planHash == digest, existing.groupKind == "cluster-initial-up",
                   existing.status == .active || existing.status == .succeeded else {
                 throw ClusterPlanCommitmentError.confirmationMismatch
@@ -355,6 +364,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 throw ClusterPlanCommitmentError.confirmationMismatch
             }
             confirmation = saved.confirmation
+            delegatedImageTrust = saved.delegatedImageTrust
             placementPins = saved.placementPins
         }
         guard confirmation.subject == subject, confirmation.manifestSHA256 == manifestSHA256,
@@ -380,7 +390,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
             offers: offers, operationUUID: confirmation.operationUUID, timeoutSeconds: confirmation.timeoutSeconds,
             parallelism: confirmation.parallelism, commitment: confirmation.commitment, expectedClusterSHA256: digest,
             clusterUUID: confirmation.clusterUUID, membershipEpoch: confirmation.membershipEpoch,
-            authoritySHA256: confirmation.caFingerprint, authorityGeneration: confirmation.certificateGeneration
+            authoritySHA256: confirmation.caFingerprint, authorityGeneration: confirmation.certificateGeneration,
+            delegatedImageTrust: delegatedImageTrust
         )
         let operationID = confirmation.operationUUID.uuidString.lowercased()
         guard let group = existing else {
@@ -402,13 +413,15 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 entry = try pending.withLock { state in
                     // A refusal and a confirmed journal admission must have a defined order.
                     guard let approval = state.plans[digest], approval.confirmation == confirmation,
-                          approval.placementPins == placementPins, Date().timeIntervalSince(approval.publishedAt) < 600 else {
+                          approval.placementPins == placementPins, approval.delegatedImageTrust == delegatedImageTrust,
+                          Date().timeIntervalSince(approval.publishedAt) < 600 else {
                         throw ClusterPlanCommitmentError.confirmationMismatch
                     }
                     return try journal.begin(
                         operation: confirmation.operationUUID, project: project, planSHA256: digest, inputs: inputs,
                         options: .init(authority: authority, subject: subject, timeoutSeconds: options.timeoutSeconds,
-                                       parallelism: options.parallelism, recoveryAuthorization: recovery),
+                                       parallelism: options.parallelism, recoveryAuthorization: recovery,
+                                       delegatedImageTrust: delegatedImageTrust),
                         assignments: assignments, placementPins: placementPins, authority: authority,
                         volumeBindings: volumes.isEmpty ? nil : (localProjectID: "project-\(projectName)", owners: volumes)
                     )
@@ -466,7 +479,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
         }
         let preview = try dispatch.restore(
             offers: offers, operationUUID: entry.operationUUID, timeoutSeconds: entry.options.timeoutSeconds,
-            parallelism: entry.options.parallelism, nodePlans: nodePlans, expectedClusterSHA256: entry.planSHA256, authority: authority
+            parallelism: entry.options.parallelism, nodePlans: nodePlans, expectedClusterSHA256: entry.planSHA256, authority: authority,
+            delegatedImageTrust: entry.options.delegatedImageTrust
         )
         let previous = entry.outcomes.compactMap { node, outcome in
             outcome.result.map { NodeOutcome(nodeUUID: node, status: $0, waitingPlacementID: outcome.waitingPlacementID) }

@@ -85,6 +85,11 @@ public actor ClusterLinkWorkerSession {
         }
     }
 
+    var authenticatedChallengeUUID: UUID? {
+        guard case .authenticated(let session, _) = state else { return nil }
+        return UUID(uuidString: session.challengeID)
+    }
+
     /// Recheck the authority before handing the authenticated identity to a local consumer.
     public func verifiedHandoff(nowMilliseconds: UInt64) throws -> ClusterSessionHandoff {
         guard case .authenticated(_, let handoff) = state else { throw ClusterLinkWorkerSessionError.invalidState }

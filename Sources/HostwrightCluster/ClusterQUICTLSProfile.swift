@@ -1,12 +1,29 @@
 import Darwin
 import Foundation
 import HostwrightState
+import Network
 @preconcurrency import Security
 
 struct QUICTLSProfile<Peer: Sendable>: Sendable {
     let applicationProtocol: String
     let configure: @Sendable (sec_protocol_options_t, DispatchQueue) throws -> Void
     let authenticate: @Sendable (sec_protocol_metadata_t) throws -> Peer
+}
+
+func quicParameters<Peer: Sendable>(
+    tls: QUICTLSProfile<Peer>, queue: DispatchQueue, idleSeconds: Int
+) throws -> NWParameters {
+    let options = NWProtocolQUIC.Options(alpn: [tls.applicationProtocol])
+    options.direction = .bidirectional
+    options.idleTimeout = idleSeconds * 1_000
+    options.initialMaxData = 1_048_576
+    options.initialMaxStreamDataBidirectionalLocal = 262_144
+    options.initialMaxStreamDataBidirectionalRemote = 262_144
+    // Network.framework can allocate an implicit stream alongside application streams.
+    options.initialMaxStreamsBidirectional = ClusterQUICLink.maximumNativeStreamsPerPeer
+    options.initialMaxStreamsUnidirectional = 0
+    try tls.configure(options.securityProtocolOptions, queue)
+    return NWParameters(quic: options)
 }
 
 func enrolledTLS(_ adapter: ClusterNodeAgentTransportSecurityAdapter) -> QUICTLSProfile<ClusterLinkTLSPeer> {

@@ -26,7 +26,7 @@ public final class ClusterQUICLink: Sendable {
     public let inboundStreams: AsyncStream<ClusterQUICStream>
 
     fileprivate static let maximumStreamsPerPeer = 4
-    fileprivate static let maximumNativeStreamsPerPeer = maximumStreamsPerPeer + 1
+    static let maximumNativeStreamsPerPeer = maximumStreamsPerPeer + 1
     private let connection: QUICGroup
 
     fileprivate init(connection: QUICGroup, authenticatedPeer: ClusterLinkTLSPeer) {
@@ -57,6 +57,9 @@ public final class ClusterQUICLink: Sendable {
         connection.cancel()
     }
 
+    func beginApplicationMeasurements() { connection.activeStreams.beginMeasurements() }
+    func applicationMeasurement() -> QUICActiveStreams.Measurement? { connection.activeStreams.measurement() }
+    func endApplicationMeasurements() -> UInt64? { connection.activeStreams.endMeasurements() }
     var isActive: Bool { connection.isActive }
     package func cancelCurrentStreams() { connection.cancelCurrentStreams() }
     package func waitForShutdown() async { await connection.waitForShutdown() }
@@ -342,7 +345,7 @@ public actor ClusterQUICStream {
     private let slot: QUICSlot
     private let peerCredit: QUICPeerStreamCredit?
     private let activity: @Sendable () async throws -> Void
-    private let onRetire: @Sendable () -> Void
+    private let registration: QUICActiveStreams.Registration
     private let pendingWrite = QUICPendingOperation<Void>()
     private let pendingRead = QUICPendingOperation<(Data?, Bool)>()
     private let terminal = QUICClosure()
@@ -355,19 +358,20 @@ public actor ClusterQUICStream {
         connection: NWConnection,
         slot: QUICSlot,
         activity: @escaping @Sendable () async throws -> Void,
-        peerCredit: QUICPeerStreamCredit?, onRetire: @escaping @Sendable () -> Void
+        peerCredit: QUICPeerStreamCredit?, registration: QUICActiveStreams.Registration
     ) {
         self.native = Mutex(NativeStream(connection: connection))
         self.slot = slot
         self.activity = activity
         self.peerCredit = peerCredit
-        self.onRetire = onRetire
+        self.registration = registration
     }
 
     /// One reader and one writer may operate concurrently. Each write is bounded.
     public func send(_ bytes: Data, priority: ClusterLinkStreamPriority = .control) async throws {
         guard (1...Self.maximumChunkBytes).contains(bytes.count) else { throw ClusterQUICLinkError.invalidChunkSize }
         try await send(bytes, context: contentContext(priority: priority))
+        registration.recordPayload(bytes.count)
     }
 
     public func sendFrame(
@@ -385,6 +389,7 @@ public actor ClusterQUICStream {
                 let end = min(start + Self.maximumChunkBytes, payload.endIndex)
                 try await writeChunk(payload[start..<end], context: context)
             }
+            registration.recordPayload(payload.count)
         } catch {
             cancel()
             throw error
@@ -426,7 +431,9 @@ public actor ClusterQUICStream {
 
     /// Returns up to the requested number of bytes, or nil after the peer's FIN.
     public func receive(minimumBytes: Int = 1, maximumBytes: Int = maximumChunkBytes) async throws -> Data? {
-        try await read(minimumBytes: minimumBytes, maximumBytes: maximumBytes, reportActivity: true)
+        let bytes = try await read(minimumBytes: minimumBytes, maximumBytes: maximumBytes, reportActivity: true)
+        if let bytes { registration.recordPayload(bytes.count) }
+        return bytes
     }
 
     public func receiveFrame(maximumPayloadBytes: Int = ClusterQUICStream.maximumChunkBytes) async throws -> Data? {
@@ -447,12 +454,20 @@ public actor ClusterQUICStream {
                       bytes.count == chunk else { throw ClusterLinkFrameError.truncated }
                 payload.append(bytes)
             }
+            registration.recordPayload(payload.count)
             return payload
         } catch {
             cancel()
             throw error
         }
     }
+
+    fileprivate func sendOpenMarker(_ priority: ClusterLinkStreamPriority) async throws {
+        try await send(Data([priority.rawValue]), context: contentContext(priority: .control))
+        guard admit() else { throw ClusterQUICLinkError.closed }
+    }
+
+    fileprivate nonisolated func admit() -> Bool { registration.admit() }
 
     fileprivate func receiveOpenMarker() async throws -> ClusterLinkStreamPriority {
         guard let marker = try await read(minimumBytes: 1, maximumBytes: 1, reportActivity: false)?.first,
@@ -501,7 +516,7 @@ public actor ClusterQUICStream {
     private func retireIfFinished() {
         guard sendFinished && readFinished else { return }
         native.withLock { $0?.gracefullyFinished = true }
-        onRetire()
+        registration.retire()
         slot.release()
         peerCredit?.retire()
     }
@@ -525,7 +540,7 @@ public actor ClusterQUICStream {
         guard let retired else { return }
         pendingRead.close()
         pendingWrite.close()
-        onRetire()
+        registration.retire()
         let connection = retired.connection
         if !retired.gracefullyFinished, connection.state == .ready,
            let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
@@ -553,7 +568,7 @@ final class QUICGroup: Sendable {
     private let queue: DispatchQueue
     private let outbound = QUICSlots(limit: ClusterQUICLink.maximumStreamsPerPeer)
     private let nativeClosure = QUICClosure()
-    private let activeStreams = QUICActiveStreams()
+    let activeStreams = QUICActiveStreams()
     private let activity: @Sendable () async throws -> Void
     private let closed: @Sendable () -> Void
     private let terminal: @Sendable () -> Void
@@ -611,7 +626,7 @@ final class QUICGroup: Sendable {
                     }
                     return try await stream.receiveOpenMarker()
                 }
-                guard let priority, let admitted = inbound.acquire(priority: priority), slot.transfer(to: admitted) else {
+                guard let priority, let admitted = inbound.acquire(priority: priority), slot.transfer(to: admitted), stream.admit() else {
                     stream.cancel()
                     return
                 }
@@ -683,7 +698,7 @@ final class QUICGroup: Sendable {
         do {
             try await withQUICTimeout(.seconds(10)) {
                 try await ready.wait()
-                try await stream.send(Data([priority.rawValue]))
+                try await stream.sendOpenMarker(priority)
             }
             return stream
         } catch {
@@ -720,7 +735,7 @@ final class QUICGroup: Sendable {
         let id = UUID()
         let stream = ClusterQUICStream(
             connection: connection, slot: slot, activity: activity, peerCredit: peerCredit,
-            onRetire: { activeStreams.remove(id) }
+            registration: .init(id: id, streams: activeStreams)
         )
         connection.stateUpdateHandler = { [weak connection, weak stream] state in
             switch state {
@@ -766,22 +781,6 @@ private func connectQUIC<Peer: Sendable>(
     let readiness = connection.start()
     let peer = try await connection.authenticate(tls: tls, readiness: readiness, timeout: handshakeTimeout)
     return (connection, peer)
-}
-
-private func quicParameters<Peer: Sendable>(
-    tls: QUICTLSProfile<Peer>, queue: DispatchQueue, idleSeconds: Int
-) throws -> NWParameters {
-    let options = NWProtocolQUIC.Options(alpn: [tls.applicationProtocol])
-    options.direction = .bidirectional
-    options.idleTimeout = idleSeconds * 1_000
-    options.initialMaxData = 1_048_576
-    options.initialMaxStreamDataBidirectionalLocal = 262_144
-    options.initialMaxStreamDataBidirectionalRemote = 262_144
-    // Network.framework can allocate an implicit stream alongside application streams.
-    options.initialMaxStreamsBidirectional = ClusterQUICLink.maximumNativeStreamsPerPeer
-    options.initialMaxStreamsUnidirectional = 0
-    try tls.configure(options.securityProtocolOptions, queue)
-    return NWParameters(quic: options)
 }
 
 private func quicPeerAddress(_ group: NWConnectionGroup) -> String? {

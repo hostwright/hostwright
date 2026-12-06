@@ -2,9 +2,25 @@ import Foundation
 import Synchronization
 
 final class QUICActiveStreams: Sendable {
+    struct Measurement: Sendable {
+        let payloadBytes: UInt64
+        let openStreams: UInt32
+    }
+
+    struct Registration: Sendable {
+        let id: UUID
+        let streams: QUICActiveStreams
+
+        func admit() -> Bool { streams.admit(id) }
+        func retire() { streams.remove(id) }
+        func recordPayload(_ bytes: Int) { streams.recordPayload(bytes) }
+    }
+
     private struct State {
         var closed = false
         var cancellations: [UUID: @Sendable () -> Void] = [:]
+        var admitted: Set<UUID> = []
+        var payloadBytes: UInt64?
     }
 
     private let state = Mutex(State())
@@ -18,7 +34,45 @@ final class QUICActiveStreams: Sendable {
     }
 
     func remove(_ id: UUID) {
-        _ = state.withLock { $0.cancellations.removeValue(forKey: id) }
+        state.withLock {
+            $0.cancellations.removeValue(forKey: id)
+            $0.admitted.remove(id)
+        }
+    }
+
+    private func admit(_ id: UUID) -> Bool {
+        state.withLock { state in
+            guard !state.closed, state.cancellations[id] != nil else { return false }
+            state.admitted.insert(id)
+            return true
+        }
+    }
+
+    func beginMeasurements() {
+        state.withLock { if !$0.closed && $0.payloadBytes == nil { $0.payloadBytes = 0 } }
+    }
+
+    private func recordPayload(_ bytes: Int) {
+        state.withLock { state in
+            guard !state.closed, let prior = state.payloadBytes else { return }
+            let total = prior.addingReportingOverflow(UInt64(bytes))
+            state.payloadBytes = total.overflow ? UInt64.max : total.partialValue
+        }
+    }
+
+    func measurement() -> Measurement? {
+        state.withLock { state in
+            guard !state.closed, let bytes = state.payloadBytes else { return nil }
+            return Measurement(payloadBytes: bytes, openStreams: UInt32(state.admitted.count))
+        }
+    }
+
+    func endMeasurements() -> UInt64? {
+        state.withLock {
+            let bytes = $0.payloadBytes
+            $0.payloadBytes = nil
+            return bytes
+        }
     }
 
     func cancelCurrent() { cancelAll(closing: false) }
@@ -30,6 +84,7 @@ final class QUICActiveStreams: Sendable {
             if closing { state.closed = true }
             let pending = Array(state.cancellations.values)
             state.cancellations.removeAll()
+            state.admitted.removeAll()
             return pending
         }
         for cancel in cancellations { cancel() }

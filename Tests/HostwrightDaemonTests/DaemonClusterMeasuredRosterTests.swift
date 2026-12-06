@@ -44,7 +44,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         XCTAssertNil(unreported.capacity)
 
         try ClusterControlCapacitySampler(store: controlStore).sample()
-        let received = try await fixture.ingestMeasurement(from: workerStore, into: roster)
+        let received = try await fixture.ingestMeasurement(from: workerStore, into: controlStore)
         XCTAssertEqual(received.capacity.nodeID, fixture.workerID)
         XCTAssertEqual(received.pressure.nodeID, fixture.workerID)
         XCTAssertGreaterThan(received.capacity.capacity["cpu"], 0)
@@ -406,7 +406,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             firstRequest.withLock { $0 = request }
             throw TestFailure.receiptDropped
         }, pressureProbe: NominalWorkerPressure()) { session, timeout in
-            let report = try await session.readCapacity(timeout: timeout)
+            let report = try await session.readCompatibleCapacity(timeout: timeout)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerID,
                 certificateGeneration: authority.authorityGeneration,
@@ -518,7 +518,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             _ worker: MeasuredWorkerLink, session: ClusterEnrolledHeartbeat.ControlSession, timeout: Duration,
             advanceCapacity: Bool = false
         ) async throws {
-            let measured = try await session.readCapacity(timeout: timeout)
+            let measured = try await session.readCompatibleCapacity(timeout: timeout)
             let previous = try roster.load(nameOrUUID: worker.workerID.uuidString)?.capacity?.capacity
             let capacity = if let previous, !advanceCapacity { previous }
             else {
@@ -528,7 +528,9 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                     observedAt: measured.capacity.observedAt
                 )
             }
-            let report = try ClusterNodeCapacityReport(capacity: capacity, pressure: measured.pressure)
+            let report = try ClusterNodeCapacityReport(
+                capacity: capacity, pressure: measured.pressure, productVersion: measured.productVersion
+            )
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: worker.authority.clusterUUID, nodeUUID: worker.workerID,
                 certificateGeneration: worker.authority.authorityGeneration,
@@ -770,7 +772,7 @@ struct MeasuredWorkerLink: Sendable {
 
     func ingestMeasurement(from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository) async throws -> ClusterNodeCapacityReport {
         try await withSession(workerStore: workerStore) { session, timeout in
-            let report = try await session.readCapacity(timeout: timeout)
+            let report = try await session.readCompatibleCapacity(timeout: timeout)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: authority.clusterUUID, nodeUUID: workerID, certificateGeneration: authority.authorityGeneration,
                 authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)
@@ -789,6 +791,25 @@ struct MeasuredWorkerLink: Sendable {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         pressureProbe: (any HostPressureProbe)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
+    ) async throws -> Result {
+        try await withTransport(
+            workerStore: workerStore, planSlice: planSlice, executeSlice: executeSlice,
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, pressureProbe: pressureProbe
+        ) { session, timeout, _, _ in
+            try await body(session, timeout)
+        }
+    }
+
+    func withTransport<Result>(
+        workerStore: SQLiteStateStore, recordLinkEvents: Bool = false,
+        planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
+        executeSlice: (@Sendable (
+            ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
+        collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        pressureProbe: (any HostPressureProbe)? = nil,
+        _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
     ) async throws -> Result {
         let timeout = Duration.seconds(5)
         let workerID = self.workerID
@@ -823,14 +844,18 @@ struct MeasuredWorkerLink: Sendable {
                         }
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
                     }, planSlice: planSlice, executeSlice: executeSlice,
-                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness
+                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, onOrdinaryLinkState: { state, operationUUID in
+                        if recordLinkEvents {
+                            DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)
+                        }
+                    }
                 )
             }
             defer { serving.cancel() }
             let session = try await ClusterEnrolledHeartbeat.establishControl(
                 on: link, controlIdentity: control.localIdentity, membershipEpoch: epoch, timeout: timeout
             )
-            result = try await body(session, timeout)
+            result = try await body(session, timeout, link, serving)
         } catch {
             await listener.shutdown()
             throw error

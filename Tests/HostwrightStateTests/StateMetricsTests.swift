@@ -21,6 +21,21 @@ final class StateMetricsTests: XCTestCase {
                 link: ClusterLinkMeasurement(roundTripMilliseconds: 40, bytesTransferred: 256, openStreams: 2)
             )
             try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: firstNode)
+            let replacement = ClusterOperationContext()
+            try store.events.appendClusterEvent(.linkConnected, operation: replacement, nodeUUID: secondNode)
+            let reopened = SQLiteStateStore(path: store.path)
+            let reconnected = try StateMetricsService(store: reopened).snapshot()
+            XCTAssertEqual(reconnected.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+            XCTAssertEqual(reconnected.series.first { $0.name == ClusterMetric.transferredBytes }?.value, 384)
+            try store.events.appendClusterEvent(.linkHeartbeat, operation: replacement, nodeUUID: secondNode,
+                                               link: ClusterLinkMeasurement(openStreams: 2))
+            XCTAssertThrowsError(try store.events.appendClusterEvent(
+                .linkDisconnected, operation: operation, nodeUUID: secondNode,
+                link: ClusterLinkMeasurement(bytesTransferred: 42, openStreams: 1)
+            ))
+            try store.events.appendClusterEvent(
+                .linkDisconnected, operation: operation, nodeUUID: secondNode, link: ClusterLinkMeasurement(bytesTransferred: 42)
+            )
             try store.events.appendClusterEvent(
                 .assignmentCompleted, operation: operation, nodeUUID: secondNode, assignmentLatencyMilliseconds: 700
             )
@@ -32,15 +47,45 @@ final class StateMetricsTests: XCTestCase {
             XCTAssertEqual(series.count, 5)
             XCTAssertTrue(series.values.allSatisfy { $0.labels.isEmpty })
             XCTAssertEqual(series[ClusterMetric.openStreams]?.value, 2)
-            XCTAssertEqual(series[ClusterMetric.transferredBytes]?.value, 384)
+            XCTAssertEqual(series[ClusterMetric.transferredBytes]?.value, 426)
             XCTAssertEqual(series[ClusterMetric.roundTrip]?.summary?.count, 2)
             XCTAssertEqual(try XCTUnwrap(series[ClusterMetric.roundTrip]?.summary?.mean), 0.03, accuracy: 0.00001)
             XCTAssertEqual(series[ClusterMetric.heartbeatAge]?.summary?.maximum, 0.3)
             XCTAssertEqual(series[ClusterMetric.assignmentLatency]?.summary?.maximum, 0.7)
 
-            try store.events.appendClusterEvent(.linkDisconnected, operation: operation, nodeUUID: secondNode)
+            try store.events.appendClusterEvent(.linkDisconnected, operation: replacement, nodeUUID: secondNode)
             let disconnected = try StateMetricsService(store: store).snapshot()
             XCTAssertEqual(disconnected.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+        }
+    }
+
+    func testNewControlObservationClearsOrphanedStreamsWithoutDiscardingHistory() throws {
+        try withStore { store in
+            let oldLink = ClusterOperationContext()
+            let oldNode = UUID()
+            try store.events.appendClusterEvent(
+                .linkHeartbeat, operation: oldLink, nodeUUID: oldNode,
+                link: .init(roundTripMilliseconds: 20, bytesTransferred: 128, openStreams: 4)
+            )
+            let reopened = SQLiteStateStore(path: store.path)
+            try reopened.events.recordClusterLinkObservationStart()
+            let service = StateMetricsService(store: reopened)
+            let restarted = try service.snapshot()
+            XCTAssertEqual(restarted.series.first { $0.name == ClusterMetric.openStreams }?.value, 0)
+            XCTAssertEqual(restarted.series.first { $0.name == ClusterMetric.transferredBytes }?.value, 128)
+            XCTAssertEqual(restarted.series.first { $0.name == ClusterMetric.roundTrip }?.summary?.count, 1)
+
+            let replacement = ClusterOperationContext()
+            let newNode = UUID()
+            try reopened.events.appendClusterEvent(.linkConnected, operation: replacement, nodeUUID: newNode)
+            try reopened.events.appendClusterEvent(
+                .linkHeartbeat, operation: replacement, nodeUUID: newNode,
+                link: .init(roundTripMilliseconds: 40, bytesTransferred: 32, openStreams: 2)
+            )
+            let live = try service.snapshot()
+            XCTAssertEqual(live.series.first { $0.name == ClusterMetric.openStreams }?.value, 2)
+            XCTAssertEqual(live.series.first { $0.name == ClusterMetric.transferredBytes }?.value, 160)
+            XCTAssertEqual(live.series.first { $0.name == ClusterMetric.roundTrip }?.summary?.count, 2)
         }
     }
 

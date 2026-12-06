@@ -325,8 +325,9 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
             let session = try await fixture.heartbeat(on: control)
             defer { session.cancel() }
             XCTAssertEqual(session.worker.certificateSHA256, active.serverSHA256)
-            let received = try await session.readCapacity(timeout: fixture.timeout)
-            XCTAssertEqual(received, report)
+            let received = try await session.readCompatibleCapacity(timeout: fixture.timeout)
+            XCTAssertEqual(received.capacity, report.capacity)
+            XCTAssertEqual(received.pressure, report.pressure)
             try roster.recordWorkerReport(
                 received, authenticatedWorker: .init(
                     clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerUUID, certificateGeneration: authority.authorityGeneration,

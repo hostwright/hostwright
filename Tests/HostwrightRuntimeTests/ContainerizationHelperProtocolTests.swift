@@ -19,8 +19,23 @@ final class ContainerizationHelperProtocolTests: XCTestCase {
             expectedOwnership: ownership)
         let encoded = try ContainerizationHelperCanonicalJSON.encode(payload)
         XCTAssertEqual(try ContainerizationHelperCanonicalJSON.decode(ContainerizationHelperMutationPayload.self, from: encoded), payload)
+        XCTAssertFalse(String(decoding: encoded, as: UTF8.self).contains("expectedExitedInstance"))
         let legacy = Data(#"{"resourceIdentifier":"owned","resourceUUID":"11111111-1111-4111-8111-111111111111"}"#.utf8)
-        XCTAssertNil(try ContainerizationHelperCanonicalJSON.decode(ContainerizationHelperMutationPayload.self, from: legacy).expectedOwnership)
+        let decodedLegacy = try ContainerizationHelperCanonicalJSON.decode(ContainerizationHelperMutationPayload.self, from: legacy)
+        XCTAssertNil(decodedLegacy.expectedOwnership)
+        XCTAssertNil(decodedLegacy.expectedExitedInstance)
+        let restart = ContainerizationHelperMutationPayload(
+            resourceIdentifier: "owned", resourceUUID: ownership.resourceUUID, expectedOwnership: ownership,
+            expectedExitedInstance: .init(
+                runtimeInstanceID: "44444444-4444-4444-8444-444444444444",
+                initExit: .init(operationID: "finished-start", exitCode: 17)
+            )
+        )
+        let restartData = try ContainerizationHelperCanonicalJSON.encode(restart)
+        XCTAssertEqual(
+            try ContainerizationHelperCanonicalJSON.decode(ContainerizationHelperMutationPayload.self, from: restartData),
+            restart
+        )
         let oversized = RuntimeInventoryOwnershipEvidence(resourceUUID: ownership.resourceUUID, projectUUID: ownership.projectUUID,
             resourceGeneration: 2, projectGeneration: 1, providerID: .appleContainerization, providerGeneration: 1,
             fencingToken: String(repeating: "a", count: ContainerizationHelperProtocolV1.maximumPayloadBytes))

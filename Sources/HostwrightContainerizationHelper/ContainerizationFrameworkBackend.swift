@@ -10,62 +10,6 @@ import HostwrightNetworking
 import HostwrightRuntime
 import vmnet
 
-struct ContainerizationHelperResolvedProcess: Equatable, Sendable {
-    let command: [String]
-    let environment: [RuntimeInventoryEnvironmentEntry]
-    let workingDirectory: String
-    let user: String?
-}
-
-struct ContainerizationHelperImageRecord: Equatable, Sendable {
-    let evidence: ContainerizationHelperImageEvidence
-    let references: [String]
-}
-
-struct ContainerizationHelperRuntimeNetworkRecord: Equatable, Sendable {
-    let identity: RuntimeNetworkIdentity
-    let mode: RuntimeNetworkMode
-    let ipv4Subnet: String
-    let ipv4Gateway: String
-    let ipv6Prefix: String?
-    let ipv6Gateway: String?
-    let labels: [String: String]
-
-    func inventory() throws -> RuntimeInventoryNetwork {
-        let ownership = try RuntimeManagedResourceIdentity.ownershipEvidence(
-            from: labels,
-            expectedProviderID: .appleContainerization
-        )
-        guard ownership != nil else {
-            throw ContainerizationHelperBackendError.executionFailed(
-                "managed network ownership evidence is missing"
-            )
-        }
-        return RuntimeInventoryNetwork(
-            runtimeID: identity.runtimeIdentifier,
-            name: identity.runtimeIdentifier,
-            kind: "vmnet:\(mode.rawValue)",
-            addresses: [ipv4Subnet, ipv4Gateway] +
-                [ipv6Prefix, ipv6Gateway].compactMap { $0 },
-            labels: labels.map {
-                RuntimeInventoryLabel(key: $0.key, value: $0.value)
-            }.sorted {
-                ($0.key, $0.value) < ($1.key, $1.value)
-            },
-            ownership: ownership
-        )
-    }
-}
-
-struct ContainerizationGuestNetworkPolicyEvidence:
-    Equatable,
-    Sendable
-{
-    let generation: Int
-    let sha256: String
-    let verified: Bool
-}
-
 private struct GuestPolicyLoaderResponse: Decodable {
     struct Failure: Decodable {
         let code: String
@@ -126,58 +70,6 @@ enum ContainerizationHelperSDKResourceConfiguration {
     }
 }
 
-protocol ContainerizationHelperRuntimeDriving: Sendable {
-    func resolveProcess(
-        for request: ContainerizationHelperCreatePayload
-    ) async throws -> ContainerizationHelperResolvedProcess
-    func localImageEvidence(reference: String) async throws -> ContainerizationHelperImageEvidence
-    func listImages() async throws -> [ContainerizationHelperImageRecord]
-    func listNetworks() async throws -> [ContainerizationHelperRuntimeNetworkRecord]
-    func inspectNetwork(
-        _ identity: RuntimeNetworkIdentity
-    ) async throws -> ContainerizationHelperRuntimeNetworkRecord?
-    func createNetwork(
-        _ request: RuntimeNetworkCreateRequest,
-        labels: [String: String]
-    ) async throws -> ContainerizationHelperRuntimeNetworkRecord
-    func deleteNetwork(_ identity: RuntimeNetworkIdentity) async throws
-    func networkAttachments(
-        resourceIdentifier: String
-    ) async throws -> [RuntimeInventoryNetworkAttachment]
-    func networkPolicyCapabilities()
-        async -> RuntimeNetworkPolicyProviderCapabilities
-    func reconcileNetworkPolicies(
-        records: [ContainerizationHelperPersistedRecord]
-    ) async throws -> [String: ContainerizationGuestNetworkPolicyEvidence]
-    func create(
-        _ record: ContainerizationHelperPersistedRecord,
-        networks: [RuntimeDesiredNetworkAttachment]
-    ) async throws
-    func start(_ record: ContainerizationHelperPersistedRecord) async throws
-    func restart(_ record: ContainerizationHelperPersistedRecord) async throws
-    func stop(_ record: ContainerizationHelperPersistedRecord) async throws
-    func delete(_ record: ContainerizationHelperPersistedRecord) async throws
-    func allocation(resourceIdentifier: String) async throws -> RuntimeInventoryAllocation?
-    func usage(resourceIdentifier: String) async throws -> ContainerizationHelperResourceUsage
-    func shutdown() async
-    func shutdownIfIdle() async -> Bool
-}
-
-extension ContainerizationHelperRuntimeDriving {
-    func shutdownIfIdle() async -> Bool { false }
-
-    func networkPolicyCapabilities()
-        async -> RuntimeNetworkPolicyProviderCapabilities {
-        .unavailable
-    }
-
-    func reconcileNetworkPolicies(
-        records: [ContainerizationHelperPersistedRecord]
-    ) async throws -> [String: ContainerizationGuestNetworkPolicyEvidence] {
-        [:]
-    }
-}
-
 actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     private let snapshot: RuntimeCapabilitySnapshot
     private let store: ContainerizationHelperStateStore
@@ -185,6 +77,8 @@ actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     private var records: [String: ContainerizationHelperPersistedRecord]
     private var inFlightMutations = Set<String>()
     private var quarantinedResources = Set<String>()
+    private var initExitMonitors: [String: Task<Void, Never>] = [:]
+    private var observedInitExits: [String: RuntimeExitedInstance] = [:]
     private var idleShutdownAccepted = false
     private var idleShutdownCompleted = false
 
@@ -656,6 +550,7 @@ extension ContainerizationFrameworkBackend {
             throw ContainerizationHelperBackendError.conflict("resource durable authority requires reconstruction")
         }
         try await finishPreparedDeletes()
+        try await finishObservedInitExits()
 
         var containers: [RuntimeInventoryContainer] = []
         for record in records.values.sorted(by: { $0.resourceIdentifier < $1.resourceIdentifier }) {
@@ -1064,7 +959,7 @@ extension ContainerizationFrameworkBackend {
         _ request: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        var record = try requireRecord(request, context: context)
+        var record = try requireRecord(request, context: context, allowsExitRestart: true)
         inFlightMutations.insert(record.resourceIdentifier)
         defer { inFlightMutations.remove(record.resourceIdentifier) }
         guard ContainerizationHelperResourceAllocation.isValid(
@@ -1075,9 +970,13 @@ extension ContainerizationFrameworkBackend {
         guard [.created, .stopped].contains(record.phase) else {
             throw ContainerizationHelperBackendError.conflict("resource cannot be started")
         }
+        record.runtimeInstanceID = try record.startRuntimeInstanceID(expectedExit: request.expectedExitedInstance, context: context)
         record.phase = .preparedStart
         record.allocationVerified = false
         record.failureCategory = nil
+        record.hasStartedInstance = true
+        record.startOperationID = context.operationID
+        record.initExit = nil
         try persistRecord(record)
         records[record.resourceIdentifier] = record
         do {
@@ -1093,7 +992,7 @@ extension ContainerizationFrameworkBackend {
             record.allocationVerified = true
             record.phase = .running
             try persistRecord(record)
-            records[record.resourceIdentifier] = record
+            monitorInitExit(record)
             return result(for: record.resourceIdentifier, lifecycle: .running)
         } catch {
             guard !quarantinedResources.contains(record.resourceIdentifier) else { throw error }
@@ -1101,6 +1000,7 @@ extension ContainerizationFrameworkBackend {
                 try? await driver.stop(record)
             }
             record.phase = .stopped
+            record.startOperationID = nil
             record.failureCategory = error is CancellationError ? "cancelled" : "start-failed"
             record.allocationVerified = false
             try persistRecord(record)
@@ -1116,8 +1016,18 @@ extension ContainerizationFrameworkBackend {
         var record = try requireRecord(request, context: context)
         inFlightMutations.insert(record.resourceIdentifier)
         defer { inFlightMutations.remove(record.resourceIdentifier) }
+        if record.phase == .stopped, record.initExit != nil {
+            record.startOperationID = nil
+            record.initExit = nil
+            try persistRecord(record)
+            return result(for: record.resourceIdentifier, lifecycle: .stopped)
+        }
         guard record.phase == .running else {
             throw ContainerizationHelperBackendError.conflict("resource is not running")
+        }
+        if record.startOperationID != nil {
+            record.startOperationID = nil
+            try persistRecord(record)
         }
         do {
             try Task.checkCancellation()
@@ -1161,6 +1071,9 @@ extension ContainerizationFrameworkBackend {
         record.phase = .preparedRestart
         record.allocationVerified = false
         record.failureCategory = nil
+        record.hasStartedInstance = true
+        record.startOperationID = context.operationID
+        record.initExit = nil
         try persistRecord(record)
         records[record.resourceIdentifier] = record
         do {
@@ -1175,7 +1088,7 @@ extension ContainerizationFrameworkBackend {
             record.allocationVerified = true
             record.phase = .running
             try persistRecord(record)
-            records[record.resourceIdentifier] = record
+            monitorInitExit(record)
             return result(for: record.resourceIdentifier, lifecycle: .running)
         } catch {
             guard !quarantinedResources.contains(record.resourceIdentifier) else { throw error }
@@ -1183,6 +1096,7 @@ extension ContainerizationFrameworkBackend {
                 try? await driver.stop(record)
             }
             record.phase = .stopped
+            record.startOperationID = nil
             record.failureCategory = error is CancellationError ? "cancelled" : "restart-failed"
             record.allocationVerified = false
             try persistRecord(record)
@@ -1200,6 +1114,8 @@ extension ContainerizationFrameworkBackend {
         defer { inFlightMutations.remove(record.resourceIdentifier) }
         record.phase = .preparedDelete
         record.failureCategory = nil
+        record.initExit = nil
+        record.startOperationID = nil
         try persistRecord(record)
         records[record.resourceIdentifier] = record
         do {
@@ -1250,6 +1166,7 @@ extension ContainerizationFrameworkBackend {
             do {
                 try await driver.stop(record)
                 record.phase = .stopped
+                record.startOperationID = nil
                 record.failureCategory = nil
                 try persistRecord(record)
                 records[record.resourceIdentifier] = record
@@ -1272,6 +1189,7 @@ extension ContainerizationFrameworkBackend {
             switch record.phase {
             case .created, .preparedStart, .running, .preparedRestart:
                 record.phase = .stopped
+                record.startOperationID = nil
                 record.failureCategory = "helper-restarted"
                 try store.save(record)
                 recovered[record.resourceIdentifier] = record
@@ -1301,6 +1219,44 @@ extension ContainerizationFrameworkBackend {
         }
     }
 
+    private func monitorInitExit(_ record: ContainerizationHelperPersistedRecord) {
+        guard let instance = record.runtimeInstanceID, let operation = record.startOperationID,
+              operation.utf8.count <= RuntimeInventoryLimits.maximumStringBytes else { return }
+        let identifier = record.resourceIdentifier
+        initExitMonitors[identifier]?.cancel()
+        initExitMonitors[identifier] = Task { [weak self, driver] in
+            let code = try? await driver.observeInitExit(record)
+            guard !Task.isCancelled else { return }
+            await self?.retainInitExit(code, identifier: identifier, instance: instance, operation: operation)
+        }
+    }
+
+    private func retainInitExit(_ code: Int32?, identifier: String, instance: String, operation: String) {
+        guard records[identifier]?.runtimeInstanceID == instance, records[identifier]?.startOperationID == operation else { return }
+        initExitMonitors.removeValue(forKey: identifier)
+        guard let code, records[identifier]?.phase == .running, !inFlightMutations.contains(identifier),
+              !quarantinedResources.contains(identifier) else { return }
+        observedInitExits[identifier] = .init(runtimeInstanceID: instance, initExit: .init(operationID: operation, exitCode: code))
+    }
+
+    private func finishObservedInitExits() async throws {
+        var changed = false
+        for (identifier, exit) in observedInitExits {
+            guard var record = records[identifier], record.phase == .running,
+                  record.runtimeInstanceID == exit.runtimeInstanceID, record.startOperationID == exit.initExit.operationID,
+                  !inFlightMutations.contains(identifier), !quarantinedResources.contains(identifier) else { continue }
+            try Task.checkCancellation()
+            inFlightMutations.insert(identifier)
+            defer { inFlightMutations.remove(identifier) }
+            try await driver.stop(record)
+            record.phase = .stopped
+            record.initExit = exit.initExit
+            try persistRecord(record)
+            changed = true
+        }
+        if changed { try await reconcileDriverNetworkPolicies() }
+    }
+
     private func removePersistedRecord(resourceIdentifier: String) throws {
         guard !quarantinedResources.contains(resourceIdentifier) else {
             throw ContainerizationHelperBackendError.conflict("resource durable authority requires reconstruction")
@@ -1308,6 +1264,8 @@ extension ContainerizationFrameworkBackend {
         quarantinedResources.insert(resourceIdentifier)
         try store.removeRecord(resourceIdentifier: resourceIdentifier)
         records.removeValue(forKey: resourceIdentifier)
+        initExitMonitors.removeValue(forKey: resourceIdentifier)?.cancel()
+        observedInitExits.removeValue(forKey: resourceIdentifier)
         quarantinedResources.remove(resourceIdentifier)
     }
 
@@ -1318,12 +1276,17 @@ extension ContainerizationFrameworkBackend {
         quarantinedResources.insert(record.resourceIdentifier)
         try store.save(record)
         records[record.resourceIdentifier] = record
+        if record.phase != .running || record.startOperationID == nil {
+            initExitMonitors.removeValue(forKey: record.resourceIdentifier)?.cancel()
+            observedInitExits.removeValue(forKey: record.resourceIdentifier)
+        }
         quarantinedResources.remove(record.resourceIdentifier)
     }
 
     private func requireRecord(
         _ request: ContainerizationHelperMutationPayload,
-        context: RuntimeMutationContext
+        context: RuntimeMutationContext,
+        allowsExitRestart: Bool = false
     ) throws -> ContainerizationHelperPersistedRecord {
         try Task.checkCancellation()
         guard !idleShutdownAccepted,
@@ -1355,6 +1318,16 @@ extension ContainerizationFrameworkBackend {
               request.expectedOwnership == nil || request.expectedOwnership == prior else {
             throw ContainerizationHelperBackendError.conflict("prior resource ownership changed")
         }
+        if let expected = request.expectedExitedInstance {
+            guard allowsExitRestart, expected.isValid, context.validationIssue == nil, record.desiredNetworks != nil,
+                  record.phase == .stopped, record.runtimeInstanceID == expected.runtimeInstanceID,
+                  record.initExit == expected.initExit, context.operationID != expected.initExit.operationID,
+                  request.expectedOwnership == prior, context.fencingToken == prior.fencingToken,
+                  context.capabilitySHA256 == record.mutationContext.capabilitySHA256 else {
+                throw ContainerizationHelperBackendError.conflict("the verified exited runtime instance changed before start")
+            }
+            return record
+        }
         if record.mutationContext.fencingToken == context.fencingToken.lowercased() {
             guard record.mutationContext == context else {
                 throw ContainerizationHelperBackendError.conflict("same-fence operation context changed")
@@ -1377,6 +1350,8 @@ extension ContainerizationFrameworkBackend {
             }
             record.previousMutationContexts = (record.previousMutationContexts ?? []) + [record.mutationContext]
             record.mutationContext = context
+            record.startOperationID = nil
+            record.initExit = nil
             try persistRecord(record)
             records[record.resourceIdentifier] = record
         }
@@ -1642,7 +1617,7 @@ extension ContainerizationFrameworkBackend {
         case .running:
             lifecycle = .running
         case .stopped:
-            lifecycle = .stopped
+            lifecycle = record.initExit == nil ? .stopped : .exited
         case .failed, .preparedCreate, .preparedStart, .preparedRestart, .preparedDelete:
             lifecycle = .failed
         }
@@ -1655,6 +1630,7 @@ extension ContainerizationFrameworkBackend {
             health: RuntimeInventoryHealth(availability: .unsupported),
             labels: record.labels,
             ownership: ownership,
+            initExit: record.initExit,
             initConfiguration: RuntimeInventoryInitConfiguration(
                 executable: record.command[0],
                 arguments: Array(record.command.dropFirst()),
@@ -2117,13 +2093,15 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         if let current = containers[record.resourceIdentifier] {
             container = current
         } else {
+            let attachments = record.desiredNetworks ?? desiredNetworkAttachments[record.resourceIdentifier] ?? []
             container = try await makeContainer(
                 record,
                 useExistingRootfs: true,
-                networkAttachments: desiredNetworkAttachments[record.resourceIdentifier] ?? []
+                networkAttachments: attachments
             )
             try await container.create()
             containers[record.resourceIdentifier] = container
+            desiredNetworkAttachments[record.resourceIdentifier] = attachments
         }
         do {
             try Task.checkCancellation()
@@ -2181,19 +2159,27 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         }
     }
 
+    func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32? {
+        guard let container = containers[record.resourceIdentifier] else { return nil }
+        let status = try await container.wait()
+        guard containers[record.resourceIdentifier] === container else { return nil }
+        return status.exitCode
+    }
+
     func stop(_ record: ContainerizationHelperPersistedRecord) async throws {
         guard !idleShutdownAccepted else {
             throw ContainerizationHelperBackendError.conflict("driver idle shutdown was accepted")
         }
         inFlightDriverMutations += 1
         defer { inFlightDriverMutations -= 1 }
-        guard let container = containers.removeValue(forKey: record.resourceIdentifier) else { return }
+        guard let container = containers[record.resourceIdentifier] else { return }
         try await container.stop()
         runningPolicyResources.remove(record.resourceIdentifier)
         appliedGuestPolicies.removeValue(
             forKey: record.resourceIdentifier
         )
         try releaseNetworkInterfaces(resourceIdentifier: record.resourceIdentifier)
+        containers.removeValue(forKey: record.resourceIdentifier)
     }
 
     func delete(_ record: ContainerizationHelperPersistedRecord) async throws {

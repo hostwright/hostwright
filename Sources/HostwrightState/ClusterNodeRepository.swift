@@ -64,7 +64,7 @@ enum ClusterNodeReportError: Error, Equatable, StateTransactionPreservedError {
 }
 
 package struct ClusterNodeRepository: Sendable {
-    package struct PlacementPin: Equatable, Sendable {
+    package struct PlacementPin: Encodable, Equatable, Sendable {
         private let name: String
         private let metadataDigest: String
         private let generation: Int64

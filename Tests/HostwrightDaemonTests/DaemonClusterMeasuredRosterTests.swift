@@ -615,7 +615,13 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertNotEqual(preview.operationUUID, beforeCapacity.operationUUID)
                 XCTAssertEqual(Set(preview.nodeOutcomes.map(\.nodeUUID)), [first.workerID, second.workerID])
                 XCTAssertEqual(preview.status, "planned")
+                XCTAssertEqual(preview.placement?.projectUUID, project)
+                XCTAssertEqual(preview.nodePlans?.map(\.nodeUUID), preview.nodeOutcomes.map(\.nodeUUID))
                 try await recordReport(second, session: secondSession, timeout: secondTimeout)
+                let unchanged = try await previewUp()
+                XCTAssertEqual(unchanged.operationUUID, preview.operationUUID)
+                XCTAssertEqual(unchanged.clusterPlanSHA256, preview.clusterPlanSHA256)
+                XCTAssertEqual(unchanged.nodePlans, preview.nodePlans)
                 let confirmation = options(preview.clusterPlanSHA256)
                 let originalCaller = try caller(project: project, digest: preview.clusterPlanSHA256)
                 let applied = try await initial.run(confirmation, text: manifest, subject: subjectID, caller: originalCaller)
@@ -623,6 +629,16 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(applied.exitCode, 1)
                 XCTAssertEqual(partial.status, "incomplete")
                 XCTAssertEqual(Set(partial.nodeOutcomes.map(\.status)), ["succeeded", "interrupted"])
+                let receiptsBeforeRetry = firstRequests.withLock { $0.count } + secondRequests.withLock { $0.count }
+                let savedPreview = try await initial.run(options(), text: manifest, subject: subjectID)
+                let stored = try JSONDecoder().decode(ClusterUpResult.self, from: Data(savedPreview.standardOutput.utf8))
+                XCTAssertEqual(savedPreview.exitCode, 1)
+                XCTAssertEqual(stored.projectUUID, project)
+                XCTAssertEqual(stored.operationUUID, partial.operationUUID)
+                XCTAssertEqual(stored.clusterPlanSHA256, partial.clusterPlanSHA256)
+                XCTAssertEqual(Set(stored.nodes?.map(\.outcome.status) ?? []), [.executed, .held])
+                XCTAssertEqual(Set(stored.nodeOutcomes.map(\.status)), ["succeeded", "interrupted"])
+                XCTAssertEqual(firstRequests.withLock { $0.count } + secondRequests.withLock { $0.count }, receiptsBeforeRetry)
 
                 let secondProject = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(
                     kind: "project", identifier: "project-another-project"
@@ -691,6 +707,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(recovered.exitCode, 0)
                 XCTAssertEqual(complete.operationUUID, preview.operationUUID)
                 XCTAssertEqual(Set(complete.nodeOutcomes.map(\.status)), ["alreadySucceeded"])
+                XCTAssertEqual(complete.nodes?.map(\.outcome.status), [.executed, .executed])
                 XCTAssertEqual(firstRequests.withLock { $0.count }, 2)
                 XCTAssertEqual(secondRequests.withLock { $0.count }, 4)
                 let attempts = secondRequests.withLock { $0.filter { $0.operationUUID == preview.operationUUID } }
@@ -706,6 +723,10 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
     }
 
     private struct ClusterUpResult: Decodable {
+        struct Receipt: Decodable {
+            let nodeUUID: UUID
+            let outcome: ClusterInitialUpJournal.Outcome
+        }
         struct Worker: Decodable {
             let nodeUUID: UUID
             let status: String
@@ -714,6 +735,10 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         let operationUUID: UUID
         let status: String
         let nodeOutcomes: [Worker]
+        let placement: ClusterPlacementMap?
+        let nodePlans: [ClusterNodePlanReference]?
+        let projectUUID: UUID?
+        let nodes: [Receipt]?
     }
 
     private struct Show: Decodable, Sendable { let node: Node }

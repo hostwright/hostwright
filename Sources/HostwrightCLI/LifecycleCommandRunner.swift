@@ -369,7 +369,7 @@ enum LifecycleImageLockBinder {
                                 existingLock.resolvedReference
                             )
                     }
-                    services.append(copy(service, lock: existingLock))
+                    services.append(withLock(service, lock: existingLock))
                     continue
                 }
 
@@ -418,7 +418,7 @@ enum LifecycleImageLockBinder {
                     }
                     locks[key] = lock
                 }
-                services.append(copy(service, lock: lock))
+                services.append(withLock(service, lock: lock))
             }
             return services
         }
@@ -474,7 +474,7 @@ enum LifecycleImageLockBinder {
         )
     }
 
-    private static func copy(
+    static func withLock(
         _ service: DesiredRuntimeService,
         lock: RuntimeImageDigestLock
     ) -> DesiredRuntimeService {

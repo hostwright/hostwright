@@ -132,6 +132,18 @@ public struct RuntimeImageDigestLock: Codable, Equatable, Sendable {
         )
     }
 
+    package func bound(to node: UUID) throws -> Self {
+        if let nodeUUID {
+            guard nodeUUID == node else { throw RuntimeImageDigestLockError.evidenceMismatch }
+            return self
+        }
+        return try Self(
+            requestedReference: requestedReference, resolvedReference: resolvedReference, descriptorDigest: descriptorDigest,
+            variantDigest: variantDigest, operatingSystem: operatingSystem, architecture: architecture,
+            providerID: providerID, capabilitySHA256: capabilitySHA256, nodeUUID: node
+        )
+    }
+
     public func verify(
         _ evidence: RuntimeLocalImageEvidence,
         providerID: RuntimeProviderID,

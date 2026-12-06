@@ -547,9 +547,9 @@ func lifecyclePersistDesiredImageLocks(
     for node in plan.nodes.sorted(by: { $0.key < $1.key }) {
         guard !persistedResourceUUIDs.contains(node.resourceUUID),
               let service = desiredServicesByNodeKey[node.key],
-              let lock = service.imageLock else {
-            continue
-        }
+              let plannedLock = service.imageLock else { continue }
+        let nodeUUID = node.clusterPlacement?.nodeUUID
+        let lock = try nodeUUID.map { try plannedLock.bound(to: $0) } ?? plannedLock
         if let existing = try store.imageDigestLocks.load(
             planSHA256: plan.planSHA256,
             resourceUUID: node.resourceUUID,
@@ -560,7 +560,7 @@ func lifecyclePersistDesiredImageLocks(
                   existing.serviceName == service.logicalServiceName,
                   existing.replicaIndex == service.replicaIndex,
                   existing.stateKind == .desired,
-                  existing.lock == lock,
+                  try (nodeUUID.map { try existing.lock.bound(to: $0) } ?? existing.lock) == lock,
                   existing.providerGeneration == plan.providerGeneration,
                   existing.planSHA256 == plan.planSHA256,
                   existing.observationSHA256 == nil else {

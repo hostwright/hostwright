@@ -732,6 +732,9 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             }
             XCTAssertEqual(first.status, .succeeded, first.recoveryHintRedacted)
             XCTAssertEqual(first.groupID, waiting.id)
+            let desiredLocks = try worker.store.imageDigestLocks.load(projectID: waiting.projectID).filter { $0.stateKind == .desired }
+            XCTAssertFalse(desiredLocks.isEmpty)
+            XCTAssertTrue(desiredLocks.allSatisfy { $0.lock.nodeUUID == worker.worker })
             let runtime = try fixture.adapterSnapshot()
             XCTAssertEqual(runtime.mutations, [.create, .start, .create, .start])
             let ownership = try worker.store.ownership.clusterContainers(projectUUID: worker.project, nodeUUID: worker.worker)

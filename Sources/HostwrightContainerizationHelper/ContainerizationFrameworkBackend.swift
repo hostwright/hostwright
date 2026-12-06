@@ -1031,7 +1031,8 @@ extension ContainerizationFrameworkBackend {
         _ request: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        try await stopRecord(requireRecord(request, context: context, allowsFencedStop: true), tracked: false)
+        let record = try requireRecord(request, context: context, allowsFencedStop: true)
+        return try await stopRecord(record, tracked: request.stopWitness != nil)
     }
 
     func stopExact(

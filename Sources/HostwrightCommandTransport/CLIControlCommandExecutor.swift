@@ -176,6 +176,11 @@ public enum CLIControlCommandExecutor {
             break
         }
         if case .nodeDrainPreview = command {
+            if let caller = executionEnvironment.clusterLifecycleCaller {
+                executionEnvironment = executionEnvironment.authorizingClusterLifecycle(
+                    as: caller.actor.identifier, caller: .init(request: request, actor: caller.actor)
+                )
+            }
             executionEnvironment.authorizedClusterDrainScope = route.authorizationScope
         }
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(

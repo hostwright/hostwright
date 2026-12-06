@@ -74,7 +74,14 @@ package struct ClusterInitialUpJournal: Sendable {
         package let outcomes: [UUID: Outcome]
     }
 
-    private let store: SQLiteStateStore
+    package struct PlacementUsage: Equatable, Sendable {
+        package let projectUUID: UUID
+        package let subject: String
+        package let inputs: ClusterAssignmentRecoveryInputs
+        package let nodes: Set<UUID>
+    }
+
+    let store: SQLiteStateStore
 
     package init(store: SQLiteStateStore) { self.store = store }
 
@@ -147,19 +154,88 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
+    package func placementUsage(
+        on nodes: Set<UUID>, excluding project: UUID, authority: ClusterWorkerRemovalAuthority
+    ) throws -> [PlacementUsage] {
+        guard !nodes.isEmpty else { return [] }
+        let nodeJSON = try Self.encode(nodes.map { $0.uuidString.lowercased() }.sorted())
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try Self.requireAuthority(authority, on: connection)
+                return try connection.query("""
+                    SELECT start.project_uuid, start.canonical_manifest, start.placement_map_json,
+                           start.execution_options_json, json_group_array(placement.node_uuid)
+                    FROM cluster_operation_groups AS start
+                    JOIN cluster_assignments AS placement USING (cluster_operation_uuid)
+                    WHERE start.direction = 'start' AND start.lifecycle_command = 'up' AND start.project_uuid <> ?
+                        AND lower(json_extract(start.execution_options_json, '$.clusterUUID')) = ?
+                        AND COALESCE(json_extract(start.execution_options_json, '$.initialUpVersion'), 1) != 2
+                        AND placement.node_uuid IN (SELECT value FROM json_each(?))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM cluster_superseded_stops AS drain
+                            WHERE drain.project_uuid = start.project_uuid AND drain.source_node_uuid = placement.node_uuid
+                                AND drain.state = 'completed'
+                                AND lower(json_extract(drain.reservation_json, '$.previousOperation')) = start.cluster_operation_uuid
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM cluster_operation_groups AS teardown
+                            JOIN cluster_assignments AS stopped USING (cluster_operation_uuid)
+                            WHERE teardown.project_uuid = start.project_uuid AND teardown.direction = 'teardown'
+                                AND teardown.lifecycle_command = 'down' AND stopped.node_uuid = placement.node_uuid
+                                AND stopped.state = 'executed'
+                                AND lower(json_extract(teardown.execution_options_json, '$.previousOperationUUID')) = start.cluster_operation_uuid
+                        )
+                    GROUP BY start.cluster_operation_uuid
+                    ORDER BY start.project_uuid
+                    """, bindings: [Self.key(project), Self.key(authority.clusterUUID), .text(nodeJSON)]).map { row in
+                    guard let project = Self.uuid(row[0]), let manifest = row[1], let placements = row[2],
+                          let options = row[3], let occupied = row[4] else { throw ClusterAssignmentStateError.invalidBinding }
+                    let decoded = try JSONDecoder().decode(Options.self, from: Data(options.utf8))
+                    let assignedNodes = try JSONDecoder().decode(Set<UUID>.self, from: Data(occupied.utf8))
+                    return PlacementUsage(
+                        projectUUID: project, subject: decoded.subject,
+                        inputs: try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest, canonicalPlacementMapJSON: placements),
+                        nodes: assignedNodes
+                    )
+                }
+            }
+        }
+    }
+
     package func hasUnsettledDisruptions(project: UUID) throws -> Bool {
         try store.withValidatedConnection(readOnly: true) { connection in
             try Self.hasUnsettledDisruptions(project: project, on: connection)
         }
     }
 
-    private static func hasUnsettledDisruptions(project: UUID, on connection: SQLiteConnection) throws -> Bool {
-        !(try connection.query("""
+    static func hasUnsettledDisruptions(project: UUID, on connection: SQLiteConnection) throws -> Bool {
+        if try hasUnfinishedDrain(project: project, on: connection) { return true }
+        return !(try connection.query("""
             SELECT 1 FROM cluster_disruption_permits permits
             JOIN cluster_operation_groups operations USING (cluster_operation_uuid)
             WHERE operations.project_uuid = ? AND permits.completed_at_ms IS NULL LIMIT 1
             """, bindings: [key(project)]).isEmpty)
     }
+
+    package func hasUnfinishedDrain(project: UUID) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { try Self.hasUnfinishedDrain(project: project, on: $0) }
+    }
+
+    static func hasUnfinishedDrain(project: UUID, on connection: SQLiteConnection) throws -> Bool {
+        try !connection.query(unfinishedDrains + " AND stop.project_uuid = ? LIMIT 1", bindings: [key(project)]).isEmpty
+    }
+
+    static func hasUnfinishedDrain(source: UUID, on connection: SQLiteConnection) throws -> Bool {
+        try !connection.query(unfinishedDrains + " AND stop.source_node_uuid = ? LIMIT 1", bindings: [key(source)]).isEmpty
+    }
+
+    private static let unfinishedDrains = """
+        SELECT 1 FROM cluster_superseded_stops AS stop
+        JOIN cluster_operation_groups AS run ON run.cluster_operation_uuid = stop.operation_uuid
+        WHERE (stop.state = 'pending' OR (
+            stop.state = 'completed' AND json_extract(run.execution_options_json, '$.initialUpVersion') = 0
+        ))
+        """
 
     package func hasTeardown(project: UUID) throws -> Bool {
         try store.withValidatedConnection(readOnly: true) { connection in
@@ -290,15 +366,15 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
-    private static func encodeOutcomes(_ outcomes: [UUID: Outcome]) throws -> String {
+    static func encodeOutcomes(_ outcomes: [UUID: Outcome]) throws -> String {
         try encode(Dictionary(uniqueKeysWithValues: outcomes.map { ($0.key.uuidString.lowercased(), $0.value) }))
     }
 
-    private static func encode<T: Encodable>(_ value: T) throws -> String {
+    static func encode<T: Encodable>(_ value: T) throws -> String {
         try String(decoding: ControlPlaneCanonicalJSON.encode(value), as: UTF8.self)
     }
 
-    private static func key(_ value: UUID) -> SQLiteValue { .text(value.uuidString.lowercased()) }
+    static func key(_ value: UUID) -> SQLiteValue { .text(value.uuidString.lowercased()) }
     private static func uuid(_ value: String?) -> UUID? { value.flatMap(UUID.init(uuidString:)) }
 }
 

@@ -6,6 +6,7 @@ package struct ClusterWorkerRestartAdmission: Sendable {
     package struct Scope: Sendable {
         let credential: ClusterWorkerMembershipRepository.Credential
         let assignment: ClusterAcceptedAssignment
+        let lineage: [ClusterAcceptedAssignment]
         let group: OperationGroupRecord
         let owner: OwnershipRecord
         let exit: RuntimeExitedInstance
@@ -13,16 +14,18 @@ package struct ClusterWorkerRestartAdmission: Sendable {
 
         package init(
             credential: ClusterWorkerMembershipRepository.Credential, assignment: ClusterAcceptedAssignment,
-            group: OperationGroupRecord, owner: OwnershipRecord, exit: RuntimeExitedInstance
+            lineage: [ClusterAcceptedAssignment], group: OperationGroupRecord, owner: OwnershipRecord, exit: RuntimeExitedInstance
         ) {
             self.credential = credential
             self.assignment = assignment
+            self.lineage = lineage
             self.group = group
             self.owner = owner
             self.exit = exit
+            // A verified successor can retain the same exited instance across assignment generations.
             operationID = HostwrightResourceUUID.legacy(
                 kind: "cluster-worker-exited-restart",
-                identifier: [assignment.binding.assignmentUUID.uuidString.lowercased(),
+                identifier: [(lineage.last ?? assignment).binding.assignmentUUID.uuidString.lowercased(),
                              owner.resourceUUID, exit.runtimeInstanceID].joined(separator: ":")
             )
         }
@@ -132,16 +135,15 @@ package struct ClusterWorkerRestartAdmission: Sendable {
         let assignment = scope.assignment
         let owner = scope.owner
         let group = scope.group
-        guard scope.exit.isValid,
-              assignment.nodeUUID == scope.credential.nodeUUID, assignment.controlNodeUUID == scope.credential.controlNodeUUID,
-              Double(scope.credential.expiresAtMilliseconds) > Date().timeIntervalSince1970 * 1_000,
-              try ClusterWorkerMembershipRepository(store: store).workerCredential(on: connection) == scope.credential else {
+        guard scope.exit.isValid, let source = scope.lineage.last,
+              try ClusterWorkerAssignmentJournal(store: store)
+                .restartLineage(for: assignment, credential: scope.credential, on: connection) == scope.lineage else {
             throw ClusterAssignmentStateError.invalidAuthority
         }
-        try assignment.requireCurrent(on: connection)
-        let binding = assignment.binding
+        let binding = source.binding
         guard group.status == .succeeded, group.checkpoint == "verified", group.groupKind == "lifecycle-v1",
               group.plannedActionType == "up", group.groupIdempotencyKey == binding.nodePlanSHA256,
+              group.operationID == source.clusterOperationUUID.uuidString.lowercased(),
               group.planHash == binding.nodePlanSHA256, group.fencingToken == binding.fencingToken.uuidString.lowercased(),
               let projectID = group.projectID, owner.projectID == projectID,
               owner.identityVersion == RuntimeManagedResourceIdentity.currentVersion,
@@ -150,11 +152,7 @@ package struct ClusterWorkerRestartAdmission: Sendable {
               RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == .appleContainerization,
               try OwnershipAuthorityMetadata.decode(from: owner.metadataJSONRedacted)?.deletionTimestamp == nil,
               try ClusterOwnershipPlacement.containers(projectUUID: binding.projectUUID, nodeUUID: assignment.nodeUUID, on: connection)
-                .filter({ $0.clusterPlacement == placement && $0.serviceName == service }) == [owner],
-              try connection.query("""
-                SELECT 1 FROM cluster_assignment_recovery_inputs
-                WHERE assignment_uuid = ? AND superseded_stop_plan_json IS NULL
-                """, bindings: [.text(binding.assignmentUUID.uuidString.lowercased())]) == [["1"]]
+                .filter({ $0.clusterPlacement == placement && $0.serviceName == service }) == [owner]
         else { throw ClusterAssignmentStateError.staleAssignment }
         guard try !Self.hasOpenedDisruption(scope, on: connection) else { throw ClusterAssignmentStateError.invalidAuthority }
         let latest = try connection.query(
@@ -175,14 +173,18 @@ package struct ClusterWorkerRestartAdmission: Sendable {
 
     private static func hasOpenedDisruption(_ scope: Scope, on connection: SQLiteConnection) throws -> Bool {
         guard let placement = scope.owner.clusterPlacement else { throw ClusterAssignmentStateError.staleAssignment }
-        return try !connection.query("""
-            SELECT 1 FROM cluster_worker_disruption_receipts
-            WHERE assignment_uuid = ? AND placement_id = ? AND previous_resource_uuid = ? AND opened_at_ms IS NOT NULL
-            LIMIT 1
-            """, bindings: [
-                .text(scope.assignment.binding.assignmentUUID.uuidString.lowercased()),
-                .text(placement.placementID.uuidString.lowercased()), .text(scope.owner.resourceUUID),
-            ]).isEmpty
+        for assignment in scope.lineage {
+            let opened = try connection.query("""
+                SELECT 1 FROM cluster_worker_disruption_receipts
+                WHERE assignment_uuid = ? AND placement_id = ? AND previous_resource_uuid = ? AND opened_at_ms IS NOT NULL
+                LIMIT 1
+                """, bindings: [
+                    .text(assignment.binding.assignmentUUID.uuidString.lowercased()),
+                    .text(placement.placementID.uuidString.lowercased()), .text(scope.owner.resourceUUID),
+                ])
+            if !opened.isEmpty { return true }
+        }
+        return false
     }
 
     private func permissionBindings(_ scope: Scope) -> [SQLiteValue] {

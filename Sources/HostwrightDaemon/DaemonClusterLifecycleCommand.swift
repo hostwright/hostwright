@@ -349,6 +349,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         _ digest: String, options: LifecycleCLIOptions, manifest: HostwrightManifest, canonical: String,
         project: UUID, key: String, manifestSHA256: String, subject: String, caller: ClusterLifecycleCaller?
     ) async throws -> CLIRunResult {
+        try requireCurrentUp(project: project)
         if let entry = try journal.load(project: project) {
             guard entry.options.subject == subject, entry.planSHA256 == digest, entry.inputs.manifestSHA256 == manifestSHA256,
                   entry.options.timeoutSeconds == options.timeoutSeconds, entry.options.parallelism == options.parallelism else {
@@ -517,6 +518,9 @@ final class DaemonClusterLifecycleCommand: Sendable {
     }
 
     private func requireCurrentUp(project: UUID) throws {
+        guard try !journal.hasUnfinishedDrain(project: project) else {
+            throw HostwrightDiagnostic(code: .daemonConflict, message: "A confirmed drain is in progress for this project.")
+        }
         guard try !journal.hasTeardown(project: project) else {
             throw HostwrightDiagnostic(code: .daemonConflict, message: "A confirmed cluster Down superseded this Up operation.")
         }

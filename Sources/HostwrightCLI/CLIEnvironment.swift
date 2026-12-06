@@ -51,6 +51,7 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var revokeClusterWorker: (@Sendable (UUID, ClusterWorkerRemovalAuthority, UUID) async throws -> ClusterWorkerRemovalIntent)?
     package var authorizedClusterNodeMetadataTarget: UUID?
     package var previewClusterDrain: (@Sendable (UUID, UUID, CLIOutputFormat) async throws -> CLIRunResult)?
+    package var confirmClusterDrain: (@Sendable (UUID, UUID, String, CLIOutputFormat, ClusterLifecycleCaller) async throws -> CLIRunResult)?
     package var authorizedClusterDrainScope: CLIControlAuthorizationScope?
     public var interactiveOutputByteLimit: Int? = nil
     package var explainClusterPlacement: (@Sendable (HostwrightManifest, String) throws -> PlacementExplanation)?

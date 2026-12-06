@@ -10,7 +10,7 @@ package enum ClusterNodeMetadataChange: Equatable, Sendable {
 }
 
 package enum ClusterNodeMetadataError: Error, StateTransactionPreservedError {
-    case reservedKey, targetUnavailable, metadataTooLarge
+    case reservedKey, targetUnavailable, metadataTooLarge, drainInProgress
 }
 
 struct ClusterNodeMetadata: Equatable, Encodable {
@@ -119,6 +119,9 @@ package struct ClusterNodeMetadataRepository: Sendable {
                     throw ClusterNodeMetadataError.targetUnavailable
                 }
                 guard (previous == "1") != cordoned else { return }
+                if !cordoned, try ClusterInitialUpJournal.hasUnfinishedDrain(source: nodeUUID, on: connection) {
+                    throw ClusterNodeMetadataError.drainInProgress
+                }
                 try connection.run("UPDATE cluster_nodes SET cordoned = ? WHERE node_uuid = ?",
                                    bindings: [.int(cordoned ? 1 : 0), node])
                 let event = try EventLedger.clusterRecord(

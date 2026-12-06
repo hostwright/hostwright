@@ -232,7 +232,8 @@ package struct ClusterDisruptionPermitRepository: Sendable {
                 try ClusterInitialUpJournal.requireAuthority(authority, on: connection)
                 guard operation.options.matches(authority),
                       try ClusterInitialUpJournal.load(project: operation.projectUUID, on: connection) == operation,
-                      try !ClusterInitialUpJournal.hasTeardown(project: operation.projectUUID, on: connection) else {
+                      try !ClusterInitialUpJournal.hasTeardown(project: operation.projectUUID, on: connection),
+                      try !ClusterInitialUpJournal.hasUnfinishedDrain(project: operation.projectUUID, on: connection) else {
                     throw ClusterDisruptionPermitError.invalidScope
                 }
                 return try body(scope, timestamp, connection)

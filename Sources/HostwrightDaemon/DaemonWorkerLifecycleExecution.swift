@@ -25,7 +25,8 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         if let stop = request.supersededStop, let offer = request.offer {
             result = try await ClusterWorkerSupersededStop(store: store, environment: environment).execute(
                 offer, operation: request.operationUUID, predecessor: stop.predecessor, previousOperation: stop.previousOperationUUID,
-                timeoutSeconds: request.timeoutSeconds, confirmation: confirmation, authority: authority, requireLiveSession: requireLiveSession
+                timeoutSeconds: request.timeoutSeconds, confirmation: confirmation, authority: authority,
+                retainsLocalPlacements: stop.retainsLocalPlacements == true, requireLiveSession: requireLiveSession
             )
         } else {
             result = try await executeOrdinary(request, options: options, confirmation: confirmation,
@@ -55,33 +56,6 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         return ClusterWorkerExecuteSliceResult(
             status: status, operationUUID: request.operationUUID, nodePlanSHA256: result.planSHA256, waitingPlacementID: waitingPlacementID
         )
-    }
-
-    private func executeOrdinary(
-        _ request: ClusterWorkerPlanSliceRequest, options: LifecycleCLIOptions, confirmation: String,
-        authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
-    ) async throws -> LifecycleSagaExecutionResult {
-        let lifecycle = try planner(target: request.targetNodeUUID, confirmation: confirmation)
-        return if let down = request.down, let wave = down.wave, let offer = request.offer {
-            try await lifecycle.executeDownOffer(
-                options: options, offer: offer, operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
-                previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256,
-                wave: .init(predecessor: down.predecessor, index: wave), authority: authority, requireLiveSession: requireLiveSession
-            )
-        } else if let offer = request.offer, request.down == nil {
-            try await lifecycle.executeOffer(
-                options: options, offer: offer, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority,
-                imageTrust: request.imageTrust, requireLiveSession: requireLiveSession
-            )
-        } else if let binding = request.binding {
-            try await lifecycle.executeAccepted(
-                options: options, binding: binding, operationUUID: request.operationUUID,
-                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
-            )
-        } else {
-            throw ClusterAssignmentStateError.invalidBinding
-        }
     }
 
     func executeRollingUpdate(
@@ -129,6 +103,33 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             fact.observedAtMilliseconds >= retirement.retiredAtMilliseconds else { return .init(status: .held) }
         try requireLiveSession()
         return .init(status: .completed, completion: .init(retirement: retirement, fact: fact))
+    }
+
+    private func executeOrdinary(
+        _ request: ClusterWorkerPlanSliceRequest, options: LifecycleCLIOptions, confirmation: String,
+        authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
+    ) async throws -> LifecycleSagaExecutionResult {
+        let lifecycle = try planner(target: request.targetNodeUUID, confirmation: confirmation)
+        return if let down = request.down, let wave = down.wave, let offer = request.offer {
+            try await lifecycle.executeDownOffer(
+                options: options, offer: offer, operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
+                previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256,
+                wave: .init(predecessor: down.predecessor, index: wave), authority: authority, requireLiveSession: requireLiveSession
+            )
+        } else if let offer = request.offer, request.down == nil {
+            try await lifecycle.executeOffer(
+                options: options, offer: offer, operationUUID: request.operationUUID,
+                assignmentGenerations: request.assignmentGenerations, authority: authority,
+                imageTrust: request.imageTrust, requireLiveSession: requireLiveSession
+            )
+        } else if let binding = request.binding {
+            try await lifecycle.executeAccepted(
+                options: options, binding: binding, operationUUID: request.operationUUID,
+                assignmentGenerations: request.assignmentGenerations, authority: authority, requireLiveSession: requireLiveSession
+            )
+        } else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
     }
 
     func runRecovery(removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation) async {

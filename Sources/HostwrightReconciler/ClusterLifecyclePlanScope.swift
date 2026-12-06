@@ -16,12 +16,17 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         package let predecessor: UUID
         package let predecessorOperation: UUID
         package let predecessorFence: UUID
+        package let retainedOwnershipFence: UUID?
+        package let retainsLocalPlacements: Bool?
 
-        package init(assignmentUUID: UUID, predecessor: UUID, predecessorOperation: UUID, predecessorFence: UUID) {
+        package init(assignmentUUID: UUID, predecessor: UUID, predecessorOperation: UUID, predecessorFence: UUID,
+                     retainedOwnershipFence: UUID? = nil, retainsLocalPlacements: Bool = false) {
             self.assignmentUUID = assignmentUUID
             self.predecessor = predecessor
             self.predecessorOperation = predecessorOperation
             self.predecessorFence = predecessorFence
+            self.retainedOwnershipFence = retainedOwnershipFence
+            self.retainsLocalPlacements = retainsLocalPlacements ? true : nil
         }
     }
 
@@ -74,11 +79,14 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
             }
         }
         if let stop = supersededStop {
+            let ownershipFence = stop.retainedOwnershipFence ?? stop.predecessorFence
+            let expectedAction: LifecyclePlanAction = stop.retainsLocalPlacements == true ? .verify : .stop
             guard command == .stop, assignmentGeneration > 1, down == nil, remoteGates.isEmpty, !nodes.isEmpty,
+                  stop.retainsLocalPlacements != false,
                   stop.predecessor != stop.assignmentUUID, stop.predecessorOperation != operationUUID,
-                  stop.predecessorFence != fencingToken,
+                  stop.predecessorFence != fencingToken, ownershipFence != fencingToken,
                   try nodes.allSatisfy({ node in
-                      try node.supersededStopWitness().sourceFencingToken == stop.predecessorFence.uuidString.lowercased()
+                      try node.action == expectedAction && node.supersededStopWitness().sourceFencingToken == ownershipFence.uuidString.lowercased()
                   })
             else { throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent superseded stop scope.") }
         }

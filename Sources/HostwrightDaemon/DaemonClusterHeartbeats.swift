@@ -498,7 +498,8 @@ enum DaemonClusterHeartbeats {
                         if let stop = request.supersededStop {
                             return try await ClusterWorkerSupersededStop(store: store, environment: execution.environment).preview(
                                 offer, operation: request.operationUUID, predecessor: stop.predecessor,
-                                previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: authority
+                                previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: authority,
+                                retainsLocalPlacements: stop.retainsLocalPlacements == true
                             ).planSHA256
                         }
                         if let down = request.down {

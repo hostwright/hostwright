@@ -65,6 +65,9 @@ final class DaemonClusterDownCommand: Sendable {
               try ManifestCanonicalEncoder.encode(manifest) == previous.inputs.canonicalManifest else {
             throw ClusterAssignmentStateError.staleAssignment
         }
+        guard try !journal.hasUnfinishedDrain(project: project) else {
+            throw HostwrightDiagnostic(code: .daemonConflict, message: "A confirmed drain is in progress for this project.")
+        }
         let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(previous.inputs.canonicalPlacementMapJSON.utf8))
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placements, controlNodeUUID: authority.controlNodeUUID)
         let schedule = try graph.downReplicaSchedule()

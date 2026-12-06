@@ -96,9 +96,36 @@ restore placement eligibility when the node is ready.
 
 After cordoning a worker, preview the drain budget for one deployed project
 with `hostwright node drain <name-or-uuid> --project <uuid> --dry-run --json`.
-The daemon reports which replicas pass the budget and which are held. It
-checks readiness on the enrolled links for surviving replicas and reports
-services that depend on node-bound storage, credentials, or host access.
+When the move is confirmable, `sourceStop` identifies the newer assignment
+generation and stop plan verified by the source worker. Each `destinationPlans`
+entry identifies the exact plan verified by the enrolled destination worker.
+The preview checks destination admission again after obtaining these plans.
+The `drainPlanSHA256` binds the source stop and destination plans to the
+selected workers' capacity generations and placement metadata.
+The daemon checks readiness on the enrolled links for surviving replicas and
+holds services that depend on node-bound storage, credentials, or host access.
+For replicas within the disruption budget, the preview proposes destinations
+using the current worker links, capacity reports, and placements. It reports a
+hold when the destination candidates cannot admit the replica. A preview
+without an executable wave omits `drainPlanSHA256`. The `unplannedNodes` field identifies workers that
+would retain replicas without an assignment plan for the move. The dry run
+leaves the deployed assignments and running replicas in place.
+
+To execute a planned stateless drain wave, rerun the command with
+`--confirm-plan <drainPlanSHA256>` in place of `--dry-run`.
+The controller saves the wave before sending the source stop. Ready replicas
+that remain on the source can count toward the availability floor. When the
+wave completes, preview the same project again if `remainingSourceReplicas`
+is greater than zero. Destination workers verify their startup plans. An
+unaffected worker verifies its unchanged local placements and accepts the
+new assignment generation without starting or stopping its replicas. For services with an image-trust
+policy, the confirmation also binds the delegated evidence for each
+destination. The controller checks that evidence before sending the stop
+and reuses the saved evidence when starting destinations. It starts
+destinations only after recording the authenticated source receipt. Retry the
+same confirmation after an interruption using current operator credentials.
+The controller resumes its saved work and publishes the new placement after
+every destination succeeds.
 
 ## Roll out a workload image update
 
@@ -157,8 +184,10 @@ replica after the runtime proves its init process exited. Its restart policy
 and budget still apply. The worker holds replicas that require a remote
 dependency, mounted data, or secrets until the control path can reconcile
 them. It also skips replicas with an opened disruption permit for that
-resource. If the restart reply is lost, the worker requires inventory evidence
-of the exact replacement instance before treating the attempt as successful.
+resource. A verified drain that retains the replica preserves its original
+instance fence and restart history. If the restart reply is lost, the worker
+requires inventory evidence of the exact replacement instance before treating
+the attempt as successful.
 
 ## Inspect named-volume placement
 

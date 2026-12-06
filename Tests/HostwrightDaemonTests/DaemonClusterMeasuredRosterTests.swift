@@ -428,6 +428,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 "--timeout", "73", "--parallelism", "2", "--output", "json"
             ])
             XCTAssertTrue(incomplete.retryCommand.contains("'demo'\\''s project.yaml'"))
+            XCTAssertTrue(incomplete.retryCommand.hasSuffix("--output json"))
             return incomplete
         }
 

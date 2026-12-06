@@ -530,13 +530,14 @@ final class DaemonClusterLifecycleCommand: Sendable {
         savedOutcomes: [UUID: ClusterInitialUpJournal.Outcome]? = nil
     ) throws -> CLIRunResult {
         let path = "'" + options.manifestPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
-        let arguments = ["up", options.manifestPath, "--cluster", "--confirm-plan", digest,
+        var arguments = ["up", options.manifestPath, "--cluster", "--confirm-plan", digest,
                          "--timeout", String(options.timeoutSeconds), "--parallelism", String(options.parallelism)]
+        if options.output == .json { arguments += ["--output", "json"] }
         let retry = "hostwright up \(path) " + arguments.dropFirst(2).joined(separator: " ")
         let output = Output(
             clusterPlanSHA256: digest, operationUUID: operation, nodeUUID: nodes.count == 1 ? nodes[0].nodeUUID : nil,
             status: status, nodeOutcomes: nodes, retryCommand: retry,
-            retryArguments: placement == nil ? arguments + ["--output", "json"] : nil,
+            retryArguments: placement == nil ? arguments : nil,
             placement: placement, nodePlans: nodePlans, projectUUID: projectUUID,
             nodes: placement == nil ? nodes.map { node in
                 .init(nodeUUID: node.nodeUUID, outcome: savedOutcomes?[node.nodeUUID] ?? node.journalOutcome)

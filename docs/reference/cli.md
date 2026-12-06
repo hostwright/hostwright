@@ -541,7 +541,8 @@ hashes. Repeating the preview with unchanged manifest, worker inputs, and
 execution options preserves the operation and plan IDs. Confirm with the
 reported hash. After confirmation, the same dry run reads the saved per-node
 outcomes without starting worker work. When a confirmed worker is held or
-unreachable, use the printed retry command. JSON receipts include
+unreachable, use the printed retry command, which preserves the output format.
+JSON receipts include
 `retryArguments` to pass directly to `hostwright` with the original
 confirmation, timeout, and parallelism.
 

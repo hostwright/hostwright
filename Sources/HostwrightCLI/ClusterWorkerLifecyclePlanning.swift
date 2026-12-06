@@ -115,13 +115,17 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             binding, operationUUID: operationUUID, authority: authority
         ) { assignment in
             try requireLiveSession()
+            let input = ClusterAssignmentPlanningInput(accepted: assignment)
+            let assigned = try ClusterWorkerPlacementPlanner.placement(
+                for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command)
+            )
             let existing = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256)
             if let group = existing, group.status == .succeeded {
                 let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
                 guard group.operationID == operationUUID.uuidString.lowercased(),
                       group.fencingToken == binding.fencingToken.uuidString.lowercased(),
                       group.planHash == binding.nodePlanSHA256, plan.planSHA256 == binding.nodePlanSHA256,
-                      plan.clusterScope?.nodeUUID == assignment.nodeUUID else {
+                      plan.command.rawValue == options.command.rawValue, plan.clusterScope == assigned.scope else {
                     throw ClusterAssignmentStateError.invalidBinding
                 }
                 return LifecycleSagaExecutionResult(
@@ -130,10 +134,6 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                     completedNodeKeys: plan.nodes.map(\.key), recoveryHintRedacted: ""
                 )
             }
-            let input = ClusterAssignmentPlanningInput(accepted: assignment)
-            let assigned = try ClusterWorkerPlacementPlanner.placement(
-                for: input, assignmentGenerations: assignmentGenerations, mode: LifecycleCommandPlanCompiler.assignedMode(options.command)
-            )
             let initialOptions = previewOptions(options)
             let preparation: LifecycleCommandPreparation
             let compiled: LifecycleCompiledCommand

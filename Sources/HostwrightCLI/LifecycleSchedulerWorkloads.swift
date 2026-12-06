@@ -11,7 +11,7 @@ struct LifecycleSchedulerWorkload: Sendable {
     let ownership: SchedulerRuntimeOwnershipBinding
 }
 
-enum LifecycleSchedulerWorkloads {
+package enum LifecycleSchedulerWorkloads {
     static func prepare(
         manifest: HostwrightManifest,
         compiled: LifecycleCompiledCommand,
@@ -113,7 +113,7 @@ enum LifecycleSchedulerWorkloads {
         )
     }
 
-    static func providerWorkload(
+    package static func providerWorkload(
         _ workload: SchedulerWorkload, providerID: RuntimeProviderID
     ) throws -> SchedulerWorkload {
         guard providerID == .appleContainerization else { return workload }

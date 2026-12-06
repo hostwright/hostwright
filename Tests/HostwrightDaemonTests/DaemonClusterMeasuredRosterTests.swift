@@ -838,6 +838,8 @@ struct MeasuredWorkerLink: Sendable {
     let authority: ClusterWorkerRemovalAuthority
     private let control: ClusterNodeAgentTransportSecurityAdapter
     private let worker: ClusterNodeAgentTransportSecurityAdapter
+    private let controlLeaf: ClusterCertificateIdentityHandle
+    private let trust: ClusterCertificateTrustBundle
 
     init(controlStore: SQLiteStateStore) throws {
         self = try Self.makeWorkers(controlStore: controlStore, count: 1)[0]
@@ -845,12 +847,15 @@ struct MeasuredWorkerLink: Sendable {
 
     private init(
         workerID: UUID, authority: ClusterWorkerRemovalAuthority,
-        control: ClusterNodeAgentTransportSecurityAdapter, worker: ClusterNodeAgentTransportSecurityAdapter
+        control: ClusterNodeAgentTransportSecurityAdapter, worker: ClusterNodeAgentTransportSecurityAdapter,
+        controlLeaf: ClusterCertificateIdentityHandle, trust: ClusterCertificateTrustBundle
     ) {
         self.workerID = workerID
         self.authority = authority
         self.control = control
         self.worker = worker
+        self.controlLeaf = controlLeaf
+        self.trust = trust
     }
 
     static func makeWorkers(controlStore: SQLiteStateStore, count: Int) throws -> [Self] {
@@ -897,7 +902,8 @@ struct MeasuredWorkerLink: Sendable {
                         .text(workerLeaf.handle.credential.certificateSHA256), .text(workerClientLeaf.handle.credential.certificateSHA256)
                     ])
             }
-            return Self(workerID: workerID, authority: authority, control: control, worker: worker)
+            return Self(workerID: workerID, authority: authority, control: control, worker: worker,
+                        controlLeaf: controlLeaf.handle, trust: trust)
         }
     }
 
@@ -935,7 +941,7 @@ struct MeasuredWorkerLink: Sendable {
     }
 
     func withTransport<Result>(
-        workerStore: SQLiteStateStore, recordLinkEvents: Bool = false,
+        workerStore: SQLiteStateStore, recordLinkEvents: Bool = false, dialFromRoster controlStore: SQLiteStateStore? = nil,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
         executeSlice: (@Sendable (
             ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
@@ -959,7 +965,22 @@ struct MeasuredWorkerLink: Sendable {
                 let next = await arrivals.next()
                 return try XCTUnwrap(next)
             }
-            let link = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: control, handshakeTimeout: timeout)
+            let link: ClusterQUICLink
+            if let controlStore {
+                try controlStore.withValidatedConnection {
+                    try $0.run("UPDATE cluster_nodes SET address = ? WHERE node_uuid = ?",
+                               bindings: [.text("127.0.0.1:\(port)"), .text(workerID.uuidString.lowercased())])
+                }
+                let target = try XCTUnwrap(ClusterWorkerEndpointRepository(store: controlStore).activeEndpoints(
+                    generation: authority.authorityGeneration, after: nil, limit: 8, now: Date()
+                ).first { $0.nodeUUID == workerID })
+                let (connected, _) = try await DaemonClusterHeartbeats.connectPinned(
+                    target, authority: authority, identity: controlLeaf, trust: trust
+                )
+                link = connected
+            } else {
+                link = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: control, handshakeTimeout: timeout)
+            }
             defer { link.cancel() }
             let servingLink = try await accepted
             defer { servingLink.cancel() }

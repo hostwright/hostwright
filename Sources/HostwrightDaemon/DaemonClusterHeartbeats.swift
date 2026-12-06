@@ -284,6 +284,13 @@ enum DaemonClusterHeartbeats {
         enrollment: ClusterEnrollmentAuthority
     ) async throws -> (ClusterQUICLink, ClusterNodeAgentTransportIdentity) {
         let (identity, trust) = try enrollment.controlTransportMaterial(for: authority)
+        return try await connectPinned(target, authority: authority, identity: identity, trust: trust)
+    }
+
+    static func connectPinned(
+        _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
+        identity: ClusterCertificateIdentityHandle, trust: ClusterCertificateTrustBundle
+    ) async throws -> (ClusterQUICLink, ClusterNodeAgentTransportIdentity) {
         guard let generation = UInt64(exactly: authority.authorityGeneration),
               trust.authorities.contains(where: { $0.generation.value == generation && $0.certificateSHA256 == authority.authoritySHA256 })
         else { throw ClusterEnrolledLinkError.unauthorizedPeer }

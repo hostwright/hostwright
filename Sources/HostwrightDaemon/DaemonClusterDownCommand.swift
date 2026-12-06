@@ -190,13 +190,19 @@ final class DaemonClusterDownCommand: Sendable {
                 let observations: [ClusterDependencyFact]
                 do {
                     link = try dispatch.currentLink(node: node, authority: authority)
+                    guard let dependencies = try await dependencyEvidence(gates, entry: entry, authority: authority,
+                                                                           requireAuthorization: requireAuthorization) else { continue }
+                    let participants = dependencies.sources + [link]
+                    try requireAuthorization()
+                    guard dispatch.links.areCurrent(participants), try Self.areFresh(dependencies.facts) else { continue }
                     let timeout = Duration.seconds(entry.options.timeoutSeconds)
                     var result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout)
                     try requireAuthorization()
                     if let wait = result.waitingPlacementID, targetsByID.contains(wait) {
-                        guard try await forward(gates, to: link, binding: binding, entry: entry, authority: authority,
-                                                requireAuthorization: requireAuthorization) else { continue }
+                        guard !dependencies.facts.isEmpty, try await deliver(dependencies.facts, to: link, binding: binding,
+                            operation: entry.operationUUID, participants: participants, requireAuthorization: requireAuthorization) else { continue }
                         try requireAuthorization()
+                        guard dispatch.links.areCurrent(participants), try Self.areFresh(dependencies.facts) else { continue }
                         result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout)
                     }
                     guard result.status == .succeeded || result.status == .alreadySucceeded ||
@@ -219,11 +225,7 @@ final class DaemonClusterDownCommand: Sendable {
                     do { try link.session.requireUnfenced() }
                     catch ClusterEnrolledLinkError.unauthorizedPeer { return }
                     try requireAuthorization()
-                    guard let now = try Int64(exactly: ClusterEnrolledLinkHandshake.milliseconds()) else { return }
-                    let earliest = now - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds
-                    let latest = now + ClusterDependencyFactRepository.maximumClockLeadMilliseconds
-                    let freshness = earliest...latest
-                    guard observations.allSatisfy({ freshness.contains($0.observedAtMilliseconds) }) else { return }
+                    guard try Self.areFresh(observations) else { return }
                     progress = try journal.recordTeardownReceipt(operation: entry.operationUUID, wave: wave, node: node, binding: binding,
                         placements: targetsByID, leaf: link.session.worker.certificateSHA256, schedule: schedule, authority: authority,
                         operatorGeneration: operatorGeneration)
@@ -234,31 +236,48 @@ final class DaemonClusterDownCommand: Sendable {
         return progress
     }
 
-    private func forward(
-        _ gates: [ClusterLifecycleDependencyGate], to link: DaemonClusterControlLinks.Link, binding: ClusterAssignmentBinding,
-        entry: ClusterInitialUpJournal.Entry, authority: ClusterWorkerRemovalAuthority, requireAuthorization: @Sendable () throws -> Void
-    ) async throws -> Bool {
+    private func dependencyEvidence(
+        _ gates: [ClusterLifecycleDependencyGate], entry: ClusterInitialUpJournal.Entry, authority: ClusterWorkerRemovalAuthority,
+        requireAuthorization: @Sendable () throws -> Void
+    ) async throws -> (facts: [ClusterDependencyFact], sources: [DaemonClusterControlLinks.Link])? {
         let targets = Dictionary(grouping: Set(gates.map(\.required)), by: \.nodeUUID)
         var facts: [ClusterDependencyFact] = []
+        var sources: [DaemonClusterControlLinks.Link] = []
         for (source, requested) in targets.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             guard let sourceBinding = entry.assignments[source] else { throw ClusterAssignmentStateError.invalidBinding }
             let sourceLink = try dispatch.currentLink(node: source, authority: authority)
             let observed = try await collect(requested, from: sourceLink, binding: sourceBinding, operation: entry.operationUUID,
                                              requireAuthorization: requireAuthorization)
-            guard try dispatch.currentLink(node: source, authority: authority).id == sourceLink.id else { return false }
+            guard try dispatch.currentLink(node: source, authority: authority).id == sourceLink.id else { return nil }
+            sources.append(sourceLink)
             facts.append(contentsOf: observed)
         }
         let byTarget = Dictionary(uniqueKeysWithValues: facts.map { ($0.target, $0) })
-        guard !gates.isEmpty, try gates.allSatisfy({ gate in
+        guard try gates.allSatisfy({ gate in
             guard let fact = byTarget[gate.required] else { return false }
             return try gate.matches(fact, operationUUID: entry.operationUUID)
-        }) else { return false }
+        }) else { return nil }
+        return (facts, sources)
+    }
+
+    private func deliver(
+        _ facts: [ClusterDependencyFact], to link: DaemonClusterControlLinks.Link, binding: ClusterAssignmentBinding,
+        operation: UUID, participants: [DaemonClusterControlLinks.Link], requireAuthorization: @Sendable () throws -> Void
+    ) async throws -> Bool {
         for offset in stride(from: 0, to: facts.count, by: 256) {
             try requireAuthorization()
-            try await link.session.deliverReadiness(.init(targetNodeUUID: link.target.nodeUUID, operationUUID: entry.operationUUID,
+            guard dispatch.links.areCurrent(participants), try Self.areFresh(facts) else { return false }
+            try await link.session.deliverReadiness(.init(targetNodeUUID: link.target.nodeUUID, operationUUID: operation,
                 binding: binding, facts: Array(facts[offset..<min(offset + 256, facts.count)])), timeout: .seconds(5))
         }
         return true
+    }
+
+    private static func areFresh(_ observations: [ClusterDependencyFact]) throws -> Bool {
+        guard let now = try Int64(exactly: ClusterEnrolledLinkHandshake.milliseconds()) else { return false }
+        let earliest = now - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds
+        let latest = now + ClusterDependencyFactRepository.maximumClockLeadMilliseconds
+        return observations.allSatisfy { (earliest...latest).contains($0.observedAtMilliseconds) }
     }
 
     private func collect(
@@ -282,7 +301,8 @@ final class DaemonClusterDownCommand: Sendable {
         let complete = entry.outcomes.values.allSatisfy { $0.status == .executed }
         let text = if options.output == .json {
             try String(decoding: ControlPlaneCanonicalJSON.encode(Output(clusterPlanSHA256: entry.planSHA256, operationUUID: entry.operationUUID,
-                projectUUID: entry.projectUUID, nodes: nodes, retryArguments: retryArguments(digest: entry.planSHA256, options: options))), as: UTF8.self) + "\n"
+                projectUUID: entry.projectUUID, nodes: nodes,
+                retryArguments: retryArguments(digest: entry.planSHA256, options: options) + ["--output", "json"])), as: UTF8.self) + "\n"
         } else {
             renderText(digest: entry.planSHA256, nodes: nodes, options: options)
         }

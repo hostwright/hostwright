@@ -556,8 +556,11 @@ node stops dependent replicas before their prerequisites across enrolled workers
 In JSON output, `nodes` reports each worker as `pending` or `executed` after
 confirmation. A worker becomes `executed` after its last wave is verified. If a
 worker goes offline or a reply is lost, rerun the command with the supplied
-`retryArguments`. The control daemon resumes at the saved wave after reopening
-its state. Starting a confirmed Down supersedes the original Up confirmation.
+`retryArguments`, which preserve JSON output and the original confirmation,
+timeout, and parallelism. The control daemon resumes at the saved wave after
+reopening its state. A reverse dependency waits for fresh stop evidence from
+the current enrolled worker link before releasing the next wave. Starting a
+confirmed Down supersedes the original Up confirmation.
 
 ## `hostwright explain placement <service>`
 

@@ -14,6 +14,14 @@ import XCTest
 
 final class DaemonClusterDownTests: XCTestCase {
     func testConfirmedDownResumesAReopenedControllerAfterTheFirstWorkerLosesItsReply() async throws {
+        try await exerciseDown()
+    }
+
+    func testDownRetainsItsWaitWhenTheDependencyLinkRetiresDuringDelivery() async throws {
+        try await exerciseDown(retireSourceDuringDelivery: true)
+    }
+
+    private func exerciseDown(retireSourceDuringDelivery: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-down-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -73,8 +81,9 @@ final class DaemonClusterDownTests: XCTestCase {
             var dependenciesDelivered = false
             var staleObservation = false
             var changeOperatorGeneration = false
+            var retireSourceOnDelivery = false
         }
-        let observed = Mutex(WorkerEvidence())
+        let observed = Mutex(WorkerEvidence(retireSourceOnDelivery: retireSourceDuringDelivery))
         enum LostReply: Error { case firstWave }
         func withWorker<Result>(
             _ index: Int, body: (ClusterEnrolledHeartbeat.ControlSession) async throws -> Result
@@ -113,7 +122,13 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(index, 1)
                 XCTAssertEqual(request.facts.map(\.target.nodeUUID), [workers[0].workerID])
                 XCTAssertEqual(request.facts.map(\.state), [.stopped])
-                observed.withLock { $0.dependenciesDelivered = true }
+                let retireSource = observed.withLock { state in
+                    state.dependenciesDelivered = true
+                    let retireSource = state.retireSourceOnDelivery
+                    state.retireSourceOnDelivery = false
+                    return retireSource
+                }
+                if retireSource { links.discardAbsent([worker.workerID]) }
             }, collectReadiness: { request, _ in
                 let changeGeneration = observed.withLock { state in
                     let change = state.changeOperatorGeneration
@@ -159,7 +174,7 @@ final class DaemonClusterDownTests: XCTestCase {
             }
             return environment
         }
-        let arguments = ["down", "cluster-down.yaml", "--cluster", "--output", "json"]
+        let arguments = ["down", "cluster-down.yaml", "--cluster", "--output", "json", "--timeout", "67", "--parallelism", "2"]
         let originalUp = ["up", "cluster-down.yaml", "--cluster", "--confirm-plan", previousDigest,
                           "--timeout", "60", "--parallelism", "1", "--output", "json"]
         try await withWorker(0) { _ in
@@ -178,6 +193,13 @@ final class DaemonClusterDownTests: XCTestCase {
                 let confirmed = arguments + ["--confirm-plan", plan.clusterPlanSHA256]
                 let partial = HostwrightCLI.run(arguments: confirmed, environment: cli)
                 XCTAssertEqual(partial.exitCode, CLIExitCode.partialFailure.rawValue, partial.standardError)
+                let receipt = try JSONDecoder().decode(Output.self, from: Data(partial.standardOutput.utf8))
+                let retryArguments = try XCTUnwrap(receipt.retryArguments)
+                XCTAssertEqual(retryArguments, ["down", "cluster-down.yaml", "--cluster", "--confirm-plan",
+                    plan.clusterPlanSHA256, "--timeout", "67", "--parallelism", "2", "--output", "json"])
+                XCTAssertEqual(receipt.operationUUID, plan.operationUUID)
+                XCTAssertEqual(receipt.nodes?.count, 2)
+                XCTAssertTrue(receipt.nodes?.allSatisfy { $0.outcome.status != "executed" } == true)
                 XCTAssertEqual(observed.withLock { $0.effects }, [0])
                 let reopened = SQLiteStateStore(configuration: store.configuration)
                 let journal = ClusterInitialUpJournal(store: reopened)
@@ -196,19 +218,41 @@ final class DaemonClusterDownTests: XCTestCase {
                 }
                 requireSupersededUpRefusal()
                 observed.withLock { $0.staleObservation = true }
-                let stale = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                let stale = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
                 XCTAssertEqual(stale.exitCode, CLIExitCode.partialFailure.rawValue, stale.standardError)
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
                 observed.withLock {
                     $0.staleObservation = false
                     $0.changeOperatorGeneration = true
                 }
-                let invalidated = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                let invalidated = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
                 XCTAssertNotEqual(invalidated.exitCode, 0)
                 XCTAssertTrue(invalidated.standardError.contains("requires current authorization"), invalidated.standardError)
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
                 XCTAssertEqual(observed.withLock { $0.effects }, [0])
-                let retry = HostwrightCLI.run(arguments: confirmed, environment: environment(reopened))
+                let retry = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
+                if retireSourceDuringDelivery {
+                    XCTAssertEqual(retry.exitCode, CLIExitCode.partialFailure.rawValue, retry.standardError + retry.standardOutput)
+                    XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 1)
+                    XCTAssertEqual(observed.withLock { $0.effects }, [0])
+                    let offline = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
+                    XCTAssertEqual(offline.exitCode, CLIExitCode.partialFailure.rawValue, offline.standardError)
+                    XCTAssertEqual(observed.withLock { $0.effects }, [0])
+                    try await withWorker(0) { _ in
+                        observed.withLock { $0.staleObservation = true }
+                        let stale = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
+                        XCTAssertEqual(stale.exitCode, CLIExitCode.partialFailure.rawValue, stale.standardError)
+                        XCTAssertEqual(observed.withLock { $0.effects }, [0])
+                        observed.withLock { $0.staleObservation = false }
+                        let resumed = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
+                        XCTAssertEqual(resumed.exitCode, 0, resumed.standardError + resumed.standardOutput)
+                        let receipt = try JSONDecoder().decode(Output.self, from: Data(resumed.standardOutput.utf8))
+                        XCTAssertEqual(receipt.operationUUID, plan.operationUUID)
+                        XCTAssertEqual(receipt.nodes?.map(\.outcome.status), ["executed", "executed"])
+                        XCTAssertEqual(observed.withLock { $0.effects }, [0, 1])
+                    }
+                    return
+                }
                 XCTAssertEqual(retry.exitCode, 0, retry.standardError + retry.standardOutput)
                 let completed = try JSONDecoder().decode(Output.self, from: Data(retry.standardOutput.utf8))
                 XCTAssertEqual(completed.operationUUID, plan.operationUUID)
@@ -231,6 +275,7 @@ final class DaemonClusterDownTests: XCTestCase {
         let placement: ClusterPlacementMap?
         let nodePlans: [ClusterNodePlanReference]?
         let nodes: [Node]?
+        let retryArguments: [String]?
     }
 
     private func seedCompletedUp(

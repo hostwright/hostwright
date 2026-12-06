@@ -110,6 +110,278 @@ and the source, artifact, and cleanup bindings. Promotion publishes the accepted
 signed bytes without rebuilding. Reuse results for unchanged inputs with their
 original bindings and a recorded comparison.
 
+## Cluster Proof Bundle
+
+Use the [cluster proof scenarios](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#proof-scenarios-v3-80)
+for operator-run checks. `python3 scripts/qualification/cluster-proof-evidence.py
+preflight --tier T3` lists the release and topology inputs and reports the
+conditions that block the rehearsal. The script accepts T2b and T3 rehearsals and
+T4 live evidence. Supply the exact signed artifact and digest, release directory,
+signing team, control node UUID, and one or two worker UUIDs. The verifier checks
+the artifact against `hostwright-dist verify-release`.
+
+Keep the captures in a private directory with one `S1` through `S15` subdirectory
+per applicable scenario. Each directory contains a `transcript.txt` and
+`scenario.json`. At capture time, copy `receiptBinding` from preflight after it
+verifies the release. Add the scenario's ID as `scenarioID` inside that object.
+The binding records the tier, rehearsal or live mode, artifact SHA-256, release
+identity, and exact control and worker UUIDs. The receipt also records an
+`outcome`, `durationMilliseconds`, `checks` mapping the required check names
+from preflight to attachment filenames, and `nodeEvidence` keyed by node UUID
+with `stateSHA256`, `auditHeadSHA256`, and `eventCursor`. A passing capture
+includes a reviewed `screen.mp4` or `screen.mov`.
+S1 also requires the `observe-s1` output saved as `S1/node-readiness.json` and linked
+from the readiness and version checks. For S12, save the control's
+`node remove <worker> --json` output as `node-remove.json` for
+`credentials-revoked`. Save the worker's `node reset --dry-run --json` and
+`node reset --confirm-plan <sha256> --json` outputs as `node-reset-preview.json`
+and `node-reset-completion.json`. Capture the control and worker ledger
+evidence, stream closure, reconnect refusal, and scoped cleanup observations
+separately from those CLI receipts.
+
+For S4, deploy one replica on an enrolled worker and route HTTP and WebSocket
+through the control Mac's ingress listener to that service. Configure the
+worker workload with a fresh, nonsecret 64-digit lowercase hex challenge. Have
+`GET /proof-http` return the challenge as the complete HTTP 200 body and
+`GET /proof-ws` upgrade and send it in a single text frame immediately. Serve
+the challenge only from that workload. Run `observe-s4 --project <project-uuid>
+--ingress-host <route-host> --ingress-port <control-listener-port>
+--ingress-challenge <challenge>` on the control Mac with the same release and
+topology arguments as preflight. Save the output as
+`S4/ingress-observation.json` and reference it from both S4 checks. The probe
+uses the control Mac's IPv4 loopback address and the configured route Host
+header. It verifies the WebSocket upgrade and both response bodies, and
+compares the running native worker replica before and after. Include the
+control and observed worker in `nodeEvidence`.
+
+For S5, save the JSON from
+`hostwright cluster policy secrets allow --node <worker> --project <project> --json`
+as `S5/secret-grant.json`. Use one disposable randomly generated canary for
+the scenario and both node scans. On each node, collect the scenario's actual
+logs, exported events, and diagnostics in a private local directory as
+`logs.txt`, `events.jsonl`, and `diagnostics.txt`. Save a SQLite snapshot as
+`state.sqlite3`. If copying the database files after the daemon has stopped,
+include its WAL and rollback journal when present as `state.sqlite3-wal` and
+`state.sqlite3-journal`. Keep these raw inputs outside the proof capture
+directory.
+
+Run `cluster-proof-evidence.py scan-s5` with the same release and topology
+options as sealing, plus `--surface-dir <local-directory>`,
+`--scan-node <this-node-uuid>`, and `--scan-project <project-uuid>`. Enter the
+canary at the hidden prompt. Save the successful outputs as
+`S5/control-redaction.json` and `S5/worker-redaction.json`. Reference
+`control-redaction.json` for `redacted-surfaces`. The reports contain file
+sizes and SHA-256 digests. The scanner rejects files containing the canary in
+plain text, base64, or UTF-16. Capture the pre-grant refusal separately.
+
+Run the S5 project with two replicas on the granted worker. Save the full
+`hostwright status --cluster --project <project-uuid> --json` result before
+and after reducing the replica count as `secret-status-before.json` and
+`secret-status-after.json`. Save the confirmed `up --confirm-plan <sha256>
+--json` response as `secret-scale-down.json` and reference it for
+`removed-on-scale-down`. Capture a local `hostwright cluster events --json`
+page on the worker as `secret-worker-events.json` for
+`delivered-after-grant`. Include the delivery event for the original
+operation and the revocation event for the scale-down operation. The verifier
+matches the worker and secret name across the two events, confirms that the
+original peer is still running, and checks that the replica count fell.
+
+For S7, save `hostwright logs <service> --cluster --project <project-uuid>
+--replica <index> --tail <count> --json` as `replica-logs.json`. Save the
+control daemon's retained `hostwright cluster events --node <worker-uuid>
+--json` page containing that assignment's acceptance event as
+`worker-events.json`. Run `hostwright daemon audit-export` on the control and
+worker and save their outputs as `control-audit.json` and `worker-audit.json`.
+Set the logs, events, and correlated audit check
+references to `replica-logs.json`, `worker-events.json`, and `control-audit.json`,
+respectively. Attach the remote exec observation separately. The bundle
+cross-checks the log request UUID across both audit exports and its assignment
+UUID against the worker event page. Verify audit signatures with Hostwright
+before capture.
+
+For S8, use a fresh project with two `web` replicas on distinct nodes.
+Configure an exec readiness probe that tests the workload inside each
+container. Set `scheduling.disruption.minAvailable: 1` for the service
+and configure rolling update with `maxSurge: 0` and `maxUnavailable: 1`.
+Every wave preview reports its effective `minimumAvailable` floor. The
+verifier checks that all in-wave observations meet that floor.
+Save the deploy preview, completed deploy receipt, and baseline project
+status as `deployment-preview.json`, `deployment-completed.json`, and
+`before.json` in a raw capture directory outside the evidence bundle.
+Save each dry run, completed confirmation, and post-wave project status
+as `wave-1-preview.json`, `wave-1-confirmation.json`, and `wave-1-after.json`.
+Use the same filenames with the `wave-2-` prefix for the second wave.
+Capture project status with
+`hostwright status --cluster --project <project-uuid> --json`. Save each
+status sample taken while confirmation is in progress as one compact JSON
+object per line in `wave-1-during.jsonl` or `wave-2-during.jsonl`, in the
+order observed. Keep 1 through 256 samples per wave and use one replica
+per approval.
+
+Include ledger evidence for both assigned nodes in `S8/scenario.json`,
+reference `rollout-observation.json` from both S8 checks, and copy
+`scenario.json` into the raw capture directory. Assemble the attachment
+from those captured files using the tier from the deployment receipt.
+
+```sh
+python3 scripts/qualification/cluster-proof-evidence.py assemble-s8 \
+  --tier T3 --capture "$raw_s8" > "$capture_root/S8/rollout-observation.json"
+```
+
+The assembler validates the receipts and observations offline. Sealing
+still verifies the signed release and the complete evidence bundle.
+Each wave needs a sample showing the original target stopped, and every
+sample needs a fresh healthy observation of the untouched replica. After
+each wave, both replicas must be healthy with only the approved target
+replaced. The final completion and status must agree on the committed
+revision. Retain the screen recording and transcript for review of the
+sampling interval and workload availability between samples.
+
+For a two-Mac topology, include the control and worker names in the
+`hostwright.io/node` required affinity for `web`. Check that the deploy
+preview assigns one replica to each node before confirming it. Record an
+observed failure if the release cannot provide the required health evidence.
+The verifier also accepts a placement across two distinct enrolled workers.
+
+For S10, start with one `web` replica and one stateful `queue` replica on the
+worker under test. The control Mac can serve as the stateless replacement
+destination when it has measured capacity and a compatible runtime. A separate
+enrolled worker can also provide the destination.
+From the control Mac, run `observe-s10 --project <project-uuid>
+--partition-worker <worker-uuid> --partition-stage <stage>` with the same
+release and topology arguments as preflight. Collect the four stages in order:
+
+- `before` while the source is Ready, in `S10/partition-before.json`.
+- `not-ready` after link isolation, in `S10/partition-not-ready.json`.
+- `unknown` while isolation is still in effect and the replacement is running,
+  in `S10/partition-unknown.json`.
+- `recovered` after the source reconnects and the controller verifies the stop,
+  in `S10/partition-recovered.json`. This capture also reads the stop receipt
+  through `node drain --replacement-plan --json`.
+
+Reference `partition-unknown.json` for both `not-ready-then-unknown` and
+`stateless-replaced`. The control roster must report the expected source
+condition around each status read. The destination must already be running the
+new web instance while the source is Unknown. Assignment generations are
+per node. During isolation, status reports the queue as unreachable at its
+original placement and generation. After recovery, the queue must be observed
+at the same placement and native instance under the next source generation.
+The web replacement must keep its own generation across those two reads.
+Reference `partition-recovered.json` from `superseded-stopped`. The stop receipt
+must name the same project, source and replacement operation, and record the
+original generation, verified successor fence and stop plan digest. While the
+link is still blocked, run `observe-s10-traffic` on the source worker after the
+`unknown` capture and before starting recovery. Supply the same release and
+topology arguments, `--project`, `--partition-worker`, the web instance UUID
+from the baseline as `--source-instance`, and that instance's local private
+IPv4 address and direct service port as `--source-address` and `--source-port`.
+Synchronize the participating clocks to within one second. Replica observation
+timestamps must fall within the respective capture window. The verifier allows
+one second of clock skew for remote worker observations. The web fixture's `GET /proof-http?nonce=<value>`
+must return its nonsecret per-run challenge, a newline, and the nonce as an
+exact HTTP 200 body. Supply that challenge as `--source-challenge`. Save the
+result as `S10/source-traffic.json` and reference it from `worker-serving`.
+Show the original instance and its endpoint in the screen evidence. Capture
+native queue observations across the transition separately and include the
+control, source and destination nodes in `nodeEvidence`.
+
+For S11, save the original deploy preview as `S11/restart-preview.json`.
+Interrupt the confirmed operation while at least one node has already completed
+it. Save the incomplete deploy result as `S11/restart-interrupted.json`. Run
+`observe-s11 --capture <capture-root> --restart-stage before` with the same
+release and topology inputs, then save the output as `S11/restart-before.json`.
+
+Record the worker and control daemon restarts separately, with state digests,
+audit heads, and event cursors for the control and an assigned worker. Resume
+the original confirmed operation. Save the completed deploy result as
+`S11/restart-recovered.json` and the output of `observe-s11 --capture
+<capture-root> --restart-stage after` as `S11/restart-after.json`. Use those two
+files for `exact-operation-resumed` and `no-duplicates`, respectively. Sealing
+checks the exact operation, plan, assignment generations, and placement IDs.
+Use the native `containerization` provider for S11. The verifier requires a
+live `runtimeInstanceUUID` from cluster status for every running replica. Each
+replica already running before the restart must report the same native
+instance afterward with a newer observation timestamp.
+
+For S9 use two existing projects on the same enrolled worker. Place one
+portable replica with an explicit disruption budget allowing its move in one
+project. Place a single `queue` replica backed by a worker-owned named volume
+in the other. Keep the worker cordoned for both drain attempts.
+
+| Capture under `S9/` | Operator command or result |
+| --- | --- |
+| `drain-before.json` | `hostwright status --cluster --project <portable-project> --json` before the drain |
+| `drain-preview.json` | `hostwright node drain <worker> --project <portable-project> --dry-run --json` |
+| `drain-completed.json` | Repeat the drain with `--confirm-plan <confirmationSHA256> --json` |
+| `drain-after.json` | Portable project status after its replica is observed running at the new placement |
+| `queue-before.json` | `hostwright status --cluster --project <queue-project> --json` before attempting the queue drain |
+| `queue-refusal.json` | JSON stderr from `hostwright node drain <worker> --project <queue-project> --dry-run --json` |
+| `queue-after.json` | Queue project status after a fresh observation on the source worker |
+| `uncordon.json` | `hostwright node uncordon <worker> --json` |
+| `uncordoned-up-preview.json` | `hostwright up <manifest> --dry-run --json` for a new portable project whose placement includes the worker |
+
+Use `drain-completed.json`, `queue-refusal.json`, and `uncordon.json` as the
+attachments for `stateless-moved`, `stateful-refusal`, and `uncordon`,
+respectively. Sealing checks the confirmation digest, the old and new
+placement identities, an unchanged running queue assignment, and a new
+scheduling preview on the uncordoned worker.
+
+S14 uses the direct and relayed measurement report as `S14/measurement.json`.
+With one worker, S15 is recorded as unproved. With two enrolled workers,
+use `S15/relay-observation.json` for `worker-to-worker-via-control`. Its
+`schemaVersion` is 1, its `kind` is
+`hostwright-cluster-star-relay-observation`, and its `receiptBinding` matches
+`S15/scenario.json`. Record `sourceWorkerUUID`, `destinationWorkerUUID`,
+`operationUUID` (assignment), `requestUUID` (service open), and the SHA-256
+of `S15/relay-response.txt` in `responseSHA256`. Use a nonsecret challenge
+and retain the returned bytes in that response file.
+
+Run `hostwright daemon audit-export > control-audit.json` on the controller
+and `hostwright daemon audit-export > worker-audit.json` on the destination
+worker. Place both files in `S15/`. The CLI verifies the signed audit export
+before writing it. Sealing
+checks the exported heads and correlates the controller's issued and verified
+records with the destination worker's accepted and prepared records for the
+same request, operation, request digest, and plan digest. Use the transcript
+and screen recording to review the source invocation and challenge response.
+
+For S2, `rehearse --probe --manifest <path>` runs the control CLI's plain
+`hostwright up <path> --dry-run --json`. It records the returned
+`clusterPlanSHA256`, worker plans, and replica placements against the verified
+release and topology. Use its project UUID with `deploy --manifest <path>
+--project <project-uuid>` and the same release and topology inputs. Review the
+Up preview, then repeat `deploy` with `--operation <operation-uuid>` and
+`--confirm-plan <sha256>`. Save the preview as `S2/deployment-preview.json`
+and the completed receipt as `S2/deployment.json`. Reference `deployment.json`
+from the S2 `confirmed-plan` check. Sealing verifies the same project, operation,
+plan digest, and executed nodes, along with the prescribed replica layout. If a
+worker is unavailable or held, retain the incomplete receipt and repeat the
+same confirmed command after the worker or dependency is ready. Use
+`observe-s2 --capture <capture-root> --manifest <path>` with the same release
+and topology inputs, then save the output as `S2/deployment-observation.json`.
+Reference it from both `all-replicas-ready` and `placement-explanations`. The
+capture requires a healthy running observation for each exact replica and a
+confirmed placement explanation for every service.
+
+After the proof, run `teardown --manifest <path> --project <project-uuid>` with
+the same tier, release, and topology inputs. Use the S2 project UUID and the
+original manifest. Review the Down operation and plan in the preview, then
+repeat the command with `--operation <operation-uuid> --confirm-plan <sha256>`.
+The script prints the exact worker outcomes. If a result is incomplete, keep
+the receipt and repeat the same confirmed command after the required workers
+are reachable. A retry must preserve each node already reported as executed.
+Teardown receipts record cleanup separately from scenario results.
+
+Use `rehearse --capture` to check partial captures, `seal --capture --bundle` to
+write the archive, and `verify --bundle --prompt-canary` to recheck it on the
+control Mac. Pass the same tier, release, and topology inputs to each command.
+Sealing prompts for the disposable S5 canary, hashes each member, and rejects
+known credential markers and the canary. Pause capture for token issuance and
+handoff, and review recordings for visible secrets before sealing. The script
+checks evidence files and records outcomes. Operators run the scenarios and
+review the observations. Synthetic fixtures exercise the verifier and are
+ineligible for rehearsal or live qualification.
+
 ## Evidence Storage
 
 Schemas, runners, and sanitized reviewed evidence may be committed. Machine-local paths, hostnames, account names, credentials, raw secrets, and unrelated resource identifiers must not be committed. CI or release artifacts retain full command logs after redaction; public docs summarize only evidence that passed for the exact reviewed commit.

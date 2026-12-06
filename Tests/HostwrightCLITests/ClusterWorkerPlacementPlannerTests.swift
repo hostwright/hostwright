@@ -5,6 +5,7 @@ import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
+import HostwrightSecrets
 import Synchronization
 @testable import HostwrightState
 import XCTest
@@ -748,6 +749,16 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertEqual(replay.groupID, first.groupID)
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, runtime.mutations)
 
+            let wrongVerb = fixture.options(command: .rm, dryRun: false, confirmation: preview.planSHA256)
+            let stalePrerequisite: [UUID: Int64] = [worker.worker: 1, worker.control: 6]
+            for (requested, requestedGenerations) in [(wrongVerb, generations), (options, stalePrerequisite)] {
+                XCTAssertThrowsError(try fixture.wait {
+                    try await engine.executeAccepted(options: requested, binding: binding, operationUUID: worker.operation,
+                        assignmentGenerations: requestedGenerations, authority: authority)
+                }) { XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding) }
+            }
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, runtime.mutations)
+
             try fixture.wait { await fixture.adapter.setPreserveExistingOwnershipFenceOnMutation(true) }
             let downOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: worker.project, generation: 2,
                                                        fencingToken: UUID(), inputs: offer.inputs)
@@ -805,6 +816,84 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 try await collection.collect([downTarget], binding: downBinding, operationUUID: downOperation, authority: authority)
             }
             XCTAssertEqual(absent.map(\.state), [.unavailable])
+        }
+    }
+
+    func testWorkerRecoversTwoProjectsFromTheirOwnSavedIntents() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store, credentialDER: Data([1, 2, 3]))
+            try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
+            var environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
+            let secretSentinel = OfflineRecoverySecretSentinel()
+            environment.secretResolver = { secretSentinel }
+            let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
+            let authority = try worker.sessionAuthority()
+            let engine = ClusterWorkerLifecyclePlanning(environment: environment)
+            func accept(_ name: String, project: UUID, additionalManifest: String = "") throws -> OperationGroupRecord {
+                let manifest = try ManifestValidator.validated("""
+                    version: 3
+                    project: \(name)
+                    services:
+                      web:
+                        image: registry.example/api@sha256:\(String(repeating: "a", count: 64))
+                        resources:
+                          requests: {cpus: 1, memory: 256MiB}
+                          limits: {cpus: 1, memory: 256MiB}
+                    """ + additionalManifest)
+                let map = ClusterPlacementMap(projectUUID: project, replicas: [
+                    .init(serviceName: "web", replicaIndex: 0, nodeUUID: worker.worker, epoch: 1)
+                ])
+                let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+                    canonicalPlacementMapJSON: String(decoding: JSONEncoder().encode(map), as: UTF8.self))
+                let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+                                                       fencingToken: UUID(), inputs: inputs)
+                let operation = UUID()
+                let plan = try engine.preview(options: fixture.options(command: .up, dryRun: true), offer: offer,
+                    operationUUID: operation, assignmentGenerations: [worker.worker: 1], authority: authority)
+                let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
+                let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+                XCTAssertEqual(try journal.accept(binding, inputs: inputs, operationUUID: operation, authority: authority, intent: intent), .accepted)
+                return intent
+            }
+            let heldProject = try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000001"))
+            let held = try accept("recover-with-secret", project: heldProject, additionalManifest: """
+
+                    secretEnv:
+                      API_TOKEN: keychain://hostwright.tests/recovery-unavailable
+                """)
+            let existing = try ["recover-one", "recover-two"].map { name in
+                let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(name)")))
+                return (project: project, group: try accept(name, project: project))
+            }.sorted { $0.project.uuidString < $1.project.uuidString }
+            XCTAssertEqual(try journal.currentProjects().first, heldProject)
+            XCTAssertEqual(try fixture.store.operationGroups.loadAll().count, 3)
+            let heldBeforeRecovery = try XCTUnwrap(fixture.store.operationGroups.load(id: held.id))
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let reopened = SQLiteStateStore(configuration: fixture.store.configuration)
+            let credential = try ClusterWorkerMembershipRepository(store: reopened).workerCredential()
+            let recoveredEngine = ClusterWorkerLifecyclePlanning(environment: environment)
+            func recover(after cursor: UUID?) throws -> UUID? {
+                try fixture.wait {
+                    try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                        store: reopened, after: cursor, credential: credential, requireOrdinaryMode: {}, planner: { _ in recoveredEngine }
+                    )
+                }
+            }
+            let first = try recover(after: nil)
+            XCTAssertEqual(first, existing[0].project)
+            XCTAssertEqual(try reopened.operationGroups.load(id: existing[0].group.id)?.status, .succeeded)
+            XCTAssertEqual(try reopened.operationGroups.load(id: existing[1].group.id)?.status, .interrupted)
+            XCTAssertEqual(try recover(after: first), existing[1].project)
+            XCTAssertNil(try recover(after: nil))
+            XCTAssertTrue(try reopened.operationGroups.load(id: held.id) == heldBeforeRecovery)
+            XCTAssertTrue(try reopened.operationGroupSteps.load(groupID: held.id).isEmpty)
+            XCTAssertEqual(secretSentinel.count, 0)
+            let operations = try reopened.operationGroups.loadAll().filter { $0.id != held.id }
+            XCTAssertEqual(Set(operations.map(\.id)), Set(existing.map(\.group.id)))
+            XCTAssertEqual(Set(operations.map(\.operationID)), Set(existing.map(\.group.operationID)))
+            XCTAssertTrue(operations.allSatisfy { $0.status == .succeeded })
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, [.create, .start, .create, .start])
         }
     }
 
@@ -1060,6 +1149,19 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 observed: ObservedRuntimeState(projectName: "demo", services: [])
             )
         }
+    }
+}
+
+private final class OfflineRecoverySecretSentinel: HostwrightSecretResolving {
+    private let lookups = Mutex(0)
+    var count: Int { lookups.withLock { $0 } }
+
+    func resolve(
+        reference: HostwrightSecretReference, for workload: HostwrightSecretWorkloadScope,
+        environmentKey: String, at resolutionTime: Date
+    ) throws -> HostwrightSecretResolution {
+        lookups.withLock { $0 += 1 }
+        throw CocoaError(.featureUnsupported)
     }
 }
 

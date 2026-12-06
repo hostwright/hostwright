@@ -185,9 +185,13 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(saved.nextWave, 0)
                 func requireSupersededUpRefusal() {
                     let requests = observed.withLock { $0.requests }
-                    let result = HostwrightCLI.run(arguments: originalUp, environment: environment(reopened))
-                    XCTAssertNotEqual(result.exitCode, 0)
-                    XCTAssertTrue(result.standardError.contains("Down superseded this Up operation"), result.standardError)
+                    let dryRunUp = ["up", "cluster-down.yaml", "--cluster", "--dry-run",
+                                    "--timeout", "60", "--parallelism", "1", "--output", "json"]
+                    for up in [originalUp, dryRunUp] {
+                        let result = HostwrightCLI.run(arguments: up, environment: environment(reopened))
+                        XCTAssertNotEqual(result.exitCode, 0)
+                        XCTAssertTrue(result.standardError.contains("Down superseded this Up operation"), result.standardError)
+                    }
                     XCTAssertEqual(observed.withLock { $0.requests }, requests)
                 }
                 requireSupersededUpRefusal()

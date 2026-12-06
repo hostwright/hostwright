@@ -534,6 +534,14 @@ JSON shape:
 }
 ```
 
+## `hostwright up --cluster`
+
+Use `--dry-run --json` to get the replica placement and exact per-node plan
+hashes. Repeating the preview with unchanged manifest, worker inputs, and
+execution options preserves the operation and plan IDs. Confirm with the
+reported hash. After confirmation, the same dry run reads the saved per-node
+outcomes without starting worker work.
+
 ## `hostwright down --cluster`
 
 Run on the control node with the same complete manifest used for a successful

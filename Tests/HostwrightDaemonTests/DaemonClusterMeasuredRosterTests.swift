@@ -436,15 +436,21 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         }
         workerEnvironment.runtimeAdapterForProvider = { _ in throw TestFailure.runtimeAccess }
         let execution = DaemonWorkerLifecycleExecution(store: reopenedWorker, environment: workerEnvironment)
+        let refusals = Mutex<[ClusterAssignmentStateError]>([])
         try await fixture.withSession(workerStore: reopenedWorker, executeSlice: { request, digest, _, requireLiveSession in
             XCTAssertEqual(request.offer, original.offer)
             XCTAssertEqual(request.operationUUID, original.operationUUID)
-            return try await execution.execute(
-                request, confirmation: digest, options: .init(command: .up, stateDatabasePath: reopenedWorker.path,
-                    confirmationPlanSHA256: digest, dryRun: false, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism),
-                authority: workerAuthority, requireLiveSession: requireLiveSession
-            )
-        }) { session, _ in
+            do {
+                return try await execution.execute(
+                    request, confirmation: digest, options: .init(command: .up, stateDatabasePath: reopenedWorker.path,
+                        confirmationPlanSHA256: digest, dryRun: false, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism),
+                    authority: workerAuthority, requireLiveSession: requireLiveSession
+                )
+            } catch let error as ClusterAssignmentStateError {
+                refusals.withLock { $0.append(error) }
+                throw error
+            }
+        }) { session, timeout in
             try register(session)
             let reopened = environment(store: reopenedStore)
             let command = arguments + ["--confirm-plan", confirmation.clusterPlanSHA256]
@@ -457,6 +463,23 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             let entry = try XCTUnwrap(ClusterInitialUpJournal(store: reopenedStore).load(project: project))
             XCTAssertEqual(entry.operationUUID, confirmation.operationUUID)
             XCTAssertEqual(entry.outcomes[fixture.workerID]?.status, .executed)
+            let offer = try XCTUnwrap(original.offer)
+            let successor = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project,
+                generation: offer.generation + 1, fencingToken: UUID(), inputs: offer.inputs)
+            let successorBinding = try successor.confirmed(nodePlanSHA256: String(repeating: "d", count: 64))
+            let journal = ClusterWorkerAssignmentJournal(store: reopenedWorker)
+            XCTAssertEqual(try journal.accept(successorBinding, inputs: successor.inputs,
+                operationUUID: UUID(), authority: workerAuthority), .accepted)
+            let events = try reopenedWorker.events.loadAll()
+            do {
+                _ = try await session.executeSlice(original, confirmation: durable.planHash, timeout: timeout)
+                XCTFail("The original execution must be refused after acceptance of a newer generation.")
+            } catch {
+                XCTAssertEqual(refusals.withLock { $0 }, [.staleAssignment])
+            }
+            XCTAssertEqual(try journal.current(project: project)?.binding, successorBinding)
+            XCTAssertEqual(try reopenedWorker.events.loadAll(), events)
+
             links.discardAbsent([])
             let replay = HostwrightCLI.run(arguments: command, environment: reopened)
             XCTAssertEqual(replay.exitCode, 0, replay.standardError)

@@ -29,6 +29,16 @@ public struct RuntimeExitedInstance: Codable, Equatable, Hashable, Sendable {
     }
 
     package var isValid: Bool { HostwrightResourceUUID.isValid(runtimeInstanceID) && initExit.isValid }
+
+    package func restartSuccessorID(resourceUUID: String, operationID: String) -> String? {
+        guard isValid, let predecessor = UUID(uuidString: runtimeInstanceID), let resource = UUID(uuidString: resourceUUID),
+              RuntimeInventoryInitExit.isValidOperationID(operationID) else { return nil }
+        let oldID = predecessor.uuidString.lowercased()
+        let successor = HostwrightResourceUUID.legacy(
+            kind: "exited-restart-instance", identifier: "\(oldID):\(resource.uuidString.lowercased()):\(operationID)"
+        )
+        return successor == oldID ? nil : successor
+    }
 }
 
 public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable {

@@ -1372,6 +1372,7 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
 
         let ownership = try XCTUnwrap(recovered.ownership)
         let restartContext = mutationContext(operationID: "restart-after-exit")
+        let priorEffects = await reopenedDriver.operations()
         for incorrect in [
             RuntimeExitedInstance(runtimeInstanceID: UUID().uuidString.lowercased(), initExit: expected.initExit),
             RuntimeExitedInstance(runtimeInstanceID: exited.runtimeID, initExit: .init(operationID: "another-start", exitCode: 17)),
@@ -1389,7 +1390,7 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         )
         await XCTAssertThrowsErrorAsync { _ = try await reopened.start(missingOwner, context: restartContext) }
         let rejectedEffects = await reopenedDriver.operations()
-        XCTAssertTrue(rejectedEffects.isEmpty)
+        XCTAssertEqual(rejectedEffects, priorEffects)
 
         let exact = ContainerizationHelperMutationPayload(
             resourceIdentifier: request.resourceIdentifier, resourceUUID: request.resourceUUID,
@@ -1399,6 +1400,7 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         _ = try await reopened.start(exact, context: restartContext)
         let nextExit = try await waitForVerifiedInitExit(in: reopened)
         XCTAssertNotEqual(nextExit.runtimeID, expected.runtimeInstanceID)
+        XCTAssertEqual(nextExit.runtimeID, expected.restartSuccessorID(resourceUUID: request.resourceUUID, operationID: restartContext.operationID))
         XCTAssertEqual(nextExit.initExit, .init(operationID: restartContext.operationID, exitCode: 0))
         await XCTAssertThrowsErrorAsync { _ = try await reopened.start(exact, context: restartContext) }
 

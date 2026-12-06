@@ -287,6 +287,9 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 if try await lifecycle.resumePersistedUp(
                     accepted: assignment, credential: credential, requireOrdinaryMode: requireOrdinaryMode
                 ) != nil { return project }
+                if try await ClusterWorkerExitedRestart(store: store, environment: lifecycle.environment).reconcile(
+                    project: project, credential: credential, requireOrdinaryMode: requireOrdinaryMode
+                ) { return project }
             } catch {
                 try Task.checkCancellation()
                 try requireOrdinaryMode()

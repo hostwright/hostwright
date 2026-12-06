@@ -93,6 +93,17 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
         phase = .preparedCreate
         failureCategory = nil
     }
+    func startRuntimeInstanceID(expectedExit: RuntimeExitedInstance?, context: RuntimeMutationContext) throws -> String {
+        if let expectedExit {
+            guard let successor = expectedExit.restartSuccessorID(resourceUUID: resourceUUID, operationID: context.operationID) else {
+                throw ContainerizationHelperBackendError.conflict("the exited restart successor could not be derived")
+            }
+            return successor
+        }
+        if hasStartedInstance != true, let runtimeInstanceID { return runtimeInstanceID }
+        return UUID().uuidString.lowercased()
+    }
+
 }
 
 final class ContainerizationHelperStateStore: @unchecked Sendable {

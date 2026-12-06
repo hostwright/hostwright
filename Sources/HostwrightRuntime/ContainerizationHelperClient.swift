@@ -1058,7 +1058,12 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         _ payload: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        try await mutation(.start, payload: payload, context: context)
+        let result = try await mutation(.start, payload: payload, context: context)
+        if payload.expectedExitedInstance != nil,
+           result.resourceIdentifier != payload.resourceIdentifier || result.lifecycle != .running {
+            throw ContainerizationHelperClientError.invalidResponse
+        }
+        return result
     }
 
     public func restart(

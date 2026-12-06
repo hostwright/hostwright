@@ -970,9 +970,7 @@ extension ContainerizationFrameworkBackend {
         guard [.created, .stopped].contains(record.phase) else {
             throw ContainerizationHelperBackendError.conflict("resource cannot be started")
         }
-        if record.hasStartedInstance == true || record.runtimeInstanceID == nil {
-            record.runtimeInstanceID = UUID().uuidString.lowercased()
-        }
+        record.runtimeInstanceID = try record.startRuntimeInstanceID(expectedExit: request.expectedExitedInstance, context: context)
         record.phase = .preparedStart
         record.allocationVerified = false
         record.failureCategory = nil

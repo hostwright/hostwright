@@ -132,8 +132,9 @@ credentials can use a verified, persisted assignment to restart a stateless
 replica after the runtime proves its init process exited. Its restart policy
 and budget still apply. The worker holds replicas that require a remote
 dependency, mounted data, or secrets until the control path can reconcile
-them. If the restart reply is lost, the worker requires inventory evidence of
-the exact replacement instance before treating the attempt as successful.
+them. It also skips replicas with an opened disruption permit for that
+resource. If the restart reply is lost, the worker requires inventory evidence
+of the exact replacement instance before treating the attempt as successful.
 
 ## Inspect named-volume placement
 

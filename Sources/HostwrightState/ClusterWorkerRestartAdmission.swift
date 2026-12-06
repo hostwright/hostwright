@@ -32,6 +32,12 @@ package struct ClusterWorkerRestartAdmission: Sendable {
 
     package init(store: SQLiteStateStore) { self.store = store }
 
+    package func isPlacementHeld(_ scope: Scope) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try Self.hasOpenedDisruption(scope, on: connection)
+        }
+    }
+
     package func hasAttempt(_ operationID: String) throws -> Bool {
         try store.withValidatedConnection(readOnly: true) {
             try Self.attemptExists(operationID, on: $0)
@@ -150,6 +156,7 @@ package struct ClusterWorkerRestartAdmission: Sendable {
                 WHERE assignment_uuid = ? AND superseded_stop_plan_json IS NULL
                 """, bindings: [.text(binding.assignmentUUID.uuidString.lowercased())]) == [["1"]]
         else { throw ClusterAssignmentStateError.staleAssignment }
+        guard try !Self.hasOpenedDisruption(scope, on: connection) else { throw ClusterAssignmentStateError.invalidAuthority }
         let latest = try connection.query(
             """
             SELECT id, operation_id, project_id, group_kind, planned_action_type, status, plan_hash, checkpoint,
@@ -164,6 +171,18 @@ package struct ClusterWorkerRestartAdmission: Sendable {
                           group.intentJSONRedacted, group.verificationJSONRedacted]] else {
             throw ClusterAssignmentStateError.staleAssignment
         }
+    }
+
+    private static func hasOpenedDisruption(_ scope: Scope, on connection: SQLiteConnection) throws -> Bool {
+        guard let placement = scope.owner.clusterPlacement else { throw ClusterAssignmentStateError.staleAssignment }
+        return try !connection.query("""
+            SELECT 1 FROM cluster_worker_disruption_receipts
+            WHERE assignment_uuid = ? AND placement_id = ? AND previous_resource_uuid = ? AND opened_at_ms IS NOT NULL
+            LIMIT 1
+            """, bindings: [
+                .text(scope.assignment.binding.assignmentUUID.uuidString.lowercased()),
+                .text(placement.placementID.uuidString.lowercased()), .text(scope.owner.resourceUUID),
+            ]).isEmpty
     }
 
     private func permissionBindings(_ scope: Scope) -> [SQLiteValue] {

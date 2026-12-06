@@ -45,6 +45,44 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testOfflineRestartSkipsAnOpenedDisruptionAndRestartsTheOtherReplica() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, steadyExited: true)
+            let current = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: fixture.store).current(project: offline.project))
+            let steady = try XCTUnwrap(fixture.store.ownership.loadAll().first { $0.serviceName == "steady" })
+            let timestamp = Int64(Date().timeIntervalSince1970 * 1_000)
+            let openedPermit = UUID().canonical
+            let expiredPermit = UUID().canonical
+            let seal = String(repeating: "d", count: 64)
+            for (permit, owner) in [(openedPermit, offline.exactOwner), (expiredPermit, steady)] {
+                let placement = try XCTUnwrap(owner.clusterPlacement)
+                let opened = permit == openedPermit
+                try fixture.store.withValidatedConnection { connection in
+                    try connection.run("""
+                        INSERT INTO cluster_worker_disruption_receipts (
+                            permit_uuid, assignment_uuid, placement_id, mode, dispatch_sha256,
+                            previous_resource_uuid, opened_at_ms, expired_unopened_at_ms
+                        ) VALUES (?, ?, ?, 'rollout', ?, ?, ?, ?)
+                        """, bindings: [.text(permit), .text(current.binding.assignmentUUID.canonical), .text(placement.placementID.canonical),
+                            .text(seal), .text(owner.resourceUUID), opened ? .int64(timestamp) : .null, opened ? .null : .int64(timestamp)])
+                }
+            }
+            XCTAssertTrue(try fixture.wait { try await offline.reconcile() })
+            XCTAssertFalse(try fixture.wait { try await offline.reconcile() })
+            XCTAssertEqual(try fixture.wait { await offline.helper.starts().map(\.payload.resourceUUID) }, [steady.resourceUUID])
+            XCTAssertEqual(try fixture.store.restartAttempts.loadProject("project-demo").filter(\.admitted).map(\.serviceName), ["steady"])
+            let runtime = try offline.environment.runtimeAdapterForProvider(.appleContainerization)
+            let inventory = try fixture.wait { try await runtime.inventory() }
+            let held = try XCTUnwrap(inventory.containers.first { $0.name == offline.exactOwner.resourceIdentifier })
+            XCTAssertEqual(held.runtimeID, offline.exactExit.runtimeInstanceID)
+            XCTAssertEqual(held.lifecycle, .exited)
+            let receipt = try fixture.store.withValidatedConnection(readOnly: true) {
+                try $0.query("SELECT opened_at_ms FROM cluster_worker_disruption_receipts WHERE permit_uuid = ?", bindings: [.text(openedPermit)])
+            }
+            XCTAssertEqual(receipt, [[String(timestamp)]])
+        }
+    }
+
     func testPartitionedWorkerRestartsIndependentReplicaFromPlanWithRemoteReadinessGate() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, withRemoteDependency: true)
@@ -129,7 +167,10 @@ private struct OfflineRestartFixture: Sendable {
     let exactExit: RuntimeExitedInstance
     let environment: CLIEnvironment
 
-    init(fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received, withRemoteDependency: Bool = false) throws {
+    init(
+        fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received,
+        withRemoteDependency: Bool = false, steadyExited: Bool = false
+    ) throws {
         let store = fixture.store
         let node = UUID()
         let control = UUID()
@@ -245,7 +286,7 @@ private struct OfflineRestartFixture: Sendable {
             try store.ownership.upsert(owner)
             return OfflineRestartHelper.Replica(
                 owner: owner, foreignFence: service == "foreign" ? UUID().canonical : nil,
-                instanceID: UUID().canonical, startOperationID: UUID().canonical, exitCode: service == "steady" ? nil : 17
+                instanceID: UUID().canonical, startOperationID: UUID().canonical, exitCode: service == "steady" && !steadyExited ? nil : 17
             )
         }
         let api = try XCTUnwrap(replicas.first { $0.owner.serviceName == "api" })

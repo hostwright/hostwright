@@ -100,6 +100,7 @@ package struct ClusterWorkerExitedRestart: Sendable {
                 let scope = ClusterWorkerRestartAdmission.Scope(
                     credential: credential, assignment: current, group: group, owner: replica.owner, exit: exit
                 )
+                guard try !admission.isPlacementHeld(scope) else { continue }
                 let policy = RestartBudgetPolicy(service: definition.restart, project: manifest.restartBudget)
                 if try await restart(
                     replica, using: runtime, scope: scope, assignment: current, plan: plan,

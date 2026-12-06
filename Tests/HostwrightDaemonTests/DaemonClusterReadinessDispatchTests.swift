@@ -1,10 +1,11 @@
 import Foundation
 import HostwrightCluster
 import HostwrightControlPlane
+import HostwrightCore
 @testable import HostwrightDaemon
 import HostwrightManifest
 import HostwrightReconciler
-import HostwrightState
+@testable import HostwrightState
 import Synchronization
 import XCTest
 
@@ -133,6 +134,21 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
             ))
         })
         let state = Mutex(ExchangeState())
+        let enrolled = first.authority
+        let workerAuthority = try ClusterWorkerAssignmentAuthority(
+            clusterUUID: enrolled.clusterUUID, nodeUUID: first.workerID, controlNodeUUID: enrolled.controlNodeUUID,
+            caSHA256: enrolled.authoritySHA256, certificateGeneration: enrolled.authorityGeneration,
+            membershipEpoch: enrolled.membershipEpoch, controlRelease: HostwrightIdentity.version,
+            expiresAt: Date().addingTimeInterval(90)
+        )
+        try firstStore.withValidatedConnection {
+            try $0.run("""
+                INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                    certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """, bindings: [.text(enrolled.clusterUUID.uuidString.lowercased()), .text(first.workerID.uuidString.lowercased()),
+                    .text(enrolled.controlNodeUUID.uuidString.lowercased()), .text(enrolled.authoritySHA256),
+                    .int64(enrolled.authorityGeneration), .int64(enrolled.membershipEpoch)])
+        }
 
         @Sendable func facts(_ request: ClusterWorkerReadinessCollection, placementID: UUID) -> [ClusterDependencyFact] {
             XCTAssertEqual(request.operationUUID, operation)
@@ -177,7 +193,18 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 return state.disconnectSourceOnReady && state.received[apiID] == .ready
             }
             if disconnect { links.discardAbsent([first.workerID]) }
-        }, collectReadiness: { request, _ in facts(request, placementID: dbID) }) { firstSession, _ in
+        }, collectReadiness: { request, _ in facts(request, placementID: dbID) }, acceptedGeneration: { request, handoff in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: enrolled.controlNodeUUID))
+            let reopened = SQLiteStateStore(configuration: firstStore.configuration)
+            let report = try ClusterWorkerAssignmentJournal(store: reopened).acceptedGeneration(
+                project: request.projectUUID, authority: workerAuthority
+            )
+            guard let report, state.withLock({ $0.reportSuccessor }) else { return report }
+            return try ClusterWorkerAcceptedGeneration(
+                projectUUID: report.projectUUID, assignmentUUID: UUID(), generation: report.generation + 1,
+                fencingToken: UUID(), operationUUID: UUID(), nodePlanSHA256: report.nodePlanSHA256, recoveryGroupUUID: nil
+            )
+        }) { firstSession, timeout in
             try register(first, firstSession)
             try await second.withSession(workerStore: secondStore, planSlice: { _, _ in secondDigest }, executeSlice: { request, hash, _, _ in
                 XCTAssertEqual(request.operationUUID, operation)
@@ -197,6 +224,16 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 let preview = try await dispatch.preview(offers: offers, operationUUID: operation, command: .up,
                                                          timeoutSeconds: 30, parallelism: 2)
                 XCTAssertEqual(preview.commitment.crossNodeDependencyEdges.count, 2)
+                let request = ClusterWorkerGenerationRequest(targetNodeUUID: first.workerID, projectUUID: project)
+                let unassigned = try await firstSession.acceptedGeneration(request, timeout: timeout)
+                XCTAssertNil(unassigned)
+                let offer = try XCTUnwrap(offers[first.workerID])
+                let binding = try offer.confirmed(nodePlanSHA256: firstDigest)
+                XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: firstStore).accept(
+                    binding, inputs: inputs, operationUUID: operation, authority: workerAuthority
+                ), .accepted)
+                let retained = try await firstSession.acceptedGeneration(request, timeout: timeout)
+                XCTAssertTrue(retained?.matches(binding, operationUUID: operation) == true)
                 let digest = preview.commitment.clusterPlanSHA256
                 let waiting = try await dispatch.execute(preview, confirmation: digest)
                 XCTAssertEqual(state.withLock { $0.actions }, ["db", "api"])
@@ -236,6 +273,11 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                         }
                     )
                 }
+                state.withLock { $0.reportSuccessor = true }
+                let superseded = try await resume()
+                XCTAssertEqual(superseded.first { $0.nodeUUID == first.workerID }?.result?.waitingPlacementID, webID)
+                XCTAssertEqual(state.withLock { $0.received[apiID] }, .unavailable)
+                state.withLock { $0.reportSuccessor = false }
                 let disconnected = try await resume()
                 XCTAssertEqual(disconnected.first { $0.nodeUUID == first.workerID }?.result?.waitingPlacementID, webID)
                 XCTAssertEqual(state.withLock { $0.actions }, ["db", "api"])
@@ -269,5 +311,6 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
         var apiReady = false
         var disconnectSourceOnReady = false
         var disconnectBeforeDispatch = false
+        var reportSuccessor = false
     }
 }

@@ -284,6 +284,10 @@ extension HostwrightStateTests {
             XCTAssertEqual(try accept(reopenedJournal, priorOperation: upOperation, plan: intent("down")), .accepted)
             XCTAssertEqual(try reopenedJournal.current(project: project)?.binding, down)
             XCTAssertEqual(try reopenedStore.operationGroups.latest(groupIdempotencyKey: down.nodePlanSHA256), intent("down"))
+            let generation = try XCTUnwrap(reopenedJournal.acceptedGeneration(project: project, authority: authority))
+            XCTAssertTrue(generation.matches(down, operationUUID: downOperation))
+            XCTAssertFalse(generation.matches(before.binding, operationUUID: upOperation))
+            XCTAssertEqual(generation.recoveryGroupUUID, UUID(uuidString: id))
             let resumedJournal = ClusterWorkerAssignmentJournal(store: try SQLiteStateStore(path: database.path))
             XCTAssertEqual(try accept(resumedJournal, priorOperation: upOperation, plan: intent("down")), .replayed)
             let successor = try XCTUnwrap(resumedJournal.current(project: project))
@@ -328,11 +332,19 @@ extension HostwrightStateTests {
             XCTAssertThrowsError(try journal.accept(high.binding, inputs: high.inputs, operationUUID: operation, authority: oldAuthority)) {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
             }
+            let replacementAuthority = try replacement.authority()
+            XCTAssertNil(try journal.acceptedGeneration(project: project, authority: replacementAuthority))
+            XCTAssertThrowsError(try journal.acceptedGeneration(project: project, authority: oldAuthority)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+            }
             let first = try replacement.assignment(project: project, generation: 1)
+            let firstOperation = UUID()
             XCTAssertEqual(try journal.accept(
-                first.binding, inputs: first.inputs, operationUUID: UUID(), authority: replacement.authority()
+                first.binding, inputs: first.inputs, operationUUID: firstOperation, authority: replacementAuthority
             ), .accepted)
             XCTAssertEqual(try journal.current(project: project)?.binding, first.binding)
+            XCTAssertTrue(try journal.acceptedGeneration(project: project, authority: replacementAuthority)?
+                .matches(first.binding, operationUUID: firstOperation) == true)
         }
     }
 

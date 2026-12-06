@@ -8,6 +8,33 @@ import HostwrightObservability
 @testable import HostwrightState
 
 final class DaemonClusterHeartbeatTelemetryTests: XCTestCase {
+    func testReopenedControllerRedialsAnEnrolledWorkerWithItsStoredPin() async throws {
+        try await withStores { control, worker in
+            let fixture = try MeasuredWorkerLink(controlStore: control)
+            func connect(_ store: SQLiteStateStore) async throws -> (String, UUID) {
+                let links = DaemonClusterControlLinks()
+                let roster = ClusterNodeRepository(store: store)
+                return try await fixture.withLink(from: worker, into: store, dialFromRoster: true) { entry, _, _ in
+                    XCTAssertNil(links.link(for: fixture.workerID))
+                    let report = try await DaemonClusterHeartbeats.registerMeasuredLink(
+                        entry, repository: ClusterWorkerRemovalRepository(store: store), roster: roster,
+                        links: links, events: store.events, timeout: .seconds(5)
+                    )
+                    XCTAssertEqual(entry.session.worker.certificateSHA256, entry.target.serverSHA256)
+                    XCTAssertEqual(try roster.load(nameOrUUID: fixture.workerID.uuidString)?.capacity, report)
+                    XCTAssertEqual(links.link(for: fixture.workerID)?.id, entry.id)
+                    links.discard(entry)
+                    XCTAssertThrowsError(try entry.session.requireUnfenced())
+                    return (entry.target.serverSHA256, entry.session.clusterOperationUUID)
+                }
+            }
+            let original = try await connect(control)
+            let restarted = try await connect(SQLiteStateStore(configuration: control.configuration))
+            XCTAssertEqual(restarted.0, original.0)
+            XCTAssertNotEqual(restarted.1, original.1)
+        }
+    }
+
     func testRetiredHeartbeatCannotRefreshRosterOrMetricsAfterSameCertificateReconnect() async throws {
         try await withStores { control, worker in
             let fixture = try MeasuredWorkerLink(controlStore: control)
@@ -82,10 +109,11 @@ final class DaemonClusterHeartbeatTelemetryTests: XCTestCase {
 
 extension MeasuredWorkerLink {
     func withLink<Result>(
-        from workerStore: SQLiteStateStore, into controlStore: SQLiteStateStore,
+        from workerStore: SQLiteStateStore, into controlStore: SQLiteStateStore, dialFromRoster: Bool = false,
         _ run: (DaemonClusterControlLinks.Link, ClusterQUICLink, Task<Void, Error>) async throws -> Result
     ) async throws -> Result {
-        try await withTransport(workerStore: workerStore, recordLinkEvents: true) { session, _, link, serving in
+        try await withTransport(workerStore: workerStore, recordLinkEvents: true,
+                                dialFromRoster: dialFromRoster ? controlStore : nil) { session, _, link, serving in
             let target = try XCTUnwrap(ClusterWorkerEndpointRepository(store: controlStore).activeEndpoints(
                 generation: authority.authorityGeneration, after: nil, limit: 1, now: Date()
             ).first)

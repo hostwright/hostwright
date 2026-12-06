@@ -599,6 +599,68 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         }
     }
 
+    func testWorkerRecoversTwoProjectsFromTheirOwnSavedIntents() throws {
+        try withFixture { fixture in
+            let worker = try Worker(store: fixture.store, credentialDER: Data([1, 2, 3]))
+            try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
+            let environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
+            let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
+            let authority = try worker.sessionAuthority()
+            let engine = ClusterWorkerLifecyclePlanning(environment: environment)
+            let existing = try ["recover-one", "recover-two"].map { name in
+                let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(name)")))
+                let manifest = try ManifestValidator.validated("""
+                    version: 3
+                    project: \(name)
+                    services:
+                      web:
+                        image: registry.example/api@sha256:\(String(repeating: "a", count: 64))
+                        resources:
+                          requests: {cpus: 1, memory: 256MiB}
+                          limits: {cpus: 1, memory: 256MiB}
+                    """)
+                let map = ClusterPlacementMap(projectUUID: project, replicas: [
+                    .init(serviceName: "web", replicaIndex: 0, nodeUUID: worker.worker, epoch: 1)
+                ])
+                let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+                    canonicalPlacementMapJSON: String(decoding: JSONEncoder().encode(map), as: UTF8.self))
+                let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+                                                       fencingToken: UUID(), inputs: inputs)
+                let operation = UUID()
+                let plan = try engine.preview(options: fixture.options(command: .up, dryRun: true), offer: offer,
+                    operationUUID: operation, assignmentGenerations: [worker.worker: 1], authority: authority)
+                let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
+                let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+                XCTAssertEqual(try journal.accept(binding, inputs: inputs, operationUUID: operation, authority: authority, intent: intent), .accepted)
+                return (project: project, group: intent)
+            }.sorted { $0.project.uuidString < $1.project.uuidString }
+            XCTAssertEqual(try fixture.store.operationGroups.loadAll().count, 2)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+
+            let reopened = SQLiteStateStore(configuration: fixture.store.configuration)
+            let credential = try ClusterWorkerMembershipRepository(store: reopened).workerCredential()
+            let recoveredEngine = ClusterWorkerLifecyclePlanning(environment: environment)
+            func recover(after cursor: UUID?) throws -> UUID? {
+                try fixture.wait {
+                    try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
+                        store: reopened, after: cursor, credential: credential, requireOrdinaryMode: {}, planner: { _ in recoveredEngine }
+                    )
+                }
+            }
+            let first = try recover(after: nil)
+            XCTAssertEqual(first, existing[0].project)
+            XCTAssertEqual(try reopened.operationGroups.load(id: existing[0].group.id)?.status, .succeeded)
+            XCTAssertEqual(try reopened.operationGroups.load(id: existing[1].group.id)?.status, .interrupted)
+            XCTAssertEqual(try recover(after: first), existing[1].project)
+            XCTAssertNil(try recover(after: nil))
+            let operations = try reopened.operationGroups.loadAll()
+            XCTAssertEqual(Set(operations.map(\.id)), Set(existing.map(\.group.id)))
+            XCTAssertEqual(Set(operations.map(\.operationID)), Set(existing.map(\.group.operationID)))
+            XCTAssertTrue(operations.allSatisfy { $0.status == .succeeded })
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, [.create, .start, .create, .start])
+        }
+    }
+
     func testRejectsMissingRemoteGenerationAndWrongLocalGeneration() throws {
         try withWorker { fixture in
             let binding = try fixture.accept(generation: 1)

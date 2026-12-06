@@ -87,7 +87,7 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
         mutationContext = context
         previousMutationContexts = nil
         runtimeInstanceID = UUID().uuidString.lowercased()
-        hasStartedInstance = nil
+        hasStartedInstance = false
         startOperationID = nil
         initExit = nil
         phase = .preparedCreate
@@ -112,7 +112,7 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
             }
             return successor
         }
-        if hasStartedInstance != true, let runtimeInstanceID { return runtimeInstanceID }
+        if hasStartedInstance == false, let runtimeInstanceID { return runtimeInstanceID }
         return UUID().uuidString.lowercased()
     }
 

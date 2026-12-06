@@ -26,6 +26,14 @@ public struct ClusterDisruptionPlanner: Sendable {
     public init(
         manifest: HostwrightManifest, placements: ClusterPlacementMap, controlNodeUUID: UUID, mode: ClusterDisruptionMode
     ) throws {
+        try self.init(manifest: manifest, placements: placements, controlNodeUUID: controlNodeUUID, mode: mode,
+                      committedMaximumUnavailable: [:])
+    }
+
+    init(
+        manifest: HostwrightManifest, placements: ClusterPlacementMap, controlNodeUUID: UUID, mode: ClusterDisruptionMode,
+        committedMaximumUnavailable: [String: Int]
+    ) throws {
         let issues = ManifestValidator.validate(manifest)
         guard issues.isEmpty else { throw ManifestParseError.failed(issues) }
         try placements.validate(manifest: manifest, nodeUUID: controlNodeUUID, controlNodeUUID: controlNodeUUID)
@@ -42,12 +50,19 @@ public struct ClusterDisruptionPlanner: Sendable {
             let minimum: Int
             switch mode {
             case .rollout where service.update.strategy == .rolling:
-                minimum = max(declared, service.replicas - service.update.maxUnavailable)
+                let requested = service.update.maxUnavailable
+                let limit = min(requested, committedMaximumUnavailable[service.name, default: requested])
+                minimum = max(declared, service.replicas - limit)
             case .rollout, .drain:
                 minimum = declared
             }
             return (service.name, minimum)
         })
+    }
+
+    func minimumAvailable(for serviceName: String) throws -> Int {
+        guard let minimum = minimumByService[serviceName] else { throw ClusterDisruptionPlanningError.invalidAvailability }
+        return minimum
     }
 
     public func nextWave(
@@ -73,7 +88,7 @@ public struct ClusterDisruptionPlanner: Sendable {
         var admitted: [ClusterReplicaPlacement] = []
         var held: [ClusterDisruptionWave.Held] = []
         for replica in orderedCandidates {
-            guard let minimum = minimumByService[replica.serviceName] else { throw ClusterDisruptionPlanningError.invalidAvailability }
+            let minimum = try minimumAvailable(for: replica.serviceName)
             let removesAvailable = currentlyAvailable.contains(replica)
             let after = count[replica.serviceName, default: 0] - (removesAvailable ? 1 : 0)
             if after < minimum {

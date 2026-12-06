@@ -61,6 +61,7 @@ public struct ContainerizationHelperImageEvidence: Codable, Equatable, Sendable 
 public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equatable, Sendable {
     case negotiate
     case observe
+    case observePassive
     case localImageEvidence
     case resourceUsage
     case logs
@@ -72,9 +73,12 @@ public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equa
     case networkDelete
     case create
     case start
+    case startExact
     case stop
+    case stopExact
     case restart
     case delete
+    case deleteExact
     case cancel
     case shutdown
 }

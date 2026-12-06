@@ -84,6 +84,53 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         }
     }
 
+    func executeRollingUpdate(
+        _ request: ClusterWorkerRollingUpdateExecuteRequest, authority: ClusterWorkerAssignmentAuthority,
+        requireLiveSession: @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterWorkerRollingUpdateExecuteResult {
+        let authorization = request.authorization
+        let dispatch = authorization.dispatch
+        let permit = dispatch.permit
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        try requireLiveSession()
+        guard let assignment = try journal.current(project: permit.assignment.projectUUID), assignment.binding == permit.assignment,
+              assignment.clusterOperationUUID == permit.operationUUID else { throw ClusterAssignmentStateError.staleAssignment }
+        let repository = ClusterWorkerRolloutPreparationRepository(store: store)
+        if let expiry = try repository.expiredUnopened(authorization, assignment: assignment, authority: authority,
+                                                        now: Date(), requireSession: requireLiveSession) {
+            return .init(status: .expiredUnopened, unopenedExpiry: expiry)
+        }
+        if request.intent == .verifyUnopenedExpiry { return .init(status: .held) }
+        if request.intent == .resumeOpened,
+           try !repository.wasOpened(authorization, assignment: assignment, authority: authority, requireSession: requireLiveSession) {
+            return .init(status: .held)
+        }
+        let native = ClusterWorkerRolloutNativeExecution(store: store, environment: environment)
+        if try repository.promotedCandidate(for: permit.target, assignment: assignment, authority: authority) == nil {
+            switch try await native.stop(authorization, authority: authority, requireLiveSession: requireLiveSession) {
+            case .expiredUnopened:
+                guard let expiry = try repository.expiredUnopened(authorization, assignment: assignment, authority: authority,
+                                                                   now: Date(), requireSession: requireLiveSession) else { return .init(status: .held) }
+                return .init(status: .expiredUnopened, unopenedExpiry: expiry)
+            case .held: return .init(status: .held)
+            case .stopped: break
+            }
+            guard case .running = try await native.startCandidate(authorization, authority: authority, requireLiveSession: requireLiveSession) else {
+                return .init(status: .held)
+            }
+        }
+        guard let retirement = try await native.retirePredecessor(authorization, authority: authority, requireLiveSession: requireLiveSession) else {
+            return .init(status: .held)
+        }
+        let collector = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider,
+            probe: { try await readiness.sample($0) })
+        guard let fact = try await collector.collect([permit.target], binding: permit.assignment,
+            operationUUID: permit.operationUUID, authority: authority).first, dispatch.matchesReadyReplacement(fact),
+            fact.observedAtMilliseconds >= retirement.retiredAtMilliseconds else { return .init(status: .held) }
+        try requireLiveSession()
+        return .init(status: .completed, completion: .init(retirement: retirement, fact: fact))
+    }
+
     func runRecovery(removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation) async {
         var lastCredential: ClusterWorkerMembershipRepository.Credential?
         let membership = ClusterWorkerMembershipRepository(store: store)

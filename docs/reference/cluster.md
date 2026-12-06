@@ -100,6 +100,30 @@ The daemon reports which replicas pass the budget and which are held. It
 checks readiness on the enrolled links for surviving replicas and reports
 services that depend on node-bound storage, credentials, or host access.
 
+## Roll out a workload image update
+
+After editing a deployed project's manifest, run
+`hostwright update <path> --cluster --dry-run --json` on the control Mac.
+The preview uses fresh observations from the enrolled workers and shows the
+replicas that fit the next wave, along with the reasons other replicas are
+held. A wave must respect both `scheduling.disruption` and the stricter of the
+deployed and requested `update.maxUnavailable` limits. For each eligible
+replica, the worker checks the exact running instance and seals a plan using
+the locally prepared replacement image. Cluster rollout supports an image
+change for one stateless zero-surge service with unconfigured health checks
+and probes.
+
+Run `hostwright update <path> --cluster --confirm-plan <hash> --json` with the
+digest from the preview and the same timeout and parallelism. The controller
+rechecks the live budget before sending the approved wave. The worker verifies
+the candidate and retires its exact predecessor before reporting the
+replacement as ready. If the response is interrupted, the same digest resumes
+the saved wave. If an approval expires before execution, retry its digest to
+collect expiry confirmations from every targeted worker. Once they confirm
+that no permit was opened, the controller releases the wave and you can run
+the preview again for a new digest. After a wave completes, preview the same
+manifest again to advance the remaining replicas.
+
 ## Upgrade the control Mac and workers
 
 1. Upgrade the control Mac using the [verified installer](install.md). Preserve

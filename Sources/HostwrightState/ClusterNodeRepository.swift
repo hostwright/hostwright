@@ -163,6 +163,16 @@ package struct ClusterNodeRepository: Sendable {
         }
     }
 
+    static func requireRolloutTarget(_ node: UUID, now: Int64, on connection: SQLiteConnection) throws {
+        let row = try connection.query(
+            rosterWithMetadata + " WHERE node_uuid = ?",
+            bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
+        ).first
+        guard let row, try eligiblePlacementPin(row, now: now) != nil else {
+            throw ClusterDisruptionPermitError.invalidObservation
+        }
+    }
+
     private static func eligiblePlacementPin(_ row: [String?], now: Int64) throws -> PlacementPin? {
         let entry = try status(row, now: now)
         guard entry.role == .worker, entry.condition == "Ready", !entry.cordoned, entry.capacityStatus == .current,

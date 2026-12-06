@@ -498,6 +498,8 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch command {
         case .nodeReset(let options):
             return options.confirmation != nil
+        case .lifecycle(let options) where options.cluster && options.command == .update:
+            return !options.dryRun
         case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
              .planStackUpdate, .validate, .plan, .explainPlacement, .status, .logs, .doctor, .nodeStatus, .nodeDrainPreview:

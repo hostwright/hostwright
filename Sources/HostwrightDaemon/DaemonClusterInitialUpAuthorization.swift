@@ -83,6 +83,20 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return try liveFence(caller, route: route, mutating: true, project: nil, resource: worker, denial: denial)
     }
 
+    func rollingUpdateFence(
+        _ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?
+    ) throws -> (subject: String, generation: Int, validate: @Sendable () throws -> Void) {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster update requires access to the exact project.")
+        guard let caller, let route = try CLIControlRoute.validate(request: caller.request), route.operation == "update",
+              case .lifecycle(let scoped) = try CLICommand.parse(arguments: route.arguments),
+              scoped.command == .update, scoped.cluster, scoped.dryRun == options.dryRun,
+              scoped.confirmationPlanSHA256 == options.confirmationPlanSHA256,
+              scoped.timeoutSeconds == options.timeoutSeconds, scoped.parallelism == options.parallelism else { throw denial }
+        let identity = try activeIdentity(caller.actor.identifier, now: Date())
+        let validate = try liveFence(caller, route: route, mutating: !options.dryRun, project: project, resource: nil, denial: denial)
+        return (identity.subjectID, identity.generation, validate)
+    }
+
     private func liveFence(
         _ caller: ClusterLifecycleCaller, route: CLIControlRoute, mutating: Bool, project: UUID?, resource: UUID?,
         denial: HostwrightDiagnostic

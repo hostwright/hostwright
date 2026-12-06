@@ -1,0 +1,131 @@
+import Foundation
+import HostwrightRuntime
+import HostwrightState
+import XCTest
+
+actor RolloutNativeStopProbe {
+    private struct Route: Decodable { let operation: ContainerizationHelperOperation }
+
+    private let original: RuntimeInventoryContainer
+    private let snapshot: RuntimeCapabilitySnapshot
+    private let evidence: RuntimeLocalImageEvidence
+    private var lifecycle: RuntimeInventoryLifecycleState = .running
+    private var stoppedRequests: [ContainerizationHelperInstancePayload] = []
+    private var candidate: RuntimeInventoryContainer?
+    private var startedInstances: [UUID] = []
+    private var createdResources: [String] = []
+    private var retiredInstances: [UUID] = []
+
+    init(container: RuntimeInventoryContainer, snapshot: RuntimeCapabilitySnapshot, evidence: RuntimeLocalImageEvidence) {
+        original = container
+        self.snapshot = snapshot
+        self.evidence = evidence
+    }
+
+    func stops() -> [ContainerizationHelperInstancePayload] { stoppedRequests }
+    func starts() -> [UUID] { startedInstances }
+    func creates() -> [String] { createdResources }
+    func deletes() -> [UUID] { retiredInstances }
+
+    func exchange(_ frame: Data) throws -> ContainerizationHelperTransportResponse {
+        let payload = try ContainerizationHelperFraming.decodeSingleFrame(frame)
+        switch try JSONDecoder().decode(Route.self, from: payload).operation {
+        case .negotiate:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: payload)
+            return try reply(request, result: snapshot)
+        case .observePassive:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: payload)
+            return try reply(request, result: ContainerizationHelperObservation(inventory: observedInventory()))
+        case .observe:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperObservePayload.self, from: payload)
+            return try reply(request, result: ContainerizationHelperObservation(inventory: observedInventory()))
+        case .localImageEvidence:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperImageRequest.self, from: payload)
+            XCTAssertEqual(request.payload.reference, evidence.reference)
+            return try reply(request, result: ContainerizationHelperImageEvidence(evidence))
+        case .create:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperCreatePayload.self, from: payload)
+            let action = request.payload
+            XCTAssertEqual(lifecycle, .stopped)
+            XCTAssertNil(candidate)
+            let labels = Dictionary(uniqueKeysWithValues: action.labels.map { ($0.key, $0.value) })
+            let ownership = try XCTUnwrap(RuntimeManagedResourceIdentity.ownershipEvidence(from: labels, expectedProviderID: .appleContainerization))
+            candidate = RuntimeInventoryContainer(runtimeID: UUID().uuidString.lowercased(), name: action.resourceIdentifier,
+                imageID: action.image.variantDigest, imageReference: action.image.reference, lifecycle: .stopped,
+                health: .init(availability: .unsupported), labels: action.labels, ownership: ownership,
+                initConfiguration: original.initConfiguration, ports: [], mounts: [], networks: [], services: [])
+            createdResources.append(action.resourceUUID)
+            return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: action.resourceIdentifier,
+                lifecycle: .stopped, verified: true), loseReply: true)
+        case .startExact:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperInstancePayload.self, from: payload)
+            let original = try XCTUnwrap(candidate)
+            XCTAssertEqual(original.lifecycle, .stopped)
+            XCTAssertEqual(request.payload.runtimeInstanceUUID, UUID(uuidString: original.runtimeID))
+            XCTAssertEqual(request.payload.expectedOwnership, original.ownership)
+            try request.payload.requireMatching(XCTUnwrap(request.mutationContext))
+            candidate = RuntimeInventoryContainer(runtimeID: original.runtimeID, name: original.name,
+                imageID: original.imageID, imageReference: original.imageReference, lifecycle: .running,
+                health: original.health, labels: original.labels, ownership: original.ownership,
+                initConfiguration: original.initConfiguration, ports: [], mounts: [], networks: [], services: [])
+            startedInstances.append(request.payload.runtimeInstanceUUID)
+            return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: original.name,
+                lifecycle: .running, verified: true), loseReply: true)
+        case .deleteExact:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperInstancePayload.self, from: payload)
+            XCTAssertEqual(request.payload.resourceIdentifier, original.name)
+            XCTAssertEqual(request.payload.runtimeInstanceUUID, UUID(uuidString: original.runtimeID))
+            XCTAssertEqual(request.payload.expectedOwnership, original.ownership)
+            XCTAssertEqual(lifecycle, .stopped)
+            XCTAssertEqual(candidate?.lifecycle, .running)
+            try request.payload.requireMatching(XCTUnwrap(request.mutationContext))
+            retiredInstances.append(request.payload.runtimeInstanceUUID)
+            return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: original.name, lifecycle: .missing,
+                verified: true), loseReply: true)
+        case .stopExact:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperInstancePayload.self, from: payload)
+            XCTAssertEqual(request.payload.resourceIdentifier, original.name)
+            XCTAssertEqual(request.payload.runtimeInstanceUUID, UUID(uuidString: original.runtimeID))
+            XCTAssertEqual(request.payload.expectedOwnership, original.ownership)
+            XCTAssertEqual(lifecycle, .running)
+            try request.payload.requireMatching(XCTUnwrap(request.mutationContext))
+            stoppedRequests.append(request.payload)
+            lifecycle = .stopped
+            return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: original.name, lifecycle: .stopped,
+                verified: true), loseReply: true)
+        default:
+            XCTFail("The native stop used an unexpected helper operation.")
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+    }
+
+    func replaceCandidateInstance() throws {
+        let current = try XCTUnwrap(candidate)
+        candidate = RuntimeInventoryContainer(runtimeID: UUID().uuidString.lowercased(), name: current.name,
+            imageID: current.imageID, imageReference: current.imageReference, lifecycle: current.lifecycle,
+            health: current.health, labels: current.labels, ownership: current.ownership, initConfiguration: current.initConfiguration,
+            ports: current.ports, mounts: current.mounts, networks: current.networks, services: current.services)
+    }
+
+    private func observedInventory() throws -> RuntimeInventory {
+        let observed = RuntimeInventoryContainer(
+            runtimeID: original.runtimeID, name: original.name, imageReference: original.imageReference,
+            lifecycle: lifecycle, health: original.health, labels: original.labels, ownership: original.ownership,
+            initConfiguration: original.initConfiguration, ports: original.ports, mounts: original.mounts,
+            networks: original.networks, services: original.services
+        )
+        let machine = RuntimeInventoryMachine(state: .running, operatingSystem: "macOS 26", architecture: "arm64",
+            runtimeVersion: "1.1.0", services: [])
+        let predecessors = retiredInstances.isEmpty ? [observed] : []
+        let containers = predecessors + [candidate].compactMap { $0 }
+        return try RuntimeInventoryBuilder.build(machine: machine, containers: containers, images: [], networks: [], volumes: [])
+    }
+
+    private func reply<Payload: Codable & Sendable, Result: Codable & Sendable>(
+        _ request: ContainerizationHelperRequest<Payload>, result: Result, loseReply: Bool = false
+    ) throws -> ContainerizationHelperTransportResponse {
+        let envelope = ContainerizationHelperResultEnvelope(requestID: loseReply ? UUID() : request.requestID,
+            operation: request.operation, result: result)
+        return .init(frame: try ContainerizationHelperFraming.frame(ContainerizationHelperCanonicalJSON.encode(envelope)), peerProcessID: 7)
+    }
+}

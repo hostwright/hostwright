@@ -1015,6 +1015,34 @@ final class ContainerizationHelperClientTests: XCTestCase {
         try await assertHelperCreateImageLock(lockNode: nil, mutationNode: worker, expectsCreate: false, includesLock: false)
     }
 
+    func testExactHelperStopUsesItsOwnWireOperationAndRequiresLiveAuthority() async throws {
+        let fixture = try ClientFixture()
+        let helper = ScriptedHelper(snapshot: snapshot())
+        let adapter = AppleContainerizationRuntimeAdapter(client: directClient(fixture: fixture, helper: helper))
+        let negotiated = try await adapter.capabilitySnapshot()
+        let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "api")
+        let context = mutationContext(digest: negotiated.canonicalSHA256, clusterNodeUUID: UUID())
+        let ownership = RuntimeInventoryOwnershipEvidence(resourceUUID: context.resourceUUID, projectUUID: context.projectResourceUUID,
+            resourceGeneration: context.resourceGeneration, projectGeneration: context.projectGeneration, providerID: context.providerID,
+            providerGeneration: context.providerGeneration, fencingToken: context.fencingToken)
+        let proof = ContainerizationHelperInstancePayload(resourceIdentifier: identity.managedResourceIdentifier,
+            runtimeInstanceUUID: UUID(), expectedOwnership: ownership)
+        let confirmation = RuntimeMutationConfirmation(confirmed: true, reason: "test", planHash: String(repeating: "9", count: 64), context: context)
+        enum Revoked: Error { case withdrawn }
+        do {
+            _ = try await RuntimeActivationAuthority.$validator.withValue({ throw Revoked.withdrawn }) {
+                try await adapter.stopExactRunningInstance(proof, identity: identity, confirmation: confirmation)
+            }
+            XCTFail("The helper dispatch must recheck live authority.")
+        } catch {}
+        let before = await helper.operations()
+        XCTAssertEqual(before, [.negotiate])
+        _ = try await adapter.passiveInventory(expectedCapabilitySHA256: negotiated.canonicalSHA256)
+        _ = try await adapter.stopExactRunningInstance(proof, identity: identity, confirmation: confirmation)
+        let operations = await helper.operations()
+        XCTAssertEqual(operations, [.negotiate, .observePassive, .stopExact])
+    }
+
     private func assertHelperCreateImageLock(
         lockNode: UUID?,
         mutationNode: UUID?,
@@ -1670,6 +1698,10 @@ private actor ScriptedHelper {
             let request = try request(ContainerizationHelperObservePayload.self, payload)
             let value = try ContainerizationHelperObservation(inventory: observationInventory ?? emptyInventory())
             return try await respond(request, result: value, peerPID: peerProcessID, responseID: responseRequestID)
+        case .observePassive:
+            let request = try request(ContainerizationHelperEmptyPayload.self, payload)
+            let value = try ContainerizationHelperObservation(inventory: observationInventory ?? emptyInventory())
+            return try await respond(request, result: value, peerPID: peerProcessID, responseID: responseRequestID)
         case .localImageEvidence:
             let request = try request(ContainerizationHelperImageRequest.self, payload)
             return try await respond(
@@ -1790,6 +1822,17 @@ private actor ScriptedHelper {
                 peerPID: peerProcessID,
                 responseID: responseRequestID
             )
+        case .stopExact, .startExact, .deleteExact:
+            let request = try request(ContainerizationHelperInstancePayload.self, payload)
+            let context = try XCTUnwrap(request.mutationContext)
+            try request.payload.requireMatching(context)
+            let lifecycle: RuntimeInventoryLifecycleState = switch operation {
+            case .startExact: .running
+            case .deleteExact: .missing
+            default: .stopped
+            }
+            return try await respond(request, result: mutationResult(request.payload.resourceIdentifier, lifecycle: lifecycle),
+                peerPID: peerProcessID, responseID: responseRequestID)
         case .start, .stop, .restart, .delete:
             let request = try request(ContainerizationHelperMutationPayload.self, payload)
             mutationPayloads.append(request.payload)

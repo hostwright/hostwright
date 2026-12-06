@@ -104,10 +104,12 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                  (.appleContainerization, .appleContainerizationRuntimeList): break
             default: throw RuntimeInventoryError.invalidAuthority
             }
+            let rollouts = ClusterWorkerRolloutPreparationRepository(store: store)
             var facts: [ClusterDependencyFact] = []
             for (target, service) in zip(targets, serviceForTarget) {
                 try Task.checkCancellation()
                 let planned = newRevisions[target.placementID, default: []]
+                let promoted = try teardown ? nil : rollouts.promotedCandidate(for: target, assignment: assignment, authority: authority)
                 let teardownActions = teardownNodes[target.placementID, default: []]
                 let teardownStops = teardownActions.filter { $0.action == .stop }
                 let teardownVerified = teardownActions.allSatisfy { node in
@@ -119,7 +121,8 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                     owner.clusterPlacement?.placementID == target.placementID && owner.clusterPlacement?.epoch == target.placementEpoch &&
                         owner.serviceName == service.name && owner.providerGeneration == plan.providerGeneration &&
                         RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID &&
-                        (planned.isEmpty || planned.contains { $0.resourceUUID == owner.resourceUUID }) &&
+                        (planned.isEmpty || planned.contains { $0.resourceUUID == owner.resourceUUID } ||
+                            promoted?.ownership.resourceUUID == owner.resourceUUID) &&
                         teardownStops.allSatisfy { stop in
                             stop.resourceUUID == owner.resourceUUID && stop.resourceGeneration == owner.resourceGeneration &&
                                 stop.resourceIdentifier == owner.resourceIdentifier
@@ -129,7 +132,8 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                     try await observe(
                         owner, service: service, desired: desiredByPlacement[target.placementID], groupID: group.id,
                         inventory: inventory, adapter: adapter, capability: capability, project: binding.projectUUID,
-                        completionStarts: completionStarts[target.placementID, default: []], teardown: teardown
+                        completionStarts: completionStarts[target.placementID, default: []], teardown: teardown,
+                        promoted: promoted
                     )
                 } else {
                     Observation(state: .unavailable, resource: nil)
@@ -153,7 +157,8 @@ package struct ClusterAssignedReadinessCollection: Sendable {
     private func observe(
         _ owner: OwnershipRecord, service: HostwrightService, desired: DesiredRuntimeService?, groupID: String,
         inventory: RuntimeInventory, adapter: any RuntimeAdapter, capability: RuntimeCapabilitySnapshot, project: UUID,
-        completionStarts: [LifecyclePlanNode], teardown: Bool
+        completionStarts: [LifecyclePlanNode], teardown: Bool,
+        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?
     ) async throws -> Observation {
         let provider = capability.descriptor.providerID
         let unavailable = Observation(state: .unavailable, resource: nil)
@@ -171,6 +176,10 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             }
             guard matches.count == 1, let container = matches.first, container.ownership == evidence,
                   container.name == owner.resourceIdentifier || container.runtimeID == owner.resourceIdentifier else { return nil }
+            if let promoted {
+                guard promoted.ownership == evidence, promoted.resourceIdentifier == owner.resourceIdentifier,
+                      UUID(uuidString: container.runtimeID) == promoted.instanceUUID else { return nil }
+            }
             return container
         }
         func allowsReady(_ container: RuntimeInventoryContainer) -> Bool {

@@ -149,12 +149,16 @@ package struct ClusterInitialUpJournal: Sendable {
 
     package func hasUnsettledDisruptions(project: UUID) throws -> Bool {
         try store.withValidatedConnection(readOnly: true) { connection in
-            !(try connection.query("""
-                SELECT 1 FROM cluster_disruption_permits permits
-                JOIN cluster_operation_groups operations USING (cluster_operation_uuid)
-                WHERE operations.project_uuid = ? AND permits.completed_at_ms IS NULL LIMIT 1
-                """, bindings: [Self.key(project)]).isEmpty)
+            try Self.hasUnsettledDisruptions(project: project, on: connection)
         }
+    }
+
+    private static func hasUnsettledDisruptions(project: UUID, on connection: SQLiteConnection) throws -> Bool {
+        !(try connection.query("""
+            SELECT 1 FROM cluster_disruption_permits permits
+            JOIN cluster_operation_groups operations USING (cluster_operation_uuid)
+            WHERE operations.project_uuid = ? AND permits.completed_at_ms IS NULL LIMIT 1
+            """, bindings: [key(project)]).isEmpty)
     }
 
     package func hasTeardown(project: UUID) throws -> Bool {
@@ -163,7 +167,7 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
-    private static func hasTeardown(project: UUID, on connection: SQLiteConnection) throws -> Bool {
+    static func hasTeardown(project: UUID, on connection: SQLiteConnection) throws -> Bool {
         try !connection.query("""
             SELECT 1 FROM cluster_operation_groups
             WHERE project_uuid = ? AND direction = 'teardown' AND lifecycle_command = 'down' LIMIT 1
@@ -238,7 +242,7 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
-    private static func load(project: UUID, on connection: SQLiteConnection) throws -> Entry? {
+    static func load(project: UUID, on connection: SQLiteConnection) throws -> Entry? {
         let rows = try connection.query("""
             SELECT cluster_operation_uuid, cluster_plan_sha256, canonical_manifest, placement_map_json,
                 execution_options_json, node_outcomes_json
@@ -280,7 +284,7 @@ package struct ClusterInitialUpJournal: Sendable {
                      inputs: inputs, options: options, assignments: assignments, outcomes: outcomes)
     }
 
-    private static func requireAuthority(_ authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection) throws {
+    static func requireAuthority(_ authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection) throws {
         guard try ClusterWorkerRemovalRepository.controlAuthority(connection) == authority else {
             throw ClusterAssignmentStateError.invalidAuthority
         }
@@ -354,7 +358,7 @@ extension ClusterInitialUpJournal {
         return try store.withValidatedConnection { connection in
             try connection.transaction {
                 try Self.requireAuthority(authority, on: connection)
-                try Self.requireTeardownOperator(options.subject, generation: operatorGeneration, on: connection)
+                try Self.requireCurrentOperator(options.subject, generation: operatorGeneration, on: connection)
                 guard try Self.load(project: project, on: connection) == previous else { throw ClusterAssignmentStateError.staleAssignment }
                 if let saved = try Self.loadTeardown(previous, schedule: schedule, authority: authority, on: connection) {
                     guard saved.entry.operationUUID == operation, saved.entry.planSHA256 == planSHA256,
@@ -362,6 +366,9 @@ extension ClusterInitialUpJournal {
                         throw ClusterAssignmentStateError.conflictingReplay
                     }
                     return saved
+                }
+                guard try !Self.hasUnsettledDisruptions(project: project, on: connection) else {
+                    throw ClusterAssignmentStateError.staleAssignment
                 }
                 for (node, leaf) in leaves {
                     try ClusterWorkerRemovalRepository.requireActiveWorker(
@@ -428,7 +435,7 @@ extension ClusterInitialUpJournal {
                       saved.entry.assignments[node] == binding, wave <= saved.nextWave else {
                     throw ClusterAssignmentStateError.staleAssignment
                 }
-                try Self.requireTeardownOperator(saved.entry.options.subject, generation: operatorGeneration, on: connection)
+                try Self.requireCurrentOperator(saved.entry.options.subject, generation: operatorGeneration, on: connection)
                 guard wave == saved.nextWave, !saved.verifiedNodesInWave.contains(node) else { return saved }
                 let verified = saved.verifiedNodesInWave.union([node])
                 let advance = verified == Set(schedule.waves[wave].map(\.nodeUUID))
@@ -451,7 +458,7 @@ extension ClusterInitialUpJournal {
         }
     }
 
-    private static func requireTeardownOperator(_ subject: String, generation: Int?, on connection: SQLiteConnection) throws {
+    static func requireCurrentOperator(_ subject: String, generation: Int?, on connection: SQLiteConnection) throws {
         guard let generation else { return }
         guard try connection.query(
             """

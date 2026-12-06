@@ -987,6 +987,13 @@ struct MeasuredWorkerLink: Sendable {
     func withSession<Result>(
         workerStore: SQLiteStateStore,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
+        planRollingUpdate: (@Sendable (ClusterWorkerRollingUpdatePlanRequest, ClusterSessionHandoff) async throws -> ClusterWorkerRollingUpdatePlan)? = nil,
+        prepareRollingUpdate: (@Sendable (
+            ClusterWorkerRollingUpdatePrepareRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerRollingUpdatePlan)? = nil,
+        executeRollingUpdate: (@Sendable (
+            ClusterWorkerRollingUpdateExecuteRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerRollingUpdateExecuteResult)? = nil,
         executeSlice: (@Sendable (
             ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
@@ -999,7 +1006,8 @@ struct MeasuredWorkerLink: Sendable {
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
     ) async throws -> Result {
         try await withTransport(
-            workerStore: workerStore, planSlice: planSlice, executeSlice: executeSlice,
+            workerStore: workerStore, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
+            prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
             deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
             acceptedGeneration: acceptedGeneration, pressureProbe: pressureProbe,
             workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage
@@ -1011,6 +1019,13 @@ struct MeasuredWorkerLink: Sendable {
     func withTransport<Result>(
         workerStore: SQLiteStateStore, recordLinkEvents: Bool = false, dialFromRoster controlStore: SQLiteStateStore? = nil,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
+        planRollingUpdate: (@Sendable (ClusterWorkerRollingUpdatePlanRequest, ClusterSessionHandoff) async throws -> ClusterWorkerRollingUpdatePlan)? = nil,
+        prepareRollingUpdate: (@Sendable (
+            ClusterWorkerRollingUpdatePrepareRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerRollingUpdatePlan)? = nil,
+        executeRollingUpdate: (@Sendable (
+            ClusterWorkerRollingUpdateExecuteRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerRollingUpdateExecuteResult)? = nil,
         executeSlice: (@Sendable (
             ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
@@ -1069,7 +1084,8 @@ struct MeasuredWorkerLink: Sendable {
                             SchedulerPressureAuthorityCoordinator(probe: probe, repository: workerStore.schedulerAdmissions, clock: { now })
                         }
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
-                    }, planSlice: planSlice, executeSlice: executeSlice,
+                    }, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
+                    prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
                     acceptedGeneration: acceptedGeneration, prepareImage: prepareImage, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {

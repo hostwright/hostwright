@@ -171,6 +171,21 @@ final class DaemonClusterLifecycleCommand: Sendable {
         if options.command == .down {
             return try await teardown.run(options, text: text, subject: subject, caller: caller)
         }
+        if options.command == .update {
+            let manifest = try ManifestValidator.validated(text)
+            guard let name = manifest.project, let authorization, caller?.actor.identifier == subject,
+                  let project = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(name)")) else {
+                throw HostwrightDiagnostic(code: .daemonDenied, message: "Cluster update requires an authenticated project.")
+            }
+            let operatorFence = try authorization.rollingUpdateFence(options, project: project, caller: caller)
+            let update = DaemonClusterRollingUpdatePreview(store: store, journal: journal, dispatch: dispatch, roster: .init(store: store))
+            if options.dryRun {
+                return try await update.run(options, project: project, desired: manifest, operatorFence: operatorFence)
+            }
+            return try await StateUpgradeService(store: store).withSerializedLifecycleMutation {
+                try await update.run(options, project: project, desired: manifest, operatorFence: operatorFence)
+            }
+        }
         guard options.command == .up, options.cluster, options.serviceNames.isEmpty, options.stateDatabasePath == nil,
               options.runtimeProvider == .automatic, options.workloadProfileID == nil,
               options.dryRun == (options.confirmationPlanSHA256 == nil),

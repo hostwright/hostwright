@@ -49,10 +49,10 @@ final class ContainerizationHelperProtocolTests: XCTestCase {
         XCTAssertEqual(
             ContainerizationHelperOperation.allCases.map(\.rawValue),
             [
-                "negotiate", "observe", "localImageEvidence", "resourceUsage", "logs",
+                "negotiate", "observe", "observePassive", "localImageEvidence", "resourceUsage", "logs",
                 "networkCapabilities", "networkInspect", "networkCreate",
                 "networkAttach", "networkDetach", "networkDelete",
-                "create", "start", "stop", "restart", "delete", "cancel", "shutdown"
+                "create", "start", "startExact", "stop", "stopExact", "restart", "delete", "deleteExact", "cancel", "shutdown"
             ]
         )
     }

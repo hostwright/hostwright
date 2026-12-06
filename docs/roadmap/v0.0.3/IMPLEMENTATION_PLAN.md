@@ -727,7 +727,15 @@ Every scenario writes to one evidence bundle: commands, outputs, state digests, 
 
 Prices come from third-party trackers and Scaleway's pricing page as of 2026-11-20; recheck before renting. Sales tax may apply. Option B depends on Scaleway offering macOS 26, which V3-15 checks without renting.
 
-**Choice rule:** B if V3-15 confirms macOS 26 on Scaleway, otherwise A. The plan must work with one attempt of A and no funding, so rehearsal on T3 carries the burden of getting the run right the first time.
+**Proof-day baseline:** use option A after the free rehearsals pass. Option B remains available if two Tahoe hosts and their GUI workflow are confirmed before booking. One rented AWS worker and the home control Mac cover S1–S14. Record S15 as unproved unless a third physical node is available.
+
+### Cloud Mac desk preflight (V3-15)
+
+- AWS documents Apple silicon Tahoe AMIs and GUI access over SSH-forwarded Screen Sharing. Start proof day by signing into the worker's desktop as the account that runs the daemon and keeping that session open. Plan to sign in again after a reboot. macOS automatic login depends on the account configuration and is disabled with FileVault. [EC2 GUI access](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/connect-to-mac-instance.html) · [EC2 Mac AMIs](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/macos-ami-overview.html) · [Apple automatic login](https://support.apple.com/en-us/102316)
+- Before enrollment, confirm the GUI session owns the daemon's LaunchAgent in `gui/<uid>`, the daemon can use its intended Keychain item without another prompt, and Apple `container` can start a disposable workload. The published macOS 26 and Apple silicon requirements establish eligibility. The exact AMI, account, LaunchAgent, and runtime still need the live smoke test. [Keychain access](https://developer.apple.com/documentation/technotes/tn3137-on-mac-keychains) · [Apple container requirements](https://github.com/apple/container#requirements)
+- Scaleway advertises Tahoe on M4 hardware. Exact image selection for two hosts and persistent GUI access require confirmation if that option is resumed. The maintainer recorded AWS dedicated M4 host quota approval for `us-east-1` in the issue. [Scaleway Tahoe changelog](https://www.scaleway.com/en/docs/changelog/?a=object-storage-473dbde2-9521) · [AWS quota confirmation](https://github.com/hostwright/hostwright/issues/474#issuecomment-7166966828)
+
+The [V3-15 desk research](https://github.com/hostwright/hostwright/issues/474#issuecomment-7112150758) records the source findings. The live proof remains V3-82.
 
 ### Preflight (all free, before renting)
 

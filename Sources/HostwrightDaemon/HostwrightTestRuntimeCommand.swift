@@ -19,7 +19,10 @@ enum HostwrightTestRuntimeCommand {
             return DaemonProcessResult(standardOutput: usage)
         }
         do {
-            return try await runNode(arguments: arguments, shutdownToken: shutdownToken)
+            let node = try node(arguments: arguments)
+            return await node.run(shutdownToken: shutdownToken) {
+                try HostwrightDaemonControlService.make(configuration: $0, commandEnvironment: node.environment)
+            }
         } catch {
             let message = RuntimeRedactionPolicy.default.redact(String(describing: error))
             return DaemonProcessResult(standardError: "\(message)\n", exitCode: 64)
@@ -33,6 +36,21 @@ enum HostwrightTestRuntimeCommand {
         let readConfiguration: @Sendable (
             String, DaemonConfigurationTargetKind, DaemonConfigurationTarget?
         ) throws -> DaemonConfigurationSnapshot
+
+        func run(
+            shutdownToken: DaemonShutdownToken,
+            controlServiceFactory: (@Sendable (DaemonConfiguration) throws -> any DaemonControlServing)?
+        ) async -> DaemonProcessResult {
+            await HostwrightDaemonMain.run(
+                configuration: configuration,
+                runtimeAdapter: runtime,
+                reconciliationDriver: LocalLifecycleDaemonReconciler(environment: environment),
+                shutdownToken: shutdownToken,
+                controlServiceFactory: controlServiceFactory,
+                startsWorkerNetworkHelper: false,
+                readConfiguration: readConfiguration
+            )
+        }
     }
 
     static func node(arguments: [String]) throws -> Node {
@@ -96,26 +114,14 @@ enum HostwrightTestRuntimeCommand {
             platformSnapshot: { .current },
             operatingSystemDescription: { ProcessInfo.processInfo.operatingSystemVersionString }
         )
-        environment.clusterWorkerResetRuntimeMode = .isolatedRecording
+        if configuration.role == .worker {
+            environment.clusterWorkerResetRuntimeMode = .isolatedRecording
+        }
         return Node(
             configuration: configuration,
             runtime: runtime,
             environment: environment,
             readConfiguration: read
-        )
-    }
-
-    private static func runNode(arguments: [String], shutdownToken: DaemonShutdownToken) async throws -> DaemonProcessResult {
-        let node = try node(arguments: arguments)
-        return await HostwrightDaemonMain.run(
-            configuration: node.configuration,
-            runtimeAdapter: node.runtime,
-            reconciliationDriver: LocalLifecycleDaemonReconciler(environment: node.environment),
-            shutdownToken: shutdownToken,
-            controlServiceFactory: {
-                try HostwrightDaemonControlService.make(configuration: $0, commandEnvironment: node.environment)
-            },
-            readConfiguration: node.readConfiguration
         )
     }
 

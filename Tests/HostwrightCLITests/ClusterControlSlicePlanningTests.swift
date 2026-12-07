@@ -7,7 +7,7 @@ import HostwrightState
 import XCTest
 
 final class ClusterControlSlicePlanningTests: XCTestCase {
-    func testConfirmedControlUpStartsItsReplicaOnceAndFencesManifestPath() throws {
+    func testConfirmedControlUpStartsItsReplicaOnceAndFencesDownPreview() throws {
         try withFixture { fixture in
             let store = fixture.store
             let identity = try ClusterControlIdentityRepository(store: store).initialize(
@@ -78,8 +78,32 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertEqual(applied, [.create, .start])
             XCTAssertEqual(try execute(confirmed).status, .alreadySucceeded)
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
+            let downOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 2,
+                                                       fencingToken: UUID(), inputs: inputs)
+            let downOperation = UUID()
+            let schedule = try ClusterReplicaActionGraph(manifest: ManifestValidator.validated(manifest), placements: placement,
+                                                         controlNodeUUID: node).downReplicaSchedule()
+            let scheduleHash = try schedule.sha256()
+            let down = fixture.options(command: .down, dryRun: true)
+            func previewDown(_ hash: String) throws -> LifecyclePlan {
+                try planner.previewControlDown(options: down, offer: downOffer, operationUUID: downOperation,
+                    assignmentGenerations: [node: 2], predecessor: binding, previousOperation: operation,
+                    scheduleSHA256: hash, authority: authority)
+            }
+            XCTAssertThrowsError(try previewDown(scheduleHash)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
             try journal.record(operation: operation, project: project, node: node, outcome: .init(status: .executed), authority: authority)
             XCTAssertEqual(try journal.load(project: project)?.outcomes[node]?.status, .executed)
+            XCTAssertThrowsError(try previewDown(String(repeating: "0", count: 64))) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding)
+            }
+            let downPlan = try previewDown(scheduleHash)
+            XCTAssertEqual(downPlan.clusterScope?.down?.previousAssignmentUUID, binding.assignmentUUID)
+            XCTAssertEqual(downPlan.clusterScope?.down?.scheduleSHA256, scheduleHash)
+            XCTAssertEqual(downPlan.clusterScope?.operationUUID, downOperation)
+            XCTAssertEqual(downPlan.nodes.filter { $0.action == .stop }.count, 1)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
         }
     }
 

@@ -201,6 +201,51 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         }
     }
 
+    package func previewControlDown(
+        options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
+        assignmentGenerations: [UUID: Int64], predecessor: ClusterAssignmentBinding, previousOperation: UUID,
+        scheduleSHA256: String, authority: ClusterWorkerRemovalAuthority
+    ) throws -> LifecyclePlan {
+        guard options.command == .down, options.dryRun, options.confirmationPlanSHA256 == nil,
+              offer.projectUUID == predecessor.projectUUID, predecessor.generation < Int64.max,
+              offer.generation == predecessor.generation + 1, operationUUID != previousOperation,
+              offer.assignmentUUID != predecessor.assignmentUUID, offer.fencingToken != predecessor.fencingToken else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let store = SQLiteStateStore(configuration: try hostwrightStateStoreConfiguration(
+            explicitPath: options.stateDatabasePath, environment: environment
+        ))
+        let journal = ClusterInitialUpJournal(store: store)
+        let previous = try journal.requireControlAssignment(binding: predecessor, operation: previousOperation,
+                                                            authority: authority, manifestPath: options.manifestPath)
+        guard previous.inputs == offer.inputs, let entry = try journal.load(project: predecessor.projectUUID),
+              entry.outcomes.values.allSatisfy({ $0.status == .executed }) else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        let manifest = try ManifestValidator.validated(offer.inputs.canonicalManifest)
+        let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(offer.inputs.canonicalPlacementMapJSON.utf8))
+        let schedule = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: authority.controlNodeUUID)
+            .downReplicaSchedule()
+        guard try schedule.sha256() == scheduleSHA256 else { throw ClusterAssignmentStateError.invalidBinding }
+        let input = ClusterAssignmentPlanningInput(controlOffer: offer, operationUUID: operationUUID, authority: authority)
+        let assigned = try ClusterWorkerPlacementPlanner.placement(
+            for: input, assignmentGenerations: assignmentGenerations, mode: .down,
+            down: .init(assignmentUUID: offer.assignmentUUID, previousAssignmentUUID: predecessor.assignmentUUID,
+                        previousOperationUUID: previousOperation, scheduleSHA256: scheduleSHA256),
+            bindMountBaseDirectory: manifestBaseDirectory(for: options.manifestPath), namedVolumeSources: namedVolumeSources
+        )
+        let plan = try prepare(options: options, input: input) { preparation in
+            try LifecycleCommandPlanCompiler().compileOffered(
+                options: options, preparation: preparation, store: store, input: input, assigned: assigned
+            )
+        }.compiled.plan
+        guard try journal.requireControlAssignment(binding: predecessor, operation: previousOperation, authority: authority,
+                                                    manifestPath: options.manifestPath) == previous else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        return plan
+    }
+
     package func executeDownOffer(
         options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], previousOperation: UUID, scheduleSHA256: String,

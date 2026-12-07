@@ -18,7 +18,11 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         try await exerciseExactReplicaRead(onControl: true)
     }
 
-    private func exerciseExactReplicaRead(onControl: Bool) async throws {
+    func testAppleCLIReadsNamedReplicaAndWithholdsLogsIfContainerTimestampsChange() async throws {
+        try await exerciseExactReplicaRead(onControl: true, usesConfiguredName: true)
+    }
+
+    private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -119,8 +123,13 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             fencingToken: fence.uuidString.lowercased()
         )
         let originalInstance = UUID()
-        let recorded = try inventory(identifier: identifier, runtimeID: originalInstance.uuidString.lowercased(), identity: identity, evidence: evidence)
-        let replacement = try inventory(identifier: identifier, runtimeID: UUID().uuidString.lowercased(), identity: identity, evidence: evidence)
+        let created = "2026-07-26T23:10:00Z"
+        let originalLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: created))
+        let replacementLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: "2026-07-26T23:10:00.123456Z"))
+        let recorded = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : originalInstance.uuidString.lowercased(),
+            identity: identity, evidence: evidence, timestamps: usesConfiguredName ? originalLifetime : nil)
+        let replacement = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : UUID().uuidString.lowercased(),
+            identity: identity, evidence: evidence, timestamps: usesConfiguredName ? replacementLifetime : nil)
         let adapter = ReplicaReadAdapter(snapshot: recorded, replacement: replacement) {
             try store.withValidatedConnection { connection in
                 try connection.run("UPDATE ownership_records SET fencing_token = ? WHERE resource_uuid = ?",
@@ -142,7 +151,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         let observed = try XCTUnwrap(samples.first?.observation)
         XCTAssertEqual(observed.lifecycle, .running)
         XCTAssertEqual(observed.resourceUUID, resource)
-        XCTAssertEqual(observed.runtimeInstanceUUID, originalInstance)
+        XCTAssertEqual(observed.runtimeInstanceUUID, usesConfiguredName ? nil : originalInstance)
         func log() async throws -> ClusterReplicaLogRead {
             if let worker {
                 return try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)
@@ -189,13 +198,14 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     }
 
     private func inventory(
-        identifier: String, runtimeID: String, identity: RuntimeServiceIdentity, evidence: RuntimeInventoryOwnershipEvidence
+        identifier: String, runtimeID: String, identity: RuntimeServiceIdentity, evidence: RuntimeInventoryOwnershipEvidence,
+        timestamps: RuntimeContainerTimestamps? = nil
     ) throws -> RuntimeInventory {
         let container = RuntimeInventoryContainer(
             runtimeID: runtimeID, name: identifier, imageReference: "local/web:latest", lifecycle: .running,
             health: .init(availability: .notConfigured),
             labels: RuntimeManagedResourceIdentity.labels(for: identity).map { .init(key: $0.key, value: $0.value) },
-            ownership: evidence, initConfiguration: .init(executable: "/bin/sh", arguments: [], environment: []),
+            ownership: evidence, timestamps: timestamps, initConfiguration: .init(executable: "/bin/sh", arguments: [], environment: []),
             ports: [], mounts: [], networks: [], services: []
         )
         let normalized = try RuntimeInventoryBuilder.build(

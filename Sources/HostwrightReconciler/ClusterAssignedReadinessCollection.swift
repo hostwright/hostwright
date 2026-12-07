@@ -497,14 +497,16 @@ extension ClusterAssignedReadinessCollection {
         let journal = ClusterInitialUpJournal(store: store)
         let assignment = ClusterAcceptedAssignment(binding: node.binding, inputs: expected.inputs, nodeUUID: target.nodeUUID,
             controlNodeUUID: authority.controlNodeUUID, clusterOperationUUID: node.operation)
-        return try await readReplicaLogs(target, assignment: assignment, lineLimit: lineLimit, observe: {
-            try await observeControlReplicas([target], expected: expected, authority: authority, authorize: authorize)
-        }, requireCurrent: {
-            try authorize()
-            guard try journal.projectStatus(project: target.projectUUID, authority: authority) == expected else {
-                throw ClusterAssignmentStateError.staleAssignment
-            }
-        })
+        return try await StateUpgradeService(store: store).withSerializedLifecycleMutation {
+            try await readReplicaLogs(target, assignment: assignment, lineLimit: lineLimit, observe: {
+                try await observeControlReplicas([target], expected: expected, authority: authority, authorize: authorize)
+            }, requireCurrent: {
+                try authorize()
+                guard try journal.projectStatus(project: target.projectUUID, authority: authority) == expected else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            })
+        }
     }
 
     private func readReplicaLogs(
@@ -522,7 +524,7 @@ extension ClusterAssignedReadinessCollection {
         try requireCurrent()
         guard service.secretEnv.isEmpty else { return .exactRedactionUnavailable }
         let samples = try await observe()
-        guard let observed = samples.first?.observation, let instance = observed.runtimeInstanceUUID else {
+        guard let observed = samples.first?.observation else {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let owners = try store.ownership.clusterContainers(projectUUID: target.projectUUID, nodeUUID: target.nodeUUID).filter {
@@ -538,7 +540,9 @@ extension ClusterAssignedReadinessCollection {
             instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)")
         let before = try await passiveInventory(adapter, provider: provider)
         guard let native = Self.ownedContainer(in: before, owner: owner, provider: provider, promoted: nil),
-              UUID(uuidString: native.runtimeID) == instance,
+              observed.runtimeInstanceUUID.map({ UUID(uuidString: native.runtimeID) == $0 }) ??
+                  (provider == .appleContainerCLI && native.runtimeID == owner.resourceIdentifier &&
+                      native.name == owner.resourceIdentifier && native.timestamps != nil),
               native.labels.count == Set(native.labels.map(\.key)).count,
               RuntimeManagedResourceIdentity.labelsMatch(Dictionary(uniqueKeysWithValues: native.labels.map { ($0.key, $0.value) }),
                   identity: identity, resourceIdentifier: owner.resourceIdentifier) else { throw ClusterAssignmentStateError.staleAssignment }
@@ -558,6 +562,7 @@ extension ClusterAssignedReadinessCollection {
               try OwnershipAuthorityMetadata.decode(from: currentOwner.metadataJSONRedacted)?.deletionTimestamp == nil,
               let current = Self.ownedContainer(in: after, owner: currentOwner, provider: provider, promoted: nil),
               current.ownership == native.ownership, current.runtimeID == native.runtimeID, current.name == native.name,
+              current.timestamps == native.timestamps,
               result.identity == identity,
               (1...lineLimit).contains(result.lineLimit) else { throw ClusterAssignmentStateError.staleAssignment }
         try requireCurrent()

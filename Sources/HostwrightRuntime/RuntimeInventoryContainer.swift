@@ -57,6 +57,37 @@ public struct RuntimeStopWitness: Codable, Equatable, Sendable {
     }
 }
 
+public struct RuntimeContainerTimestamps: Codable, Equatable, Hashable, Sendable {
+    public let createdAt: String
+    public let startedAt: String?
+
+    public init?(createdAt: String, startedAt: String? = nil) {
+        guard let created = Self.parse(createdAt) else { return nil }
+        if let startedAt {
+            guard let started = Self.parse(startedAt), started >= created else { return nil }
+        }
+        self.createdAt = createdAt
+        self.startedAt = startedAt
+    }
+
+    public init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        let created = try values.decode(String.self, forKey: .createdAt)
+        let started = try values.decodeIfPresent(String.self, forKey: .startedAt)
+        guard let evidence = Self(createdAt: created, startedAt: started) else {
+            throw DecodingError.dataCorruptedError(forKey: .createdAt, in: values, debugDescription: "Invalid container timestamps.")
+        }
+        self = evidence
+    }
+
+    private static func parse(_ value: String) -> Date? {
+        guard value.wholeMatch(of: /[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})/) != nil else {
+            return nil
+        }
+        return try? Date.ISO8601FormatStyle(includingFractionalSeconds: value.contains(".")).parse(value)
+    }
+}
+
 public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable {
     public let runtimeID: String
     public let name: String
@@ -67,6 +98,7 @@ public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable 
     public let labels: [RuntimeInventoryLabel]
     public let ownership: RuntimeInventoryOwnershipEvidence?
     public let initExit: RuntimeInventoryInitExit?
+    public let timestamps: RuntimeContainerTimestamps?
     public let initConfiguration: RuntimeInventoryInitConfiguration
     public let ports: [RuntimeInventoryPort]
     public let publishedSockets: [RuntimeUnixSocketPublication]
@@ -86,6 +118,7 @@ public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable 
         case labels
         case ownership
         case initExit
+        case timestamps
         case initConfiguration
         case ports
         case publishedSockets
@@ -106,6 +139,7 @@ public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable 
         labels: [RuntimeInventoryLabel],
         ownership: RuntimeInventoryOwnershipEvidence? = nil,
         initExit: RuntimeInventoryInitExit? = nil,
+        timestamps: RuntimeContainerTimestamps? = nil,
         initConfiguration: RuntimeInventoryInitConfiguration,
         ports: [RuntimeInventoryPort],
         publishedSockets: [RuntimeUnixSocketPublication] = [],
@@ -124,6 +158,7 @@ public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable 
         self.labels = labels
         self.ownership = ownership
         self.initExit = initExit
+        self.timestamps = timestamps
         self.initConfiguration = initConfiguration
         self.ports = ports
         self.publishedSockets = publishedSockets
@@ -148,6 +183,7 @@ public struct RuntimeInventoryContainer: Codable, Equatable, Hashable, Sendable 
             forKey: .ownership
         )
         initExit = try values.decodeIfPresent(RuntimeInventoryInitExit.self, forKey: .initExit)
+        timestamps = try values.decodeIfPresent(RuntimeContainerTimestamps.self, forKey: .timestamps)
         initConfiguration = try values.decode(
             RuntimeInventoryInitConfiguration.self,
             forKey: .initConfiguration

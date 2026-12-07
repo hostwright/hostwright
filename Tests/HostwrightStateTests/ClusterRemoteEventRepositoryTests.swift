@@ -173,6 +173,8 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
             let first = try worker.read()
             let anchor = try XCTUnwrap(fixture.receive(first, from: worker))
             let saved = try XCTUnwrap(first.events.first)
+            let idle = try worker.read(after: anchor)
+            XCTAssertTrue(idle.events.isEmpty)
             try worker.append()
             let next = try worker.read(after: anchor)
             let nextCursor = try XCTUnwrap(next.nextCursor)
@@ -182,6 +184,11 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
                     """, bindings: [.text(worker.node.uuidString.lowercased()), .text(anchor)])
             }
             let reopened = ClusterRemoteEventRepository(store: SQLiteStateStore(configuration: fixture.store.configuration))
+            for page in [idle, first] {
+                XCTAssertThrowsError(try reopened.receive(page, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf)) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
+                }
+            }
             XCTAssertThrowsError(try reopened.receive(next, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf)) {
                 XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
             }

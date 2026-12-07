@@ -101,7 +101,7 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
 
     static let workerKinds: Set<ClusterEventKind> = [
         .nodeJoined, .nodeRejoined, .nodeCertificateRotated,
-        .linkConnected, .linkHeartbeat, .linkDisconnected,
+        .linkConnected, .linkHeartbeat, .linkDisconnected, .linkRestoreInventory,
         .assignmentAccepted, .assignmentCompleted, .assignmentRefused, .assignmentReplicaReplaced,
         .imagePrepared, .tunnelOpened, .tunnelClosed, .serviceStreamDenied,
     ]

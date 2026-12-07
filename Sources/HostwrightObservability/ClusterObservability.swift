@@ -22,6 +22,7 @@ public enum ClusterEventKind: String, CaseIterable, Sendable {
     case linkConnected = "cluster.link.connected"
     case linkHeartbeat = "cluster.link.heartbeat"
     case linkDisconnected = "cluster.link.disconnected"
+    case linkRestoreInventory = "cluster.link.restore-inventory"
     case eventRetentionGap = "cluster.link.event-retention-gap"
     case eventIntegrityMismatch = "cluster.link.event-integrity-mismatch"
     case assignmentPlanned = "cluster.assignment.planned"

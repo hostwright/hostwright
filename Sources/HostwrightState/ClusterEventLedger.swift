@@ -37,16 +37,32 @@ extension EventLedger {
     private func recordUniqueClusterEvent(_ event: EventRecord) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
-                let existing = try connection.query("""
-                    SELECT type, source, payload_json_redacted FROM event_ledger WHERE id = ?
-                    """, bindings: [.text(event.id)])
-                if existing.isEmpty {
-                    try Self.insert(event, on: connection)
-                } else if existing != [[event.type, event.source, event.payloadJSONRedacted]] {
-                    throw StateStoreError.invalidRecord("The saved cluster event has conflicting scope.")
-                }
+                try Self.insertUniqueClusterEvent(event, on: connection)
             }
         }
+    }
+
+    private static func insertUniqueClusterEvent(_ event: EventRecord, on connection: SQLiteConnection) throws {
+        let existing = try connection.query("""
+            SELECT type, source, payload_json_redacted FROM event_ledger WHERE id = ?
+            """, bindings: [.text(event.id)])
+        if existing.isEmpty {
+            try insert(event, on: connection)
+        } else if existing != [[event.type, event.source, event.payloadJSONRedacted]] {
+            throw StateStoreError.invalidRecord("The saved cluster event has conflicting scope.")
+        }
+    }
+
+    static func insertRestoreInventoryTrace(
+        _ request: ClusterRestoreInventoryRequest, recordedBy node: UUID, timestamp: Date, on connection: SQLiteConnection
+    ) throws {
+        let key = [request.recoveryUUID, request.workerNodeUUID, node].map { $0.uuidString.lowercased() }.joined(separator: "/")
+        let id = HostwrightResourceUUID.legacy(kind: "cluster-link-restore-inventory", identifier: key)
+        let event = try clusterRecord(
+            .linkRestoreInventory, operation: .init(clusterOperationUUID: request.recoveryUUID),
+            nodeUUID: request.workerNodeUUID, timestamp: timestamp, eventID: id
+        )
+        try insertUniqueClusterEvent(event.redacted(), on: connection)
     }
 
     static func insertWorkerAssignmentCompletion(

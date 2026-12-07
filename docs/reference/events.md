@@ -75,6 +75,9 @@ available for observation.
 The same UUID identifies that link's events in the controller and worker ledgers.
 The controller also uses it for roster condition changes caused by an accepted
 heartbeat. A condition change caused by a local timeout has its own operation UUID.
+For controller recovery, `cluster.link.restore-inventory` pairs the worker's
+inventory read with the controller's accepted receipt using the recovery UUID.
+Each ledger records one event per worker and recovery without listing workloads.
 Retention and integrity notices carry the UUID of the authenticated link that
 reported the problem in both local ledgers. The worker records one notice per
 link and cursor. The controller keeps the first notice for that worker and cursor.

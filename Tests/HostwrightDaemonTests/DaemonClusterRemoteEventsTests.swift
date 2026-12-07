@@ -5,6 +5,7 @@ import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightObservability
 import HostwrightPolicy
+import Synchronization
 import XCTest
 @testable import HostwrightDaemon
 @testable import HostwrightState
@@ -35,11 +36,15 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         let persisted = ClusterRemoteEventRepository(store: control)
         let operation = ClusterOperationContext()
         let rolloutPermit = UUID()
+        let singleEventPages = Mutex(false)
         try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
 
         @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff, _ operationUUID: UUID) throws -> ClusterWorkerEventsReply {
             XCTAssertEqual(query.targetNodeUUID, worker.workerID)
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            if singleEventPages.withLock({ $0 }) {
+                return .page(try ClusterRemoteEventPage.readWorker(store: spool, node: worker.workerID, after: query.after, pageSize: 1))
+            }
             return try DaemonClusterRemoteEvents.workerPage(query, store: spool, operationUUID: operationUUID)
         }
         func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws -> DaemonClusterControlLinks.Link {
@@ -145,6 +150,18 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 try await resumed.collect(current)
                 let recovered = try persisted.retainedPage(node: worker.workerID, after: page.nextCursor, pageSize: 4)
                 XCTAssertEqual(recovered.events.map(\.event.id), [next.id])
+
+                let backlog = try (0..<5).map { _ in
+                    try EventLedger.clusterRecord(.assignmentCompleted, operation: operation, nodeUUID: worker.workerID)
+                }
+                try spool.events.append(backlog)
+                singleEventPages.withLock { $0 = true }
+                try await resumed.collect(current)
+                let firstBatch = try persisted.retainedPage(node: worker.workerID, after: recovered.nextCursor, pageSize: 8)
+                XCTAssertEqual(firstBatch.events.map(\.event.id), Array(backlog.prefix(4)).map(\.id))
+                try await resumed.collect(current)
+                let complete = try persisted.retainedPage(node: worker.workerID, after: recovered.nextCursor, pageSize: 8)
+                XCTAssertEqual(complete.events.map(\.event.id), backlog.map(\.id))
             }
         }
     }

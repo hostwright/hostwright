@@ -6,6 +6,7 @@ import hashlib
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import importlib.util
 import io
+import json
 from pathlib import Path
 import sqlite3
 import stat
@@ -1477,6 +1478,17 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
             "correlated-audit-chains": PROOF.S7_CONTROL_AUDIT, "worker-exec": "exec.txt",
         }, {node: {"eventCursor": 1, "auditHeadSHA256": head, "stateSHA256": "a" * 64}
             for node, head in [(CONTROL, control_head), (WORKER, worker_head)]})
+        kind = "cluster.assignment.accepted"
+        event = {
+            "id": "11111111-2222-3333-4444-55555555555a", "type": kind, "message": kind,
+            "source": "cluster", "severity": "info", "timestamp": "2026-12-01T00:00:00Z",
+            "payloadJSONRedacted": json.dumps({"clusterOperationUUID": assignment.upper(), "nodeUUID": WORKER.upper()},
+                                              separators=(",", ":")),
+        }
+        event_digest = hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        cursor_data = ('{"eventID":"%s","eventSHA256":"%s","schemaVersion":1}' % (event["id"], event_digest)).encode()
+        cursor = "hwe1." + base64.urlsafe_b64encode(cursor_data).decode().rstrip("=")
+        event.update({"cursor": cursor, "eventReference": f"sha256:{event_digest}", "clusterOperationUUID": assignment})
         return {
             "scenario.json": receipt,
             PROOF.S7_LOGS: {
@@ -1485,9 +1497,7 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
             },
             PROOF.S7_EVENTS: {
                 "kind": "cluster.events", "schemaVersion": 1, "mode": "cursor-page", "status": "ready",
-                "nodeUUID": WORKER, "nextCursor": "event-cursor", "events": [
-                    {"type": "cluster.assignment.accepted", "clusterOperationUUID": assignment, "cursor": "event-cursor"},
-                ],
+                "nodeUUID": WORKER, "nextCursor": cursor, "events": [event],
             },
             PROOF.S7_CONTROL_AUDIT: audit_export(control_head, ("issued", "succeeded")),
             PROOF.S7_WORKER_AUDIT: audit_export(worker_head, ("accepted", "succeeded")),
@@ -1516,6 +1526,10 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
             (PROOF.S7_LOGS, ("requestUUID",), WORKER, "audit phases"),
             (PROOF.S7_EVENTS, ("nodeUUID",), CONTROL, "same worker"),
             (PROOF.S7_EVENTS, ("events", 0, "clusterOperationUUID"), WORKER, "page's assignment"),
+            (PROOF.S7_EVENTS, ("events", 0, "payloadJSONRedacted"),
+             json.dumps({"nodeUUID": CONTROL, "clusterOperationUUID": WORKER}), "worker or assignment operation"),
+            (PROOF.S7_EVENTS, ("events", 0, "timestamp"), "2026-12-01T00:01:00Z", "cursor and event digest"),
+            (PROOF.S7_EVENTS, ("events", 0, "eventReference"), "sha256:" + "b" * 64, "cursor and event digest"),
             (PROOF.S7_WORKER_AUDIT, ("verification", "externalHead", "segmentDigest"), "sha256:" + "b" * 64, "audit head"),
             (PROOF.S7_WORKER_AUDIT, ("records", 1, "record", "operationRef"), WORKER, "record differs"),
             (PROOF.S7_WORKER_AUDIT, ("records", 1, "record", "payloadDigest"), "sha256:" + "b" * 64, "digests differ"),
@@ -1530,6 +1544,13 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
                 subject[keys[-1]] = value
                 with self.assertRaisesRegex(PROOF.Rejected, message):
                     self.collect(documents)
+
+    def test_s7_refuses_a_page_and_event_sharing_an_invented_cursor(self):
+        documents = self.captures()
+        events = documents[PROOF.S7_EVENTS]
+        events["nextCursor"] = events["events"][0]["cursor"] = "hwe1.invented"
+        with self.assertRaisesRegex(PROOF.Rejected, "cursor and event digest"):
+            self.collect(documents)
 
 
 class StarRelayEvidenceTests(unittest.TestCase):

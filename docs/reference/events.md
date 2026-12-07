@@ -73,6 +73,8 @@ Traced capacity requests and responses carry the signed session's
 heartbeat format. Capacity from a peer without an authenticated release is
 available for observation.
 The same UUID identifies that link's events in the controller and worker ledgers.
+The worker records each completed capacity reply. The controller records
+its measured samples with the counters.
 The controller also uses it for roster condition changes caused by an accepted
 heartbeat. A condition change caused by a local timeout has its own operation UUID.
 For controller recovery, `cluster.link.restore-inventory` pairs the worker's

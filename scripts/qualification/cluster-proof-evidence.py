@@ -1594,6 +1594,28 @@ def s7_audit_records(document, head_sha256, request, assignment, target, phases)
     return {(record["payloadDigest"], record["planRef"]) for record in records}
 
 
+def validate_s7_assignment_event(event, worker, operation):
+    required = ("id", "message", "payloadJSONRedacted", "severity", "source", "timestamp", "type")
+    optional = ("projectID", "runtimeAdapter", "serviceName")
+    require(all(isinstance(event.get(key), str) for key in required)
+            and all(key not in event or isinstance(event[key], str) for key in optional)
+            and event["id"] == reported_uuid(event["id"]) and event["source"] == "cluster"
+            and event["message"] == event["type"],
+            "S7 assignment event differs from the recorded worker event")
+    payload = decode(event["payloadJSONRedacted"])
+    require(reported_uuid(payload.get("nodeUUID")) == worker
+            and reported_uuid(payload.get("clusterOperationUUID")) == operation,
+            "S7 assignment event differs from the worker or assignment operation")
+    record = {key: event[key] for key in required + optional if key in event}
+    canonical = json.dumps(record, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()
+    event_digest = hashlib.sha256(canonical).hexdigest()
+    cursor_data = json.dumps({"eventID": event["id"], "eventSHA256": event_digest, "schemaVersion": 1},
+                             sort_keys=True, separators=(",", ":")).encode()
+    cursor = "hwe1." + base64.urlsafe_b64encode(cursor_data).decode().rstrip("=")
+    require(event.get("cursor") == cursor and event.get("eventReference") == f"sha256:{event_digest}",
+            "S7 assignment event does not match its cursor and event digest")
+
+
 def validate_operator_observability(receipt, documents, config):
     checks = receipt["checks"]
     require(checks["worker-logs"] == S7_LOGS and checks["worker-events"] == S7_EVENTS
@@ -1619,10 +1641,12 @@ def validate_operator_observability(receipt, documents, config):
     entries = events.get("events")
     require(isinstance(entries, list) and 1 <= len(entries) <= 64 and isinstance(events.get("nextCursor"), str)
             and all(isinstance(entry, dict) for entry in entries)
-            and entries[-1].get("cursor") == events["nextCursor"] and any(
-                entry.get("type") == "cluster.assignment.accepted"
-                and reported_uuid(entry.get("clusterOperationUUID")) == assignment for entry in entries
-            ), "S7 worker events do not include the log page's assignment")
+            and entries[-1].get("cursor") == events["nextCursor"], "S7 worker event page has an invalid cursor")
+    accepted = [entry for entry in entries if entry.get("type") == "cluster.assignment.accepted"
+                and reported_uuid(entry.get("clusterOperationUUID")) == assignment]
+    require(accepted, "S7 worker events do not include the log page's assignment")
+    for entry in accepted:
+        validate_s7_assignment_event(entry, worker, assignment)
     nodes = receipt["nodeEvidence"]
     control = config["controlNodeUUID"]
     require(control in nodes and worker in nodes and nodes[control]["auditHeadSHA256"] != nodes[worker]["auditHeadSHA256"],

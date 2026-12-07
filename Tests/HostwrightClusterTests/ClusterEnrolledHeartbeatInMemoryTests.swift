@@ -38,6 +38,20 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         ])
     }
 
+    func testPlanRefusalRejectsTheRightRequestWithTheWrongOperation() throws {
+        let node = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: UUID(), generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: node, operationUUID: UUID(), binding: binding,
+            command: .up, timeoutSeconds: 30, parallelism: 1, assignmentGenerations: [node: 1])
+        let reply = ClusterWorkerPlanSliceWire.Reply(requestUUID: request.requestUUID, clusterOperationUUID: UUID(),
+            nodePlanSHA256: nil, refusal: .insufficientCapacity)
+        XCTAssertThrowsError(try reply.requireMatching(request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
     func testPinnedNativeLinkAuthenticatesChallengeAndReturnsWorkerCapacity() async throws {
         let timeout = self.timeout
         let fixture = try HeartbeatFixture()

@@ -132,10 +132,17 @@ enum ClusterWorkerPlanSliceWire {
     private static let maximumRequestBytes = 65_536
     private static let maximumResponseBytes = 512
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let nodePlanSHA256: String?
         let refusal: ClusterAssignmentRefusalReason?
+
+        func requireMatching(_ request: ClusterWorkerPlanSliceRequest) throws {
+            guard requestUUID == request.requestUUID, clusterOperationUUID == request.operationUUID else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+        }
     }
 
     static func send(_ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream) async throws -> String {
@@ -153,9 +160,10 @@ enum ClusterWorkerPlanSliceWire {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+        guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
+        try reply.requireMatching(request)
         switch (reply.nodePlanSHA256, reply.refusal) {
         case (let hash?, nil) where validDigest(hash):
             return hash
@@ -188,10 +196,10 @@ enum ClusterWorkerPlanSliceWire {
         do {
             let hash = try await planner(request, handoff)
             guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
-            reply = Reply(requestUUID: request.requestUUID, nodePlanSHA256: hash, refusal: nil)
+            reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: hash, refusal: nil)
         } catch let refusal as ClusterWorkerPlanRefusal
             where isOffer && request.command == .up && refusal.nodeUUID == request.targetNodeUUID {
-            reply = Reply(requestUUID: request.requestUUID, nodePlanSHA256: nil, refusal: refusal.reason)
+            reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: nil, refusal: refusal.reason)
         }
         try Task.checkCancellation()
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())

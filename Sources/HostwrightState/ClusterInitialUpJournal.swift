@@ -193,7 +193,7 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
-    private static func requireControlAssignment(
+    static func requireControlAssignment(
         _ binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerRemovalAuthority,
         manifestPath: String?, on connection: SQLiteConnection
     ) throws -> ClusterAcceptedAssignment {

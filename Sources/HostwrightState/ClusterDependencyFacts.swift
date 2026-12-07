@@ -90,6 +90,28 @@ package struct ClusterDependencyFactRepository: Sendable {
         assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date,
         authority: ClusterWorkerAssignmentAuthority
     ) throws -> ClusterDependencyFact {
+        try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
+            try authority.require(on: $0)
+            try assignment.requireCurrent(on: $0)
+        }
+    }
+
+    package func recordControlUp(
+        target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?,
+        assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority
+    ) throws -> ClusterDependencyFact {
+        guard assignment.nodeUUID == authority.controlNodeUUID, assignment.controlNodeUUID == authority.controlNodeUUID,
+              [.unavailable, .started, .ready, .completed].contains(state) else { throw ClusterDependencyFactError.unauthorizedSource }
+        return try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
+            guard try ClusterInitialUpJournal.requireControlAssignment(assignment.binding, operation: assignment.clusterOperationUUID,
+                authority: authority, manifestPath: nil, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+        }
+    }
+
+    private func recordLocal(
+        target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?,
+        assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date, authorize: (SQLiteConnection) throws -> Void
+    ) throws -> ClusterDependencyFact {
         let binding = assignment.binding
         let placements = try JSONDecoder().decode(
             StoredPlacementMap.self, from: Data(assignment.inputs.canonicalPlacementMapJSON.utf8)
@@ -113,8 +135,7 @@ package struct ClusterDependencyFactRepository: Sendable {
         ]
         return try store.withValidatedConnection { connection in
             try connection.transaction {
-                try authority.require(on: connection)
-                try assignment.requireCurrent(on: connection)
+                try authorize(connection)
                 let sequences = try connection.query(
                     "SELECT last_sequence FROM cluster_dependency_sequences WHERE project_uuid = ? AND placement_id = ?",
                     bindings: sequenceKey

@@ -84,6 +84,28 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             let downOperation = UUID()
             let schedule = try ClusterReplicaActionGraph(manifest: ManifestValidator.validated(manifest), placements: placement,
                                                          controlNodeUUID: node).downReplicaSchedule()
+            let placementTarget = try XCTUnwrap(schedule.waves.first?.first)
+            let upTarget = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: placementTarget.placementID,
+                placementEpoch: placementTarget.epoch, assignmentGeneration: binding.generation)
+            let wrongEpoch = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: placementTarget.placementID,
+                placementEpoch: placementTarget.epoch + 1, assignmentGeneration: binding.generation)
+            let controlReadiness = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
+            func collectUp(_ target: ClusterDependencyTarget) throws -> ClusterDependencyFact? {
+                try hostwrightWaitForAsync {
+                    try await controlReadiness.collectControlUp([target], binding: binding, operation: operation,
+                        authority: authority, authorize: {}).first
+                }
+            }
+            try hostwrightWaitForAsync { await fixture.adapter.useAuthoritativeInventory() }
+            XCTAssertThrowsError(try collectUp(wrongEpoch)) {
+                XCTAssertEqual($0 as? ClusterDependencyFactError, .unauthorizedSource)
+            }
+            let ready = try XCTUnwrap(collectUp(upTarget))
+            XCTAssertEqual(ready.state, .ready)
+            XCTAssertEqual(ready.clusterOperationUUID, operation)
+            XCTAssertNotNil(ready.resourceUUID)
+            XCTAssertEqual(try collectUp(upTarget)?.sequence, ready.sequence + 1)
+            try hostwrightWaitForAsync { await fixture.adapter.useAuthoritativeInventory(false) }
             let scheduleHash = try schedule.sha256()
             let down = fixture.options(command: .down, dryRun: true)
             func previewDown(_ hash: String) throws -> LifecyclePlan {
@@ -120,6 +142,9 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertNil(try store.operationGroups.latest(groupIdempotencyKey: downPlan.planSHA256))
             let saved = try beginDown(intent)
             XCTAssertEqual(saved.nextWave, 0)
+            XCTAssertThrowsError(try collectUp(upTarget)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
             let reopenedStore = SQLiteStateStore(configuration: store.configuration)
             XCTAssertEqual(try ClusterInitialUpJournal(store: reopenedStore).loadTeardown(project: project, schedule: schedule,
                                                                                           authority: authority), saved)

@@ -99,7 +99,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
                 Dictionary(uniqueKeysWithValues: earlier.map { ($0.placementID, $0) }))
     }
 
-    private static func requireScope(_ plan: LifecyclePlan, assignment: ClusterAcceptedAssignment) throws -> ClusterLifecyclePlanScope {
+    static func requireScope(_ plan: LifecyclePlan, assignment: ClusterAcceptedAssignment) throws -> ClusterLifecyclePlanScope {
         let binding = assignment.binding
         guard let scope = plan.clusterScope, plan.projectResourceUUID == binding.projectUUID.uuidString.lowercased(),
               plan.manifestSHA256 == binding.manifestSHA256, plan.planSHA256 == binding.nodePlanSHA256,

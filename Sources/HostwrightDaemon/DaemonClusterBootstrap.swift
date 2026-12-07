@@ -67,7 +67,8 @@ extension HostwrightDaemonControlService {
         environment.clusterReplicaLogScope = { try logs.scope($0) }
         environment.readClusterReplicaLogs = { try await logs.read($0, caller: $1) }
       }
-      let status = DaemonClusterProjectStatus(store: store, links: links, auditRecorder: auditRecorder)
+      let status = DaemonClusterProjectStatus(store: store, links: links, auditRecorder: auditRecorder,
+                                              controlRuntime: baseEnvironment.runtimeAdapterForProvider)
       environment.clusterProjectStatus = { options, caller in
         let authorize = try authorization.projectStatusFence(options, caller: caller)
         return try await status.run(options, subject: caller.actor.identifier, authorize: authorize)

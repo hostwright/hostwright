@@ -179,6 +179,15 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertEqual(complete.nextWave, 1)
             XCTAssertEqual(complete.entry.outcomes[node]?.status, .executed)
             XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority), complete)
+            let stoppedStatus = try XCTUnwrap(journal.projectStatus(project: project, authority: authority))
+            let stopped = try XCTUnwrap(schedule.waves.first?.first)
+            let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: stopped.placementID,
+                placementEpoch: stopped.epoch, assignmentGeneration: downBinding.generation)
+            let observation = try hostwrightWaitForAsync {
+                try await evidence.observeControlReplicas([target], expected: stoppedStatus, authority: authority, authorize: {})
+            }
+            XCTAssertEqual(observation.map(\.target), [target])
+            XCTAssertEqual(observation.first?.observation?.lifecycle, .stopped)
             XCTAssertThrowsError(try executeDown(wave: 0))
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied + [.stop])
         }

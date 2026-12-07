@@ -160,7 +160,7 @@ class DeploymentEvidenceTests(unittest.TestCase):
             placement_id = PROOF.s2_placement_id(identity["projectUUID"], service, index, node, epoch)
             status.append({"service": service, "index": index, "nodeUUID": node.upper(), "placementID": placement_id.upper(),
                            "assignmentGeneration": 1, "assignmentOutcome": "executed", "observationStatus": "observed",
-                           "observation": {"lifecycle": "running", "resourceUUID": placement_id.upper(), "observedAtMilliseconds": 11,
+                           "observation": {"lifecycle": "running", "resourceUUID": placement_id.upper(), "observedAtMilliseconds": 10_200,
                                            "health": {"availability": "unsupported"},
                                            "readiness": "running-without-health-checks"}})
             page = explanations.setdefault(service, {"kind": "placement.explain", "source": "confirmed", "service": service,
@@ -170,7 +170,8 @@ class DeploymentEvidenceTests(unittest.TestCase):
                          "operationUUID": identity["operationUUID"].upper()}
         pages = [{**status_header, "replicas": status[:4], "nextReplicaOffset": 4},
                  {**status_header, "replicas": status[4:]}]
-        observation = {**PROOF.s2_observation_binding(projected, CONFIG), "statusPages": pages, "explanations": explanations}
+        observation = {**PROOF.s2_observation_binding(projected, CONFIG), "statusPages": pages, "explanations": explanations,
+                       "startedAtMilliseconds": 10_000, "finishedAtMilliseconds": 11_000}
         node_evidence = {"stateSHA256": "c" * 64, "auditHeadSHA256": "d" * 64, "eventCursor": 1}
         checks = {"confirmed-plan": PROOF.S2_DEPLOYMENT, "all-replicas-ready": PROOF.S2_OBSERVATION,
                   "placement-explanations": PROOF.S2_OBSERVATION}
@@ -201,6 +202,11 @@ class DeploymentEvidenceTests(unittest.TestCase):
             sample.update(readiness=readiness, health=health)
             with self.subTest(readiness=readiness, health=health), self.assertRaisesRegex(PROOF.Rejected, "readiness evidence"):
                 collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
+        for timestamp in (8_999, 12_001):
+            changed = copy.deepcopy(observation)
+            changed["statusPages"][0]["replicas"][0]["observation"]["observedAtMilliseconds"] = timestamp
+            with self.subTest(timestamp=timestamp), self.assertRaisesRegex(PROOF.Rejected, "outside the status capture window"):
+                collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
         changed = copy.deepcopy(observation)
         changed["statusPages"][1]["operationUUID"] = WORKER
         with self.assertRaisesRegex(PROOF.Rejected, "status page does not identify"):
@@ -224,12 +230,15 @@ class DeploymentEvidenceTests(unittest.TestCase):
             manifest.write_text("version: 3\nproject: proof-fixture\n")
             replies = [VERSION.encode(), *(PROOF.encoded(page) for page in pages),
                        *(PROOF.encoded(explanations[service]) for service in sorted(explanations)), PROOF.encoded(pages[0])]
-            with patch.object(PROOF, "command_output", side_effect=replies) as command:
+            with patch.object(PROOF, "command_output", side_effect=replies) as command, \
+                 patch.object(PROOF.time, "time_ns", side_effect=[10_000_000_000, 11_000_000_000]):
                 self.assertEqual(PROOF.observe_s2("hostwright", manifest, root, CONFIG), observation)
                 self.assertEqual(command.call_count, 8)
                 self.assertEqual(command.call_args_list[2].args[0][-3:], ["--from-replica", "4", "--json"])
             replies[-1] = PROOF.encoded({**pages[0], "operationUUID": WORKER})
-            with patch.object(PROOF, "command_output", side_effect=replies), self.assertRaisesRegex(PROOF.Rejected, "operation changed"):
+            with patch.object(PROOF, "command_output", side_effect=replies), \
+                 patch.object(PROOF.time, "time_ns", side_effect=[10_000_000_000, 11_000_000_000]), \
+                 self.assertRaisesRegex(PROOF.Rejected, "operation changed"):
                 PROOF.observe_s2("hostwright", manifest, root, CONFIG)
         for changed in (dict(completed, operationUUID=WORKER), dict(completed, clusterPlanSHA256="f" * 64),
                         dict(completed, nodes=completed["nodes"][:1]), dict(completed, disposition="incomplete")):

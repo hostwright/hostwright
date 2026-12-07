@@ -104,7 +104,7 @@ S9_RECEIPTS = {S9_BEFORE, S9_PREVIEW, S9_COMPLETION, S9_AFTER, S9_QUEUE_BEFORE, 
                S9_QUEUE_AFTER, S9_UNCORDON, S9_SCHEDULING}
 S10_STAGES = {"before": "Ready", "not-ready": "NotReady", "unknown": "Unknown", "recovered": "Ready"}
 S10_TRAFFIC = "source-traffic.json"
-S10_WORKER_CLOCK_TOLERANCE_MS = 1_000
+WORKER_CLOCK_TOLERANCE_MS = 1_000
 S10_RECEIPTS = {f"partition-{stage}.json" for stage in S10_STAGES} | {S10_TRAFFIC}
 S11_PREVIEW = "restart-preview.json"
 S11_INTERRUPTED = "restart-interrupted.json"
@@ -842,7 +842,7 @@ def validate_partition(receipt, documents, config):
             "S10 recovery needs a fresh observation of the same destination generation and the next source generation")
     for phase, replicas in ((first, before), (isolated, replacement), (recovered, after)):
         for replica in replicas.values():
-            tolerance = 0 if replica["node"] == config["controlNodeUUID"] else S10_WORKER_CLOCK_TOLERANCE_MS
+            tolerance = 0 if replica["node"] == config["controlNodeUUID"] else WORKER_CLOCK_TOLERANCE_MS
             require(phase["startedAtMilliseconds"] - tolerance <= replica["observedAt"]
                     <= phase["finishedAtMilliseconds"] + tolerance,
                     f"S10 {phase['stage']} replica observation is outside the capture window")
@@ -1099,12 +1099,20 @@ def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_re
 
 def validate_s2_observation(report, plan, config):
     binding = s2_observation_binding(plan, config)
-    require(isinstance(report, dict) and report.keys() == binding.keys() | {"statusPages", "explanations"}
+    require(isinstance(report, dict) and report.keys() == binding.keys() | {
+                "statusPages", "explanations", "startedAtMilliseconds", "finishedAtMilliseconds"}
             and all(report[key] == value for key, value in binding.items()),
             "S2 observation does not match the exact deployment")
+    start, end = report["startedAtMilliseconds"], report["finishedAtMilliseconds"]
+    require(type(start) is int and type(end) is int and 0 < start <= end < 2**64,
+            "S2 needs an ordered status capture window")
     replicas = {(row["service"], row["replicaIndex"]): row for row in plan["replicas"]}
     outcomes = dict.fromkeys((node["nodeUUID"] for node in plan["nodePlans"]), "executed")
-    validate_replica_status_pages(report["statusPages"], plan, outcomes, "S2", require_readiness=True)
+    observed = validate_replica_status_pages(report["statusPages"], plan, outcomes, "S2", require_readiness=True)
+    for key, (sampled_at, _) in observed.items():
+        tolerance = 0 if replicas[key]["nodeUUID"] == config["controlNodeUUID"] else WORKER_CLOCK_TOLERANCE_MS
+        require(start - tolerance <= sampled_at <= end + tolerance,
+                "S2 replica observation is outside the status capture window")
     explanations = report["explanations"]
     require(isinstance(explanations, dict) and explanations.keys() == {service for service, _ in replicas},
             "S2 needs one confirmed placement explanation per service")
@@ -1159,14 +1167,17 @@ def observe_s2(hostwright, manifest, capture, config):
     version = command_output([hostwright, "--version"], timeout=15, label="hostwright --version")
     require(version.decode().strip() == config["verifiedRelease"]["packageVersion"],
             "installed Hostwright version does not match the verified release")
+    started = time.time_ns() // 1_000_000
     pages = capture_replica_status(hostwright, plan, "S2")
+    finished = time.time_ns() // 1_000_000
     explanations = {}
     for service in sorted({service for service, _ in S2_REPLICAS}):
         explanations[service] = decode(command_output(
             [hostwright, "explain", "placement", service, "--config", str(manifest.resolve()), "--json"],
             timeout=30, label=f"hostwright explain placement {service}",
         ))
-    report = {**s2_observation_binding(plan, config), "statusPages": pages, "explanations": explanations}
+    report = {**s2_observation_binding(plan, config), "statusPages": pages, "explanations": explanations,
+              "startedAtMilliseconds": started, "finishedAtMilliseconds": finished}
     validate_s2_observation(report, plan, config)
     require(reported_uuid(read_project_status(hostwright, plan["projectUUID"], 0).get("operationUUID")) == plan["operationUUID"],
             "S2 confirmed operation changed while reading placement explanations")

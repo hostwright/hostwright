@@ -27,6 +27,10 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     }
 
     #if HOSTWRIGHT_TEST_RUNTIME
+    func testRehearsalReadsRecordedReplicaAndActionsOnlyInRecordingMode() async throws {
+        try await exerciseExactReplicaRead(onControl: false, recording: true)
+    }
+
     func testRecordedWorkerDownReportsStoppedOnlyInRecordingMode() async throws {
         try await exerciseExactReplicaRead(onControl: false, down: .recording)
     }
@@ -35,7 +39,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     private enum DownInventory { case production, recording }
 
     private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
-                                         hasWorkerDependency: Bool = false) async throws {
+                                         hasWorkerDependency: Bool = false, recording: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -177,6 +181,50 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                                    identity: identity, evidence: evidence, kind: down)
             return
         }
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: nodeID,
+            placementID: placementID, placementEpoch: 1, assignmentGeneration: binding.generation)
+
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if recording, let worker {
+            let runtime = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
+            let capability = try await runtime.capabilitySnapshot()
+            let context = RuntimeMutationContext(
+                providerID: .appleContainerCLI, capabilitySHA256: capability.canonicalSHA256,
+                operationID: operation.uuidString.lowercased(), resourceUUID: evidence.resourceUUID, resourceGeneration: 1,
+                projectResourceUUID: evidence.projectUUID, projectGeneration: 1, providerGeneration: 1,
+                fencingToken: evidence.fencingToken
+            )
+            let confirmation = RuntimeMutationConfirmation(confirmed: true, reason: "rehearsal", context: context)
+            let desired = DesiredRuntimeService(
+                identity: identity, image: "local/web@sha256:" + String(repeating: "a", count: 64)
+            )
+            for action in [PlannedRuntimeActionKind.create, .start] {
+                _ = try await runtime.execute(.init(
+                    kind: action, identity: identity, resourceIdentifier: identifier, isDestructive: false,
+                    summary: action.rawValue, desiredService: desired
+                ), confirmation: confirmation)
+            }
+            let productionReader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime })
+            do {
+                _ = try await productionReader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
+                XCTFail("Production inspection must reject recording inventory.")
+            } catch RuntimeInventoryError.invalidAuthority {}
+
+            let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime }, allowRecordingInventory: true)
+            let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
+            XCTAssertEqual(samples.first?.observation?.lifecycle, .running)
+            XCTAssertNotNil(samples.first?.observation?.runtimeInstanceUUID)
+            let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)
+            XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "Recorded start web")))
+
+            let reopened = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
+            let persisted = try await reopened.inventory()
+            XCTAssertEqual(persisted.authority, .testRecordingRuntimeLedger)
+            XCTAssertEqual(persisted.containers.first?.runtimeID, samples.first?.observation?.runtimeInstanceUUID?.uuidString.lowercased())
+            return
+        }
+        #endif
+
         let originalInstance = UUID()
         let created = "2026-07-26T23:10:00Z"
         let originalLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: created))
@@ -192,8 +240,6 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             }
         }
         let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter })
-        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: nodeID,
-            placementID: placementID, placementEpoch: 1, assignmentGeneration: binding.generation)
 
         let controlStatus = try control.flatMap { try journal.projectStatus(project: project, authority: $0) }
         let samples: [ClusterReplicaObservation]
@@ -290,10 +336,9 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         #endif
         let unrelatedFence = try stoppedInventory(fence: UUID())
         let adapter = ReplicaReadAdapter(snapshot: stopped, replacement: unrelatedFence) {}
-        let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter })
         func collect(allowRecording: Bool) async throws -> [ClusterDependencyFact] {
-            try await reader.collect([target], binding: binding, operationUUID: operation, authority: authority,
-                                     allowRecordingInventory: allowRecording)
+            let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter }, allowRecordingInventory: allowRecording)
+            return try await reader.collect([target], binding: binding, operationUUID: operation, authority: authority)
         }
         if kind == .recording {
             do {

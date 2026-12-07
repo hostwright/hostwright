@@ -25,14 +25,17 @@ package struct ClusterAssignedReadinessProbeContext: Sendable {
 package struct ClusterAssignedReadinessCollection: Sendable {
     private let store: SQLiteStateStore
     private let runtime: @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter
+    private let allowRecordingInventory: Bool
     private let probe: @Sendable (ClusterAssignedReadinessProbeContext) async throws -> Bool
 
     package init(
         store: SQLiteStateStore, runtime: @escaping @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter,
+        allowRecordingInventory: Bool = false,
         probe: @escaping @Sendable (ClusterAssignedReadinessProbeContext) async throws -> Bool = { _ in false }
     ) {
         self.store = store
         self.runtime = runtime
+        self.allowRecordingInventory = allowRecordingInventory
         self.probe = probe
     }
 
@@ -95,7 +98,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
 
     package func collect(
         _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding,
-        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, allowRecordingInventory: Bool = false
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
     ) async throws -> [ClusterDependencyFact] {
         let journal = ClusterWorkerAssignmentJournal(store: store)
         return try await journal.withCurrent(
@@ -661,7 +664,9 @@ extension ClusterAssignedReadinessCollection {
             guard snapshot.authority == .appleContainerizationRuntimeList else { throw RuntimeInventoryError.invalidAuthority }
         case .appleContainerCLI:
             snapshot = try await adapter.inventory()
-            guard snapshot.authority == .appleContainerCLIRuntimeList else { throw RuntimeInventoryError.invalidAuthority }
+            guard snapshot.authority.allowsAppleContainerCLIObservation(allowRecording: allowRecordingInventory) else {
+                throw RuntimeInventoryError.invalidAuthority
+            }
         default:
             throw RuntimeInventoryError.invalidAuthority
         }

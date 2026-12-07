@@ -346,6 +346,7 @@ public enum HostwrightDaemonMain {
         reconciliationDriver: any DaemonReconciliationDriving,
         shutdownToken: DaemonShutdownToken,
         controlServiceFactory: (@Sendable (DaemonConfiguration) throws -> any DaemonControlServing)?,
+        startsWorkerNetworkHelper: Bool = true,
         readConfiguration: @escaping @Sendable (
             String, DaemonConfigurationTargetKind, DaemonConfigurationTarget?
         ) throws -> DaemonConfigurationSnapshot = SecureDaemonConfigurationReader.read
@@ -357,7 +358,7 @@ public enum HostwrightDaemonMain {
                 shutdownToken: shutdownToken,
                 configurationMonitor: configurationMonitor
             )
-            let runner = DaemonLoopRunner(
+            var runner = DaemonLoopRunner(
                 configuration: configuration,
                 runtimeAdapter: runtimeAdapter,
                 reconciliationDriver: reconciliationDriver,
@@ -369,6 +370,7 @@ public enum HostwrightDaemonMain {
                 readConfig: { try String(contentsOfFile: $0, encoding: .utf8) },
                 readConfiguration: readConfiguration
             )
+            runner.startsWorkerNetworkHelper = startsWorkerNetworkHelper
             let summary = try await runner.run()
             return DaemonProcessResult(
                 standardOutput: """

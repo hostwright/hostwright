@@ -9,7 +9,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-from zipfile import BadZipFile, ZipFile
+from zipfile import BadZipFile, ZipFile, ZipInfo
 
 
 LITERAL_MARKERS = ("hostwright-test-recording-v1", "test-recording-runtime-ledger")
@@ -63,7 +63,8 @@ def scan_archive(archive: Path, artifact_id: str) -> tuple[int, list[str]]:
             if member.filename in seen:
                 raise ValueError(f"duplicate archive member: {member.filename}")
             seen.add(member.filename)
-            if member.is_dir() or stat.S_ISLNK(member.external_attr >> 16):
+            file_type = stat.S_IFMT(member.external_attr >> 16)
+            if member.is_dir() or file_type not in (0, stat.S_IFREG):
                 continue
             with package.open(member) as source:
                 magic = source.read(4)
@@ -115,15 +116,20 @@ def self_test() -> None:
             package.write(Path(directory) / "clean", "fixture/bin/hostwright-control")
         if scan_archive(archive, "fixture") != (2, []):
             raise ValueError("archive fixture rejected a clean release")
-        with ZipFile(archive, "w") as package:
-            package.writestr("fixture/bin/hostwrightd", "not a Mach-O binary")
-        try:
-            scan_archive(archive, "fixture")
-        except ValueError as error:
-            if "regular Mach-O daemon" not in str(error):
-                raise
-        else:
-            raise ValueError("archive fixture accepted a missing Mach-O daemon")
+        for file_type in (stat.S_IFREG, stat.S_IFLNK, stat.S_IFIFO):
+            with ZipFile(archive, "w") as package:
+                member = ZipInfo("fixture/bin/hostwrightd")
+                member.create_system = 3
+                member.external_attr = (file_type | 0o600) << 16
+                content = b"not a Mach-O binary" if file_type == stat.S_IFREG else (Path(directory) / "clean").read_bytes()
+                package.writestr(member, content)
+            try:
+                scan_archive(archive, "fixture")
+            except ValueError as error:
+                if "regular Mach-O daemon" not in str(error):
+                    raise
+            else:
+                raise ValueError("archive fixture accepted an invalid daemon entry")
     print("test-runtime artifact self-test passed for binary and archive fixtures")
 
 

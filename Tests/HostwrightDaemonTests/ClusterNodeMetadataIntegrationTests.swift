@@ -3,6 +3,7 @@ import HostwrightCLI
 import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 import HostwrightScheduler
 @testable import HostwrightState
 import XCTest
@@ -51,6 +52,12 @@ final class ClusterNodeMetadataIntegrationTests: XCTestCase {
             XCTAssertEqual(retained.taints?.map(\.effect), [.noSchedule])
             XCTAssertEqual(try fixture.roster.load(nameOrUUID: "neighbor")?.labels, [:])
             XCTAssertEqual(try fixture.roster.load(nameOrUUID: "neighbor")?.taints, [])
+            let changes = try fixture.store.events.loadAll().filter { $0.type == ClusterEventKind.nodeMetadataChanged.rawValue }
+            XCTAssertEqual(changes.count, 7)
+            let payloads = try changes.map { try XCTUnwrap(ClusterEventPayload.decode($0)) }
+            XCTAssertEqual(Set(payloads.map(\.nodeUUID)), [fixture.worker])
+            XCTAssertEqual(Set(payloads.map(\.clusterOperationUUID)).count, 7)
+            XCTAssertFalse(changes.contains { $0.payloadJSONRedacted.contains("compile") || $0.payloadJSONRedacted.contains("pool") })
         }
     }
 

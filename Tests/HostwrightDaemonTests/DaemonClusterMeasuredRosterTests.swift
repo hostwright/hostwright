@@ -1097,6 +1097,16 @@ struct MeasuredWorkerLink: Sendable {
             return (controlLeaf, trust)
         }
         _ = try await workerTask.value
+        for state in [restored, workerStore] {
+            try state.withValidatedConnection(readOnly: true) { connection in
+                let traces = try connection.query("""
+                    SELECT json_extract(payload_json_redacted, '$.clusterOperationUUID'),
+                           json_extract(payload_json_redacted, '$.nodeUUID')
+                    FROM event_ledger WHERE type = 'cluster.link.restore-inventory'
+                    """)
+                XCTAssertEqual(traces, [[request.recoveryUUID.uuidString.uppercased(), workerID.uuidString.uppercased()]])
+            }
+        }
         XCTAssertEqual(try repository.pendingRequests().map(\.workerNodeUUID), [offline.workerID])
         XCTAssertNil(try ClusterWorkerRemovalRepository(store: restored).controlAuthority())
         try restored.withValidatedConnection(readOnly: true) { connection in
@@ -1175,7 +1185,7 @@ struct MeasuredWorkerLink: Sendable {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
         readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
-        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -1212,7 +1222,7 @@ struct MeasuredWorkerLink: Sendable {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
         readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
-        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)

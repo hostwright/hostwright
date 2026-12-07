@@ -241,7 +241,7 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(query.target.targetNodeUUID, worker.workerID)
                 logRequests.withLock { $0.append(query.target.operationUUID) }
                 return .tail(try ClusterReplicaLogTail(lineLimit: query.lineLimit, raw: "web ready\n"))
-            }, collectEvents: { request, _ in
+            }, collectEvents: { request, _, _ in
                 XCTAssertEqual(request.targetNodeUUID, worker.workerID)
                 return .page(try ClusterRemoteEventPage.readWorker(store: workerStore, node: worker.workerID, after: request.after))
             }, workerExecutionAudit: workerAudit(index)) { session, _ in

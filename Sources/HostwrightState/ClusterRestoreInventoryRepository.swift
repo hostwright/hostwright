@@ -208,6 +208,7 @@ package struct ClusterRestoreInventoryRepository: Sendable {
                         node_membership_epoch = excluded.node_membership_epoch, next_project_uuid = excluded.next_project_uuid,
                         last_page_sha256 = excluded.last_page_sha256
                     """, bindings: scope + [.int64(page.workerMembershipEpoch), page.nextProjectUUID.map { .text(key($0)) } ?? .null, .text(digest)])
+                try EventLedger.insertRestoreInventoryTrace(request, recordedBy: request.controlNodeUUID, timestamp: now, on: connection)
             }
         }
     }
@@ -296,7 +297,7 @@ package struct ClusterWorkerRestoreInventoryRepository: Sendable {
         guard request.clusterUUID == credential.clusterUUID, request.controlNodeUUID == credential.controlNodeUUID,
               request.workerNodeUUID == credential.nodeUUID, let timestamp = ClusterNodeRepository.milliseconds(now),
               credential.expiresAtMilliseconds > timestamp else { throw ClusterRestoreInventoryError.invalidWorker }
-        return try store.withValidatedConnection(readOnly: true) { connection in
+        return try store.withValidatedConnection { connection in
             try connection.transaction {
                 guard try ClusterWorkerMembershipRepository(store: store).workerCredential(on: connection) == credential else {
                     throw ClusterRestoreInventoryError.invalidWorker
@@ -330,7 +331,10 @@ package struct ClusterWorkerRestoreInventoryRepository: Sendable {
                                                         manifestSHA256: manifest, placementMapSHA256: map, nodePlanSHA256: plan)
                 }
                 let next = rows.count > bindings.count ? bindings.last?.projectUUID : nil
-                return try .init(request: request, workerMembershipEpoch: credential.membershipEpoch, entries: bindings, nextProjectUUID: next)
+                let page = try ClusterRestoreInventoryPage(request: request, workerMembershipEpoch: credential.membershipEpoch,
+                                                           entries: bindings, nextProjectUUID: next)
+                try EventLedger.insertRestoreInventoryTrace(request, recordedBy: credential.nodeUUID, timestamp: now, on: connection)
+                return page
             }
         }
     }

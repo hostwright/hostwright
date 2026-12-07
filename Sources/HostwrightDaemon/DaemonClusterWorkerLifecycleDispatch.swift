@@ -231,7 +231,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         do {
             let link = try currentLink(node: node, authority: authority)
             let report = try await link.session.acceptedGeneration(
-                .init(targetNodeUUID: node, projectUUID: binding.projectUUID), timeout: .seconds(5)
+                .init(targetNodeUUID: node, projectUUID: binding.projectUUID, clusterOperationUUID: request.operationUUID),
+                timeout: .seconds(5)
             )
             return try currentLink(node: node, authority: authority).id == link.id
                 && report?.matches(binding, operationUUID: request.operationUUID) == true

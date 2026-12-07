@@ -154,6 +154,8 @@ package struct ClusterNodeMetadataRepository: Sendable {
                 try connection.run("""
                     UPDATE cluster_nodes SET labels_json = ?, taints_json = ? WHERE node_uuid = ?
                     """, bindings: [.text(encoded.labels), .text(encoded.taints), node])
+                let event = try EventLedger.clusterRecord(.nodeMetadataChanged, operation: ClusterOperationContext(), nodeUUID: nodeUUID)
+                try EventLedger.insert(event.redacted(), on: connection)
             }
         }
     }

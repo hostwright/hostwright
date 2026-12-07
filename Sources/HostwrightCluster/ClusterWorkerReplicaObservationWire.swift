@@ -13,7 +13,7 @@ enum ClusterWorkerReplicaObservationWire {
 
         func validate(for request: ClusterWorkerReadinessCollection) throws {
             guard requestUUID == request.requestUUID, samples.map(\.target) == request.targets,
-                  samples.compactMap(\.observation).allSatisfy({ $0.observedAtMilliseconds > 0 }) else {
+                  samples.allSatisfy(\.isValid) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
         }

@@ -196,7 +196,8 @@ Mac. Each record identifies the replica placement, assignment generation,
 and native instance when the worker can verify it. Use `nextReplicaOffset`
 with `--from-replica` to advance. A cached observation for the same assignment
 and enrolled credential keeps its original timestamp and appears as
-`last-known` while the worker is disconnected.
+`last-known` while the worker is disconnected. A newer authoritative inventory
+that cannot verify the replica replaces the older status with `unavailable`.
 
 Run `hostwright logs <service> --cluster --project <name-or-uuid> --replica 0
 --tail 100 --json` to read a bounded, redacted tail from the current native

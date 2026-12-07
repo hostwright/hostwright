@@ -343,14 +343,14 @@ extension ClusterAssignedReadinessCollection {
             }
             guard matching.count == 1, let owner = matching.first, let resource = UUID(uuidString: owner.resourceUUID),
                   let native = Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID, promoted: promoted) else {
-                return ClusterReplicaObservation(target: target, observation: nil)
+                return ClusterReplicaObservation(target: target, observation: nil, unavailableAtMilliseconds: timestamp)
             }
             let identity = RuntimeServiceIdentity(projectName: projectName, serviceName: replica.serviceName,
                 instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)")
             let labels = Dictionary(native.labels.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
             guard labels.count == native.labels.count,
                   RuntimeManagedResourceIdentity.labelsMatch(labels, identity: identity, resourceIdentifier: owner.resourceIdentifier) else {
-                return ClusterReplicaObservation(target: target, observation: nil)
+                return ClusterReplicaObservation(target: target, observation: nil, unavailableAtMilliseconds: timestamp)
             }
             return ClusterReplicaObservation(target: target, observation: .init(
                 lifecycle: native.lifecycle, resourceUUID: resource, health: native.health,

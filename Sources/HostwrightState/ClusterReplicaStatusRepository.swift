@@ -3,8 +3,9 @@ import HostwrightControlPlane
 
 package struct ClusterReplicaStatusRepository: Sendable {
     private struct Cached: Codable {
-        let value: ClusterReplicaObservation.Native
+        let value: ClusterReplicaObservation.Native?
         let serverSHA256: String
+        let unavailableAtMilliseconds: Int64?
     }
 
     private let store: SQLiteStateStore
@@ -28,16 +29,17 @@ package struct ClusterReplicaStatusRepository: Sendable {
                 }
                 var accepted: [ClusterReplicaObservation] = []
                 for sample in observations {
-                    guard sample.target.projectUUID == project, sample.target.nodeUUID == node,
+                    guard sample.isValid, sample.target.projectUUID == project, sample.target.nodeUUID == node,
                           sample.target.assignmentGeneration == binding.generation else { throw ClusterAssignmentStateError.invalidBinding }
-                    guard let value = sample.observation else { continue }
-                    guard value.observedAtMilliseconds > 0,
-                          value.observedAtMilliseconds >= receivedAt - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds,
-                          value.observedAtMilliseconds <= receivedAt + ClusterDependencyFactRepository.maximumClockLeadMilliseconds
+                    guard let sampledAt = sample.observation?.observedAtMilliseconds ?? sample.unavailableAtMilliseconds,
+                          sampledAt >= receivedAt - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds,
+                          sampledAt <= receivedAt + ClusterDependencyFactRepository.maximumClockLeadMilliseconds
                     else { continue }
                     let key = sample.target.placementID.uuidString.lowercased()
                     let path = "$.\"\(key)\""
-                    let encoded = String(decoding: try ControlPlaneCanonicalJSON.encode(Cached(value: value, serverSHA256: serverSHA256)), as: UTF8.self)
+                    let cached = Cached(value: sample.observation, serverSHA256: serverSHA256,
+                                        unavailableAtMilliseconds: sample.unavailableAtMilliseconds)
+                    let encoded = String(decoding: try ControlPlaneCanonicalJSON.encode(cached), as: UTF8.self)
                     try connection.run("""
                         INSERT INTO cluster_received_project_status
                             (project_uuid, node_uuid, assignment_uuid, observed_at_ms, received_at_ms, observation_json)
@@ -51,12 +53,14 @@ package struct ClusterReplicaStatusRepository: Sendable {
                                 ELSE excluded.observation_json END
                         WHERE assignment_uuid != excluded.assignment_uuid
                             OR json_extract(observation_json, ?) IS NOT ?
-                            OR COALESCE(json_extract(observation_json, ?), 0) <= excluded.observed_at_ms
+                            OR (COALESCE(json_extract(observation_json, ?), 0) < excluded.observed_at_ms
+                                AND COALESCE(json_extract(observation_json, ?), 0) <= excluded.observed_at_ms)
                         """, bindings: [
                             ClusterInitialUpJournal.key(project), ClusterInitialUpJournal.key(node),
-                            ClusterInitialUpJournal.key(binding.assignmentUUID), .int64(value.observedAtMilliseconds),
+                            ClusterInitialUpJournal.key(binding.assignmentUUID), .int64(sampledAt),
                             .int64(receivedAt), .text(key), .text(encoded), .text(path), .text(encoded),
-                            .text(path + ".serverSHA256"), .text(serverSHA256), .text(path + ".value.observedAtMilliseconds")
+                            .text(path + ".serverSHA256"), .text(serverSHA256), .text(path + ".unavailableAtMilliseconds"),
+                            .text(path + ".value.observedAtMilliseconds")
                         ])
                     if try connection.query("SELECT changes()") == [["1"]] { accepted.append(sample) }
                 }
@@ -89,14 +93,15 @@ package struct ClusterReplicaStatusRepository: Sendable {
                         """, bindings: [.text(path), ClusterInitialUpJournal.key(project), ClusterInitialUpJournal.key(node),
                                         ClusterInitialUpJournal.key(binding.assignmentUUID)])
                     guard let encoded = rows.first?.first ?? nil,
-                          let cached = try? JSONDecoder().decode(Cached.self, from: Data(encoded.utf8)) else { return nil }
+                          let cached = try? JSONDecoder().decode(Cached.self, from: Data(encoded.utf8)),
+                          let value = cached.value else { return nil }
                     do {
                         try ClusterWorkerRemovalRepository.requireActiveWorker(node, authority: authority,
                             presentedLeaf: .server(cached.serverSHA256), nowMilliseconds: timestamp, on: connection)
                     } catch ClusterWorkerRemovalError.workerDenied {
                         return nil
                     }
-                    return ClusterReplicaObservation(target: target, observation: cached.value)
+                    return ClusterReplicaObservation(target: target, observation: value)
                 }
             }
         }

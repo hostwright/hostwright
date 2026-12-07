@@ -14,27 +14,30 @@ import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterDownTests: XCTestCase {
+    private enum Scenario { case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus }
+    private enum StatusSample { case current, unavailable(Int64), earlier(Int64) }
+
     func testConfirmedDownResumesAReopenedControllerAfterTheFirstWorkerLosesItsReply() async throws {
         try await exerciseDown()
     }
 
     func testDownRetainsItsWaitWhenTheDependencyLinkRetiresDuringDelivery() async throws {
-        try await exerciseDown(retireSourceDuringDelivery: true)
+        try await exerciseDown(.retiredDependency)
     }
 
     func testClusterStatusKeepsTheOriginalObservationTimestampWhenAWorkerDisconnects() async throws {
-        try await exerciseDown(onlyCheckRetainedStatus: true)
+        try await exerciseDown(.retainedStatus)
     }
 
     func testClusterStatusWithholdsWorkerObservationWhenAuthorizationChangesDuringTheRead() async throws {
-        try await exerciseDown(onlyCheckStatusAuthorization: true)
+        try await exerciseDown(.changedStatusAuthorization)
     }
 
-    private func exerciseDown(
-        retireSourceDuringDelivery: Bool = false,
-        onlyCheckRetainedStatus: Bool = false,
-        onlyCheckStatusAuthorization: Bool = false
-    ) async throws {
+    func testClusterStatusKeepsNewerUnavailabilityAfterAnOlderReplyAndDisconnect() async throws {
+        try await exerciseDown(.unavailableStatus)
+    }
+
+    private func exerciseDown(_ scenario: Scenario = .down) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-down-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -96,8 +99,9 @@ final class DaemonClusterDownTests: XCTestCase {
             var changeOperatorGeneration = false
             var changeStatusOperatorGeneration = false
             var retireSourceOnDelivery = false
+            var secondWorkerStatus: StatusSample = .current
         }
-        let observed = Mutex(WorkerEvidence(retireSourceOnDelivery: retireSourceDuringDelivery))
+        let observed = Mutex(WorkerEvidence(retireSourceOnDelivery: scenario == .retiredDependency))
         let nativeInstances = [UUID(), UUID()]
         let logRequests = Mutex<[UUID]>([])
         let readAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
@@ -197,11 +201,15 @@ final class DaemonClusterDownTests: XCTestCase {
                     }
                 }
                 return request.targets.map { target in
-                    let observation: ClusterReplicaObservation.Native? = request.operationUUID == previousOperation
-                        ? .init(lifecycle: .running, resourceUUID: target.placementID, health: .init(availability: .notConfigured),
-                                observedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1_000), runtimeInstanceUUID: nativeInstances[index])
-                        : nil
-                    return .init(target: target, observation: observation)
+                    guard request.operationUUID == previousOperation else { return .init(target: target, observation: nil) }
+                    let sampledAt: Int64
+                    switch index == 1 ? observed.withLock({ $0.secondWorkerStatus }) : .current {
+                    case .current: sampledAt = Int64(Date().timeIntervalSince1970 * 1_000)
+                    case .unavailable(let timestamp): return .init(target: target, observation: nil, unavailableAtMilliseconds: timestamp)
+                    case .earlier(let timestamp): sampledAt = timestamp
+                    }
+                    return .init(target: target, observation: .init(lifecycle: .running, resourceUUID: target.placementID,
+                        health: .init(availability: .notConfigured), observedAtMilliseconds: sampledAt, runtimeInstanceUUID: nativeInstances[index]))
                 }
             }, readReplicaLogs: { query, _ in
                 XCTAssertEqual(query.target.operationUUID, previousOperation)
@@ -293,7 +301,7 @@ final class DaemonClusterDownTests: XCTestCase {
                     [try XCTUnwrap(record.requestID), try XCTUnwrap(record.operationRef), record.payloadDigest]
                 }
                 XCTAssertEqual(try Set(controlObservations.map(receipt)), try Set(workerObservations.map(receipt)))
-                if onlyCheckStatusAuthorization {
+                if scenario == .changedStatusAuthorization {
                     observed.withLock { $0.changeStatusOperatorGeneration = true }
                     let rejected = try read(["status"], state: store)
                     XCTAssertFalse(observed.withLock { $0.changeStatusOperatorGeneration })
@@ -302,7 +310,28 @@ final class DaemonClusterDownTests: XCTestCase {
                     XCTAssertEqual(try observedRecords(readAudit).count, controlObservations.count)
                     return
                 }
-                if onlyCheckRetainedStatus {
+                if scenario == .unavailableStatus {
+                    let node = workers[1].workerID.uuidString.lowercased()
+                    func replica(_ rows: [[String: Any]]) throws -> [String: Any] {
+                        try XCTUnwrap(rows.first { ($0["nodeUUID"] as? String)?.lowercased() == node })
+                    }
+                    let original = try XCTUnwrap(try replica(activeReplicas)["observation"] as? [String: Any])
+                    let sampledAt = try XCTUnwrap(original["observedAtMilliseconds"] as? Int64)
+                    func requireUnavailable(_ state: SQLiteStateStore) throws {
+                        let rows = try XCTUnwrap(try projectStatus(state)["replicas"] as? [[String: Any]])
+                        let result = try replica(rows)
+                        XCTAssertEqual(result["observationStatus"] as? String, "unavailable")
+                        XCTAssertTrue(result["observation"] is NSNull)
+                    }
+                    observed.withLock { $0.secondWorkerStatus = .unavailable(sampledAt + 1) }
+                    try requireUnavailable(store)
+                    observed.withLock { $0.secondWorkerStatus = .earlier(sampledAt) }
+                    try requireUnavailable(store)
+                    links.discardAbsent([workers[0].workerID])
+                    try requireUnavailable(SQLiteStateStore(configuration: store.configuration))
+                    return
+                }
+                if scenario == .retainedStatus {
                     let disconnected = workers[1].workerID
                     func replica(_ replicas: [[String: Any]]) throws -> [String: Any] {
                         try XCTUnwrap(replicas.first { ($0["nodeUUID"] as? String).flatMap(UUID.init(uuidString:)) == disconnected })
@@ -394,7 +423,7 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 0)
                 XCTAssertEqual(observed.withLock { $0.effects }, [0])
                 let retry = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
-                if retireSourceDuringDelivery {
+                if scenario == .retiredDependency {
                     XCTAssertEqual(retry.exitCode, CLIExitCode.partialFailure.rawValue, retry.standardError + retry.standardOutput)
                     XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 1)
                     XCTAssertEqual(observed.withLock { $0.effects }, [0])

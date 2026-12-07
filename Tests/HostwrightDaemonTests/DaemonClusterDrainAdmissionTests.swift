@@ -621,8 +621,8 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
 
                 cordonDuringSourcePreview.withLock { $0 = true }
                 do {
-                    _ = try await drain.preview(project: project, node: source.workerID, output: .json)
-                    XCTFail("A destination cordoned during source planning invalidates the measured preview.")
+                    let preview = try await drain.preview(project: project, node: source.workerID, output: .json)
+                    XCTFail("Expected the concurrent cordon to invalidate the measured preview. \(preview.standardOutput)")
                 } catch let diagnostic as HostwrightDiagnostic {
                     XCTAssertEqual(diagnostic.code, .daemonConflict)
                     XCTAssertTrue(diagnostic.message.contains("Destination worker admission changed"))

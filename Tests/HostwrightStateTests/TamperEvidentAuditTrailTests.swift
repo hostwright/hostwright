@@ -160,7 +160,9 @@ final class TamperEvidentAuditTrailTests: XCTestCase {
         deduplicationKey: "dedup:one"
       )
       let first = try trail.append(original)
+      let second = try trail.append(input(requestID: "request-2", action: .operation))
       XCTAssertEqual(try trail.append(original).identifier, first.identifier)
+      XCTAssertEqual(trail.verify().databaseHead?.segmentID, second.segmentID)
 
       let conflicts = [
         AuditAppendInput(subjectID: "owner", requestID: "request-1", target: "project:two", action: .authorization, outcome: "allowed", reasonCode: "roleAllowed", policyRef: "policy:one", planRef: "plan:one", approvalRef: "approval:one", operationRef: "operation:one", pluginRef: "plugin:one", payloadDigest: original.payloadDigest, deduplicationKey: "dedup:one"),
@@ -178,7 +180,7 @@ final class TamperEvidentAuditTrailTests: XCTestCase {
           )
         }
       }
-      XCTAssertEqual(trail.verify().recordCount, 1)
+      XCTAssertEqual(trail.verify().recordCount, 2)
     }
   }
 
@@ -290,6 +292,7 @@ final class TamperEvidentAuditTrailTests: XCTestCase {
       }
       XCTAssertEqual(trail.verify().health, .tampered)
       XCTAssertThrowsError(try trail.exportVerified())
+      XCTAssertThrowsError(try trail.append(input(requestID: "request-4", action: .operation)))
     }
   }
 

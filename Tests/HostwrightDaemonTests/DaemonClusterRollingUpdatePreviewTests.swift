@@ -666,7 +666,8 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                                 assignment: try XCTUnwrap(bindings[worker.workerID]), serverSHA256: link.target.serverSHA256,
                                 receivedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000))
                         }
-                        let expiryTimeoutSeconds = 4
+                        // Give the authenticated expiry check its full seven-second RPC budget.
+                        let expiryTimeoutSeconds = 8
                         let shortApproval = try ClusterRollingUpdateApproval(operation: saved, authority: authority,
                             desiredManifestSHA256: approval.desiredManifestSHA256, subjectID: owner, operatorGeneration: 1,
                             timeoutSeconds: expiryTimeoutSeconds, parallelism: 2, targets: [approvedTarget])
@@ -681,12 +682,20 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                             let body = try JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any]
                             return body?["status"] as? String
                         }
-                        let held = try applyExpiredApproval()
-                        XCTAssertEqual(held, "held")
+                        links.discard(try XCTUnwrap(links.link(for: firstWorker)))
+                        XCTAssertEqual(try applyExpiredApproval(), "held")
                         XCTAssertEqual(try repository.unsettled(operation: saved, authority: authority, now: Date()).count, 1)
-                        withholdExpiryProof.withLock { $0 = false }
-                        let abandoned = try applyExpiredApproval()
-                        XCTAssertEqual(abandoned, "expiredUnopened")
+                        try await workers[0].withSession(
+                            workerStore: workerStores[0], planRollingUpdate: planUpdate(workers[0]),
+                            prepareRollingUpdate: prepareUpdate(firstWorker), executeRollingUpdate: executeUpdate(),
+                            collectReadiness: observe(workers[0]), pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[0]
+                        ) { recovery, timeout in
+                            _ = try await register(workers[0], session: recovery, timeout: timeout)
+                            XCTAssertEqual(try applyExpiredApproval(), "held")
+                            XCTAssertEqual(try repository.unsettled(operation: saved, authority: authority, now: Date()).count, 1)
+                            withholdExpiryProof.withLock { $0 = false }
+                            XCTAssertEqual(try applyExpiredApproval(), "expiredUnopened")
+                        }
                         XCTAssertTrue(try repository.unsettled(operation: saved, authority: authority, now: Date()).isEmpty)
                         XCTAssertEqual(try repository.latestAbandonedApproval(operation: saved, authority: authority, now: Date()), digest)
                         XCTAssertTrue(executedNodes.withLock { $0.isEmpty })
@@ -711,8 +720,8 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                             XCTAssertEqual(executedNodes.withLock { $0.count }, index + 1)
                         }
                         let (finished, finishedWave) = try executePreview()
-                        XCTAssertEqual(finished.exitCode, 0)
-                        XCTAssertEqual(finishedWave["status"] as? String, "unchanged")
+                        XCTAssertEqual(finished.exitCode, 0, finished.standardOutput)
+                        XCTAssertEqual(finishedWave["status"] as? String, "unchanged", finished.standardOutput)
                         XCTAssertTrue(try ClusterDisruptionPermitRepository(store: control).unsettled(
                             operation: saved, authority: authority, now: Date()).isEmpty)
                         let reopened = SQLiteStateStore(configuration: control.configuration)

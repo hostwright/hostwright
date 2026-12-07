@@ -255,9 +255,9 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(query.target.targetNodeUUID, worker.workerID)
                 logRequests.withLock { $0.append(query.target.operationUUID) }
                 return .tail(try ClusterReplicaLogTail(lineLimit: query.lineLimit, raw: "web ready\n"))
-            }, collectEvents: { request, _, _ in
+            }, collectEvents: { request, _, operation in
                 XCTAssertEqual(request.targetNodeUUID, worker.workerID)
-                return .page(try ClusterRemoteEventPage.readWorker(store: workerStore, node: worker.workerID, after: request.after))
+                return try DaemonClusterRemoteEvents.workerPage(request, store: workerStore, operationUUID: operation)
             }, workerExecutionAudit: workerAudit(index)) { session, _ in
                 try links.register(.init(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
                     serverSHA256: session.worker.certificateSHA256), authority: authority, session: session),
@@ -588,14 +588,44 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(controllerUnconfirmed.map(\.requestID), workerUnconfirmed.map(\.requestID))
                 try requireDownReadScope(reopened, operation: plan.operationUUID)
                 let collector = DaemonClusterRemoteEvents(store: reopened, links: links)
-                let retained = ClusterRemoteEventRepository(store: reopened)
                 let activeLinks = links.snapshot()
                 XCTAssertEqual(Set(activeLinks.map(\.target.nodeUUID)), Set(workers.map(\.workerID)))
+                for link in activeLinks { try await collector.collect(link) }
+
+                let eventStore = SQLiteStateStore(configuration: reopened.configuration)
+                let recoveredCollector = DaemonClusterRemoteEvents(store: eventStore, links: links)
+                let eventAuthorization = DaemonClusterInitialUpAuthorization(
+                    store: eventStore, rbac: RBACAuthorizationEngine(repository: eventStore.rbac),
+                    admission: AdmissionPolicyEngine(repository: eventStore.admission)
+                )
+                var eventEnvironment = environment(eventStore)
+                _ = HostwrightDaemonControlService.configureClusterControl(role: .control, store: eventStore, clusterKeychain: nil,
+                    links: links, authorization: eventAuthorization, environment: &eventEnvironment)
+                func workerEventPage(node: UUID, after cursor: String? = nil) throws -> [String: Any] {
+                    let worker = node.uuidString.lowercased()
+                    let arguments = ["cluster", "events", "--node", worker, "--output", "json", "--limit", "8"]
+                        + (cursor.map { ["--cursor", $0] } ?? [])
+                    let route = try CLIControlRoute.classify(arguments: arguments)
+                        .withAuthorizationScope(.init(projectIdentifier: nil, resourceIdentifier: worker))
+                    let request = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
+                        operation: route.operation, timeoutMilliseconds: 10_000, body: route.requestBody())
+                    let scoped = eventEnvironment.authorizingClusterLifecycle(as: subject, caller: .init(request: request, actor: actor))
+                    let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: scoped))
+                    let result = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepared))
+                    XCTAssertEqual(result.exitCode, 0, result.standardError)
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+                }
                 for link in activeLinks {
-                    try await collector.collect(link)
-                    let page = try retained.retainedPage(node: link.target.nodeUUID, after: nil, pageSize: 8)
-                    XCTAssertEqual(page.events.filter { $0.event.type == ClusterEventKind.assignmentCompleted.rawValue }
-                        .map(\.clusterOperationUUID), [plan.operationUUID])
+                    let node = link.target.nodeUUID
+                    try await recoveredCollector.collect(link)
+                    let page = try workerEventPage(node: node)
+                    let entries = try XCTUnwrap(page["events"] as? [[String: Any]])
+                    XCTAssertEqual(page["nodeUUID"] as? String, node.uuidString.lowercased())
+                    XCTAssertEqual(entries.filter { $0["type"] as? String == ClusterEventKind.assignmentCompleted.rawValue }
+                        .compactMap { $0["clusterOperationUUID"] as? String }, [plan.operationUUID.uuidString.lowercased()])
+                    let cursor = try XCTUnwrap(page["nextCursor"] as? String)
+                    let next = try workerEventPage(node: node, after: cursor)
+                    XCTAssertTrue(try XCTUnwrap(next["events"] as? [[String: Any]]).isEmpty)
                 }
                 requireSupersededUpRefusal()
             }

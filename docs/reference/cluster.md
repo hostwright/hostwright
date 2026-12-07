@@ -189,6 +189,20 @@ instance fence and restart history. If the restart reply is lost, the worker
 requires inventory evidence of the exact replacement instance before treating
 the attempt as successful.
 
+## Start and stop replicas across the control Mac and workers
+
+On the control Mac, run `hostwright up <path> --cluster --dry-run --json` to
+preview placement and get the `clusterPlanSHA256`. Confirm with
+`hostwright up <path> --cluster --confirm-plan <hash> --json`. Dependencies
+between assigned nodes wait for fresh evidence from the exact prerequisite
+replica. If the result is incomplete, use the returned retry command to resume
+the same plan. Cross-node dependencies on legacy `health` checks are refused.
+
+Preview teardown with `hostwright down <path> --cluster --dry-run --json` and
+confirm with the teardown preview's own digest. Use the same manifest path for
+control-side replicas. Each teardown wave waits for verified stop evidence
+from the dependent replicas before stopping their prerequisites.
+
 ## Inspect cluster replicas
 
 Run `hostwright status --cluster --project <uuid> --json` from the control

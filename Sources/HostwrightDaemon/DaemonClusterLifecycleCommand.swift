@@ -153,6 +153,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
     private let controlEnvironment: (@Sendable (String) -> CLIEnvironment)?
+    private let controlReadiness: ClusterAssignedLiveReadiness
     private let teardown: DaemonClusterDownCommand
     private let pending = Mutex(PendingPreviews())
 
@@ -165,6 +166,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
         self.controlEnvironment = controlEnvironment
+        controlReadiness = ClusterAssignedLiveReadiness(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(
             repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store
         )
@@ -547,7 +549,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
         if let controlEnvironment, let path = entry.options.controlManifestPath {
             let environment = controlEnvironment(entry.options.subject)
             let local = ClusterWorkerLifecyclePlanning(environment: environment)
-            let collector = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
+            let collector = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider,
+                probe: { [controlReadiness] in try await controlReadiness.sample($0) })
             control = .init(collect: { targets, binding, operation in
                 try await collector.collectControlUp(targets, binding: binding, operation: operation, authority: authority,
                                                      authorize: requireAuthorization)

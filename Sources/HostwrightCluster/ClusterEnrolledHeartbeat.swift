@@ -7,7 +7,7 @@ import Synchronization
 
 package enum ClusterEnrolledHeartbeat {
     package enum LinkState: Sendable {
-        case connected, disconnected
+        case connected, heartbeatServed, disconnected
     }
 
     package struct ControlSession: Sendable {
@@ -592,7 +592,7 @@ package enum ClusterEnrolledHeartbeat {
                                     observeReplicas: observeReplicas, readReplicaLogs: readReplicaLogs,
                                     collectEvents: collectEvents, acceptedGeneration: acceptedGeneration,
                                     prepareImage: prepareImage, executionAuditRecorder: executionAuditRecorder,
-                                    restoreInventory: restoreInventory
+                                    restoreInventory: restoreInventory, recordLinkState: recordLinkState
                                 )
                             }
                         } catch {}
@@ -620,7 +620,8 @@ package enum ClusterEnrolledHeartbeat {
         readReplicaLogs: ClusterWorkerReplicaLogsWire.Handler?, collectEvents: ClusterWorkerEventsWire.Handler?,
         acceptedGeneration: ClusterWorkerGenerationWire.Handler?,
         prepareImage: ClusterWorkerImagePullWire.Handler?, executionAuditRecorder: (any ControlSecurityAuditRecording)?,
-        restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)?
+        restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)?,
+        recordLinkState: (@Sendable (LinkState, UUID) -> Void)?
     ) async throws {
         if purpose == .restoreInventory {
             guard marker == restoreInventoryRequest, let restoreInventory,
@@ -635,7 +636,8 @@ package enum ClusterEnrolledHeartbeat {
         }
         switch marker {
         case let request? where purpose == .heartbeat && [capacityRequest, versionedCapacityRequest].contains(request):
-            try await serveReport(on: stream, session: session, versioned: request == versionedCapacityRequest, sample: sample)
+            try await serveReport(on: stream, session: session, versioned: request == versionedCapacityRequest,
+                                  sample: sample, recordLinkState: recordLinkState)
         case ClusterWorkerPlanSliceWire.marker, ClusterWorkerPlanSliceWire.offerMarker:
             guard purpose == .heartbeat, let planSlice else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerPlanSliceWire.serve(
@@ -689,7 +691,8 @@ package enum ClusterEnrolledHeartbeat {
         case let request? where request.first == tracedCapacityRequest.first && purpose == .heartbeat:
             guard let operationUUID = await session.authenticatedChallengeUUID,
                   request == capacityHeader(operationUUID) else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await serveReport(on: stream, session: session, versioned: true, header: request, sample: sample)
+            try await serveReport(on: stream, session: session, versioned: true, header: request,
+                                  sample: sample, recordLinkState: recordLinkState)
         default:
             throw ClusterEnrolledLinkError.invalidHandshake
         }
@@ -697,7 +700,8 @@ package enum ClusterEnrolledHeartbeat {
 
     private static func serveReport(
         on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, versioned: Bool, header: Data = Data(),
-        sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport
+        sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
+        recordLinkState: (@Sendable (LinkState, UUID) -> Void)?
     ) async throws {
         guard try await stream.receiveFrame(maximumPayloadBytes: capacityHeaderBytes) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
@@ -711,5 +715,8 @@ package enum ClusterEnrolledHeartbeat {
         let bytes = try ControlPlaneCanonicalJSON.encode(report)
         try await stream.sendFrame(header + bytes, maximumPayloadBytes: maximumReportBytes)
         try await stream.finishSending()
+        if let recordLinkState, let operationUUID = await session.authenticatedChallengeUUID {
+            recordLinkState(.heartbeatServed, operationUUID)
+        }
     }
 }

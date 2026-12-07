@@ -208,8 +208,9 @@ Set the logs, events, and correlated audit check
 references to `replica-logs.json`, `worker-events.json`, and `control-audit.json`,
 respectively. Attach the remote exec observation separately. The bundle
 checks the log request UUID and the assignment operation UUID in both audit
-exports. It also checks the assignment operation UUID in the worker event
-page. Verify audit signatures with Hostwright before capture.
+exports. The worker event's retained payload must name the same worker and
+assignment, and its cursor and event reference must match the event digest.
+Verify audit signatures with Hostwright before capture.
 
 For S8, use a fresh project with two `web` replicas on distinct nodes.
 Configure an exec readiness probe that tests the workload inside each

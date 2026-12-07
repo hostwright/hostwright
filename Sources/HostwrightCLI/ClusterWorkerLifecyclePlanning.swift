@@ -590,8 +590,9 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 throw HostwrightDiagnostic(code: .secretDenied, message: "A worker assignment requires verified delivery before resolving secrets.")
             }
         }
-        let metadata = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: assignment.binding.projectUUID)
-            .nodeMetadata?.first { $0.nodeUUID == assignment.nodeUUID }
+        let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(assignment.inputs.canonicalPlacementMapJSON.utf8))
+        guard placements.projectUUID == assignment.binding.projectUUID else { throw ClusterAssignmentStateError.invalidBinding }
+        let metadata = placements.nodeMetadata?.first { $0.nodeUUID == assignment.nodeUUID }
         var worker = environment
         worker.lifecycleScheduler = LifecycleSchedulerContext(
             subjectID: scheduler.subjectID, authorize: scheduler.authorize,

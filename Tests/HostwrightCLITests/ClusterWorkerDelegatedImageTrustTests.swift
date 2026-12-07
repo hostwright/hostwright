@@ -58,9 +58,11 @@ final class ClusterWorkerDelegatedImageTrustTests: XCTestCase {
             let placements = ClusterPlacementMap(projectUUID: project, replicas: [
                 .init(serviceName: "web", replicaIndex: 0, nodeUUID: worker, epoch: 1)
             ])
+            let storedMapEncoder = JSONEncoder()
+            storedMapEncoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             let inputs = try ClusterAssignmentRecoveryInputs(
                 canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
-                canonicalPlacementMapJSON: String(decoding: JSONEncoder().encode(placements), as: UTF8.self)
+                canonicalPlacementMapJSON: String(decoding: storedMapEncoder.encode(placements), as: UTF8.self)
             )
             let offer = try ClusterAssignmentOffer(
                 assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(), inputs: inputs

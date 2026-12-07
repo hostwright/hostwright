@@ -52,11 +52,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
             guard try schedule.sha256() == down.scheduleSHA256, schedule.waves.indices.contains(downWave.index) else {
                 throw ClusterAssignmentStateError.invalidBinding
             }
-            let wave = schedule.waves[downWave.index].filter { $0.nodeUUID == assignment.nodeUUID }
-            guard !wave.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
-            wavePlacements = Dictionary(uniqueKeysWithValues: wave.map { ($0.placementID, $0) })
-            earlierPlacements = Dictionary(uniqueKeysWithValues: schedule.waves.prefix(downWave.index).joined()
-                .filter { $0.nodeUUID == assignment.nodeUUID }.map { ($0.placementID, $0) })
+            (wavePlacements, earlierPlacements) = try Self.placements(in: schedule, wave: downWave.index, node: assignment.nodeUUID)
         } else {
             wavePlacements = nil
             earlierPlacements = [:]
@@ -68,18 +64,39 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
 
     init(
         controlAssignment: ClusterAcceptedAssignment, store: SQLiteStateStore, plan: LifecyclePlan,
+        downWave: (schedule: ClusterDownReplicaSchedule, wave: ClusterAssignedDownWave)? = nil,
         validateCurrent: @escaping @Sendable () throws -> Void
     ) throws {
         let scope = try Self.requireScope(plan, assignment: controlAssignment)
         guard controlAssignment.nodeUUID == controlAssignment.controlNodeUUID,
-              plan.command == .up, scope.down == nil, scope.supersededStop == nil, scope.remoteGates.isEmpty else {
+              scope.supersededStop == nil, scope.remoteGates.isEmpty else {
             throw ClusterAssignmentStateError.invalidBinding
         }
+        if let downWave {
+            guard plan.command == .down, let down = scope.down,
+                  down.assignmentUUID == controlAssignment.binding.assignmentUUID,
+                  down.previousAssignmentUUID == downWave.wave.predecessor.assignmentUUID,
+                  try down.scheduleSHA256 == downWave.schedule.sha256() else { throw ClusterAssignmentStateError.invalidBinding }
+            (wavePlacements, earlierPlacements) = try Self.placements(in: downWave.schedule, wave: downWave.wave.index,
+                                                                     node: controlAssignment.nodeUUID)
+        } else {
+            guard plan.command == .up, scope.down == nil else { throw ClusterAssignmentStateError.invalidBinding }
+            wavePlacements = nil
+            earlierPlacements = [:]
+        }
         self.validateCurrent = validateCurrent
-        wavePlacements = nil
-        earlierPlacements = [:]
         facts = ClusterDependencyFactRepository(store: store)
         factScope = nil
+    }
+
+    private static func placements(in schedule: ClusterDownReplicaSchedule, wave index: Int, node: UUID) throws
+        -> (current: [UUID: ClusterOwnershipPlacement], earlier: [UUID: ClusterOwnershipPlacement]) {
+        guard schedule.waves.indices.contains(index) else { throw ClusterAssignmentStateError.invalidBinding }
+        let current = schedule.waves[index].filter { $0.nodeUUID == node }
+        guard !current.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+        let earlier = schedule.waves.prefix(index).joined().filter { $0.nodeUUID == node }
+        return (Dictionary(uniqueKeysWithValues: current.map { ($0.placementID, $0) }),
+                Dictionary(uniqueKeysWithValues: earlier.map { ($0.placementID, $0) }))
     }
 
     private static func requireScope(_ plan: LifecyclePlan, assignment: ClusterAcceptedAssignment) throws -> ClusterLifecyclePlanScope {

@@ -7,7 +7,7 @@ import HostwrightState
 import XCTest
 
 final class ClusterControlSlicePlanningTests: XCTestCase {
-    func testConfirmedControlUpStartsItsReplicaOnceAndFencesDownPreview() throws {
+    func testConfirmedControlUpAndDownExecuteExactEffectsOnce() throws {
         try withFixture { fixture in
             let store = fixture.store
             let identity = try ClusterControlIdentityRepository(store: store).initialize(
@@ -143,6 +143,21 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
+            let confirmedDown = fixture.options(command: .down, dryRun: false, confirmation: downPlan.planSHA256)
+            func executeDown(wave: Int) throws -> LifecycleSagaExecutionResult {
+                try hostwrightWaitForAsync {
+                    try await planner.executeControlDown(options: confirmedDown, binding: downBinding, operationUUID: downOperation,
+                        assignmentGenerations: [node: 2], down: .init(wave: .init(predecessor: binding, index: wave),
+                            schedule: schedule, previousOperation: previous.operationUUID, manifestPath: down.manifestPath,
+                            operatorGeneration: nil), authority: authority, authorize: {})
+                }
+            }
+            XCTAssertThrowsError(try executeDown(wave: 1))
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
+            XCTAssertEqual(try executeDown(wave: 0).status, .succeeded)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied + [.stop])
+            XCTAssertEqual(try executeDown(wave: 0).status, .alreadySucceeded)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied + [.stop])
         }
     }
 

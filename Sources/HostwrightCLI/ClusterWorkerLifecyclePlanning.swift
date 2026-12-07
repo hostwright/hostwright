@@ -178,26 +178,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                     binding: binding, operation: operationUUID, authority: authority, manifestPath: path)
             }
 
-            var control = environment
-            control.lifecycleOperationIdempotencyKeySHA256 = nil
-            control.lifecycleScheduler = LifecycleSchedulerContext(subjectID: scheduler.subjectID, authorize: scheduler.authorize, refresh: {
-                let snapshot = try scheduler.refresh()
-                guard snapshot.capacity.nodeID == assignment.nodeUUID else { throw ClusterAssignmentStateError.invalidAuthority }
-                return snapshot
-            })
-            let inherited = RuntimeActivationAuthority.validator
-            return try RuntimeActivationAuthority.$validator.withValue({
-                try inherited?()
-                try requireCurrent()
-            }) {
-                try requireCurrent()
-                return try LifecycleLiveDriver(environment: control, options: options).execute(
-                    compiled: prepared.compiled, preparation: prepared.preparation, options: options,
-                    cluster: ClusterLifecycleExecutionContext(
-                        assignment: assignment, authority: .control(authority), requireRecoveryAuthority: requireCurrent
-                    )
-                )
-            }
+            return try executeControl(prepared, options: options, scheduler: scheduler, assignment: assignment, authority: authority,
+                                      down: nil, requireCurrent: requireCurrent)
         }
     }
 
@@ -244,6 +226,73 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             throw ClusterAssignmentStateError.staleAssignment
         }
         return plan
+    }
+
+    package func executeControlDown(
+        options: LifecycleCLIOptions, binding: ClusterAssignmentBinding, operationUUID: UUID,
+        assignmentGenerations: [UUID: Int64], down: ClusterControlDownWave, authority: ClusterWorkerRemovalAuthority,
+        authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> LifecycleSagaExecutionResult {
+        guard options.command == .down, !options.dryRun, options.confirmationPlanSHA256 == binding.nodePlanSHA256,
+              options.manifestPath == down.manifestPath, let scheduler = environment.lifecycleScheduler else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let store = SQLiteStateStore(configuration: try hostwrightStateStoreConfiguration(
+            explicitPath: options.stateDatabasePath, environment: environment
+        ))
+        let journal = ClusterInitialUpJournal(store: store)
+        return try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            try authorize()
+            let assignment = try down.requireAssignment(journal: journal, binding: binding, operation: operationUUID, authority: authority)
+            let requireCurrent: @Sendable () throws -> Void = {
+                try authorize()
+                guard try down.requireAssignment(journal: journal, binding: binding, operation: operationUUID, authority: authority) == assignment else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            guard let saved = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256),
+                  saved.operationID == operationUUID.uuidString.lowercased(), saved.planHash == binding.nodePlanSHA256,
+                  saved.fencingToken == binding.fencingToken.uuidString.lowercased() else { throw ClusterAssignmentStateError.staleAssignment }
+            let plan = try LifecyclePersistedIntentCodec.decode(saved.intentJSONRedacted)
+            let scope = ClusterLifecyclePlanScope.Down(assignmentUUID: binding.assignmentUUID, previousAssignmentUUID: down.wave.predecessor.assignmentUUID,
+                previousOperationUUID: down.previousOperation, scheduleSHA256: try down.schedule.sha256())
+            let input = ClusterAssignmentPlanningInput(accepted: assignment)
+            let assigned = try ClusterWorkerPlacementPlanner.placement(
+                for: input, assignmentGenerations: assignmentGenerations, mode: .down, down: scope,
+                bindMountBaseDirectory: manifestBaseDirectory(for: down.manifestPath), namedVolumeSources: namedVolumeSources
+            )
+            guard plan.command == .down, plan.planSHA256 == binding.nodePlanSHA256, plan.clusterScope == assigned.scope,
+                  assigned.scope.remoteGates.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+            let prepared = try restoreAssigned(plan, options: previewOptions(options), input: input, slice: assigned.slice)
+            return try executeControl(prepared, options: options, scheduler: scheduler, assignment: assignment, authority: authority,
+                                      down: down, requireCurrent: requireCurrent)
+        }
+    }
+
+    private func executeControl(
+        _ prepared: (compiled: LifecycleCompiledCommand, preparation: LifecycleCommandPreparation),
+        options: LifecycleCLIOptions, scheduler: LifecycleSchedulerContext, assignment: ClusterAcceptedAssignment,
+        authority: ClusterWorkerRemovalAuthority, down: ClusterControlDownWave?, requireCurrent: @escaping @Sendable () throws -> Void
+    ) throws -> LifecycleSagaExecutionResult {
+        var control = environment
+        control.lifecycleOperationIdempotencyKeySHA256 = nil
+        control.lifecycleScheduler = LifecycleSchedulerContext(subjectID: scheduler.subjectID, authorize: scheduler.authorize, refresh: {
+            let snapshot = try scheduler.refresh()
+            guard snapshot.capacity.nodeID == assignment.nodeUUID else { throw ClusterAssignmentStateError.invalidAuthority }
+            return snapshot
+        })
+        let inherited = RuntimeActivationAuthority.validator
+        return try RuntimeActivationAuthority.$validator.withValue({
+            try inherited?()
+            try requireCurrent()
+        }) {
+            try requireCurrent()
+            return try LifecycleLiveDriver(environment: control, options: options).execute(
+                compiled: prepared.compiled, preparation: prepared.preparation, options: options,
+                cluster: ClusterLifecycleExecutionContext(assignment: assignment, authority: .control(authority),
+                    requireRecoveryAuthority: requireCurrent, controlDown: down)
+            )
+        }
     }
 
     package func executeDownOffer(

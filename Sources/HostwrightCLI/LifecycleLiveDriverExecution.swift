@@ -22,6 +22,7 @@ struct ClusterLifecycleExecutionContext: Sendable {
     let authority: Authority
     var requireRecoveryAuthority: (@Sendable () throws -> Void)? = nil
     var downWave: ClusterAssignedDownWave? = nil
+    var controlDown: ClusterControlDownWave? = nil
 
     var workerAssignment: ClusterAcceptedAssignment? {
         if case .worker = authority { return assignment }
@@ -33,9 +34,12 @@ struct ClusterLifecycleExecutionContext: Sendable {
         case .worker(let session):
             try ClusterWorkerAssignmentJournal(store: store).requireCurrent(assignment, authority: session)
         case .control(let control):
-            guard try ClusterInitialUpJournal(store: store).requireControlAssignment(
-                binding: assignment.binding, operation: assignment.clusterOperationUUID, authority: control
-            ) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+            let journal = ClusterInitialUpJournal(store: store)
+            let current = try controlDown.map {
+                try $0.requireAssignment(journal: journal, binding: assignment.binding,
+                                         operation: assignment.clusterOperationUUID, authority: control)
+            } ?? journal.requireControlAssignment(binding: assignment.binding, operation: assignment.clusterOperationUUID, authority: control)
+            guard current == assignment else { throw ClusterAssignmentStateError.staleAssignment }
         }
     }
 }
@@ -365,9 +369,9 @@ extension LifecycleLiveDriver {
                     )
                 case .control(let control):
                     guard let authorize = cluster.requireRecoveryAuthority else { throw ClusterAssignmentStateError.invalidAuthority }
-                    return try await executor.executeControlUp(
+                    return try await executor.executeControlAssignment(
                         plan: compiled.plan, binding: cluster.assignment.binding, authority: control,
-                        groupID: groupID, lockOwner: "hostwright-control:\(operationID)", authorize: authorize
+                        groupID: groupID, lockOwner: "hostwright-control:\(operationID)", down: cluster.controlDown, authorize: authorize
                     )
                 }
             }

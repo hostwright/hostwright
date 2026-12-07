@@ -15,7 +15,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     }
 
     func testControlReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
-        try await exerciseExactReplicaRead(onControl: true)
+        try await exerciseExactReplicaRead(onControl: true, hasWorkerDependency: true)
     }
 
     func testAppleCLIReadsNamedReplicaAndWithholdsLogsIfContainerTimestampsChange() async throws {
@@ -34,15 +34,22 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
 
     private enum DownInventory { case production, recording }
 
-    private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil) async throws {
+    private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
+                                         hasWorkerDependency: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try store.migrate()
         let worker = try onControl ? nil : workerAuthority(store)
+        let dependency = try hasWorkerDependency ? MeasuredWorkerLink(controlStore: store) : nil
         let control: ClusterWorkerRemovalAuthority?
-        if onControl {
+        if let dependency {
+            control = dependency.authority
+            let workerStore = SQLiteStateStore(path: root.appendingPathComponent("dependency.sqlite").path)
+            try workerStore.migrate()
+            _ = try await dependency.ingestMeasurement(from: workerStore, into: ClusterNodeRepository(store: store))
+        } else if onControl {
             _ = try ClusterControlIdentityRepository(store: store).initialize(
                 productVersion: HostwrightIdentity.version, hasPersistedCredentials: { false }, recover: { _, _ in nil }
             ) { cluster, node in
@@ -57,7 +64,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         let operation = UUID()
         let resource = UUID()
         let fence = UUID()
-        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+        let baseManifest = """
             version: 3
             project: replica
             services:
@@ -66,11 +73,26 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                 resources:
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
-            """))
+            """
+        let dependencyManifest = """
+
+                dependsOn: {db: ready}
+              db:
+                image: local/db:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """
+        let manifest = try ManifestValidator.validated(baseManifest + (dependency == nil ? "" : "\n" + dependencyManifest))
         let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: nodeID, epoch: 1)
         let placementID = try XCTUnwrap(UUID(uuidString: placement.placementID(projectUUID: project)))
-        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement])
-        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
+        let dependencyPlacement = dependency.map { ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: $0.workerID, epoch: 1) }
+        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement] + [dependencyPlacement].compactMap { $0 })
+        let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: control?.controlNodeUUID ?? nodeID)
+        let generations = Dictionary(uniqueKeysWithValues: map.replicas.map { ($0.nodeUUID, Int64(1)) })
+        let gates = try graph.lifecycleGates(for: nodeID, projectUUID: project, generations: generations, direction: .start)
+        if dependency != nil { XCTAssertEqual(gates.count, 1) }
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
             canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(map), as: UTF8.self))
         let identity = RuntimeServiceIdentity(projectName: "replica", serviceName: "web")
         let identifier = RuntimeManagedResourceIdentity.resourceIdentifier(for: identity)
@@ -85,7 +107,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1, manifestSHA256: inputs.manifestSHA256,
             observationSHA256: String(repeating: "a", count: 64), capabilitySHA256: String(repeating: "b", count: 64), nodes: [node],
             clusterScope: .init(nodeUUID: nodeID, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
-                                fencingToken: fence, operationUUID: operation, remoteGates: [])
+                                fencingToken: fence, operationUUID: operation, remoteGates: gates)
         )
         let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
         let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
@@ -96,13 +118,26 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             ), .accepted)
         } else if let control {
             try ClusterControlCapacitySampler(store: store).sample()
-            let row = try XCTUnwrap(ClusterNodeRepository(store: store).load(nameOrUUID: nodeID.uuidString))
-            let pin = ClusterNodeRepository.PlacementPin(name: row.name, metadataDigest: try XCTUnwrap(row.placementMetadataDigest()),
-                                                        report: try XCTUnwrap(row.capacity))
+            let roster = ClusterNodeRepository(store: store)
+            var assignments = [nodeID: binding]
+            if let dependency {
+                let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+                                                       fencingToken: UUID(), inputs: inputs)
+                assignments[dependency.workerID] = try offer.confirmed(nodePlanSHA256: String(repeating: "c", count: 64))
+            }
+            let pins = try Dictionary(uniqueKeysWithValues: assignments.keys.map { node in
+                let row = try XCTUnwrap(roster.load(nameOrUUID: node.uuidString))
+                return (node, ClusterNodeRepository.PlacementPin(name: row.name,
+                    metadataDigest: try XCTUnwrap(row.placementMetadataDigest()), report: try XCTUnwrap(row.capacity)))
+            })
+            let nodePlans = try assignments.map { node, binding in
+                try ClusterNodePlanReference(nodeUUID: node, assignmentGeneration: binding.generation, nodePlanSHA256: binding.nodePlanSHA256)
+            }
+            let commitment = try ClusterPlanCommitment(nodePlans: nodePlans, crossNodeDependencyEdges: Array(graph.dependencies))
             let path = root.appendingPathComponent("hostwright.yaml").path
-            _ = try journal.begin(operation: operation, project: project, planSHA256: plan.planSHA256, inputs: inputs,
+            _ = try journal.begin(operation: operation, project: project, planSHA256: commitment.clusterPlanSHA256, inputs: inputs,
                 options: .init(authority: control, subject: "operator", timeoutSeconds: 30, parallelism: 1, controlManifestPath: path),
-                assignments: [nodeID: binding], placementPins: [nodeID: pin], authority: control)
+                assignments: assignments, placementPins: pins, authority: control)
             try journal.stageControlUpIntent(intent, binding: binding, operation: operation, authority: control, manifestPath: path)
         }
         let timestamp = ISO8601DateFormatter().string(from: Date())
@@ -126,6 +161,9 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             fencingToken: fence.uuidString.lowercased(), clusterPlacement: node.clusterPlacement
         ))
         if let control {
+            if let dependency {
+                try journal.record(operation: operation, project: project, node: dependency.workerID, outcome: .init(status: .executed), authority: control)
+            }
             try journal.record(operation: operation, project: project, node: nodeID, outcome: .init(status: .executed), authority: control)
         }
 

@@ -451,7 +451,7 @@ extension ClusterAssignedReadinessCollection {
             controlNodeUUID: authority.controlNodeUUID, clusterOperationUUID: selected.operation)
         let (_, plan) = try verifiedReplicaPlan(assignment)
         let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
-        guard scope.supersededStop == nil, scope.remoteGates.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+        guard scope.supersededStop == nil else { throw ClusterAssignmentStateError.invalidBinding }
         let predecessorFence: UUID?
         switch (expected.operationKind, plan.command, scope.down) {
         case ("up", .up, nil): predecessorFence = nil

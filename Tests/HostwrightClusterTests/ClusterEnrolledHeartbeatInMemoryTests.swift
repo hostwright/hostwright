@@ -26,6 +26,18 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         }
     }
 
+    func testReadinessAcknowledgmentCarriesTheLifecycleOperation() throws {
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: UUID(), generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let request = ClusterWorkerReadinessDelivery(targetNodeUUID: UUID(), operationUUID: UUID(), binding: binding, facts: [])
+        let data = try ControlPlaneCanonicalJSON.encode(ClusterWorkerReadinessWire.Acknowledgment(request))
+        XCTAssertEqual(try JSONDecoder().decode([String: UUID].self, from: data), [
+            "requestUUID": request.requestUUID,
+            "clusterOperationUUID": request.operationUUID,
+        ])
+    }
+
     func testPinnedNativeLinkAuthenticatesChallengeAndReturnsWorkerCapacity() async throws {
         let timeout = self.timeout
         let fixture = try HeartbeatFixture()

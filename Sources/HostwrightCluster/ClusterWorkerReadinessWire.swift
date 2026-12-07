@@ -37,16 +37,26 @@ package struct ClusterWorkerReadinessDelivery: Codable, Sendable {
 enum ClusterWorkerReadinessWire {
     static let marker = Data([48])
     private static let maximumRequestBytes = 262_144
-    private static let maximumReplyBytes = 64
+    private static let maximumReplyBytes = 128
 
     typealias Handler = @Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void
+
+    struct Acknowledgment: Encodable {
+        let requestUUID: UUID
+        let clusterOperationUUID: UUID
+
+        init(_ request: ClusterWorkerReadinessDelivery) {
+            requestUUID = request.requestUUID
+            clusterOperationUUID = request.operationUUID
+        }
+    }
 
     static func send(_ request: ClusterWorkerReadinessDelivery, on stream: ClusterQUICStream) async throws {
         try request.validate()
         try await stream.sendFrame(marker, maximumPayloadBytes: 1)
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(request), maximumPayloadBytes: maximumRequestBytes)
         try await stream.finishSending()
-        let acknowledgment = Data(request.requestUUID.uuidString.lowercased().utf8)
+        let acknowledgment = try ControlPlaneCanonicalJSON.encode(Acknowledgment(request))
         guard try await stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes) == acknowledgment,
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
@@ -65,7 +75,7 @@ enum ClusterWorkerReadinessWire {
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         try await handler(request, handoff)
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        try await stream.sendFrame(Data(request.requestUUID.uuidString.lowercased().utf8), maximumPayloadBytes: maximumReplyBytes)
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(Acknowledgment(request)), maximumPayloadBytes: maximumReplyBytes)
         try await stream.finishSending()
     }
 }

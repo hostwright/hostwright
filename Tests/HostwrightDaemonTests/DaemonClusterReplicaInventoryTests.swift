@@ -7,9 +7,22 @@ import HostwrightReconciler
 @testable import HostwrightState
 import Synchronization
 import XCTest
+#if HOSTWRIGHT_TEST_RUNTIME
+@testable import HostwrightDaemon
+#endif
 
 final class DaemonClusterReplicaInventoryTests: XCTestCase {
     func testWorkerReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
+        try await verifyReplica(recording: false)
+    }
+
+    #if HOSTWRIGHT_TEST_RUNTIME
+    func testRehearsalReadsRecordedReplicaAndActionsOnlyInRecordingMode() async throws {
+        try await verifyReplica(recording: true)
+    }
+    #endif
+
+    private func verifyReplica(recording: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -81,6 +94,50 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             resourceGeneration: 1, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
             fencingToken: fence.uuidString.lowercased()
         )
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: authority.nodeUUID,
+            placementID: placementID, placementEpoch: 1, assignmentGeneration: binding.generation)
+
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if recording {
+            let runtime = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
+            let capability = try await runtime.capabilitySnapshot()
+            let context = RuntimeMutationContext(
+                providerID: .appleContainerCLI, capabilitySHA256: capability.canonicalSHA256,
+                operationID: operation.uuidString.lowercased(), resourceUUID: evidence.resourceUUID, resourceGeneration: 1,
+                projectResourceUUID: evidence.projectUUID, projectGeneration: 1, providerGeneration: 1,
+                fencingToken: evidence.fencingToken
+            )
+            let confirmation = RuntimeMutationConfirmation(confirmed: true, reason: "rehearsal", context: context)
+            let desired = DesiredRuntimeService(
+                identity: identity, image: "local/web@sha256:" + String(repeating: "a", count: 64)
+            )
+            for action in [PlannedRuntimeActionKind.create, .start] {
+                _ = try await runtime.execute(.init(
+                    kind: action, identity: identity, resourceIdentifier: identifier, isDestructive: false,
+                    summary: action.rawValue, desiredService: desired
+                ), confirmation: confirmation)
+            }
+            let productionReader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime })
+            do {
+                _ = try await productionReader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
+                XCTFail("Production inspection must reject recording inventory.")
+            } catch RuntimeInventoryError.invalidAuthority {}
+
+            let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime }, allowRecordingInventory: true)
+            let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
+            XCTAssertEqual(samples.first?.observation?.lifecycle, .running)
+            XCTAssertNotNil(samples.first?.observation?.runtimeInstanceUUID)
+            let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: authority)
+            XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "Recorded start web")))
+
+            let reopened = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
+            let persisted = try await reopened.inventory()
+            XCTAssertEqual(persisted.authority, .testRecordingRuntimeLedger)
+            XCTAssertEqual(persisted.containers.first?.runtimeID, samples.first?.observation?.runtimeInstanceUUID?.uuidString.lowercased())
+            return
+        }
+        #endif
+
         let originalInstance = UUID()
         let recorded = try inventory(identifier: identifier, runtimeID: originalInstance.uuidString.lowercased(), identity: identity, evidence: evidence)
         let replacement = try inventory(identifier: identifier, runtimeID: UUID().uuidString.lowercased(), identity: identity, evidence: evidence)
@@ -91,9 +148,6 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             }
         }
         let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter })
-        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: authority.nodeUUID,
-            placementID: placementID, placementEpoch: 1, assignmentGeneration: binding.generation)
-
         let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
         let observed = try XCTUnwrap(samples.first?.observation)
         XCTAssertEqual(observed.lifecycle, .running)

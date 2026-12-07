@@ -77,7 +77,7 @@ enum HostwrightTestRuntimeCommand {
         _ = try read(manifestPath, .manifest, nil)
 
         let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
-        let environment = CLIEnvironment(
+        var environment = CLIEnvironment(
             fileExists: { FileManager.default.fileExists(atPath: $0) },
             readTextFile: { try read($0, .manifest, nil).text },
             writeTextFile: { _, _ in throw unsupportedHostEffect },
@@ -96,6 +96,7 @@ enum HostwrightTestRuntimeCommand {
             platformSnapshot: { .current },
             operatingSystemDescription: { ProcessInfo.processInfo.operatingSystemVersionString }
         )
+        environment.clusterWorkerResetRuntimeMode = .isolatedRecording
         return Node(
             configuration: configuration,
             runtime: runtime,

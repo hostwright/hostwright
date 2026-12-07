@@ -607,13 +607,21 @@ enum DaemonClusterHeartbeats {
                 },
                 observeReplicas: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
-                    return try await ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider)
-                        .observeReplicas(request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority)
+                    let collector = ClusterAssignedReadinessCollection(
+                        store: store, runtime: execution.environment.runtimeAdapterForProvider,
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory
+                    )
+                    return try await collector.observeReplicas(
+                        request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority
+                    )
                 },
                 readReplicaLogs: { request, handoff in
                     let target = request.target
                     let authority = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
-                    let collector = ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider)
+                    let collector = ClusterAssignedReadinessCollection(
+                        store: store, runtime: execution.environment.runtimeAdapterForProvider,
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory
+                    )
                     return try await DaemonClusterReplicaLogs.workerRead(request, authority: authority, collector: collector,
                                                                          audit: auditRecorder) {
                         _ = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)

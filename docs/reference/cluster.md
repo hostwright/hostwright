@@ -198,6 +198,13 @@ between assigned nodes wait for fresh evidence from the exact prerequisite
 replica. If the result is incomplete, use the returned retry command to resume
 the same plan. Cross-node dependencies on legacy `health` checks are refused.
 
+Bind mounts, `hostAccess`, and `local-file` or `env-file` secrets restrict a
+service to the control Mac. Placement explanations show which of those
+requirements excluded a worker, even when the manifest prefers that worker.
+Resolve relative bind paths against the control-side manifest directory. A
+service that uses image trust can still run on a worker. The control Mac
+verifies the image and delegates the result for the confirmed worker assignment.
+
 Preview teardown with `hostwright down <path> --cluster --dry-run --json` and
 confirm with the teardown preview's own digest. Use the same manifest path for
 control-side replicas. Each teardown wave waits for verified stop evidence

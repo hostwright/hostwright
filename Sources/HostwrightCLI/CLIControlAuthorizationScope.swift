@@ -97,6 +97,15 @@ public enum CLIControlAuthorizationScopeResolver {
             let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())
         }
+        if case .clusterReplicaLogs(let options) = command {
+            guard let resolve = environment.clusterReplicaLogScope else {
+                return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: nil)
+            }
+            return try resolve(options)
+        }
+        if case .clusterProjectStatus(let options) = command {
+            return CLIControlAuthorizationScope(projectIdentifier: options.project.uuidString.lowercased(), resourceIdentifier: nil)
+        }
         if case .clusterWorkerEvents(let options) = command {
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: options.node.uuidString.lowercased())
         }

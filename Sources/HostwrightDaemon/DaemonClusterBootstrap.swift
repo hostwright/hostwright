@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightCLI
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightCore
 import HostwrightDaemonCore
 import HostwrightState
@@ -9,7 +10,8 @@ import HostwrightState
 extension HostwrightDaemonControlService {
   static func configureClusterControl(
     role: DaemonRole, store: SQLiteStateStore, clusterKeychain: SecKeychain?,
-    links: DaemonClusterControlLinks, authorization: DaemonClusterInitialUpAuthorization, environment: inout CLIEnvironment
+    links: DaemonClusterControlLinks, authorization: DaemonClusterInitialUpAuthorization, auditRecorder: (any ControlSecurityAuditRecording)? = nil,
+    environment: inout CLIEnvironment
   ) -> (ClusterEnrollmentAuthority?, DaemonClusterLifecycleCommand?) {
     environment.initializeCluster = nil
     environment.issueClusterInvitation = nil
@@ -22,6 +24,9 @@ extension HostwrightDaemonControlService {
     environment.clusterRecoveryChange = nil
     environment.runClusterLifecycle = nil
     environment.clusterWorkerEvents = nil
+    environment.clusterProjectStatus = nil
+    environment.clusterReplicaLogScope = nil
+    environment.readClusterReplicaLogs = nil
     environment.pullClusterImage = nil
     environment.previewClusterDrain = nil
     environment.confirmClusterDrain = nil
@@ -46,6 +51,16 @@ extension HostwrightDaemonControlService {
         let page = try ClusterRemoteEventRepository(store: store).retainedPage(node: options.node, after: options.cursor, pageSize: options.limit)
         try authorize()
         return page
+      }
+      if let auditRecorder {
+        let logs = DaemonClusterReplicaLogs(store: store, links: links, authorization: authorization, audit: auditRecorder)
+        environment.clusterReplicaLogScope = { try logs.scope($0) }
+        environment.readClusterReplicaLogs = { try await logs.read($0, caller: $1) }
+      }
+      let status = DaemonClusterProjectStatus(store: store, links: links, auditRecorder: auditRecorder)
+      environment.clusterProjectStatus = { options, caller in
+        let authorize = try authorization.projectStatusFence(options, caller: caller)
+        return try await status.run(options, subject: caller.actor.identifier, authorize: authorize)
       }
       let drain = DaemonClusterDrainAdmission(store: store, links: links)
       environment.previewClusterDrain = { project, node, output in
@@ -96,7 +111,8 @@ extension HostwrightDaemonControlService {
 
   static func clusterHeartbeats(
     store: SQLiteStateStore, control: ClusterEnrollmentAuthority?, worker: DaemonClusterEnrollment.Worker?,
-    links: DaemonClusterControlLinks, lifecycle: DaemonClusterLifecycleCommand?, environment: CLIEnvironment, keychain: SecKeychain?
+    links: DaemonClusterControlLinks, lifecycle: DaemonClusterLifecycleCommand?, environment: CLIEnvironment, keychain: SecKeychain?,
+    auditRecorder: any ControlSecurityAuditRecording
   ) -> Task<Void, Never>? {
     if let control {
       let rotation = keychain.map { ClusterControlCertificateRotation(store: store, keychain: $0) }
@@ -119,7 +135,7 @@ extension HostwrightDaemonControlService {
     return Task {
       await withTaskGroup(of: Void.self) { tasks in
         tasks.addTask {
-          await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation, environment: environment)
+          await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation, environment: environment, auditRecorder: auditRecorder)
         }
         tasks.addTask { await DaemonWorkerLifecycleExecution(store: store, environment: environment).runRecovery(removal: removal, rotation: rotation) }
         await tasks.waitForAll()

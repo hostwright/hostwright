@@ -166,6 +166,27 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
         }
     }
 
+    func testWorkerPageCannotSkipAMalformedClusterEventBeforeValidEvents() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            try worker.append()
+            let cursor = try XCTUnwrap(fixture.receive(worker.read(), from: worker))
+            try worker.store.events.appendClusterEvent(.assignmentCompleted, operation: ClusterOperationContext(), nodeUUID: UUID())
+            let damaged = UUID().uuidString.lowercased()
+            try worker.append(id: damaged)
+            try worker.append()
+            for payload in ["not-json", "{}"] {
+                try worker.change("UPDATE event_ledger SET payload_json_redacted = ? WHERE id = ?", [.text(payload), .text(damaged)])
+                XCTAssertThrowsError(try worker.read(after: cursor)) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .invalidEvent)
+                }
+                XCTAssertEqual(try fixture.cursor(worker), cursor)
+            }
+            try worker.change("DELETE FROM event_ledger WHERE id = ?", [.text(damaged)])
+            XCTAssertEqual(try worker.read(after: cursor).events.count, 1)
+        }
+    }
+
     func testRemoteEventIntakeCannotAdvancePastACorruptSavedAnchor() throws {
         try withFixture { fixture in
             let worker = try fixture.worker()
@@ -173,6 +194,8 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
             let first = try worker.read()
             let anchor = try XCTUnwrap(fixture.receive(first, from: worker))
             let saved = try XCTUnwrap(first.events.first)
+            let idle = try worker.read(after: anchor)
+            XCTAssertTrue(idle.events.isEmpty)
             try worker.append()
             let next = try worker.read(after: anchor)
             let nextCursor = try XCTUnwrap(next.nextCursor)
@@ -182,6 +205,11 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
                     """, bindings: [.text(worker.node.uuidString.lowercased()), .text(anchor)])
             }
             let reopened = ClusterRemoteEventRepository(store: SQLiteStateStore(configuration: fixture.store.configuration))
+            for page in [idle, first] {
+                XCTAssertThrowsError(try reopened.receive(page, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf)) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
+                }
+            }
             XCTAssertThrowsError(try reopened.receive(next, node: worker.node, authority: fixture.authority, serverSHA256: worker.leaf)) {
                 XCTAssertEqual($0 as? ClusterRemoteEventError, .eventDigestMismatch)
             }

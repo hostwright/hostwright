@@ -75,7 +75,19 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
         let rbac = RBACAuthorizationEngine(repository: control.rbac)
         let authorization = DaemonClusterInitialUpAuthorization(store: control, rbac: rbac,
             admission: AdmissionPolicyEngine(repository: control.admission))
-        let logs = DaemonClusterReplicaLogs(store: control, links: links, authorization: authorization, audit: controllerAudit)
+        let retireOperatorOnIssue = Mutex(false)
+        @Sendable func retireOperator() throws {
+            try control.withValidatedConnection { connection in
+                try connection.run("UPDATE peer_identities SET generation = generation + 1 WHERE subject_id = ?",
+                                   bindings: [.text(subject.identifier)])
+            }
+        }
+        let issueAudit = ReplicaLogAuditHook(trail: controllerAudit) { event in
+            if event.reasonCode == "cluster.logs.issued", retireOperatorOnIssue.withLock({ $0 }) {
+                try retireOperator()
+            }
+        }
+        let logs = DaemonClusterReplicaLogs(store: control, links: links, authorization: authorization, audit: issueAudit)
         let webID = web.placementID(projectUUID: project)
         let secretID = secret.placementID(projectUUID: project)
         let retireOperatorOnReply = Mutex(false)
@@ -96,12 +108,7 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
             let entry = try DaemonClusterReplicaLogAudit(query)
             try entry.record(.accepted, subject: authority.controlNodeUUID.uuidString.lowercased(), using: workerAudit)
             try entry.record(.init(result), subject: authority.controlNodeUUID.uuidString.lowercased(), using: workerAudit)
-            if retireOperatorOnReply.withLock({ $0 }) {
-                try control.withValidatedConnection { connection in
-                    try connection.run("UPDATE peer_identities SET generation = generation + 1 WHERE subject_id = ?",
-                                       bindings: [.text(subject.identifier)])
-                }
-            }
+            if retireOperatorOnReply.withLock({ $0 }) { try retireOperator() }
             return result
         }
 
@@ -168,6 +175,14 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
                 }
             }
 
+            retireOperatorOnIssue.withLock { $0 = true }
+            let notDispatched = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepare("web")))
+            XCTAssertNotEqual(notDispatched.exitCode, 0)
+            XCTAssertEqual(notDispatched.standardOutput, "")
+            XCTAssertEqual(try auditRecords(controllerAudit).suffix(2).map(\.outcome), ["issued", "failed"])
+            XCTAssertEqual(try auditRecords(workerAudit).map(\.requestID), workerEntries.map(\.requestID))
+
+            retireOperatorOnIssue.withLock { $0 = false }
             retireOperatorOnReply.withLock { $0 = true }
             let retired = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepare("web")))
             XCTAssertNotEqual(retired.exitCode, 0)
@@ -180,5 +195,16 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
     private func auditRecords(_ audit: TamperEvidentAuditTrail) throws -> [AuditRecord] {
         let bundle = try JSONDecoder().decode(AuditExportBundle.self, from: audit.exportVerified())
         return bundle.records.map(\.record)
+    }
+}
+
+private struct ReplicaLogAuditHook: ControlSecurityAuditRecording {
+    let trail: TamperEvidentAuditTrail
+    let onRecord: @Sendable (ControlSecurityAuditEvent) throws -> Void
+
+    func record(_ event: ControlSecurityAuditEvent) throws -> AuditRecord {
+        let result = try trail.record(event)
+        try onRecord(event)
+        return result
     }
 }

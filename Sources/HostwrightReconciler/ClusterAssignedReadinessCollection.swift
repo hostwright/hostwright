@@ -405,8 +405,15 @@ extension ClusterAssignedReadinessCollection {
             )
             try Task.checkCancellation()
             let after = try await passiveInventory(adapter, provider: provider)
-            guard let current = Self.ownedContainer(in: after, owner: owner, provider: provider, promoted: nil),
-                  current.runtimeID == native.runtimeID, current.name == native.name, result.identity == identity,
+            let currentOwners = try store.ownership.clusterContainers(projectUUID: target.projectUUID, nodeUUID: target.nodeUUID)
+            guard let currentOwner = currentOwners.first(where: { $0.id == owner.id }),
+                  currentOwner.clusterPlacement == owner.clusterPlacement, currentOwner.serviceName == owner.serviceName,
+                  currentOwner.identityVersion == owner.identityVersion, currentOwner.resourceIdentifier == owner.resourceIdentifier,
+                  RuntimeProviderBinding.stableID(for: currentOwner.runtimeAdapter) == provider,
+                  try OwnershipAuthorityMetadata.decode(from: currentOwner.metadataJSONRedacted)?.deletionTimestamp == nil,
+                  let current = Self.ownedContainer(in: after, owner: currentOwner, provider: provider, promoted: nil),
+                  current.ownership == native.ownership, current.runtimeID == native.runtimeID, current.name == native.name,
+                  result.identity == identity,
                   (1...lineLimit).contains(result.lineLimit) else { throw ClusterAssignmentStateError.staleAssignment }
             try journal.requireCurrent(assignment, authority: authority)
             return .tail(try ClusterReplicaLogTail(lineLimit: result.lineLimit, raw: result.text))

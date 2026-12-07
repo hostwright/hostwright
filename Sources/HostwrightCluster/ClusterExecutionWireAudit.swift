@@ -2,15 +2,21 @@ import CryptoKit
 import Foundation
 import HostwrightControlPlane
 
-struct ClusterExecutionWireAudit: Sendable {
-    enum Side: String { case control, worker }
+package struct ClusterExecutionWireAudit: Sendable {
+    package enum Side: String { case control, worker }
 
     let recorder: any ControlSecurityAuditRecording
     let subject: String
     let side: Side
 
-    struct Request {
-        enum Scope: String { case assignment, planning, readiness, rollout, status }
+    package init(recorder: any ControlSecurityAuditRecording, subject: String, side: Side) {
+        self.recorder = recorder
+        self.subject = subject
+        self.side = side
+    }
+
+    package struct Request {
+        package enum Scope: String { case assignment, link, planning, readiness, rollout, rotation, status }
 
         let scope: Scope
         let operation: UUID
@@ -19,6 +25,16 @@ struct ClusterExecutionWireAudit: Sendable {
         let planSHA256: String?
         let command: String
         let payload: Data
+
+        package init(scope: Scope, operation: UUID, request: UUID, worker: UUID, planSHA256: String?, command: String, payload: Data) {
+            self.scope = scope
+            self.operation = operation
+            self.request = request
+            self.worker = worker
+            self.planSHA256 = planSHA256
+            self.command = command
+            self.payload = payload
+        }
     }
 
     func record(_ request: Request, outcome: String) throws {
@@ -33,7 +49,7 @@ struct ClusterExecutionWireAudit: Sendable {
             deduplicationKey: "cluster:\(request.scope.rawValue):\(side.rawValue):\(operation):\(node):\(attempt):\(outcome)"))
     }
 
-    static func run<Result>(
+    package static func run<Result>(
         _ audit: ClusterExecutionWireAudit?, request: Request, beginning: String, perform: () async throws -> Result, outcome: (Result) -> String
     ) async throws -> Result {
         guard let audit else { return try await perform() }

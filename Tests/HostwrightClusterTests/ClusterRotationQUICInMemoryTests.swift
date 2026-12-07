@@ -206,7 +206,7 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
                     authorityForEpoch: { try fixture.authority(for: worker, epoch: $0) },
                     sample: { throw RotationLoopbackFixture.Failure.unexpectedRequest },
                     rotation: .init(
-                        service: ClusterWorkerCertificateRotation(store: fixture.workerStore),
+                        service: ClusterWorkerCertificateRotation(store: fixture.workerStore), localWorker: fixture.workerUUID,
                         localMembershipEpoch: fixture.membershipEpoch, localServerSHA256: fixture.newServerSHA256,
                         proofOnly: true
                     )

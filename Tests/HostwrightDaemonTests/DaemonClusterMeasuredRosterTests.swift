@@ -1173,19 +1173,23 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
+        readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
+        workerExecutionAudit: (any ControlSecurityAuditRecording)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration) async throws -> Result
     ) async throws -> Result {
         try await withTransport(
             workerStore: workerStore, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
             prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
-            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, collectEvents: collectEvents,
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
+            readReplicaLogs: readReplicaLogs, collectEvents: collectEvents,
             acceptedGeneration: acceptedGeneration, pressureProbe: pressureProbe,
-            workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage
+            workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage, workerExecutionAudit: workerExecutionAudit
         ) { session, timeout, _, _ in
             try await body(session, timeout)
         }
@@ -1206,11 +1210,14 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
+        readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
+        workerExecutionAudit: (any ControlSecurityAuditRecording)? = nil,
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
     ) async throws -> Result {
         let timeout = Duration.seconds(5)
@@ -1262,8 +1269,10 @@ struct MeasuredWorkerLink: Sendable {
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
                     }, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
                     prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
-                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, collectEvents: collectEvents,
-                    acceptedGeneration: acceptedGeneration, prepareImage: prepareImage, onOrdinaryLinkState: { state, operationUUID in
+                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
+                    readReplicaLogs: readReplicaLogs, collectEvents: collectEvents,
+                    acceptedGeneration: acceptedGeneration, prepareImage: prepareImage,
+                    executionAuditRecorder: workerExecutionAudit, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {
                             DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)
                         }

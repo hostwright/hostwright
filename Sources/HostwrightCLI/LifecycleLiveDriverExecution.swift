@@ -23,6 +23,7 @@ struct ClusterLifecycleExecutionContext: Sendable {
     var requireRecoveryAuthority: (@Sendable () throws -> Void)? = nil
     var downWave: ClusterAssignedDownWave? = nil
     var controlDown: ClusterControlDownWave? = nil
+    var controlEvidence: ClusterControlDependencyEvidence? = nil
 
     var workerAssignment: ClusterAcceptedAssignment? {
         if case .worker = authority { return assignment }
@@ -371,7 +372,8 @@ extension LifecycleLiveDriver {
                     guard let authorize = cluster.requireRecoveryAuthority else { throw ClusterAssignmentStateError.invalidAuthority }
                     return try await executor.executeControlAssignment(
                         plan: compiled.plan, binding: cluster.assignment.binding, authority: control,
-                        groupID: groupID, lockOwner: "hostwright-control:\(operationID)", down: cluster.controlDown, authorize: authorize
+                        groupID: groupID, lockOwner: "hostwright-control:\(operationID)", down: cluster.controlDown,
+                        controlEvidence: cluster.controlEvidence, authorize: authorize
                     )
                 }
             }

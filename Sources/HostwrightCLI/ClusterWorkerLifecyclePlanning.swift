@@ -126,6 +126,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
     package func executeControlUp(
         options: LifecycleCLIOptions, binding: ClusterAssignmentBinding, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], authority: ClusterWorkerRemovalAuthority,
+        controlEvidence: ClusterControlDependencyEvidence? = nil,
         authorize: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult {
         guard options.command == .up, !options.dryRun, options.confirmationPlanSHA256 == binding.nodePlanSHA256,
@@ -148,7 +149,8 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 for: input, assignmentGenerations: assignmentGenerations, mode: .up,
                 bindMountBaseDirectory: manifestBaseDirectory(for: path), namedVolumeSources: namedVolumeSources
             )
-            guard local.scope.remoteGates.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+            guard local.scope.remoteGates.isEmpty || controlEvidence != nil else { throw ClusterAssignmentStateError.invalidBinding }
+            try controlEvidence?.requireScope(local.scope)
             let initialOptions = previewOptions(options)
             let prepared: (compiled: LifecycleCompiledCommand, preparation: LifecycleCommandPreparation)
             if let saved = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256) {
@@ -179,7 +181,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             }
 
             return try executeControl(prepared, options: options, scheduler: scheduler, assignment: assignment, authority: authority,
-                                      down: nil, requireCurrent: requireCurrent)
+                                      down: nil, controlEvidence: controlEvidence, requireCurrent: requireCurrent)
         }
     }
 
@@ -231,6 +233,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
     package func executeControlDown(
         options: LifecycleCLIOptions, binding: ClusterAssignmentBinding, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], down: ClusterControlDownWave, authority: ClusterWorkerRemovalAuthority,
+        controlEvidence: ClusterControlDependencyEvidence? = nil,
         authorize: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult {
         guard options.command == .down, !options.dryRun, options.confirmationPlanSHA256 == binding.nodePlanSHA256,
@@ -262,17 +265,19 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 bindMountBaseDirectory: manifestBaseDirectory(for: down.manifestPath), namedVolumeSources: namedVolumeSources
             )
             guard plan.command == .down, plan.planSHA256 == binding.nodePlanSHA256, plan.clusterScope == assigned.scope,
-                  assigned.scope.remoteGates.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+                  assigned.scope.remoteGates.isEmpty || controlEvidence != nil else { throw ClusterAssignmentStateError.invalidBinding }
+            try controlEvidence?.requireScope(assigned.scope)
             let prepared = try restoreAssigned(plan, options: previewOptions(options), input: input, slice: assigned.slice)
             return try executeControl(prepared, options: options, scheduler: scheduler, assignment: assignment, authority: authority,
-                                      down: down, requireCurrent: requireCurrent)
+                                      down: down, controlEvidence: controlEvidence, requireCurrent: requireCurrent)
         }
     }
 
     private func executeControl(
         _ prepared: (compiled: LifecycleCompiledCommand, preparation: LifecycleCommandPreparation),
         options: LifecycleCLIOptions, scheduler: LifecycleSchedulerContext, assignment: ClusterAcceptedAssignment,
-        authority: ClusterWorkerRemovalAuthority, down: ClusterControlDownWave?, requireCurrent: @escaping @Sendable () throws -> Void
+        authority: ClusterWorkerRemovalAuthority, down: ClusterControlDownWave?, controlEvidence: ClusterControlDependencyEvidence?,
+        requireCurrent: @escaping @Sendable () throws -> Void
     ) throws -> LifecycleSagaExecutionResult {
         var control = environment
         control.lifecycleOperationIdempotencyKeySHA256 = nil
@@ -285,12 +290,14 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         return try RuntimeActivationAuthority.$validator.withValue({
             try inherited?()
             try requireCurrent()
+            try controlEvidence?.requireCurrent()
         }) {
             try requireCurrent()
+            try controlEvidence?.requireCurrent()
             return try LifecycleLiveDriver(environment: control, options: options).execute(
                 compiled: prepared.compiled, preparation: prepared.preparation, options: options,
                 cluster: ClusterLifecycleExecutionContext(assignment: assignment, authority: .control(authority),
-                    requireRecoveryAuthority: requireCurrent, controlDown: down)
+                    requireRecoveryAuthority: requireCurrent, controlDown: down, controlEvidence: controlEvidence)
             )
         }
     }

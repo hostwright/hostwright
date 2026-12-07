@@ -30,7 +30,8 @@ package struct ClusterControlDownWave: Sendable {
 extension LifecycleSagaExecutor {
     package func executeControlAssignment(
         plan: LifecyclePlan, binding: ClusterAssignmentBinding, authority: ClusterWorkerRemovalAuthority,
-        groupID: String, lockOwner: String, down: ClusterControlDownWave?, authorize: @escaping @Sendable () throws -> Void
+        groupID: String, lockOwner: String, down: ClusterControlDownWave?, controlEvidence: ClusterControlDependencyEvidence? = nil,
+        authorize: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult {
         guard let scope = plan.clusterScope, scope.nodeUUID == authority.controlNodeUUID else {
             throw ClusterAssignmentStateError.invalidBinding
@@ -47,12 +48,14 @@ extension LifecycleSagaExecutor {
         return try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
             let assignment = try requireAssignment()
             let validate: @Sendable () throws -> Void = {
+                try controlEvidence?.requireCurrent()
                 guard try requireAssignment() == assignment else {
                     throw ClusterAssignmentStateError.staleAssignment
                 }
             }
             let control = try ClusterAssignedLifecycleAuthority(
-                controlAssignment: assignment, store: store, plan: plan, downWave: down.map { ($0.schedule, $0.wave) }, validateCurrent: validate
+                controlAssignment: assignment, store: store, plan: plan, downWave: down.map { ($0.schedule, $0.wave) },
+                controlEvidence: controlEvidence, validateCurrent: validate
             )
             let inherited = RuntimeActivationAuthority.validator
             return try await RuntimeActivationAuthority.$validator.withValue({

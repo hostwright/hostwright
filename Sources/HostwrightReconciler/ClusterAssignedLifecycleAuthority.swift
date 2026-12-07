@@ -18,6 +18,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
     private let earlierPlacements: [UUID: ClusterOwnershipPlacement]
     let facts: ClusterDependencyFactRepository
     let factScope: ClusterDependencyFactScope?
+    private let controlEvidence: ClusterControlDependencyEvidence?
 
     init(
         assignment: ClusterAcceptedAssignment, session: ClusterWorkerAssignmentAuthority,
@@ -60,18 +61,21 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         validateCurrent = { try journal.requireCurrent(assignment, authority: session) }
         facts = ClusterDependencyFactRepository(store: store)
         factScope = try ClusterDependencyFactScope(assignment: assignment, targets: Set(scope.remoteGates.map(\.required)))
+        controlEvidence = nil
     }
 
     init(
         controlAssignment: ClusterAcceptedAssignment, store: SQLiteStateStore, plan: LifecyclePlan,
         downWave: (schedule: ClusterDownReplicaSchedule, wave: ClusterAssignedDownWave)? = nil,
+        controlEvidence: ClusterControlDependencyEvidence? = nil,
         validateCurrent: @escaping @Sendable () throws -> Void
     ) throws {
         let scope = try Self.requireScope(plan, assignment: controlAssignment)
         guard controlAssignment.nodeUUID == controlAssignment.controlNodeUUID,
-              scope.supersededStop == nil, scope.remoteGates.isEmpty else {
+              scope.supersededStop == nil, scope.remoteGates.isEmpty || controlEvidence != nil else {
             throw ClusterAssignmentStateError.invalidBinding
         }
+        try controlEvidence?.requireScope(scope)
         if let downWave {
             guard plan.command == .down, let down = scope.down,
                   down.assignmentUUID == controlAssignment.binding.assignmentUUID,
@@ -87,6 +91,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         self.validateCurrent = validateCurrent
         facts = ClusterDependencyFactRepository(store: store)
         factScope = nil
+        self.controlEvidence = controlEvidence
     }
 
     private static func placements(in schedule: ClusterDownReplicaSchedule, wave index: Int, node: UUID) throws
@@ -148,8 +153,12 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
             guard let placement = node.clusterPlacement else { throw ClusterAssignmentStateError.invalidBinding }
             if isOutsideDownWave(node) { return true }
             for gate in gatesByPlacement[placement.placementID, default: []] {
-                guard let factScope, let fact = try facts.freshFact(target: gate.required, scope: factScope, now: now),
-                      try gate.matches(fact, operationUUID: scope.operationUUID) else { return true }
+                if let factScope {
+                    guard let fact = try facts.freshFact(target: gate.required, scope: factScope, now: now),
+                          try gate.matches(fact, operationUUID: scope.operationUUID) else { return true }
+                } else if try controlEvidence?.matches(gate, operation: scope.operationUUID, now: now) != true {
+                    return true
+                }
             }
             return false
         }

@@ -52,9 +52,12 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                 throw ClusterAssignmentStateError.staleAssignment
             }
             let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
-            guard plan.clusterScope?.down?.previousOperationUUID == down.previousOperation else { throw ClusterAssignmentStateError.invalidBinding }
-            _ = try ClusterAssignedLifecycleAuthority(controlAssignment: assignment, store: store, plan: plan,
-                downWave: (down.schedule, down.wave), validateCurrent: authorize)
+            let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
+            guard plan.command == .down, let downScope = scope.down, downScope.assignmentUUID == binding.assignmentUUID,
+                  downScope.previousAssignmentUUID == down.wave.predecessor.assignmentUUID,
+                  downScope.previousOperationUUID == down.previousOperation, try downScope.scheduleSHA256 == down.schedule.sha256() else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
             let steps = try store.operationGroupSteps.load(groupID: group.id).filter { $0.direction == .forward }
             let latest = Dictionary(grouping: steps, by: \.stepKey).compactMapValues(\.last)
             let owners = try store.ownership.clusterContainers(projectUUID: binding.projectUUID, nodeUUID: assignment.nodeUUID)

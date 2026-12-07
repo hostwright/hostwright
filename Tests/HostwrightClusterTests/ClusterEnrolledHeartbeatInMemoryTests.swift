@@ -38,6 +38,28 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         ])
     }
 
+    func testReadinessCollectionRejectsAnEnvelopeFromAnotherOperation() throws {
+        let node = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: UUID(), generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let target = try ClusterDependencyTarget(projectUUID: binding.projectUUID, nodeUUID: node, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: binding.generation)
+        let request = ClusterWorkerReadinessCollection(targetNodeUUID: node, operationUUID: UUID(), binding: binding, targets: [target])
+        let fact = ClusterDependencyFact(clusterOperationUUID: request.operationUUID, target: target, sequence: 1,
+            state: .ready, observedAtMilliseconds: 1, resourceUUID: UUID(), restartVerified: nil)
+        let valid = ClusterWorkerReadinessCollectionWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: request.operationUUID, facts: [fact])
+        let data = try ControlPlaneCanonicalJSON.encode(valid)
+        let decoded = try JSONDecoder().decode(ClusterWorkerReadinessCollectionWire.Reply.self, from: data)
+        XCTAssertNoThrow(try decoded.validate(for: request))
+        let wrong = ClusterWorkerReadinessCollectionWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: UUID(), facts: [fact])
+        XCTAssertThrowsError(try wrong.validate(for: request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
     func testPlanRefusalRejectsTheRightRequestWithTheWrongOperation() throws {
         let node = UUID()
         let digest = String(repeating: "a", count: 64)

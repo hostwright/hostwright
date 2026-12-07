@@ -83,6 +83,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
     package static func placement(
         for input: ClusterAssignmentPlanningInput, assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode,
         down: ClusterLifecyclePlanScope.Down? = nil, imageTrustPolicySHA256: String? = nil,
+        bindMountBaseDirectory: String? = nil,
         namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] }
     ) throws -> ClusterAssignedPlacement {
         let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
@@ -101,6 +102,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
 
         let slice = try ManifestRuntimeMapper.mapClusterSlice(
             manifest, placements: placements, nodeUUID: input.nodeUUID, controlNodeUUID: input.controlNodeUUID,
+            bindMountBaseDirectory: bindMountBaseDirectory,
             namedVolumeSources: namedVolumeSources(manifest, input.projectUUID)
         )
         if let issue = slice.mapping.issues.first(where: { $0.severity == .blocker || $0.severity == .error }) {

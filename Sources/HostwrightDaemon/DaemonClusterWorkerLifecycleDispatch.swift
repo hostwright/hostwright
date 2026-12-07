@@ -45,15 +45,34 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     func preview(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID,
-        command: ClusterWorkerPlanSliceRequest.Command, timeoutSeconds: Int, parallelism: Int
+        command: ClusterWorkerPlanSliceRequest.Command, timeoutSeconds: Int, parallelism: Int,
+        planControl: ((ClusterWorkerPlanSliceRequest, ClusterWorkerRemovalAuthority) throws -> LifecyclePlan)? = nil
     ) async throws -> Preview {
         guard let authority = try repository.controlAuthority() else { throw DispatchError.controlUnavailable }
         let (requests, graph) = try prepare(
             offers: offers, operationUUID: operationUUID, command: command,
-            timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority
+            timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority, includesControl: planControl != nil
         )
         var nodePlans: [ClusterNodePlanReference] = []
         for request in requests {
+            if request.targetNodeUUID == authority.controlNodeUUID {
+                guard let planControl, let offer = request.offer else { throw DispatchError.invalidOffers }
+                let local = try planControl(request, authority)
+                let gates = try graph.lifecycleGates(for: request.targetNodeUUID, projectUUID: offer.projectUUID,
+                    generations: request.assignmentGenerations, direction: .start)
+                let expectedScope = ClusterLifecyclePlanScope(
+                    nodeUUID: request.targetNodeUUID, assignmentGeneration: offer.generation, placementMapSHA256: offer.inputs.placementMapSHA256,
+                    fencingToken: offer.fencingToken, operationUUID: operationUUID, remoteGates: gates
+                )
+                guard local.clusterScope == expectedScope, local.manifestSHA256 == offer.inputs.manifestSHA256,
+                      local.projectResourceUUID == offer.projectUUID.uuidString.lowercased(), local.command == .up,
+                      local.parallelism == parallelism else { throw DispatchError.invalidOffers }
+                guard try repository.controlAuthority() == authority else { throw DispatchError.controlUnavailable }
+                nodePlans.append(try ClusterNodePlanReference(
+                    nodeUUID: request.targetNodeUUID, assignmentGeneration: offer.generation, nodePlanSHA256: local.planSHA256
+                ))
+                continue
+            }
             let link = try currentLink(node: request.targetNodeUUID, authority: authority)
             let hash: String
             do {
@@ -328,10 +347,12 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     private func prepare(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, command: ClusterWorkerPlanSliceRequest.Command,
         timeoutSeconds: Int, parallelism: Int, authority: ClusterWorkerRemovalAuthority,
-        restoredTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = []
+        restoredTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [],
+        includesControl: Bool = false
     ) throws -> ([ClusterWorkerPlanSliceRequest], ClusterReplicaActionGraph) {
         guard (1...ClusterPlanCommitment.maximumNodes).contains(offers.count),
-              let first = offers.values.first, offers[authority.controlNodeUUID] == nil,
+              let first = offers.values.first,
+              offers[authority.controlNodeUUID] == nil || (includesControl && command == .up),
               externallyVerified.isSubset(of: Set(offers.keys)),
               Set(offers.values.map(\.assignmentUUID)).count == offers.count,
               Set(offers.values.map(\.fencingToken)).count == offers.count,
@@ -360,17 +381,19 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             )
         }
 
-        let needsDelegation = command == .up && manifest.imageTrust != nil
+        let remoteOffers = offers.filter { $0.key != authority.controlNodeUUID }
+        let needsDelegation = command == .up && manifest.imageTrust != nil && !remoteOffers.isEmpty
         let delegated: [String: ClusterDelegatedImageTrustBundle]
         if let restoredTrust {
-            let keys = needsDelegation ? Set(offers.keys.filter { !externallyVerified.contains($0) }.map { $0.uuidString.lowercased() }) : []
+            let keys = needsDelegation ? Set(remoteOffers.keys.filter { !externallyVerified.contains($0) }.map { $0.uuidString.lowercased() }) : []
             guard Set(restoredTrust.keys) == keys else { throw ClusterDelegatedImageTrustError.bindingMismatch }
             delegated = restoredTrust
         } else if needsDelegation {
             guard let imageTrustStore else { throw DispatchError.invalidOffers }
-            let services = Dictionary(grouping: graph.replicas, by: \.nodeUUID).mapValues { Set($0.map(\.serviceName)) }
+            let services = Dictionary(grouping: graph.replicas.filter { remoteOffers[$0.nodeUUID] != nil }, by: \.nodeUUID)
+                .mapValues { Set($0.map(\.serviceName)) }
             let bundles = try ClusterWorkerImageTrust.delegate(
-                manifest: manifest, servicesByNode: services, offers: offers,
+                manifest: manifest, servicesByNode: services, offers: remoteOffers,
                 control: authority.controlNodeUUID, operation: operationUUID, store: imageTrustStore
             )
             delegated = Dictionary(uniqueKeysWithValues: bundles.map { ($0.key.uuidString.lowercased(), $0.value) })

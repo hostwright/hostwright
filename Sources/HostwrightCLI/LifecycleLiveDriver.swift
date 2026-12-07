@@ -144,8 +144,11 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
         let assignmentMap = try assignment.map {
             try JSONDecoder().decode(ClusterPlacementMap.self, from: Data($0.inputs.canonicalPlacementMapJSON.utf8))
         }
-        let baseDirectory = assignment == nil ? manifestBaseDirectory(for: options.manifestPath)
-            : URL(fileURLWithPath: store.path).deletingLastPathComponent().path
+        let baseDirectory = if let assignment, assignment.nodeUUID != assignment.controlNodeUUID {
+            URL(fileURLWithPath: store.path).deletingLastPathComponent().path
+        } else {
+            manifestBaseDirectory(for: options.manifestPath)
+        }
         let assignedProject = assignment?.projectUUID.uuidString.lowercased()
         if let assignedProject, let existing = try? store.desiredStates.loadProject(id: projectID),
            existing.resourceUUID != assignedProject {

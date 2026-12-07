@@ -50,17 +50,53 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         let inputs = try ClusterAssignmentRecoveryInputs(
             canonicalManifest: manifest, canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self)
         )
-        let digest = String(repeating: "a", count: 64)
-        func binding() throws -> ClusterAssignmentBinding {
-            try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(),
-                manifestSHA256: inputs.manifestSHA256, placementMapSHA256: inputs.placementMapSHA256, nodePlanSHA256: digest)
+        let localOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+                                                    fencingToken: UUID(), inputs: inputs)
+        let workerOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+                                                     fencingToken: UUID(), inputs: inputs)
+        let offers = [controlNode: localOffer, worker.workerID: workerOffer]
+        let providerDigest = String(repeating: "a", count: 64)
+        let workerHash = String(repeating: "b", count: 64)
+        let localPlan = try LifecyclePlan(
+            command: .up, projectID: "project-mixed", projectName: "mixed", projectResourceUUID: project.uuidString.lowercased(),
+            projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+            manifestSHA256: inputs.manifestSHA256, observationSHA256: providerDigest, capabilitySHA256: providerDigest,
+            parallelism: 2, nodes: [], clusterScope: .init(nodeUUID: controlNode, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
+                                          fencingToken: localOffer.fencingToken, operationUUID: operation, remoteGates: [])
+        )
+        let links = DaemonClusterControlLinks()
+        let repository = ClusterWorkerRemovalRepository(store: store)
+        let dispatch = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+        let preview = try await worker.withSession(workerStore: workerStore, planSlice: { request, _ in
+            XCTAssertEqual(request.offer, workerOffer)
+            XCTAssertEqual(request.assignmentGenerations, offers.mapValues(\.generation))
+            return workerHash
+        }) { session, _ in
+            let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
+                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
+            try links.register(link, repository: repository)
+            defer { links.discard(link) }
+            do {
+                _ = try await dispatch.preview(offers: offers, operationUUID: operation, command: .up, timeoutSeconds: 30, parallelism: 2)
+                XCTFail("A worker-only dispatcher must refuse a mixed preview.")
+            } catch DaemonClusterWorkerLifecycleDispatch.DispatchError.invalidOffers {}
+            return try await dispatch.preview(offers: offers, operationUUID: operation, command: .up, timeoutSeconds: 30, parallelism: 2) {
+                request, currentAuthority in
+                XCTAssertEqual(currentAuthority, authority)
+                XCTAssertEqual(request.targetNodeUUID, controlNode)
+                XCTAssertEqual(request.offer, localOffer)
+                return localPlan
+            }
         }
-        let local = try binding()
-        let remote = try binding()
+        let local = try localOffer.confirmed(nodePlanSHA256: localPlan.planSHA256)
+        let remote = try workerOffer.confirmed(nodePlanSHA256: workerHash)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: preview.commitment.nodePlans.map { ($0.nodeUUID, $0.nodePlanSHA256) }),
+                       [controlNode: local.nodePlanSHA256, worker.workerID: remote.nodePlanSHA256])
         let journal = ClusterInitialUpJournal(store: store)
         let options = ClusterInitialUpJournal.Options(authority: authority, subject: "operator", timeoutSeconds: 30, parallelism: 2)
         func begin(control: ClusterNodeRepository.PlacementPin) throws -> ClusterInitialUpJournal.Entry {
-            try journal.begin(operation: operation, project: project, planSHA256: digest, inputs: inputs, options: options,
+            try journal.begin(operation: operation, project: project, planSHA256: preview.commitment.clusterPlanSHA256,
+                inputs: inputs, options: options,
                 assignments: [controlNode: local, worker.workerID: remote], placementPins: [controlNode: control, worker.workerID: workerPin],
                 authority: authority)
         }

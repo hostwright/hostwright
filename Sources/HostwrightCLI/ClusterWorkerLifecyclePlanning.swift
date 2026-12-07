@@ -97,6 +97,32 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         return plan
     }
 
+    package func previewControlUp(
+        options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
+        assignmentGenerations: [UUID: Int64], authority: ClusterWorkerRemovalAuthority
+    ) throws -> LifecyclePlan {
+        guard options.command == .up, options.dryRun, options.confirmationPlanSHA256 == nil else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let store = SQLiteStateStore(configuration: try hostwrightStateStoreConfiguration(
+            explicitPath: options.stateDatabasePath, environment: environment
+        ))
+        let membership = ClusterWorkerRemovalRepository(store: store)
+        guard try membership.controlAuthority() == authority else { throw ClusterAssignmentStateError.invalidAuthority }
+        let input = ClusterAssignmentPlanningInput(controlOffer: offer, operationUUID: operationUUID, authority: authority)
+        let assigned = try ClusterWorkerPlacementPlanner.placement(
+            for: input, assignmentGenerations: assignmentGenerations, mode: .up,
+            bindMountBaseDirectory: manifestBaseDirectory(for: options.manifestPath), namedVolumeSources: namedVolumeSources
+        )
+        let plan = try prepare(options: options, input: input) { preparation in
+            try LifecycleCommandPlanCompiler().compileOffered(
+                options: options, preparation: preparation, store: store, input: input, assigned: assigned
+            )
+        }.compiled.plan
+        guard try membership.controlAuthority() == authority else { throw ClusterAssignmentStateError.invalidAuthority }
+        return plan
+    }
+
     package func executeDownOffer(
         options: LifecycleCLIOptions, offer: ClusterAssignmentOffer, operationUUID: UUID,
         assignmentGenerations: [UUID: Int64], previousOperation: UUID, scheduleSHA256: String,

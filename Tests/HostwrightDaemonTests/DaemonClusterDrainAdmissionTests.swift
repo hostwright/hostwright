@@ -39,6 +39,8 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
         let source = workers[0]
         let survivor = workers[1]
         let peer = enrolled[2]
+        let destinationMetadata = ClusterNodeRepository(store: control).metadata
+        try destinationMetadata.apply(.label(key: "pool", value: "portable"), to: survivor.workerID)
         let project = UUID()
         let partialProject = UUID()
         let waveStops = Mutex<[UUID]>([])
@@ -104,6 +106,7 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
         let refuseDestinationPlan = Mutex(false)
         let changedDestinationPlan = Mutex(false)
         let changeCapacityDuringPreview = Mutex(false)
+        let changeMetadataDuringPreview = Mutex(false)
         let survivorLeaf = Mutex<String?>(nil)
         let advanceDestinationReport: @Sendable (ResourceVector?) throws -> Void = { capacity in
             let previous = try XCTUnwrap(roster.load(nameOrUUID: survivor.workerID.uuidString)?.capacity)
@@ -219,12 +222,17 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                 let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(offer.inputs.canonicalPlacementMapJSON.utf8))
                 XCTAssertEqual(map.replicas.map(\.nodeUUID), [survivor.workerID, survivor.workerID])
                 XCTAssertEqual(map.replicas.map(\.epoch), [2, 1])
+                XCTAssertEqual(map.nodeMetadata?.map(\.nodeUUID), [survivor.workerID])
+                XCTAssertEqual(map.nodeMetadata?.first?.labels["pool"], "portable")
                 destinationOffers.withLock { $0.append(request) }
                 if refuseDestinationPlan.withLock({ $0 }) {
                     throw ClusterWorkerPlanRefusal(nodeUUID: survivor.workerID, reason: .imageUnavailable)
                 }
                 if changeCapacityDuringPreview.withLock({ $0 }) {
                     try advanceDestinationReport(nil)
+                }
+                if changeMetadataDuringPreview.withLock({ $0 }) {
+                    try destinationMetadata.apply(.label(key: "pool", value: "changed"), to: survivor.workerID)
                 }
                 return changedDestinationPlan.withLock { $0 } ? String(repeating: "f", count: 64) : destinationPlan
             }, executeSlice: { request, confirmation, _, requireLive in
@@ -559,6 +567,17 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                     XCTAssertTrue(diagnostic.message.contains("Destination worker admission changed"))
                 }
                 changeCapacityDuringPreview.withLock { $0 = false }
+
+                changeMetadataDuringPreview.withLock { $0 = true }
+                do {
+                    _ = try await drain.preview(project: project, node: source.workerID, output: .json)
+                    XCTFail("A label change during destination planning must invalidate the preview.")
+                } catch let diagnostic as HostwrightDiagnostic {
+                    XCTAssertEqual(diagnostic.code, .daemonConflict)
+                    XCTAssertTrue(diagnostic.message.contains("Destination worker admission changed"))
+                }
+                changeMetadataDuringPreview.withLock { $0 = false }
+                try destinationMetadata.apply(.label(key: "pool", value: "portable"), to: survivor.workerID)
 
                 refuseDestinationPlan.withLock { $0 = true }
                 do {

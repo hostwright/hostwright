@@ -4,6 +4,7 @@ import HostwrightCLI
 import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightHealth
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightScheduler
@@ -153,6 +154,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
     private let controlEnvironment: (@Sendable (String) -> CLIEnvironment)?
+    private let placementPressureProbe: (any HostPressureProbe)?
     private let controlReadiness: ClusterAssignedLiveReadiness
     private let teardown: DaemonClusterDownCommand
     private let pending = Mutex(PendingPreviews())
@@ -160,12 +162,14 @@ final class DaemonClusterLifecycleCommand: Sendable {
     init(
         store: SQLiteStateStore, links: DaemonClusterControlLinks,
         authorization: DaemonClusterInitialUpAuthorization? = nil,
-        controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil
+        controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil,
+        placementPressureProbe: (any HostPressureProbe)? = nil
     ) {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
         self.controlEnvironment = controlEnvironment
+        self.placementPressureProbe = placementPressureProbe
         controlReadiness = ClusterAssignedLiveReadiness(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(
             repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store
@@ -244,9 +248,12 @@ final class DaemonClusterLifecycleCommand: Sendable {
         for admission in admissions { try admission.requireRuntimeAdmission() }
         let now = Date()
         var revision = pending.withLock { $0.revision }
+        let pressure = placementPressureProbe.map {
+            SchedulerPressureAuthorityCoordinator(probe: $0, repository: store.schedulerAdmissions, clock: { now })
+        }
         let roster = try ClusterLifecycleSchedulerNodes(store: store).snapshot(
             input: SchedulerEngineInput(pendingWorkloads: [], nodes: []), identity: identity,
-            provider: "unreported", runtime: "unreported", now: now
+            provider: "unreported", runtime: "unreported", now: now, pressure: pressure
         )
         var candidates = roster.input.nodes.filter {
             $0.nodeID != authority.controlNodeUUID && dispatch.links.link(for: $0.nodeID) != nil
@@ -258,8 +265,11 @@ final class DaemonClusterLifecycleCommand: Sendable {
             let constrained = try DaemonClusterVolumePlacement.constrain(
                 manifest: manifest, projectUUID: project, projectID: projectID, store: store, admissions: admissions, candidates: nodes
             )
-            let placement = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
-                                                   candidates: constrained.nodes)
+            let proposed = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
+                                                  candidates: constrained.nodes)
+            let placed = Set(proposed.replicas.map(\.nodeUUID))
+            let placement = ClusterPlacementMap(projectUUID: project, replicas: proposed.replicas, nodeMetadata: constrained.nodes
+                .filter { placed.contains($0.nodeID) }.map { .init($0.snapshot) })
             do {
                 _ = try placement.volumeBindings(for: manifest)
             } catch ClusterPlacementError.volumeCoLocationRequired(let volumes) {
@@ -640,9 +650,21 @@ final class DaemonClusterLifecycleCommand: Sendable {
         } catch StateStoreError.notFound {}
     }
 
-    private static func makePlacement(
+    static func makePlacement(
         project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode]
     ) throws -> ClusterPlacementMap {
+        let candidateNodes = Set(candidates.map(\.nodeID))
+        if let admission = admissions.first(where: {
+            $0.workload.requirements.controlHostNodeID.map { !candidateNodes.contains($0) } ?? false
+        }) {
+            let requirements = admission.workload.requirements
+            let reasons = SchedulerControlHostFeature.allCases
+                .filter { requirements.requiredCapabilities.contains($0.rawValue) }
+                .map(\.description)
+            let message = (["Service '\(admission.serviceName)' requires placement on the control node."] + reasons)
+                .joined(separator: " ")
+            throw HostwrightDiagnostic(code: .daemonUnavailable, message: message)
+        }
         guard !workloads.isEmpty, !candidates.isEmpty else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "No enrolled worker is available for this project.")
         }

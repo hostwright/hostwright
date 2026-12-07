@@ -1157,8 +1157,10 @@ struct MeasuredWorkerLink: Sendable {
         XCTAssertFalse(try policy.allowsWorker(offline.workerID, projectUUID: grantProject))
     }
 
-    func ingestMeasurement(from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository) async throws -> ClusterNodeCapacityReport {
-        try await withSession(workerStore: workerStore) { session, timeout in
+    func ingestMeasurement(
+        from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository, pressureProbe: (any HostPressureProbe)? = nil
+    ) async throws -> ClusterNodeCapacityReport {
+        try await withSession(workerStore: workerStore, pressureProbe: pressureProbe) { session, timeout in
             let report = try await session.readCompatibleCapacity(timeout: timeout)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: authority.clusterUUID, nodeUUID: workerID, certificateGeneration: authority.authorityGeneration,
@@ -1312,7 +1314,7 @@ struct MeasuredWorkerLink: Sendable {
     }
 }
 
-private struct NominalWorkerPressure: HostPressureProbe {
+struct NominalWorkerPressure: HostPressureProbe {
     func sample(at observationTime: Date) -> HostPressureSample {
         HostPressureSample(observedAt: observationTime)
     }

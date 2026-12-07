@@ -41,9 +41,10 @@ struct DaemonClusterDrainAdmission: Sendable {
         let authority: ClusterWorkerRemovalAuthority
     }
 
-    private struct DestinationPin: Encodable, Equatable {
+    private struct DestinationPin: Equatable {
         let nodeUUID: UUID
         let placement: ClusterNodeRepository.PlacementPin
+        let metadata: ClusterPlacementMap.NodeMetadata
     }
 
     private struct DestinationSelection: Equatable {
@@ -211,7 +212,8 @@ struct DaemonClusterDrainAdmission: Sendable {
         let preparedSource: DaemonClusterDrainSourcePlan.Prepared?
         do {
             preparedSource = try await DaemonClusterDrainSourcePlan.preview(
-                moves: destinations.moves, placement: placement, manifest: manifest, entry: entry, source: source
+                moves: destinations.moves, placement: placement, destinationMetadata: destinations.pins.map(\.metadata),
+                manifest: manifest, entry: entry, source: source
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -352,7 +354,8 @@ struct DaemonClusterDrainAdmission: Sendable {
                   try latest.placementMetadataDigest() == metadata else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "Destination worker admission changed during drain preview.")
             }
-            return DestinationPin(nodeUUID: node, placement: .init(name: latest.name, metadataDigest: metadata, report: capacity))
+            return DestinationPin(nodeUUID: node, placement: .init(name: latest.name, metadataDigest: metadata, report: capacity),
+                metadata: .init(nodeUUID: node, labels: latest.schedulerLabels, taints: latest.taints ?? []))
         }
         return DestinationSelection(moves: chosen.moves, held: chosen.held, pins: pins)
     }

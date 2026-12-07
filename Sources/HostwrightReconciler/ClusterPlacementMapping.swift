@@ -26,15 +26,37 @@ public struct ClusterReplicaPlacement: Codable, Equatable, Hashable, Sendable {
 }
 
 public struct ClusterPlacementMap: Codable, Equatable, Sendable {
+    package struct NodeMetadata: Codable, Equatable, Sendable {
+        package let nodeUUID: UUID
+        package let labels: [String: String]
+        package let taints: [NodeTaint]
+
+        package init(_ node: NodePlacementSnapshot) {
+            self.init(nodeUUID: node.resources.nodeID, labels: node.labels, taints: node.taints)
+        }
+
+        package init(nodeUUID: UUID, labels: [String: String], taints: [NodeTaint]) {
+            self.nodeUUID = nodeUUID
+            self.labels = labels
+            self.taints = taints
+        }
+    }
+
     public let projectUUID: UUID
     public let replicas: [ClusterReplicaPlacement]
+    package let nodeMetadata: [NodeMetadata]?
 
     public init(projectUUID: UUID, replicas: [ClusterReplicaPlacement]) {
+        self.init(projectUUID: projectUUID, replicas: replicas, nodeMetadata: nil)
+    }
+
+    package init(projectUUID: UUID, replicas: [ClusterReplicaPlacement], nodeMetadata: [NodeMetadata]?) {
         self.projectUUID = projectUUID
         self.replicas = replicas.sorted {
             if $0.serviceName != $1.serviceName { return $0.serviceName < $1.serviceName }
             return $0.replicaIndex < $1.replicaIndex
         }
+        self.nodeMetadata = nodeMetadata?.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
     }
 
     public init(from decoder: any Decoder) throws {
@@ -52,9 +74,27 @@ public struct ClusterPlacementMap: Codable, Equatable, Sendable {
             }
             replicas.append(replica)
         }
+        var metadata: [NodeMetadata]?
+        if fields.contains(.nodeMetadata) {
+            var encodedMetadata = try fields.nestedUnkeyedContainer(forKey: .nodeMetadata)
+            let nodeLimit = ClusterPlanCommitment.maximumNodes
+            guard (encodedMetadata.count ?? 0) <= nodeLimit else { throw ClusterPlacementError.invalidPlacementID }
+            var records: [NodeMetadata] = []
+            while !encodedMetadata.isAtEnd {
+                guard records.count < nodeLimit else { throw ClusterPlacementError.invalidPlacementID }
+                let record = try encodedMetadata.decode(NodeMetadata.self)
+                try SchedulerCanonicalization.labels(record.labels, field: "cluster-placement-node-labels")
+                records.append(record)
+            }
+            let roster = Set(records.map(\.nodeUUID))
+            guard roster.count == records.count, roster == Set(replicas.map(\.nodeUUID)) else {
+                throw ClusterPlacementError.invalidPlacementID
+            }
+            metadata = records
+        }
         self.init(
             projectUUID: try fields.decode(UUID.self, forKey: .projectUUID),
-            replicas: replicas
+            replicas: replicas, nodeMetadata: metadata
         )
     }
 
@@ -91,7 +131,7 @@ public struct ClusterPlacementMap: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case projectUUID, replicas
+        case projectUUID, replicas, nodeMetadata
     }
 }
 

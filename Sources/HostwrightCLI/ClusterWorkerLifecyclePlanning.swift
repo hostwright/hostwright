@@ -590,13 +590,23 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 throw HostwrightDiagnostic(code: .secretDenied, message: "A worker assignment requires verified delivery before resolving secrets.")
             }
         }
+        let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(assignment.inputs.canonicalPlacementMapJSON.utf8))
+        guard placements.projectUUID == assignment.binding.projectUUID else { throw ClusterAssignmentStateError.invalidBinding }
+        let metadata = placements.nodeMetadata?.first { $0.nodeUUID == assignment.nodeUUID }
         var worker = environment
         worker.lifecycleScheduler = LifecycleSchedulerContext(
             subjectID: scheduler.subjectID, authorize: scheduler.authorize,
             refresh: {
                 let snapshot = try scheduler.refresh()
                 guard snapshot.capacity.nodeID == assignment.nodeUUID else { throw ClusterAssignmentStateError.invalidAuthority }
-                return snapshot
+                guard let metadata else { return snapshot }
+                return LifecycleSchedulerHostSnapshot(
+                    capacity: snapshot.capacity, pressure: snapshot.pressure,
+                    configDigest: snapshot.configDigest, profileDigest: snapshot.profileDigest,
+                    labels: snapshot.labels.merging(metadata.labels) { local, _ in local },
+                    taints: snapshot.taints + metadata.taints, nodeMetadataDigest: snapshot.nodeMetadataDigest,
+                    observedAt: snapshot.observedAt
+                )
             }
         )
         worker.lifecycleOperationIdempotencyKeySHA256 = nil

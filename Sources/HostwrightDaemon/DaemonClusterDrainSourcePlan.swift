@@ -21,7 +21,7 @@ struct DaemonClusterDrainSourcePlan: Encodable, Equatable, Sendable {
 
     static func preview(
         moves: [DaemonClusterDrainDestinationPlanner.Move], placement: ClusterPlacementMap,
-        manifest: HostwrightManifest, entry: ClusterInitialUpJournal.Entry,
+        destinationMetadata: [ClusterPlacementMap.NodeMetadata], manifest: HostwrightManifest, entry: ClusterInitialUpJournal.Entry,
         source: DaemonClusterControlLinks.Link
     ) async throws -> Prepared? {
         guard !moves.isEmpty else { return nil }
@@ -31,7 +31,18 @@ struct DaemonClusterDrainSourcePlan: Encodable, Equatable, Sendable {
             throw ClusterAssignmentStateError.invalidBinding
         }
         let replacements = Dictionary(uniqueKeysWithValues: moves.map { ($0.source, $0.destination) })
-        let map = ClusterPlacementMap(projectUUID: entry.projectUUID, replicas: placement.replicas.map { replacements[$0] ?? $0 })
+        let replicas = placement.replicas.map { replacements[$0] ?? $0 }
+        let destinations = Set(moves.map(\.destination.nodeUUID))
+        guard destinations == Set(destinationMetadata.map(\.nodeUUID)), destinations.count == destinationMetadata.count else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        var metadata = Dictionary(uniqueKeysWithValues: (placement.nodeMetadata ?? []).map { ($0.nodeUUID, $0) })
+        for record in destinationMetadata {
+            metadata[record.nodeUUID] = record
+        }
+        let assignedNodes = Set(replicas.map(\.nodeUUID))
+        let current = assignedNodes.map { metadata[$0] ?? .init(nodeUUID: $0, labels: [:], taints: []) }
+        let map = ClusterPlacementMap(projectUUID: entry.projectUUID, replicas: replicas, nodeMetadata: current)
         let departures = try placement.supersededLocalReplicas(
             replacedBy: map, manifest: manifest, source: target, control: source.authority.controlNodeUUID
         )

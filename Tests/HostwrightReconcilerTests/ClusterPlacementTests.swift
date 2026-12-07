@@ -2,12 +2,36 @@ import Foundation
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
+import HostwrightScheduler
 import XCTest
 
 final class ClusterPlacementTests: XCTestCase {
     private let control = UUID()
     private let worker = UUID()
     private let project = UUID()
+
+    func testPlacementMetadataMatchesTheAssignedRosterAndPreservesLegacyMaps() throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let decoder = JSONDecoder()
+        func metadata(_ node: UUID, name: String) throws -> ClusterPlacementMap.NodeMetadata {
+            .init(try NodePlacementSnapshot(nodeID: node, capacity: ResourceVector(["cpu": 2]), allocation: .zero,
+                architecture: "arm64", runtime: "linux-vm", provider: "apple-container-cli",
+                labels: ["hostwright.io/node": name]))
+        }
+        let local = try metadata(control, name: "control")
+        let remote = try metadata(worker, name: "worker")
+        let legacy = ClusterPlacementMap(projectUUID: project, replicas: webAssignments)
+        XCTAssertNil(try decoder.decode(ClusterPlacementMap.self, from: encoder.encode(legacy)).nodeMetadata)
+        let placement = ClusterPlacementMap(projectUUID: project, replicas: webAssignments, nodeMetadata: [remote, local])
+        let encoded = try encoder.encode(placement)
+        XCTAssertEqual(try decoder.decode(ClusterPlacementMap.self, from: encoded), placement)
+        let other = try metadata(UUID(), name: "other")
+        for invalid in [[local], [local, local], [local, other]] {
+            let malformed = ClusterPlacementMap(projectUUID: project, replicas: webAssignments, nodeMetadata: invalid)
+            XCTAssertThrowsError(try decoder.decode(ClusterPlacementMap.self, from: encoder.encode(malformed)))
+        }
+    }
 
     func testWorkerPlansUseTheirAssignedGlobalReplicaIndexes() throws {
         let manifest = try replicatedWebManifest()

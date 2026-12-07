@@ -602,7 +602,8 @@ enum DaemonClusterHeartbeats {
                         probe: { try await execution.readiness.sample($0) }
                     )
                     return try await collector.collect(
-                        request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority
+                        request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority,
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory
                     )
                 },
                 observeReplicas: { request, handoff in

@@ -92,7 +92,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
 
     package func collect(
         _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding,
-        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
+        operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, allowRecordingInventory: Bool = false
     ) async throws -> [ClusterDependencyFact] {
         let journal = ClusterWorkerAssignmentJournal(store: store)
         return try await journal.withCurrent(
@@ -158,9 +158,9 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             }
             let observedAt = Date()
             let inventory = try await adapter.inventory()
-            switch (plan.providerID, inventory.authority) {
-            case (.appleContainerCLI, .appleContainerCLIRuntimeList),
-                 (.appleContainerization, .appleContainerizationRuntimeList): break
+            switch plan.providerID {
+            case .appleContainerCLI where inventory.authority.allowsAppleContainerCLIObservation(allowRecording: allowRecordingInventory): break
+            case .appleContainerization where inventory.authority == .appleContainerizationRuntimeList: break
             default: throw RuntimeInventoryError.invalidAuthority
             }
             let rollouts = ClusterWorkerRolloutPreparationRepository(store: store)
@@ -193,7 +193,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                         owner, service: service, desired: desiredByPlacement[target.placementID], groupID: evidenceGroup.id,
                         inventory: inventory, adapter: adapter, capability: capability, project: binding.projectUUID,
                         completionStarts: completionStarts[target.placementID, default: []], teardown: teardown,
-                        promoted: promoted
+                        promoted: promoted, authorizedTeardownFence: teardown ? binding.fencingToken : nil
                     )
                 } else {
                     Observation(state: .unavailable, resource: nil)
@@ -264,7 +264,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         _ owner: OwnershipRecord, service: HostwrightService, desired: DesiredRuntimeService?, groupID: String,
         inventory: RuntimeInventory, adapter: any RuntimeAdapter, capability: RuntimeCapabilitySnapshot, project: UUID,
         completionStarts: [LifecyclePlanNode], teardown: Bool,
-        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?
+        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?, authorizedTeardownFence: UUID?
     ) async throws -> Observation {
         let provider = capability.descriptor.providerID
         let unavailable = Observation(state: .unavailable, resource: nil)
@@ -272,7 +272,11 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         guard owner.projectResourceUUID == projectID, let resource = UUID(uuidString: owner.resourceUUID) else { return unavailable }
         func ownedContainer(in snapshot: RuntimeInventory) -> RuntimeInventoryContainer? {
             guard snapshot.authority == inventory.authority else { return nil }
-            return Self.ownedContainer(in: snapshot, owner: owner, provider: provider, promoted: promoted)
+            return Self.ownedContainer(in: snapshot, owner: owner, provider: provider, promoted: promoted) ??
+                authorizedTeardownFence.flatMap { fence in
+                    Self.ownedContainer(in: snapshot, owner: owner, provider: provider, promoted: nil,
+                                        authorizedFence: fence.uuidString.lowercased())
+                }
         }
         func allowsReady(_ container: RuntimeInventoryContainer) -> Bool {
             [.notConfigured, .unsupported].contains(container.health.availability) || container.health.state == .healthy

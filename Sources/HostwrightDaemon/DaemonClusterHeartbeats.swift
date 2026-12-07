@@ -172,7 +172,7 @@ enum DaemonClusterHeartbeats {
             clusterUUID: authority.clusterUUID, nodeUUID: worker.target.nodeUUID, certificateGeneration: authority.authorityGeneration,
             authoritySHA256: worker.session.worker.authorityCertificateSHA256,
             presentedLeaf: .server(worker.session.worker.certificateSHA256)
-        ), authority: authority)
+        ), authority: authority, clusterOperationUUID: worker.session.clusterOperationUUID)
     }
 
     private static func sampleHeartbeat(

@@ -179,6 +179,15 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                 XCTFail("The traced response must preserve the exact worker integrity result.")
             }
             XCTAssertEqual(eventRequests.withLock { $0 }, [operation])
+            try await withQUICTimeout(timeout) {
+                let stream = try await session.openStream(priority: .bulk)
+                defer { stream.cancel() }
+                let reply = try await ClusterWorkerEventsWire.send(query, on: stream, operation: operation, format: .legacy)
+                if case .page = reply {
+                    XCTFail("A current worker must still serve older controls.")
+                }
+            }
+            XCTAssertEqual(eventRequests.withLock { $0 }, [operation, operation])
         } catch {
             await listener.shutdown()
             throw error
@@ -340,6 +349,21 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                     defer { stream.cancel() }
                     try await ClusterWorkerEventsWire.serve(on: stream, marker: marker, session: session, handler: reply)
                 }
+                func serveOlderRelease() async throws {
+                    struct LegacyReply: Encodable {
+                        let request: ClusterWorkerEventsQuery
+                        let workerRelease = "0.0.2"
+                        let reply = ClusterWorkerEventsReply.cursorIntegrityMismatch
+                    }
+                    let stream = try await eventStream(legacyMarker)
+                    defer { stream.cancel() }
+                    let bytes = try await stream.receiveFrame()
+                    let query = try JSONDecoder().decode(ClusterWorkerEventsQuery.self, from: XCTUnwrap(bytes))
+                    let end = try await stream.receiveFrame(maximumPayloadBytes: 1)
+                    XCTAssertNil(end)
+                    try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(LegacyReply(request: query)))
+                    try await stream.finishSending()
+                }
 
                 let wrongEvents = try await eventStream(frameMarker)
                 defer { wrongEvents.cancel() }
@@ -354,7 +378,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
 
                 try await omitReply(frameMarker)
                 try await omitReply(streamMarker)
-                try await serveEvent(legacyMarker)
+                try await serveOlderRelease()
                 try await omitReply(frameMarker)
                 try await serveEvent(streamMarker)
 

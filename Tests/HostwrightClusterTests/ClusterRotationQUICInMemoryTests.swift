@@ -6,6 +6,7 @@ import X509
 
 @testable import HostwrightCluster
 import HostwrightControlPlane
+import HostwrightObservability
 import HostwrightScheduler
 @testable import HostwrightState
 
@@ -175,6 +176,8 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         XCTAssertFalse(staged.committed)
         XCTAssertEqual(try fixture.membership.workerCredential().owner, fixture.originalOwner)
         XCTAssertEqual(try fixture.workerRotation.proof(id: first.rotationUUID)?.promoted, false)
+        XCTAssertTrue(try rotationEvents(fixture.controlStore).isEmpty)
+        XCTAssertTrue(try rotationEvents(fixture.workerStore).isEmpty)
 
         try await fixture.withPeers(server: fixture.replacementServer) { control, worker in
             let serving = Task {
@@ -226,6 +229,8 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(try fixture.candidate(first.rotationUUID).committed, true)
         XCTAssertEqual(try fixture.membership.workerCredential().owner, fixture.originalOwner)
         XCTAssertEqual(try fixture.workerRotation.proof(id: first.rotationUUID)?.promoted, false)
+        XCTAssertEqual(try rotationEvents(fixture.controlStore).map(\.clusterOperationUUID), [first.rotationUUID])
+        XCTAssertTrue(try rotationEvents(fixture.workerStore).isEmpty)
 
         try await fixture.withPeers(server: fixture.replacementServer) { control, worker in
             async let serving: Void = fixture.serveConfirmation(on: worker, rotationUUID: first.rotationUUID, delivery: .reply)
@@ -238,6 +243,11 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(active.clientSHA256, fixture.newClientSHA256)
         XCTAssertEqual(active.membershipEpoch, fixture.membershipEpoch)
         XCTAssertEqual(try fixture.workerRotation.proof(id: first.rotationUUID)?.promoted, true)
+        for store in [fixture.controlStore, fixture.workerStore] {
+            let events = try rotationEvents(store)
+            XCTAssertEqual(events.map(\.clusterOperationUUID), [first.rotationUUID])
+            XCTAssertEqual(events.map(\.nodeUUID), [fixture.workerUUID])
+        }
         let removal = ClusterWorkerRemovalRepository(store: fixture.controlStore)
         let controlAuthority = try XCTUnwrap(removal.controlAuthority())
         XCTAssertThrowsError(try removal.requireActiveWorker(
@@ -269,6 +279,11 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
 
         let reopenedControl = SQLiteStateStore(configuration: fixture.controlStore.configuration)
         let reopenedWorker = SQLiteStateStore(configuration: fixture.workerStore.configuration)
+        for store in [reopenedControl, reopenedWorker] {
+            let events = try rotationEvents(store)
+            XCTAssertEqual(events.map(\.clusterOperationUUID), [rotation])
+            XCTAssertEqual(events.map(\.nodeUUID), [fixture.workerUUID])
+        }
         let memberships = ClusterWorkerMembershipRepository(store: reopenedWorker)
         let workerRotation = ClusterWorkerCertificateRotationRepository(store: reopenedWorker)
         let active = try memberships.workerCredential()
@@ -352,6 +367,14 @@ final class ClusterRotationQUICInMemoryTests: XCTestCase {
         }
         let expectedOwners: [[String?]] = [fixture.originalOwner, rotation].map { $0.uuidString.lowercased() }.sorted().map { [$0] }
         XCTAssertEqual(owners, expectedOwners)
+        let page = try ClusterRemoteEventPage.readWorker(store: reopenedWorker, node: fixture.workerUUID, after: nil)
+        let events = page.events.filter { $0.type == ClusterEventKind.nodeCertificateRotated.rawValue }
+        XCTAssertEqual(events.compactMap { ClusterEventPayload.decode($0.payloadJSONRedacted)?.clusterOperationUUID }, [rotation])
+    }
+
+    private func rotationEvents(_ store: SQLiteStateStore) throws -> [ClusterEventPayload] {
+        try store.events.loadAll().filter { $0.type == ClusterEventKind.nodeCertificateRotated.rawValue }
+            .map { try XCTUnwrap(ClusterEventPayload.decode($0)) }
     }
 }
 

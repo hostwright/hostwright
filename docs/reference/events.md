@@ -87,3 +87,6 @@ Run the same development build on both endpoints for these assignment exchanges.
 `cluster.assignment.replica-replaced` records a verified rolling replacement.
 The controller and worker events carry the same `clusterOperationUUID` and
 `rolloutPermitUUID`, which identifies the particular replacement within the operation.
+Credential rotations use the rotation UUID as the `clusterOperationUUID`.
+The controller records its roster update, and the worker records promotion
+of its new credentials. Both events use `cluster.node.certificate-rotated`.

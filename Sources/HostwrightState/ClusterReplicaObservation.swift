@@ -3,21 +3,28 @@ import HostwrightRuntime
 
 package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
     package struct Native: Codable, Equatable, Sendable {
+        package enum Readiness: String, Codable, Sendable {
+            case nativeHealth = "native-health"
+            case runningWithoutHealthChecks = "running-without-health-checks"
+        }
+
         package let lifecycle: RuntimeInventoryLifecycleState
         package let resourceUUID: UUID
         package let health: RuntimeInventoryHealth
         package let observedAtMilliseconds: Int64
         package let runtimeInstanceUUID: UUID?
+        package let readiness: Readiness?
 
         package init(
             lifecycle: RuntimeInventoryLifecycleState, resourceUUID: UUID, health: RuntimeInventoryHealth,
-            observedAtMilliseconds: Int64, runtimeInstanceUUID: UUID?
+            observedAtMilliseconds: Int64, runtimeInstanceUUID: UUID?, readiness: Readiness? = nil
         ) {
             self.lifecycle = lifecycle
             self.resourceUUID = resourceUUID
             self.health = health
             self.observedAtMilliseconds = observedAtMilliseconds
             self.runtimeInstanceUUID = runtimeInstanceUUID
+            self.readiness = readiness
         }
     }
 
@@ -33,6 +40,15 @@ package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
 
     package var isValid: Bool {
         if let unavailableAtMilliseconds { return observation == nil && unavailableAtMilliseconds > 0 }
-        return observation.map { $0.observedAtMilliseconds > 0 } ?? true
+        guard let observation else { return true }
+        guard observation.observedAtMilliseconds > 0 else { return false }
+        guard let readiness = observation.readiness else { return true }
+        guard observation.lifecycle == .running else { return false }
+        switch readiness {
+        case .nativeHealth:
+            return observation.health.availability == .available && observation.health.state == .healthy
+        case .runningWithoutHealthChecks:
+            return [.notConfigured, .unsupported].contains(observation.health.availability) && observation.health.state == nil
+        }
     }
 }

@@ -2,8 +2,12 @@
 
 import PackageDescription
 
-let recordingRuntimeSettings: [SwiftSetting] = Context.environment["HOSTWRIGHT_TEST_RUNTIME"] == "1"
+let recordingRuntimeEnabled = Context.environment["HOSTWRIGHT_TEST_RUNTIME"] == "1"
+let recordingRuntimeSettings: [SwiftSetting] = recordingRuntimeEnabled
     ? [.define("HOSTWRIGHT_TEST_RUNTIME")]
+    : []
+let recordingRuntimeStorageDependencies: [Target.Dependency] = recordingRuntimeEnabled
+    ? ["HostwrightSecrets", "HostwrightStorage"]
     : []
 
 let package = Package(
@@ -286,7 +290,7 @@ let package = Package(
                 "HostwrightRuntime",
                 "HostwrightScheduler",
                 "HostwrightState"
-            ],
+            ] + recordingRuntimeStorageDependencies,
             swiftSettings: recordingRuntimeSettings
         ),
         .executableTarget(
@@ -946,7 +950,7 @@ let package = Package(
                 "HostwrightRuntime",
                 "HostwrightScheduler",
                 "HostwrightState"
-            ],
+            ] + recordingRuntimeStorageDependencies,
             swiftSettings: recordingRuntimeSettings
         ),
         .testTarget(

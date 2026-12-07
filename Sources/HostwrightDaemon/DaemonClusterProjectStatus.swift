@@ -5,6 +5,7 @@ import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
+import HostwrightRuntime
 import HostwrightState
 
 struct DaemonClusterProjectStatus: Sendable {
@@ -49,9 +50,12 @@ struct DaemonClusterProjectStatus: Sendable {
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let cache: ClusterReplicaStatusRepository
     private let auditRecorder: (any ControlSecurityAuditRecording)?
+    private let controlReadiness: ClusterAssignedReadinessCollection?
 
-    init(store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil) {
+    init(store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil,
+         controlRuntime: (@Sendable (RuntimeProviderID) throws -> any RuntimeAdapter)? = nil) {
         self.auditRecorder = auditRecorder
+        controlReadiness = controlRuntime.map { ClusterAssignedReadinessCollection(store: store, runtime: $0) }
         journal = ClusterInitialUpJournal(store: store)
         cache = ClusterReplicaStatusRepository(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
@@ -90,6 +94,22 @@ struct DaemonClusterProjectStatus: Sendable {
             try authorize()
             guard let binding = status.nodes[node], binding.outcome == .executed else { continue }
             let requested = groups[node, default: []].compactMap { targets[$0] }
+            if node == authority.controlNodeUUID {
+                if let controlReadiness {
+                    do {
+                        let observations = try await controlReadiness.observeControlReplicas(requested, expected: status,
+                            authority: authority, authorize: authorize)
+                        for observation in observations {
+                            if let value = observation.observation { samples[observation.target] = (value, true) }
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try authorize()
+                    }
+                }
+                continue
+            }
             let collected = try await observe(requested, node: node, binding: binding, status: status,
                                               authority: authority, subject: subject, authorize: authorize)
             if let collected {

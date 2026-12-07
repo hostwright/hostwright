@@ -24,6 +24,7 @@ package struct ClusterAssignedReadinessDelivery: Sendable {
         }
         let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
         let accepted = try ClusterAssignedLifecycleAuthority(assignment: assignment, session: authority, store: store, plan: plan)
-        try accepted.facts.receiveFromControl(facts, scope: accepted.factScope, now: now, authority: authority)
+        guard let scope = accepted.factScope else { throw ClusterDependencyFactError.unauthorizedSource }
+        try accepted.facts.receiveFromControl(facts, scope: scope, now: now, authority: authority)
     }
 }

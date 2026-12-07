@@ -3556,7 +3556,7 @@ actor LifecycleLiveTestAdapter:
 
     func setInventoryHealth(_ health: RuntimeInventoryHealth) { inventoryHealth = health }
 
-    func useAuthoritativeInventory() { authoritativeInventory = true }
+    func useAuthoritativeInventory(_ enabled: Bool = true) { authoritativeInventory = enabled }
 
     init(
         capability: RuntimeCapabilitySnapshot,

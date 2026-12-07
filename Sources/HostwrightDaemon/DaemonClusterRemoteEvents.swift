@@ -4,6 +4,7 @@ import HostwrightObservability
 import HostwrightState
 
 struct DaemonClusterRemoteEvents: Sendable {
+    private static let maximumPagesPerPass = 4
     let store: SQLiteStateStore
     let links: DaemonClusterControlLinks
 
@@ -47,11 +48,20 @@ struct DaemonClusterRemoteEvents: Sendable {
         guard leaf == link.target.serverSHA256 else { throw ClusterRemoteEventError.unauthorizedNode }
         let repository = ClusterRemoteEventRepository(store: store)
         let deadline = ContinuousClock.now + .seconds(2)
-        let cursor = try repository.cursor(node: node, authority: authority, serverSHA256: leaf)
-        let timeout = ContinuousClock.now.duration(to: deadline)
-        guard timeout > .zero else { throw ClusterQUICLinkError.timedOut }
-        let reply = try await link.session.collectEvents(.init(targetNodeUUID: node, after: cursor), timeout: timeout)
-        try accept(reply, after: cursor, from: link, deadline: deadline)
+        var cursor = try repository.cursor(node: node, authority: authority, serverSHA256: leaf)
+        for pageIndex in 0..<Self.maximumPagesPerPass {
+            try Task.checkCancellation()
+            guard links.areCurrent([link]) else { throw ClusterRemoteEventError.unauthorizedNode }
+            let timeout = ContinuousClock.now.duration(to: deadline)
+            if timeout <= .zero {
+                if pageIndex == 0 { throw ClusterQUICLinkError.timedOut }
+                return
+            }
+            let reply = try await link.session.collectEvents(.init(targetNodeUUID: node, after: cursor), timeout: timeout)
+            try accept(reply, after: cursor, from: link, deadline: deadline)
+            guard case .page(let page) = reply, page.moreAvailable else { return }
+            cursor = page.nextCursor
+        }
     }
 
     func accept(_ reply: ClusterWorkerEventsReply, after cursor: String?, from link: DaemonClusterControlLinks.Link,

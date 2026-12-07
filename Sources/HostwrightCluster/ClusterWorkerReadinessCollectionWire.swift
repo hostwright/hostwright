@@ -38,12 +38,14 @@ enum ClusterWorkerReadinessCollectionWire {
     private static let maximumBytes = 262_144
     typealias Handler = @Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact]
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let facts: [ClusterDependencyFact]
 
         func validate(for request: ClusterWorkerReadinessCollection) throws {
-            guard requestUUID == request.requestUUID, facts.map(\.target) == request.targets,
+            guard requestUUID == request.requestUUID, clusterOperationUUID == request.operationUUID,
+                  facts.map(\.target) == request.targets,
                   facts.allSatisfy({ $0.clusterOperationUUID == request.operationUUID }) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
@@ -76,7 +78,8 @@ enum ClusterWorkerReadinessCollectionWire {
         try request.validate()
         guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let reply = Reply(requestUUID: request.requestUUID, facts: try await handler(request, handoff))
+        let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID,
+                          facts: try await handler(request, handoff))
         try reply.validate(for: request)
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)

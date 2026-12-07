@@ -5,9 +5,13 @@ import XCTest
 #if HOSTWRIGHT_TEST_RUNTIME
 import CryptoKit
 import HostwrightCLI
+import HostwrightCore
 import HostwrightDaemonCore
 import HostwrightCluster
+import HostwrightManifest
 import HostwrightPolicy
+import HostwrightReconciler
+import HostwrightStorage
 @testable import HostwrightDaemon
 @testable import HostwrightState
 #endif
@@ -18,6 +22,76 @@ final class TestRuntimeFlavorTests: XCTestCase {
     }
 
     #if HOSTWRIGHT_TEST_RUNTIME
+    func testFlaggedWorkerPreparesAssignedNamedVolumeInsideItsNodeHome() async throws {
+        let home = try makeNodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let node = try HostwrightTestRuntimeCommand.node(arguments: nodeArguments(home, iterations: 1) + [
+            "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
+            "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32",
+        ])
+        let store = SQLiteStateStore(configuration: node.configuration.stateStoreConfiguration)
+        try store.migrate()
+        let worker = UUID()
+        let control = UUID()
+        let cluster = UUID()
+        let project = UUID()
+        let operation = UUID()
+        let authoritySHA256 = String(repeating: "c", count: 64)
+        try store.withValidatedConnection {
+            try $0.run("""
+                INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                    certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, 1, 1)
+                """, bindings: [cluster, worker, control].map { .text($0.uuidString.lowercased()) } + [.text(authoritySHA256)])
+        }
+        let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control,
+            caSHA256: authoritySHA256, certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
+            expiresAt: Date().addingTimeInterval(60))
+        let digest = String(repeating: "a", count: 64)
+        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+            version: 3
+            project: volume-rehearsal
+            volumes:
+              data: {capacity: 2MiB}
+            services:
+              queue:
+                image: registry.invalid/queue@sha256:\(digest)
+                volumes: ["data:/data"]
+                resources:
+                  requests: {cpus: 1, memory: 512MiB}
+                  limits: {cpus: 1, memory: 512MiB}
+            """))
+        let placements = ClusterPlacementMap(projectUUID: project, replicas: [
+            .init(serviceName: "queue", replicaIndex: 0, nodeUUID: worker, epoch: 1),
+        ])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
+            canonicalPlacementMapJSON: String(decoding: encoder.encode(placements), as: UTF8.self))
+        let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: UUID(), inputs: inputs)
+        let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: worker, operationUUID: operation, offer: offer,
+                command: .up, timeoutSeconds: 20, parallelism: 1, assignmentGenerations: [worker: 1])
+        let preview = LifecycleCLIOptions(command: .up, stateDatabasePath: store.path, dryRun: true,
+                                          timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+        let plan = try ClusterWorkerLifecyclePlanning(environment: node.environment).preview(options: preview, offer: offer,
+            operationUUID: operation, assignmentGenerations: request.assignmentGenerations, authority: authority)
+        XCTAssertTrue(try store.storage.loadVolumes(projectID: plan.projectID).isEmpty)
+        let create = try XCTUnwrap(plan.nodes.first { $0.action == .create })
+        let desired = try LifecycleRevisionCodec.decodeRedactedDesiredJSON(create.desiredSpecificationJSONRedacted)
+        let mount = try XCTUnwrap(desired.mounts.first)
+        XCTAssertEqual(mount.target, "/data")
+        XCTAssertTrue(mount.source.hasPrefix(home.appendingPathComponent("storage").path + "/"))
+        let volumeID = try XCTUnwrap(UUID(uuidString: URL(fileURLWithPath: mount.source).deletingLastPathComponent().lastPathComponent))
+        let provider = try StorageProviderClient(provider: await node.environment.storageProvider())
+        let context = StorageProviderMutationContext(projectUUID: project, projectGeneration: 1, resourceUUID: volumeID,
+            resourceGeneration: 1, fencingToken: offer.fencingToken)
+        let result = try await provider.invoke(operation: .create, mutationContext: context, idempotencyKey: digest,
+            payload: LocalStorageCreatePayload(name: "data", capacityBytes: 2 * 1_024 * 1_024, retention: .retain),
+            result: LocalStorageMutationResult.self)
+        XCTAssertEqual(result.volume?.dataPath, mount.source)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: mount.source))
+    }
+
     func testFlaggedDaemonReconcilesAndReopensItsNodeHomeWithoutContainerTools() async throws {
         let home = try makeNodeHome()
         defer { try? FileManager.default.removeItem(at: home) }

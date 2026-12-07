@@ -189,11 +189,33 @@ instance fence and restart history. If the restart reply is lost, the worker
 requires inventory evidence of the exact replacement instance before treating
 the attempt as successful.
 
-## Inspect replicas on workers
+## Start and stop replicas across the control Mac and workers
+
+On the control Mac, run `hostwright up <path> --cluster --dry-run --json` to
+preview placement and get the `clusterPlanSHA256`. Confirm with
+`hostwright up <path> --cluster --confirm-plan <hash> --json`. Dependencies
+between assigned nodes wait for fresh evidence from the exact prerequisite
+replica. If the result is incomplete, use the returned retry command to resume
+the same plan. Cross-node dependencies on legacy `health` checks are refused.
+
+Bind mounts, `hostAccess`, and `local-file` or `env-file` secrets restrict a
+service to the control Mac. Placement explanations show which of those
+requirements excluded a worker, even when the manifest prefers that worker.
+Resolve relative bind paths against the control-side manifest directory. A
+service that uses image trust can still run on a worker. The control Mac
+verifies the image and delegates the result for the confirmed worker assignment.
+
+Preview teardown with `hostwright down <path> --cluster --dry-run --json` and
+confirm with the teardown preview's own digest. Use the same manifest path for
+control-side replicas. Each teardown wave waits for verified stop evidence
+from the dependent replicas before stopping their prerequisites. Down stops
+replicas and preserves their containers and project data.
+
+## Inspect cluster replicas
 
 Run `hostwright status --cluster --project <uuid> --json` from the control
 Mac. Each record identifies the replica placement, assignment generation,
-and native instance when the worker can verify it. Use `nextReplicaOffset`
+and native runtime observation when the assigned node can verify it. Use `nextReplicaOffset`
 with `--from-replica` to advance. A cached observation for the same assignment
 and enrolled credential keeps its original timestamp and appears as
 `last-known` while the worker is disconnected. A newer authoritative inventory
@@ -201,10 +223,19 @@ that cannot verify the replica replaces the older status with `unavailable`.
 Text status shows the cluster operation UUID and distinguishes unavailable
 observations from the recorded assignment outcome.
 
+The observation reports `readiness` as `native-health` when the provider
+reports healthy, or `running-without-health-checks` when the replica is running
+and has no configured health, startup, or readiness check. Native `health`
+remains unchanged in either case. Passive status does not attest to a
+configured probe's result, and rehearsal evidence requires a fresh observation.
+
 Run `hostwright logs <service> --cluster --project <name-or-uuid> --replica 0
 --tail 100 --json` to read a bounded, redacted tail from the current native
-instance. A confirmed cluster Down makes the prior workload's logs unavailable.
-The worker refuses the read when it cannot redact a declared secret exactly.
+instance. With Apple `container`, Hostwright pins the runtime's creation time
+and any reported start time from the initial observation through the end of the
+read. It also verifies replica ownership before and after the read. A confirmed
+cluster Down makes the prior workload's logs unavailable. The daemon refuses the
+read when it cannot redact a declared secret exactly.
 
 For a live read, each daemon's audit identifies the assignment operation and
 the exact request UUID and digest. Log text stays out of the audit.
@@ -355,3 +386,30 @@ Tart's nested virtualization support is limited to Linux guests. The
 recording-runtime rehearsal therefore provides evidence for control actions
 and recovery, while Apple container behavior needs Macs that can run it.
 [Tart virtualization FAQ](https://tart.run/faq/#nested-virtualization-support)
+
+### Phase 1 control and worker rehearsal
+
+Use two enrolled daemons with separate homes, state stores, credentials, and
+listener ports. For a same-Mac rehearsal, use the loopback link and a
+test-flavor worker. Keep enrollment and invitation handoff out of the capture.
+Wait for the worker to report `Ready` before previewing placement.
+
+1. Preview `hostwright up <manifest> --cluster --dry-run --json`. Check that
+   `placement.replicas` contains one stateless replica on each node and that
+   `nodePlans` names both nodes. Record the project UUID from `placement` and
+   confirm the preview's `clusterPlanSHA256` with `up --confirm-plan`.
+2. Run `hostwright status --cluster --project <project-uuid> --json` and
+   verify that the operation matches the confirmed Up. Look for a fresh
+   `observed` running replica on each node. Read the worker replica with
+   `hostwright logs <service> --cluster --project <project-uuid> --replica <index> --json`.
+   Check that the reply names the worker, placement, and Up operation. A
+   test-flavor worker returns recorded lifecycle actions in its log tail.
+3. Read `hostwright cluster events --node <worker-uuid> --json` until the
+   retained events include the worker's assignment completion for that Up
+   operation. Reuse `nextCursor` via `--cursor` so the capture shows where
+   replication resumed.
+4. Preview `hostwright down <manifest> --cluster --dry-run --json` and confirm
+   its own digest with `down --confirm-plan`. Capture the per-node outcomes
+   and run project status again. Verify that both exact replicas have fresh
+   `stopped` or `exited` observations under the confirmed Down operation.
+   Record container removal separately if the rehearsal requires it.

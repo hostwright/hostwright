@@ -69,4 +69,15 @@ package struct ClusterAssignmentPlanningInput: Sendable {
         controlNodeUUID = authority.controlNodeUUID
         self.operationUUID = operationUUID
     }
+
+    package init(controlOffer offer: ClusterAssignmentOffer, operationUUID: UUID, authority: ClusterWorkerRemovalAuthority) {
+        assignmentUUID = offer.assignmentUUID
+        projectUUID = offer.projectUUID
+        generation = offer.generation
+        fencingToken = offer.fencingToken
+        inputs = offer.inputs
+        nodeUUID = authority.controlNodeUUID
+        controlNodeUUID = authority.controlNodeUUID
+        self.operationUUID = operationUUID
+    }
 }

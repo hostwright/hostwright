@@ -155,14 +155,17 @@ package struct ClusterNodeRepository: Sendable {
         }
     }
 
-    static func requirePlacementPins(_ pins: [UUID: PlacementPin], on connection: SQLiteConnection) throws {
+    static func requirePlacementPins(
+        _ pins: [UUID: PlacementPin], controlNode: UUID? = nil, on connection: SQLiteConnection
+    ) throws {
         guard let now = milliseconds(Date()) else { throw ClusterHeartbeatError.invalidClock }
         for (node, pin) in pins {
             let row = try connection.query(
                 rosterWithMetadata + " WHERE node_uuid = ?",
                 bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
             ).first
-            guard let row, let current = try eligiblePlacementPin(row, now: now), current == pin else {
+            let role: ClusterNodeStatusRecord.Role = node == controlNode ? .control : .worker
+            guard let row, let current = try eligiblePlacementPin(row, now: now, role: role), current == pin else {
                 throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
             }
         }
@@ -178,9 +181,11 @@ package struct ClusterNodeRepository: Sendable {
         }
     }
 
-    private static func eligiblePlacementPin(_ row: [String?], now: Int64) throws -> PlacementPin? {
+    private static func eligiblePlacementPin(
+        _ row: [String?], now: Int64, role: ClusterNodeStatusRecord.Role = .worker
+    ) throws -> PlacementPin? {
         let entry = try status(row, now: now)
-        guard entry.role == .worker, entry.condition == "Ready", !entry.cordoned, entry.capacityStatus == .current,
+        guard entry.role == role, entry.condition == "Ready", !entry.cordoned, entry.capacityStatus == .current,
               let report = entry.capacity, let metadata = try entry.placementMetadataDigest() else { return nil }
         return PlacementPin(name: entry.name, metadataDigest: metadata, report: report)
     }

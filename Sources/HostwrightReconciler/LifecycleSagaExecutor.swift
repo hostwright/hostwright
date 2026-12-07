@@ -284,7 +284,7 @@ public struct LifecycleSagaExecutor: Sendable {
     public static let maximumAttempts = 3
     public static let leaseDurationSeconds = 900
 
-    private let store: SQLiteStateStore
+    let store: SQLiteStateStore
     private let effects: any LifecycleSagaEffects
     private let validator: any LifecycleSagaContextValidating
     private let clock: any LifecycleSagaClock
@@ -309,7 +309,7 @@ public struct LifecycleSagaExecutor: Sendable {
         self.assignedAuthority = nil
     }
 
-    private init(copying executor: Self, assignedAuthority: ClusterAssignedLifecycleAuthority) {
+    init(copying executor: Self, assignedAuthority: ClusterAssignedLifecycleAuthority) {
         store = executor.store
         effects = executor.effects
         validator = executor.validator

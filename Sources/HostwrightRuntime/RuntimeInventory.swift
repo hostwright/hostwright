@@ -568,8 +568,7 @@ public enum RuntimeInventoryBuilder {
         _ container: RuntimeInventoryContainer
     ) -> RuntimeInventoryContainer {
         RuntimeInventoryContainer(
-            runtimeID: container.runtimeID,
-            name: container.name,
+            runtimeID: container.runtimeID, name: container.name,
             imageID: container.imageID,
             imageReference: container.imageReference,
             lifecycle: container.lifecycle,
@@ -577,6 +576,7 @@ public enum RuntimeInventoryBuilder {
             labels: container.labels,
             ownership: container.ownership,
             initExit: container.initExit,
+            timestamps: container.timestamps,
             initConfiguration: container.initConfiguration,
             ports: container.ports,
             publishedSockets: container.publishedSockets,
@@ -709,8 +709,7 @@ public enum RuntimeInventoryBuilder {
         let allocation = try normalize(container.allocation)
         let usage = try normalize(container.usage)
         return RuntimeInventoryContainer(
-            runtimeID: try text(container.runtimeID, redactionPolicy: redactionPolicy),
-            name: try text(container.name, redactionPolicy: redactionPolicy),
+            runtimeID: try text(container.runtimeID, redactionPolicy: redactionPolicy), name: try text(container.name, redactionPolicy: redactionPolicy),
             imageID: try optionalText(container.imageID, redactionPolicy: redactionPolicy),
             imageReference: try text(container.imageReference, redactionPolicy: redactionPolicy),
             lifecycle: container.lifecycle,
@@ -718,6 +717,7 @@ public enum RuntimeInventoryBuilder {
             labels: labels,
             ownership: ownership,
             initExit: initExit,
+            timestamps: container.timestamps,
             initConfiguration: try normalize(
                 container.initConfiguration,
                 redactionPolicy: redactionPolicy

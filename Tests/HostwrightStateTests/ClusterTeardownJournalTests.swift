@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 @testable import HostwrightState
 import XCTest
 
@@ -55,13 +56,18 @@ final class ClusterTeardownJournalTests: XCTestCase {
         }
 
         func record(_ journal: ClusterInitialUpJournal, _ wave: Int, _ placement: ClusterOwnershipPlacement,
-                    leaf: String? = nil, operatorGeneration: Int = 1) throws -> ClusterInitialUpJournal.Teardown {
+                    leaf: String? = nil, operatorGeneration: Int = 1, latency: UInt64? = nil) throws -> ClusterInitialUpJournal.Teardown {
             let node = placement.nodeUUID
             return try journal.recordTeardownReceipt(
                 operation: operation, wave: wave, node: node, binding: XCTUnwrap(assignments[node]),
                 placements: [placement.placementID], leaf: XCTUnwrap(leaf ?? leaves[node]), schedule: schedule, authority: authority,
-                operatorGeneration: operatorGeneration
+                operatorGeneration: operatorGeneration, latencyMilliseconds: latency
             )
+        }
+
+        func completions(_ store: SQLiteStateStore) throws -> [ClusterEventPayload] {
+            try store.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                .compactMap(ClusterEventPayload.decode).filter { $0.clusterOperationUUID == operation }
         }
 
         XCTAssertThrowsError(try journal.beginTeardown(operation: operation, previous: previous, planSHA256: planHash,
@@ -85,13 +91,16 @@ final class ClusterTeardownJournalTests: XCTestCase {
         }
         XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority), initial)
 
-        let partial = try record(journal, 0, placements[0])
+        let partial = try record(journal, 0, placements[1], latency: 17)
         XCTAssertEqual(partial.nextWave, 0)
-        XCTAssertEqual(partial.verifiedNodesInWave, [first])
-        XCTAssertEqual(partial.entry.outcomes[first]?.status, .pending)
-        let reopened = ClusterInitialUpJournal(store: SQLiteStateStore(configuration: store.configuration))
+        XCTAssertEqual(partial.verifiedNodesInWave, [second])
+        XCTAssertEqual(partial.entry.outcomes[second]?.status, .executed)
+        XCTAssertEqual(try completions(store).map(\.assignmentLatencyMilliseconds), [17])
+        let reopenedStore = SQLiteStateStore(configuration: store.configuration)
+        let reopened = ClusterInitialUpJournal(store: reopenedStore)
         XCTAssertEqual(try reopened.loadTeardown(project: project, schedule: schedule, authority: authority), partial)
-        XCTAssertEqual(try record(reopened, 0, placements[0]), partial)
+        XCTAssertEqual(try record(reopened, 0, placements[1], latency: 999), partial)
+        XCTAssertEqual(try completions(reopenedStore).map(\.assignmentLatencyMilliseconds), [17])
         XCTAssertEqual(try reopened.beginTeardown(
             operation: operation, previous: previous, planSHA256: planHash, options: options,
             assignments: assignments, leaves: leaves, schedule: schedule, authority: authority
@@ -101,15 +110,20 @@ final class ClusterTeardownJournalTests: XCTestCase {
             assignments: assignments, leaves: leaves, schedule: schedule, authority: authority
         ))
 
-        let next = try record(reopened, 0, placements[1])
+        let next = try record(reopened, 0, placements[0], latency: 25)
         XCTAssertEqual(next.nextWave, 1)
         XCTAssertEqual(next.entry.outcomes[first]?.status, .pending)
         XCTAssertEqual(next.entry.outcomes[second]?.status, .executed)
+        XCTAssertEqual(try completions(reopenedStore).map(\.assignmentLatencyMilliseconds), [17])
         XCTAssertEqual(try record(reopened, 0, placements[1]), next)
-        let complete = try record(reopened, 1, placements[2])
+        let complete = try record(reopened, 1, placements[2], latency: 29)
         XCTAssertEqual(complete.nextWave, 2)
         XCTAssertEqual(complete.entry.outcomes.values.map(\.status), [.executed, .executed])
         XCTAssertEqual(try record(reopened, 1, placements[2]), complete)
+        let events = try completions(reopenedStore)
+        XCTAssertEqual(events.count, 2)
+        XCTAssertEqual(events.first(where: { $0.nodeUUID == first })?.assignmentLatencyMilliseconds, 29)
+        XCTAssertEqual(events.first(where: { $0.nodeUUID == second })?.assignmentLatencyMilliseconds, 17)
         let outOfOrder = try ClusterDownReplicaSchedule(projectUUID: project, waves: schedule.waves.reversed())
         XCTAssertThrowsError(try reopened.loadTeardown(project: project, schedule: outOfOrder, authority: authority))
     }

@@ -20,8 +20,8 @@ extension StorageLifecycleCoordinator {
         let nodeID = local?.id.uuidString.lowercased() ?? topologyNodeID
         if let cluster {
             let assignment = cluster.assignment
-            try ClusterWorkerAssignmentJournal(store: store).requireCurrent(assignment, authority: cluster.sessionAuthority)
-            guard let local, !local.isControl, local.id == assignment.nodeUUID,
+            try cluster.requireCurrent(store: store)
+            guard let local, local.isControl == (cluster.workerAssignment == nil), local.id == assignment.nodeUUID,
                   projectUUID == assignment.binding.projectUUID, plan.planSHA256 == assignment.binding.nodePlanSHA256,
                   plan.manifestSHA256 == assignment.binding.manifestSHA256, plan.clusterScope?.nodeUUID == local.id else {
                 throw HostwrightDiagnostic(code: .storageConflict, message: "The verified cluster assignment does not match the local storage node.")

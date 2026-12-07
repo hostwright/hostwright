@@ -525,11 +525,18 @@ enum DaemonClusterHeartbeats {
                             ).planSHA256
                         }
                         if let down = request.down {
-                            return try planning.previewDown(
-                                options: options, offer: offer, operationUUID: request.operationUUID,
-                                assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
-                                previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: authority
-                            ).planSHA256
+                            do {
+                                return try planning.previewDown(
+                                    options: options, offer: offer, operationUUID: request.operationUUID,
+                                    assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
+                                    previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: authority
+                                ).planSHA256
+                            } catch ClusterAssignmentStateError.staleAssignment {
+                                _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                                try store.events.recordClusterPlanningRefusal(operation: request.operationUUID,
+                                    worker: request.targetNodeUUID, reason: .staleAssignment)
+                                throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .staleAssignment)
+                            }
                         }
                         do {
                             return try planning.preview(
@@ -599,6 +606,7 @@ enum DaemonClusterHeartbeats {
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                     let collector = ClusterAssignedReadinessCollection(
                         store: store, runtime: execution.environment.runtimeAdapterForProvider,
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
                         probe: { try await execution.readiness.sample($0) }
                     )
                     return try await collector.collect(

@@ -5,6 +5,7 @@ import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightReconciler
+import HostwrightRuntime
 import HostwrightState
 
 struct DaemonClusterReplicaLogAudit: Sendable {
@@ -67,16 +68,19 @@ struct DaemonClusterReplicaLogs: Sendable {
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let authorization: DaemonClusterInitialUpAuthorization
     private let audit: any ControlSecurityAuditRecording
+    private let controlReadiness: ClusterAssignedReadinessCollection?
 
     init(
         store: SQLiteStateStore, links: DaemonClusterControlLinks,
-        authorization: DaemonClusterInitialUpAuthorization, audit: any ControlSecurityAuditRecording
+        authorization: DaemonClusterInitialUpAuthorization, audit: any ControlSecurityAuditRecording,
+        controlRuntime: (@Sendable (RuntimeProviderID) throws -> any RuntimeAdapter)? = nil
     ) {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
         self.authorization = authorization
         self.audit = audit
+        controlReadiness = controlRuntime.map { ClusterAssignedReadinessCollection(store: store, runtime: $0) }
     }
 
     func scope(_ options: ClusterReplicaLogOptions) throws -> CLIControlAuthorizationScope {
@@ -91,9 +95,8 @@ struct DaemonClusterReplicaLogs: Sendable {
         let authorize = try authorization.replicaLogsFence(options, project: target.projectUUID, placement: target.placementID, caller: caller)
         try authorize()
         guard selected.status.operationKind == "up", selected.assignment.outcome == .executed else {
-            throw HostwrightDiagnostic(code: .daemonUnavailable, message: "This replica has no verified current worker assignment.")
+            throw HostwrightDiagnostic(code: .daemonUnavailable, message: "This replica has no verified current assignment.")
         }
-        let link = try dispatch.currentLink(node: target.nodeUUID, authority: selected.authority)
         let query = ClusterWorkerReplicaLogsQuery(target: .init(targetNodeUUID: target.nodeUUID,
             operationUUID: selected.assignment.operation, binding: selected.assignment.binding, targets: [target]), lineLimit: options.tail)
         let entry = try DaemonClusterReplicaLogAudit(query)
@@ -101,34 +104,34 @@ struct DaemonClusterReplicaLogs: Sendable {
         let requireBinding: @Sendable () throws -> Void = {
             try Task.checkCancellation()
             try authorize()
-            try dispatch.repository.requireActiveWorker(target.nodeUUID, authority: selected.authority,
-                presentedLeaf: .server(link.session.worker.certificateSHA256))
             guard try journal.projectStatus(project: target.projectUUID, authority: selected.authority) == selected.status else {
                 throw ClusterAssignmentStateError.staleAssignment
             }
         }
-        let requireLink: @Sendable () throws -> Void = {
-            try requireBinding()
-            guard dispatch.links.areCurrent([link]) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
-        }
 
-        try requireLink()
-        try entry.record(.issued, subject: subject, using: audit)
         let logs: ClusterReplicaLogRead
-        do {
-            logs = try await link.session.readReplicaLogs(query, timeout: .seconds(15), authorize: requireLink)
-            guard try dispatch.links.recordIfCurrent(link, requiring: [link], {
+        if target.nodeUUID == selected.authority.controlNodeUUID {
+            guard let controlReadiness else {
+                throw HostwrightDiagnostic(code: .daemonUnavailable, message: "Control replica log collection is unavailable.")
+            }
+            try requireBinding()
+            try entry.record(.issued, subject: subject, using: audit)
+            do {
+                logs = try await controlReadiness.controlReplicaLogs(target, expected: selected.status, lineLimit: options.tail,
+                    authority: selected.authority, authorize: requireBinding)
                 try requireBinding()
                 try entry.record(.init(logs), subject: subject, using: audit)
-            }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
-            try requireLink()
-        } catch {
-            try entry.record(.failed, subject: subject, using: audit)
-            throw error
+            } catch {
+                try entry.record(.failed, subject: subject, using: audit)
+                throw error
+            }
+        } else {
+            logs = try await readWorker(query, selected: selected, entry: entry, subject: subject, requireBinding: requireBinding)
         }
 
+        try requireBinding()
         guard case .tail(let tail) = logs else {
-            throw HostwrightDiagnostic(code: .runtimeUnavailable, message: "The worker requires exact secret redaction for logs from this replica.")
+            throw HostwrightDiagnostic(code: .runtimeUnavailable, message: "This replica requires exact secret redaction for its logs.")
         }
         if options.output == .json {
             let page = Page(projectUUID: target.projectUUID, placementID: target.placementID, nodeUUID: target.nodeUUID,
@@ -137,6 +140,38 @@ struct DaemonClusterReplicaLogs: Sendable {
             return CLIRunResult(standardOutput: String(decoding: try ControlPlaneCanonicalJSON.encode(page), as: UTF8.self) + "\n")
         }
         return CLIRunResult(standardOutput: tail.text + (tail.truncated ? "\nOutput truncated.\n" : ""))
+    }
+
+    private func readWorker(
+        _ query: ClusterWorkerReplicaLogsQuery, selected: Selection, entry: DaemonClusterReplicaLogAudit,
+        subject: String, requireBinding: @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterReplicaLogRead {
+        let link = try dispatch.currentLink(node: selected.target.nodeUUID, authority: selected.authority)
+        let requireWorker: @Sendable () throws -> Void = {
+            try requireBinding()
+            try dispatch.repository.requireActiveWorker(selected.target.nodeUUID, authority: selected.authority,
+                presentedLeaf: .server(link.session.worker.certificateSHA256))
+        }
+        let requireLink: @Sendable () throws -> Void = {
+            try requireWorker()
+            guard dispatch.links.areCurrent([link]) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        }
+
+        try requireLink()
+        try entry.record(.issued, subject: subject, using: audit)
+        do {
+            let logs = try await link.session.readReplicaLogs(query, timeout: .seconds(15), authorize: requireLink)
+            guard try dispatch.links.recordIfCurrent(link, requiring: [link], {
+                try requireWorker()
+                try entry.record(.init(logs), subject: subject, using: audit)
+            }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+            try requireLink()
+            return logs
+        } catch {
+            try entry.record(.failed, subject: subject, using: audit)
+            throw error
+        }
+
     }
 
     private func select(_ options: ClusterReplicaLogOptions) throws -> Selection {
@@ -175,7 +210,7 @@ struct DaemonClusterReplicaLogs: Sendable {
         let read: ClusterReplicaLogRead
         do {
             read = try await collector.replicaLogs(replica, binding: query.target.binding, operationUUID: query.target.operationUUID,
-                                                  lineLimit: query.lineLimit, authority: authority)
+                                                  lineLimit: query.lineLimit, authority: authority, authorize: authorize)
             try authorize()
             try entry.record(.init(read), subject: subject, using: audit)
             try authorize()

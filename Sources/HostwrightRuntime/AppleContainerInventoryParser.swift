@@ -226,17 +226,15 @@ public enum AppleContainerInventoryParser {
         }
         let lifecycle = lifecycle(payload.status)
         return RuntimeInventoryContainer(
-            runtimeID: payload.id,
-            name: payload.configuration.id,
-            imageID: payload.configuration.image.descriptor.digest,
-            imageReference: payload.configuration.image.reference,
+            runtimeID: payload.id, name: payload.configuration.id,
+            imageID: payload.configuration.image.descriptor.digest, imageReference: payload.configuration.image.reference,
             lifecycle: lifecycle,
             health: RuntimeInventoryHealth(availability: healthDetailsAvailability),
             labels: inventoryLabels(payload.configuration.labels),
-            ownership: try ownership(
-                labels: payload.configuration.labels,
-                resourceIdentifier: payload.id
-            ),
+            ownership: try ownership(labels: payload.configuration.labels, resourceIdentifier: payload.id),
+            timestamps: payload.configuration.creationDate.flatMap { created in
+                RuntimeContainerTimestamps(createdAt: created, startedAt: payload.status.startedDate)
+            },
             initConfiguration: try initConfiguration(payload.configuration.initProcess),
             ports: try ports(payload.configuration.publishedPorts),
             publishedSockets: try sockets(
@@ -730,6 +728,7 @@ private struct ContainerPayload: Decodable {
 
 private struct ContainerConfigurationPayload: Decodable {
     let id: String
+    let creationDate: String?
     let image: ImageDescriptionPayload
     let mounts: [MountPayload]
     let publishedPorts: [PortPayload]

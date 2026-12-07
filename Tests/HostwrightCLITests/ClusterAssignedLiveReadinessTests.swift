@@ -26,12 +26,13 @@ final class ClusterAssignedLiveReadinessTests: XCTestCase {
             ))
         )
         let capability = lifecycleLiveCapability(build: "25F90")
-        func context(port: Int, proof: RuntimeInventoryOwnershipEvidence?) -> ClusterAssignedReadinessProbeContext {
+        func context(port: Int, proof: RuntimeInventoryOwnershipEvidence?, createdAt: String? = "2026-12-02T00:00:00Z") -> ClusterAssignedReadinessProbeContext {
             .init(
                 groupID: "group", owner: owner, desired: desired,
                 native: .init(
                     runtimeID: identifier, name: identifier, imageReference: desired.image, lifecycle: .running,
                     health: .init(availability: .unsupported), labels: [], ownership: proof,
+                    timestamps: createdAt.flatMap { RuntimeContainerTimestamps(createdAt: $0) },
                     initConfiguration: .init(executable: "/bin/service", arguments: [], environment: []),
                     ports: [.init(hostAddress: "127.0.0.1", hostPort: port, containerPort: 8080, protocolName: .tcp)],
                     mounts: [], networks: [], services: []
@@ -40,7 +41,7 @@ final class ClusterAssignedLiveReadinessTests: XCTestCase {
             )
         }
         let currentTime = Mutex<Int64>(1_000)
-        let reports = Mutex<[RuntimeProbeAttemptOutcome]>([.succeeded, .succeeded, .failed, .succeeded, .succeeded])
+        let reports = Mutex<[RuntimeProbeAttemptOutcome]>([.succeeded, .succeeded, .failed, .succeeded, .succeeded, .succeeded, .succeeded])
         let database = FileManager.default.temporaryDirectory.appendingPathComponent("hw-readiness-\(UUID()).sqlite")
         let sampler = ClusterAssignedLiveReadiness(
             store: SQLiteStateStore(path: database.path), nowMilliseconds: { currentTime.withLock { $0 } }
@@ -54,16 +55,18 @@ final class ClusterAssignedLiveReadinessTests: XCTestCase {
         }
         let missing = try await sampler.sample(context(port: 18080, proof: nil))
         let collision = try await sampler.sample(context(port: 18081, proof: binding.ownershipEvidence))
+        let unverifiedInstance = try await sampler.sample(context(port: 18080, proof: binding.ownershipEvidence, createdAt: nil))
         XCTAssertFalse(missing)
         XCTAssertFalse(collision)
-        XCTAssertEqual(reports.withLock { $0.count }, 5)
+        XCTAssertFalse(unverifiedInstance)
+        XCTAssertEqual(reports.withLock { $0.count }, 7)
 
         let exact = context(port: 18080, proof: binding.ownershipEvidence)
         let first = try await sampler.sample(exact)
         let rapidRetry = try await sampler.sample(exact)
         XCTAssertFalse(first)
         XCTAssertFalse(rapidRetry)
-        XCTAssertEqual(reports.withLock { $0.count }, 4)
+        XCTAssertEqual(reports.withLock { $0.count }, 6)
 
         let expected = [true, false, false, true]
         for ready in expected {
@@ -71,6 +74,12 @@ final class ClusterAssignedLiveReadinessTests: XCTestCase {
             let observed = try await sampler.sample(exact)
             XCTAssertEqual(observed, ready)
         }
+        let replacement = context(port: 18080, proof: binding.ownershipEvidence, createdAt: "2026-12-02T00:00:01Z")
+        let replacementFirst = try await sampler.sample(replacement)
+        XCTAssertFalse(replacementFirst)
+        currentTime.withLock { $0 += 1_000 }
+        let replacementSecond = try await sampler.sample(replacement)
+        XCTAssertTrue(replacementSecond)
         XCTAssertEqual(reports.withLock { $0.count }, 0)
     }
 }

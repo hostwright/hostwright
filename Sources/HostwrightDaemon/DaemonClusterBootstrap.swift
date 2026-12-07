@@ -11,6 +11,7 @@ extension HostwrightDaemonControlService {
   static func configureClusterControl(
     role: DaemonRole, store: SQLiteStateStore, clusterKeychain: SecKeychain?,
     links: DaemonClusterControlLinks, authorization: DaemonClusterInitialUpAuthorization, auditRecorder: (any ControlSecurityAuditRecording)? = nil,
+    schedulerContext: (@Sendable (String) -> LifecycleSchedulerContext)? = nil,
     environment: inout CLIEnvironment
   ) -> (ClusterEnrollmentAuthority?, DaemonClusterLifecycleCommand?) {
     environment.initializeCluster = nil
@@ -34,7 +35,16 @@ extension HostwrightDaemonControlService {
     environment.clusterWorkerRemovals = nil
     environment.revokeClusterWorker = nil
     let enrollmentAuthority: ClusterEnrollmentAuthority?
-    let lifecycle = role == .control ? DaemonClusterLifecycleCommand(store: store, links: links, authorization: authorization) : nil
+    let baseEnvironment = environment
+    let controlEnvironment = schedulerContext.map { context -> @Sendable (String) -> CLIEnvironment in
+      { subject in
+        var local = baseEnvironment
+        local.lifecycleScheduler = context(subject)
+        return local
+      }
+    }
+    let lifecycle = role == .control ? DaemonClusterLifecycleCommand(store: store, links: links, authorization: authorization,
+                                                                     controlEnvironment: controlEnvironment) : nil
     if let lifecycle {
       let images = DaemonClusterWorkerImagePull(store: store, links: links)
       environment.pullClusterImage = { options, worker, caller in
@@ -53,11 +63,13 @@ extension HostwrightDaemonControlService {
         return page
       }
       if let auditRecorder {
-        let logs = DaemonClusterReplicaLogs(store: store, links: links, authorization: authorization, audit: auditRecorder)
+        let logs = DaemonClusterReplicaLogs(store: store, links: links, authorization: authorization, audit: auditRecorder,
+                                            controlRuntime: baseEnvironment.runtimeAdapterForProvider)
         environment.clusterReplicaLogScope = { try logs.scope($0) }
         environment.readClusterReplicaLogs = { try await logs.read($0, caller: $1) }
       }
-      let status = DaemonClusterProjectStatus(store: store, links: links, auditRecorder: auditRecorder)
+      let status = DaemonClusterProjectStatus(store: store, links: links, auditRecorder: auditRecorder,
+                                              controlRuntime: baseEnvironment.runtimeAdapterForProvider)
       environment.clusterProjectStatus = { options, caller in
         let authorize = try authorization.projectStatusFence(options, caller: caller)
         return try await status.run(options, subject: caller.actor.identifier, authorize: authorize)

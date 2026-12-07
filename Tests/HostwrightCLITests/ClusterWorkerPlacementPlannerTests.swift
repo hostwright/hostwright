@@ -258,18 +258,21 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             variantDigest: "sha256:" + String(repeating: "c", count: 64), architecture: "arm64", operatingSystem: "linux"
         )
         func collect(
-            lifecycle: RuntimeInventoryLifecycleState, exactOwner: Bool, health: RuntimeInventoryHealth, probeReady: Bool = true
+            lifecycle: RuntimeInventoryLifecycleState, exactOwner: Bool, health: RuntimeInventoryHealth,
+            probeReady: Bool = true, verifiedInstance: Bool = true
         ) async throws -> ClusterDependencyFact {
             let adapter = LifecycleLiveTestAdapter(
                 capability: lifecycleLiveCapability(build: "25F90"),
                 resources: [LifecycleLiveTestResource(
                     desired: DesiredRuntimeService(identity: identity, image: image.reference), resourceIdentifier: identifier,
-                    runtimeID: identifier, lifecycle: lifecycle, ownership: exactOwner ? localBinding.ownershipEvidence : nil
+                    runtimeID: verifiedInstance ? UUID().uuidString.lowercased() : identifier,
+                    lifecycle: lifecycle, ownership: exactOwner ? localBinding.ownershipEvidence : nil
                 )], imageEvidence: image, stateDatabasePath: worker.store.path, projectID: "project-demo"
             )
             await adapter.useAuthoritativeInventory()
             await adapter.setInventoryHealth(health)
             let collector = ClusterAssignedReadinessCollection(store: worker.store, runtime: { _ in adapter }, probe: { context in
+                XCTAssertTrue(verifiedInstance, "A reusable name alone must not authorize an active probe")
                 XCTAssertEqual(context.owner.resourceUUID, created.resourceUUID)
                 XCTAssertNotNil(context.desired.probes.readiness)
                 return probeReady
@@ -281,9 +284,12 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         let ready = try await collect(lifecycle: .running, exactOwner: true, health: noNativeProbes)
         XCTAssertEqual(ready.state, .ready)
         XCTAssertEqual(ready.resourceUUID, resource)
+        let unidentified = try await collect(lifecycle: .running, exactOwner: true, health: noNativeProbes, verifiedInstance: false)
+        XCTAssertEqual(unidentified.state, .started)
+        XCTAssertGreaterThan(unidentified.sequence, ready.sequence)
         let failedProbe = try await collect(lifecycle: .running, exactOwner: true, health: noNativeProbes, probeReady: false)
         XCTAssertEqual(failedProbe.state, .started)
-        XCTAssertGreaterThan(failedProbe.sequence, ready.sequence)
+        XCTAssertGreaterThan(failedProbe.sequence, unidentified.sequence)
         let unhealthy = try await collect(
             lifecycle: .running, exactOwner: true, health: RuntimeInventoryHealth(availability: .available, state: .unhealthy)
         )

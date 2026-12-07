@@ -6,6 +6,8 @@ import HostwrightCore
 import HostwrightDaemonCore
 import HostwrightManifest
 import HostwrightRuntime
+import HostwrightSecrets
+import HostwrightStorage
 
 enum HostwrightTestRuntimeCommand {
     private static let usage = """
@@ -95,6 +97,8 @@ enum HostwrightTestRuntimeCommand {
         _ = try read(manifestPath, .manifest, nil)
 
         let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
+        let storageRoot = home.appendingPathComponent("storage", isDirectory: true)
+        let storage = try RecordingNodeStorage(root: storageRoot)
         var environment = CLIEnvironment(
             fileExists: { FileManager.default.fileExists(atPath: $0) },
             readTextFile: { try read($0, .manifest, nil).text },
@@ -109,7 +113,8 @@ enum HostwrightTestRuntimeCommand {
             },
             runtimeAdapter: { runtime },
             networkProviderForProvider: { _ in throw unsupportedHostEffect },
-            storageProviderRootURL: { home.appendingPathComponent("storage", isDirectory: true) },
+            storageProvider: { storage },
+            storageProviderRootURL: { storageRoot },
             swiftVersion: { nil },
             platformSnapshot: { .current },
             operatingSystemDescription: { ProcessInfo.processInfo.operatingSystemVersionString }
@@ -157,5 +162,34 @@ enum HostwrightTestRuntimeCommand {
             )
         }
     }
+}
+
+private struct RecordingNodeStorage: StorageProviderSPI {
+    private struct Route: Decodable { let operation: StorageProviderOperation }
+
+    private let provider: LocalStorageProvider
+
+    init(root: URL) throws {
+        let unavailableSecrets = UnavailableKeychainSecretStore()
+        provider = try LocalStorageProvider(rootURL: root,
+            backupKeyResolver: StorageBackupSecretStoreKeyResolver(store: unavailableSecrets),
+            backupRemoteSecretStore: unavailableSecrets)
+    }
+
+    func descriptor() async throws -> StorageProviderDescriptor { try await provider.descriptor() }
+
+    func invoke(canonicalRequest: Data) async throws -> Data {
+        guard canonicalRequest.count <= StorageProviderContract.maximumRequestBytes else {
+            throw StorageProviderProtocolError.requestTooLarge(maximumBytes: StorageProviderContract.maximumRequestBytes)
+        }
+        switch try JSONDecoder().decode(Route.self, from: canonicalRequest).operation {
+        case .create, .observe, .attach, .detach:
+            return try await provider.invoke(canonicalRequest: canonicalRequest)
+        default:
+            throw DaemonError.invalidConfiguration("The recording daemon accepts only named-volume lifecycle operations.")
+        }
+    }
+
+    func cancel(requestID: UUID) async { await provider.cancel(requestID: requestID) }
 }
 #endif

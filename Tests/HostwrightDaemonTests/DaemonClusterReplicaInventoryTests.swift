@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
@@ -7,33 +8,73 @@ import HostwrightReconciler
 @testable import HostwrightState
 import Synchronization
 import XCTest
-#if HOSTWRIGHT_TEST_RUNTIME
 @testable import HostwrightDaemon
-#endif
 
 final class DaemonClusterReplicaInventoryTests: XCTestCase {
     func testWorkerReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
-        try await verifyReplica(recording: false)
+        try await exerciseExactReplicaRead(onControl: false)
+    }
+
+    func testControlReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
+        try await exerciseExactReplicaRead(onControl: true, hasWorkerDependency: true)
+    }
+
+    func testAppleCLIReadsNamedReplicaAndWithholdsLogsIfContainerTimestampsChange() async throws {
+        try await exerciseExactReplicaRead(onControl: true, usesConfiguredName: true)
+    }
+
+    func testPassiveObservationDoesNotCertifyAConfiguredReadinessProbe() async throws {
+        try await exerciseExactReplicaRead(onControl: true, usesConfiguredName: true, hasReadinessProbe: true)
+    }
+
+    func testWorkerDownReportsOnlyVerifiedStoppedSuccessorFence() async throws {
+        try await exerciseExactReplicaRead(onControl: false, down: .production)
     }
 
     #if HOSTWRIGHT_TEST_RUNTIME
     func testRehearsalReadsRecordedReplicaAndActionsOnlyInRecordingMode() async throws {
-        try await verifyReplica(recording: true)
+        try await exerciseExactReplicaRead(onControl: false, recording: true)
+    }
+
+    func testRecordedWorkerDownReportsStoppedOnlyInRecordingMode() async throws {
+        try await exerciseExactReplicaRead(onControl: false, down: .recording)
     }
     #endif
 
-    private func verifyReplica(recording: Bool) async throws {
+    private enum DownInventory { case production, recording }
+
+    private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
+                                         hasWorkerDependency: Bool = false, recording: Bool = false,
+                                         hasReadinessProbe: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try store.migrate()
-        let authority = try workerAuthority(store)
+        let worker = try onControl ? nil : workerAuthority(store)
+        let dependency = try hasWorkerDependency ? MeasuredWorkerLink(controlStore: store) : nil
+        let control: ClusterWorkerRemovalAuthority?
+        if let dependency {
+            control = dependency.authority
+            let workerStore = SQLiteStateStore(path: root.appendingPathComponent("dependency.sqlite").path)
+            try workerStore.migrate()
+            _ = try await dependency.ingestMeasurement(from: workerStore, into: ClusterNodeRepository(store: store))
+        } else if onControl {
+            _ = try ClusterControlIdentityRepository(store: store).initialize(
+                productVersion: HostwrightIdentity.version, hasPersistedCredentials: { false }, recover: { _, _ in nil }
+            ) { cluster, node in
+                try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: Data([1]))
+            }
+            control = try XCTUnwrap(ClusterWorkerRemovalRepository(store: store).controlAuthority())
+        } else {
+            control = nil
+        }
+        let nodeID = try XCTUnwrap(worker?.nodeUUID ?? control?.controlNodeUUID)
         let project = UUID()
         let operation = UUID()
         let resource = UUID()
         let fence = UUID()
-        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+        let baseManifest = """
             version: 3
             project: replica
             services:
@@ -42,32 +83,79 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                 resources:
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
-            """))
-        let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: authority.nodeUUID, epoch: 1)
+            """
+        let dependencyManifest = """
+
+                dependsOn: {db: ready}
+              db:
+                image: local/db:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """
+        let probeManifest = """
+                probes:
+                  readiness:
+                    exec: ["/bin/check-ready"]
+            """
+        let manifest = try ManifestValidator.validated(baseManifest + (hasReadinessProbe ? "\n" + probeManifest : "")
+            + (dependency == nil ? "" : "\n" + dependencyManifest))
+        let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: nodeID, epoch: 1)
         let placementID = try XCTUnwrap(UUID(uuidString: placement.placementID(projectUUID: project)))
-        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement])
-        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
+        let dependencyPlacement = dependency.map { ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: $0.workerID, epoch: 1) }
+        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement] + [dependencyPlacement].compactMap { $0 })
+        let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: control?.controlNodeUUID ?? nodeID)
+        let generations = Dictionary(uniqueKeysWithValues: map.replicas.map { ($0.nodeUUID, Int64(1)) })
+        let gates = try graph.lifecycleGates(for: nodeID, projectUUID: project, generations: generations, direction: .start)
+        if dependency != nil { XCTAssertEqual(gates.count, 1) }
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
             canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(map), as: UTF8.self))
         let identity = RuntimeServiceIdentity(projectName: "replica", serviceName: "web")
         let identifier = RuntimeManagedResourceIdentity.resourceIdentifier(for: identity)
         let node = try LifecyclePlanNode(
             key: "create-web", action: .create, serviceName: "web", resourceIdentifier: identifier,
             resourceUUID: resource.uuidString.lowercased(), resourceGeneration: 1, fencingToken: fence.uuidString.lowercased(),
-            clusterPlacement: .init(nodeUUID: authority.nodeUUID, placementID: placementID, epoch: 1)
+            clusterPlacement: .init(nodeUUID: nodeID, placementID: placementID, epoch: 1)
         )
         let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: fence, inputs: inputs)
         let plan = try LifecyclePlan(
             command: .up, projectID: "project-replica", projectName: "replica", projectResourceUUID: project.uuidString.lowercased(),
             projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1, manifestSHA256: inputs.manifestSHA256,
             observationSHA256: String(repeating: "a", count: 64), capabilitySHA256: String(repeating: "b", count: 64), nodes: [node],
-            clusterScope: .init(nodeUUID: authority.nodeUUID, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
-                                fencingToken: fence, operationUUID: operation, remoteGates: [])
+            clusterScope: .init(nodeUUID: nodeID, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
+                                fencingToken: fence, operationUUID: operation, remoteGates: gates)
         )
         let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
         let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
-        XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: store).accept(
-            binding, inputs: inputs, operationUUID: operation, authority: authority, intent: intent
-        ), .accepted)
+        let journal = ClusterInitialUpJournal(store: store)
+        if let worker {
+            XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: store).accept(
+                binding, inputs: inputs, operationUUID: operation, authority: worker, intent: intent
+            ), .accepted)
+        } else if let control {
+            try ClusterControlCapacitySampler(store: store).sample()
+            let roster = ClusterNodeRepository(store: store)
+            var assignments = [nodeID: binding]
+            if let dependency {
+                let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+                                                       fencingToken: UUID(), inputs: inputs)
+                assignments[dependency.workerID] = try offer.confirmed(nodePlanSHA256: String(repeating: "c", count: 64))
+            }
+            let pins = try Dictionary(uniqueKeysWithValues: assignments.keys.map { node in
+                let row = try XCTUnwrap(roster.load(nameOrUUID: node.uuidString))
+                return (node, ClusterNodeRepository.PlacementPin(name: row.name,
+                    metadataDigest: try XCTUnwrap(row.placementMetadataDigest()), report: try XCTUnwrap(row.capacity)))
+            })
+            let nodePlans = try assignments.map { node, binding in
+                try ClusterNodePlanReference(nodeUUID: node, assignmentGeneration: binding.generation, nodePlanSHA256: binding.nodePlanSHA256)
+            }
+            let commitment = try ClusterPlanCommitment(nodePlans: nodePlans, crossNodeDependencyEdges: Array(graph.dependencies))
+            let path = root.appendingPathComponent("hostwright.yaml").path
+            _ = try journal.begin(operation: operation, project: project, planSHA256: commitment.clusterPlanSHA256, inputs: inputs,
+                options: .init(authority: control, subject: "operator", timeoutSeconds: 30, parallelism: 1, controlManifestPath: path),
+                assignments: assignments, placementPins: pins, authority: control)
+            try journal.stageControlUpIntent(intent, binding: binding, operation: operation, authority: control, manifestPath: path)
+        }
         let timestamp = ISO8601DateFormatter().string(from: Date())
         _ = try store.operationGroups.resumeInterrupted(
             groupID: intent.id, expectedFencingToken: intent.fencingToken, lockOwner: "replica-reader-fixture",
@@ -88,17 +176,28 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             resourceUUID: resource.uuidString.lowercased(), projectResourceUUID: project.uuidString.lowercased(),
             fencingToken: fence.uuidString.lowercased(), clusterPlacement: node.clusterPlacement
         ))
+        if let control {
+            if let dependency {
+                try journal.record(operation: operation, project: project, node: dependency.workerID, outcome: .init(status: .executed), authority: control)
+            }
+            try journal.record(operation: operation, project: project, node: nodeID, outcome: .init(status: .executed), authority: control)
+        }
 
         let evidence = RuntimeInventoryOwnershipEvidence(
             resourceUUID: resource.uuidString.lowercased(), projectUUID: project.uuidString.lowercased(),
             resourceGeneration: 1, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
             fencingToken: fence.uuidString.lowercased()
         )
-        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: authority.nodeUUID,
+        if let down, let worker {
+            try await exerciseDown(store: store, authority: worker, previous: binding, previousPlan: plan, inputs: inputs,
+                                   identity: identity, evidence: evidence, kind: down)
+            return
+        }
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: nodeID,
             placementID: placementID, placementEpoch: 1, assignmentGeneration: binding.generation)
 
         #if HOSTWRIGHT_TEST_RUNTIME
-        if recording {
+        if recording, let worker {
             let runtime = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
             let capability = try await runtime.capabilitySnapshot()
             let context = RuntimeMutationContext(
@@ -119,15 +218,17 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             }
             let productionReader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime })
             do {
-                _ = try await productionReader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
+                _ = try await productionReader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
                 XCTFail("Production inspection must reject recording inventory.")
             } catch RuntimeInventoryError.invalidAuthority {}
 
             let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime }, allowRecordingInventory: true)
-            let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
+            let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
             XCTAssertEqual(samples.first?.observation?.lifecycle, .running)
+            XCTAssertEqual(samples.first?.observation?.readiness, .runningWithoutHealthChecks)
             XCTAssertNotNil(samples.first?.observation?.runtimeInstanceUUID)
-            let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: authority)
+            let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1,
+                                                    authority: worker, authorize: {})
             XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "Recorded start web")))
 
             let reopened = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
@@ -139,8 +240,14 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         #endif
 
         let originalInstance = UUID()
-        let recorded = try inventory(identifier: identifier, runtimeID: originalInstance.uuidString.lowercased(), identity: identity, evidence: evidence)
-        let replacement = try inventory(identifier: identifier, runtimeID: UUID().uuidString.lowercased(), identity: identity, evidence: evidence)
+        let created = "2026-07-26T23:10:00Z"
+        let originalLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: created))
+        let replacementLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: "2026-07-26T23:10:00.123456Z"))
+        let health: RuntimeInventoryHealth = usesConfiguredName ? .init(availability: .unsupported) : .init(availability: .available, state: .healthy)
+        let recorded = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : originalInstance.uuidString.lowercased(),
+            identity: identity, evidence: evidence, timestamps: usesConfiguredName ? originalLifetime : nil, health: health)
+        let replacement = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : UUID().uuidString.lowercased(),
+            identity: identity, evidence: evidence, timestamps: usesConfiguredName ? replacementLifetime : nil)
         let adapter = ReplicaReadAdapter(snapshot: recorded, replacement: replacement) {
             try store.withValidatedConnection { connection in
                 try connection.run("UPDATE ownership_records SET fencing_token = ? WHERE resource_uuid = ?",
@@ -148,16 +255,74 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             }
         }
         let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter })
-        let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
+
+        let controlStatus = try control.flatMap { try journal.projectStatus(project: project, authority: $0) }
+        let samples: [ClusterReplicaObservation]
+        if let worker {
+            samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
+        } else {
+            samples = try await reader.observeControlReplicas([target], expected: XCTUnwrap(controlStatus),
+                                                             authority: XCTUnwrap(control), authorize: {})
+        }
         let observed = try XCTUnwrap(samples.first?.observation)
         XCTAssertEqual(observed.lifecycle, .running)
+        XCTAssertEqual(observed.health, health)
+        XCTAssertEqual(observed.readiness, hasReadinessProbe ? nil : usesConfiguredName ? .runningWithoutHealthChecks : .nativeHealth)
         XCTAssertEqual(observed.resourceUUID, resource)
-        XCTAssertEqual(observed.runtimeInstanceUUID, originalInstance)
+        XCTAssertEqual(observed.runtimeInstanceUUID, usesConfiguredName ? nil : originalInstance)
+        if hasReadinessProbe {
+            let probing = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter }, probe: { _ in
+                adapter.inventoryChanged.withLock { $0 = true }
+                return true
+            })
+            let facts = try await probing.collectControlUp([target], binding: binding, operation: operation,
+                authority: XCTUnwrap(control), authorize: {})
+            XCTAssertEqual(facts.map(\.state), [.unavailable])
+            XCTAssertTrue(adapter.inventoryChanged.withLock { $0 }, "The instance changed during a successful probe")
+            adapter.inventoryChanged.withLock { $0 = false }
+        }
         func log() async throws -> ClusterReplicaLogRead {
-            try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: authority)
+            if let worker {
+                return try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1,
+                                                    authority: worker, authorize: {})
+            }
+            return try await reader.controlReplicaLogs(target, expected: XCTUnwrap(controlStatus), lineLimit: 1,
+                                                       authority: XCTUnwrap(control), authorize: {})
         }
         let tail = try await log()
         XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "token=fixture-native-secret\n")))
+
+        if let worker {
+            let initialInventoryReads = adapter.inventoryReads.withLock { $0 }
+            let initialLogReads = adapter.logReads.withLock { $0 }
+            let query = ClusterWorkerReplicaLogsQuery(target: .init(targetNodeUUID: target.nodeUUID,
+                operationUUID: operation, binding: binding, targets: [target]), lineLimit: 1)
+            let audit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+            do {
+                _ = try await DaemonClusterReplicaLogs.workerRead(query, authority: worker, collector: reader, audit: audit) {
+                    guard adapter.inventoryReads.withLock({ $0 }) == initialInventoryReads else {
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    }
+                }
+                XCTFail("Retired authorization must refuse the log read.")
+            } catch let error as ClusterEnrolledLinkError {
+                XCTAssertEqual(error, .unauthorizedPeer)
+            }
+            XCTAssertEqual(adapter.logReads.withLock { $0 }, initialLogReads)
+        }
+
+        if usesConfiguredName && !hasReadinessProbe {
+            let readsBeforeReplacement = adapter.logReads.withLock { $0 }
+            adapter.readsUntilReplacement.withLock { $0 = 2 }
+            do {
+                _ = try await log()
+                XCTFail("A named instance replaced before the log read must be refused.")
+            } catch let error as ClusterAssignmentStateError {
+                XCTAssertEqual(error, .staleAssignment)
+            }
+            XCTAssertEqual(adapter.logReads.withLock { $0 }, readsBeforeReplacement)
+            adapter.inventoryChanged.withLock { $0 = false }
+        }
 
         adapter.changeDuringLog.withLock { $0 = .replaceInstance }
         do {
@@ -177,6 +342,116 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         }
     }
 
+    private func exerciseDown(
+        store: SQLiteStateStore, authority: ClusterWorkerAssignmentAuthority, previous: ClusterAssignmentBinding,
+        previousPlan: LifecyclePlan, inputs: ClusterAssignmentRecoveryInputs, identity: RuntimeServiceIdentity,
+        evidence: RuntimeInventoryOwnershipEvidence, kind: DownInventory
+    ) async throws {
+        let placement = try XCTUnwrap(previousPlan.nodes.first?.clusterPlacement)
+        let prior = try XCTUnwrap(previousPlan.clusterScope)
+        let operation = UUID()
+        let fence = UUID()
+        let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: previous.projectUUID, generation: 2,
+                                               fencingToken: fence, inputs: inputs)
+        let schedule = try ClusterDownReplicaSchedule(projectUUID: previous.projectUUID, waves: [[placement]])
+        let stop = try LifecyclePlanNode(key: "stop-web", action: .stop, serviceName: identity.serviceName,
+            resourceIdentifier: identity.managedResourceIdentifier, resourceUUID: evidence.resourceUUID, resourceGeneration: 1,
+            fencingToken: fence.uuidString.lowercased(), clusterPlacement: placement)
+        let scope = ClusterLifecyclePlanScope(nodeUUID: authority.nodeUUID, assignmentGeneration: offer.generation,
+            placementMapSHA256: inputs.placementMapSHA256, fencingToken: fence, operationUUID: operation, remoteGates: [],
+            down: .init(assignmentUUID: offer.assignmentUUID, previousAssignmentUUID: previous.assignmentUUID,
+                        previousOperationUUID: prior.operationUUID, scheduleSHA256: try schedule.sha256()))
+        let plan = try LifecyclePlan(command: .down, projectID: previousPlan.projectID, projectName: previousPlan.projectName,
+            projectResourceUUID: previousPlan.projectResourceUUID, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+            manifestSHA256: inputs.manifestSHA256, observationSHA256: previousPlan.observationSHA256,
+            capabilitySHA256: previousPlan.capabilitySHA256, nodes: [stop], clusterScope: scope)
+        let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
+        let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+        _ = try ClusterWorkerAssignmentJournal(store: store).acceptDown(binding, replacing: previous, previousOperation: prior.operationUUID,
+            inputs: inputs, operationUUID: operation, authority: authority, intent: intent, requireLiveSession: {})
+        let target = try ClusterDependencyTarget(projectUUID: binding.projectUUID, nodeUUID: authority.nodeUUID,
+            placementID: placement.placementID, placementEpoch: placement.epoch, assignmentGeneration: binding.generation)
+        func stoppedInventory(fence: UUID) throws -> RuntimeInventory {
+            let stopped = RuntimeInventoryOwnershipEvidence(resourceUUID: evidence.resourceUUID, projectUUID: evidence.projectUUID,
+                resourceGeneration: 1, projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+                fencingToken: fence.uuidString.lowercased())
+            let snapshot = try inventory(identifier: identity.managedResourceIdentifier, runtimeID: UUID().uuidString.lowercased(),
+                identity: identity, evidence: stopped, lifecycle: .stopped)
+            #if HOSTWRIGHT_TEST_RUNTIME
+            if kind == .recording {
+                return try RuntimeInventoryBuilder.buildRecordingLedger(machine: snapshot.machine, containers: snapshot.containers)
+            }
+            #endif
+            return snapshot
+        }
+        let stopped: RuntimeInventory
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if kind == .recording {
+            stopped = try await recordStoppedContainer(store: store, identity: identity, evidence: evidence,
+                previousOperation: prior.operationUUID, stopOperation: operation, successorFence: fence)
+        } else {
+            stopped = try stoppedInventory(fence: fence)
+        }
+        #else
+        stopped = try stoppedInventory(fence: fence)
+        #endif
+        let unrelatedFence = try stoppedInventory(fence: UUID())
+        let adapter = ReplicaReadAdapter(snapshot: stopped, replacement: unrelatedFence) {}
+        func collect(allowRecording: Bool) async throws -> [ClusterDependencyFact] {
+            let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter }, allowRecordingInventory: allowRecording)
+            return try await reader.collect([target], binding: binding, operationUUID: operation, authority: authority)
+        }
+        if kind == .recording {
+            do {
+                _ = try await collect(allowRecording: false)
+                XCTFail("Production must refuse recording inventory.")
+            } catch RuntimeInventoryError.invalidAuthority {}
+        }
+        let unverified = try await collect(allowRecording: kind == .recording)
+        XCTAssertEqual(unverified.first?.state, .unavailable)
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        _ = try store.operationGroups.resumeInterrupted(groupID: intent.id, expectedFencingToken: intent.fencingToken,
+            lockOwner: "replica-reader-fixture", lockExpiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(60)), updatedAt: timestamp)
+        try store.operationGroupSteps.append(.init(id: UUID().uuidString.lowercased(), groupID: intent.id, stepKey: stop.key, direction: .forward,
+            plannedActionType: stop.action.rawValue, serviceName: stop.serviceName, resourceIdentifier: stop.resourceIdentifier,
+            stepIdempotencyKey: stop.idempotencyKey, status: .succeeded, startedAt: timestamp, updatedAt: timestamp, finishedAt: timestamp,
+            lastErrorRedacted: nil, manualRecoveryHintRedacted: "", metadataJSONRedacted: "{}"), expectedFencingToken: intent.fencingToken)
+        try store.operationGroups.finish(groupID: intent.id, status: .succeeded, checkpoint: "verified", manualRecoveryHintRedacted: "",
+                                         updatedAt: timestamp, metadataJSONRedacted: "{}")
+        let verified = try await collect(allowRecording: kind == .recording)
+        XCTAssertEqual(verified.first?.state, .stopped)
+        XCTAssertEqual(verified.first?.resourceUUID?.uuidString.lowercased(), evidence.resourceUUID)
+        adapter.inventoryChanged.withLock { $0 = true }
+        let mismatched = try await collect(allowRecording: kind == .recording)
+        XCTAssertEqual(mismatched.first?.state, .unavailable)
+    }
+
+    #if HOSTWRIGHT_TEST_RUNTIME
+    private func recordStoppedContainer(
+        store: SQLiteStateStore, identity: RuntimeServiceIdentity, evidence: RuntimeInventoryOwnershipEvidence,
+        previousOperation: UUID, stopOperation: UUID, successorFence: UUID
+    ) async throws -> RuntimeInventory {
+        let directory = URL(fileURLWithPath: store.path).deletingLastPathComponent()
+        let recorder = HostwrightTestRecordingRuntime(homeDirectory: directory, useLifecycleBinding: true)
+        let capability = try await recorder.capabilitySnapshot().canonicalSHA256
+        let desired = DesiredRuntimeService(identity: identity, image: "local/web:latest")
+        for action in [PlannedRuntimeActionKind.create, .start, .stop] {
+            let stops = action == .stop
+            let context = RuntimeMutationContext(providerID: .appleContainerCLI, capabilitySHA256: capability,
+                operationID: (stops ? stopOperation : previousOperation).uuidString.lowercased(), resourceUUID: evidence.resourceUUID,
+                resourceGeneration: evidence.resourceGeneration, projectResourceUUID: evidence.projectUUID,
+                projectGeneration: evidence.projectGeneration, providerGeneration: evidence.providerGeneration,
+                fencingToken: stops ? successorFence.uuidString.lowercased() : evidence.fencingToken)
+            _ = try await recorder.execute(.init(kind: action, identity: identity, resourceIdentifier: identity.managedResourceIdentifier,
+                isDestructive: stops, summary: action.rawValue, desiredService: desired),
+                confirmation: .init(confirmed: true, reason: "exact worker teardown fixture", context: context))
+        }
+        let actions = try await recorder.recordedActions()
+        XCTAssertEqual(actions.map(\.kind), ["create", "start", "stop"])
+        return try await HostwrightTestRecordingRuntime(homeDirectory: directory, useLifecycleBinding: true).inventory()
+    }
+    #endif
+
     private func workerAuthority(_ store: SQLiteStateStore) throws -> ClusterWorkerAssignmentAuthority {
         let cluster = UUID()
         let worker = UUID()
@@ -195,13 +470,15 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     }
 
     private func inventory(
-        identifier: String, runtimeID: String, identity: RuntimeServiceIdentity, evidence: RuntimeInventoryOwnershipEvidence
+        identifier: String, runtimeID: String, identity: RuntimeServiceIdentity, evidence: RuntimeInventoryOwnershipEvidence,
+        timestamps: RuntimeContainerTimestamps? = nil, lifecycle: RuntimeInventoryLifecycleState = .running,
+        health: RuntimeInventoryHealth = .init(availability: .notConfigured)
     ) throws -> RuntimeInventory {
         let container = RuntimeInventoryContainer(
-            runtimeID: runtimeID, name: identifier, imageReference: "local/web:latest", lifecycle: .running,
-            health: .init(availability: .notConfigured),
+            runtimeID: runtimeID, name: identifier, imageReference: "local/web:latest", lifecycle: lifecycle,
+            health: health,
             labels: RuntimeManagedResourceIdentity.labels(for: identity).map { .init(key: $0.key, value: $0.value) },
-            ownership: evidence, initConfiguration: .init(executable: "/bin/sh", arguments: [], environment: []),
+            ownership: evidence, timestamps: timestamps, initConfiguration: .init(executable: "/bin/sh", arguments: [], environment: []),
             ports: [], mounts: [], networks: [], services: []
         )
         let normalized = try RuntimeInventoryBuilder.build(
@@ -217,6 +494,9 @@ private final class ReplicaReadAdapter: RuntimeAdapter {
 
     let changeDuringLog = Mutex(LogChange.none)
     let inventoryChanged = Mutex(false)
+    let readsUntilReplacement = Mutex(0)
+    let inventoryReads = Mutex(0)
+    let logReads = Mutex(0)
     private let changeOwnership: @Sendable () throws -> Void
     let snapshot: RuntimeInventory
     let replacement: RuntimeInventory
@@ -244,10 +524,18 @@ private final class ReplicaReadAdapter: RuntimeAdapter {
     }
 
     func inventory() async throws -> RuntimeInventory {
-        inventoryChanged.withLock { $0 } ? replacement : snapshot
+        inventoryReads.withLock { $0 += 1 }
+        let replace = readsUntilReplacement.withLock { remaining in
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return remaining == 0
+        }
+        if replace { inventoryChanged.withLock { $0 = true } }
+        return inventoryChanged.withLock { $0 } ? replacement : snapshot
     }
 
     func logs(for service: ObservedRuntimeService, tail: Int) async throws -> RuntimeLogResult {
+        logReads.withLock { $0 += 1 }
         XCTAssertEqual(service.resourceIdentifier, snapshot.containers.first?.name)
         XCTAssertEqual(service.ownership, snapshot.containers.first?.ownership)
         switch changeDuringLog.withLock({ $0 }) {

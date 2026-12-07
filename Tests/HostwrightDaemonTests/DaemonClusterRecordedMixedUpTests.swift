@@ -2,8 +2,10 @@
 import Foundation
 import HostwrightCLI
 import HostwrightCluster
+import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightPolicy
 import HostwrightReconciler
 import HostwrightScheduler
 @testable import HostwrightDaemon
@@ -11,7 +13,7 @@ import HostwrightScheduler
 import XCTest
 
 final class DaemonClusterRecordedMixedUpTests: XCTestCase {
-    func testConfirmedMixedUpKeepsBindMountOnControlAndReplaysExactly() async throws {
+    func testConfirmedMixedUpReplaysAndReportsTheWorkerStoppedAfterDown() async throws {
         let root = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("hw-recorded-mixed-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -70,6 +72,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         }
         func environment(for node: HostwrightTestRuntimeCommand.Node, store: SQLiteStateStore, nodeID: UUID) -> CLIEnvironment {
             var environment = node.environment
+            environment.clusterWorkerResetRuntimeMode = .isolatedRecording
             let sampler = ClusterControlCapacitySampler(store: store)
             environment.lifecycleScheduler = LifecycleSchedulerContext(subjectID: subject) {
                 let now = Date()
@@ -82,7 +85,10 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             return environment
         }
         let controlEnvironment = environment(for: control, store: controlStore, nodeID: authority.controlNodeUUID)
-        let workerPlanner = ClusterWorkerLifecyclePlanning(environment: environment(for: worker, store: workerStore, nodeID: fixture.workerID))
+        let workerEnvironment = environment(for: worker, store: workerStore, nodeID: fixture.workerID)
+        let workerPlanner = ClusterWorkerLifecyclePlanning(environment: workerEnvironment)
+        let workerStatus = ClusterAssignedReadinessCollection(store: workerStore, runtime: workerEnvironment.runtimeAdapterForProvider,
+                                                              allowRecordingInventory: true)
         let links = DaemonClusterControlLinks()
         let controller = DaemonClusterLifecycleCommand(store: controlStore, links: links,
             controlEnvironment: { _ in controlEnvironment }, placementPressureProbe: probe)
@@ -102,7 +108,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                   - {type: bind, source: ./data, target: /data, readOnly: true}
             """
         @Sendable func workerOptions(_ request: ClusterWorkerPlanSliceRequest, confirmation: String?) -> LifecycleCLIOptions {
-            .init(command: .up, stateDatabasePath: workerStore.path, confirmationPlanSHA256: confirmation,
+            .init(command: request.command == .down ? .down : .up, stateDatabasePath: workerStore.path, confirmationPlanSHA256: confirmation,
                 dryRun: confirmation == nil, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
         }
         struct Preview: Decodable {
@@ -114,7 +120,14 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         try await fixture.withSession(workerStore: workerStore, planSlice: { request, handoff in
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
             do {
-                return try workerPlanner.preview(options: workerOptions(request, confirmation: nil), offer: XCTUnwrap(request.offer),
+                let options = workerOptions(request, confirmation: nil)
+                let offer = try XCTUnwrap(request.offer)
+                if let down = request.down {
+                    return try workerPlanner.previewDown(options: options, offer: offer, operationUUID: request.operationUUID,
+                        assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
+                        previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: workerAuthority).planSHA256
+                }
+                return try workerPlanner.preview(options: options, offer: offer,
                     operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
                     authority: workerAuthority).planSHA256
             } catch {
@@ -123,12 +136,35 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             }
         }, executeSlice: { request, confirmation, _, requireLiveSession in
             do {
-                let result = try await workerPlanner.executeOffer(options: workerOptions(request, confirmation: confirmation),
-                    offer: XCTUnwrap(request.offer), operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
-                    authority: workerAuthority, requireLiveSession: requireLiveSession)
+                let options = workerOptions(request, confirmation: confirmation)
+                let offer = try XCTUnwrap(request.offer)
+                let result: LifecycleSagaExecutionResult
+                if let down = request.down {
+                    result = try await workerPlanner.executeDownOffer(options: options, offer: offer, operationUUID: request.operationUUID,
+                        assignmentGenerations: request.assignmentGenerations, previousOperation: down.previousOperationUUID,
+                        scheduleSHA256: down.scheduleSHA256, wave: .init(predecessor: down.predecessor, index: XCTUnwrap(down.wave)),
+                        authority: workerAuthority, requireLiveSession: requireLiveSession)
+                } else {
+                    result = try await workerPlanner.executeOffer(options: options, offer: offer, operationUUID: request.operationUUID,
+                        assignmentGenerations: request.assignmentGenerations, authority: workerAuthority, requireLiveSession: requireLiveSession)
+                }
                 return try DaemonWorkerLifecycleExecution.sliceResult(result, operation: request.operationUUID, store: workerStore)
             } catch {
                 XCTFail("Worker execution failed: \(error)")
+                throw error
+            }
+        }, collectReadiness: { request, handoff in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            return try await workerStatus.collect(request.targets, binding: request.binding,
+                operationUUID: request.operationUUID, authority: workerAuthority)
+        }, observeReplicas: { request, handoff in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            do {
+                return try await workerStatus.observeReplicas(request.targets, binding: request.binding,
+                    operationUUID: request.operationUUID, authority: workerAuthority)
+            } catch {
+                let group = try workerStore.operationGroups.latest(groupIdempotencyKey: request.binding.nodePlanSHA256)
+                XCTFail("Worker status failed: \(error), group=\(String(describing: group?.status)) checkpoint=\(group?.checkpoint ?? "none")")
                 throw error
             }
         }, pressureProbe: probe) { session, timeout in
@@ -162,6 +198,58 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             XCTAssertEqual(remote.map(\.service), ["web", "web"])
             XCTAssertEqual(local.map(\.kind), ["create", "start"])
             XCTAssertEqual(remote.map(\.kind), ["create", "start"])
+
+            struct WorkerPage: Decodable {
+                struct Replica: Decodable {
+                    let nodeUUID: UUID
+                    let observationStatus: String
+                    let observation: ClusterReplicaObservation.Native?
+                }
+                let operationUUID: UUID
+                let operationKind: String
+                let replicas: [Replica]
+            }
+            func status(_ state: SQLiteStateStore) throws -> WorkerPage {
+                let handler = DaemonClusterProjectStatus(store: state, links: links)
+                let auth = DaemonClusterInitialUpAuthorization(store: state, rbac: RBACAuthorizationEngine(repository: state.rbac),
+                    admission: AdmissionPolicyEngine(repository: state.admission))
+                let actor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: peer.codeDirectoryHash)
+                let arguments = ["status", "--cluster", "--project", preview.projectUUID.uuidString, "--json"]
+                let route = try CLIControlRoute.classify(arguments: arguments)
+                let request = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
+                    operation: route.operation, timeoutMilliseconds: 10_000, body: route.requestBody())
+                var environment = controlEnvironment.authorizingClusterLifecycle(as: subject, caller: .init(request: request, actor: actor))
+                environment.clusterProjectStatus = { options, caller in
+                    try await handler.run(options, subject: caller.actor.identifier,
+                                          authorize: auth.projectStatusFence(options, caller: caller))
+                }
+                let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: environment))
+                let result = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepared))
+                XCTAssertEqual(result.exitCode, 0, result.standardError)
+                return try JSONDecoder().decode(WorkerPage.self, from: Data(result.standardOutput.utf8))
+            }
+            let runningPage = try status(controlStore)
+            XCTAssertEqual(runningPage.operationUUID, preview.operationUUID)
+            let running = try XCTUnwrap(runningPage.replicas.first { $0.nodeUUID == fixture.workerID })
+            XCTAssertEqual(running.observationStatus, "observed")
+            XCTAssertEqual(running.observation?.lifecycle, .running)
+
+            let downCommand = DaemonClusterDownCommand(store: controlStore, dispatch: .init(repository: .init(store: controlStore), links: links),
+                authorization: nil, controlEnvironment: { _ in controlEnvironment })
+            let downPreview = try await downCommand.run(.init(command: .down, manifestPath: path, dryRun: true, cluster: true,
+                timeoutSeconds: 30, parallelism: 1, output: .json), text: manifest, subject: subject, caller: nil)
+            struct DownPreview: Decodable { let clusterPlanSHA256: String; let operationUUID: UUID }
+            let down = try JSONDecoder().decode(DownPreview.self, from: Data(downPreview.standardOutput.utf8))
+            let stopped = try await downCommand.run(.init(command: .down, manifestPath: path, confirmationPlanSHA256: down.clusterPlanSHA256,
+                dryRun: false, cluster: true, timeoutSeconds: 30, parallelism: 1, output: .json), text: manifest, subject: subject, caller: nil)
+            XCTAssertEqual(stopped.exitCode, 0, stopped.standardOutput + stopped.standardError)
+            let stoppedPage = try status(SQLiteStateStore(configuration: controlStore.configuration))
+            XCTAssertEqual(stoppedPage.operationUUID, down.operationUUID)
+            XCTAssertEqual(stoppedPage.operationKind, "down")
+            let stoppedReplica = try XCTUnwrap(stoppedPage.replicas.first { $0.nodeUUID == fixture.workerID })
+            XCTAssertEqual(stoppedReplica.observationStatus, "observed")
+            XCTAssertEqual(stoppedReplica.observation?.lifecycle, .stopped)
+            XCTAssertEqual(stoppedReplica.observation?.resourceUUID, running.observation?.resourceUUID)
         }
     }
 }

@@ -231,7 +231,8 @@ final class DaemonClusterDownCommand: Sendable {
                             binding: binding, operationUUID: entry.operationUUID, assignmentGenerations: generations, down: down,
                             authority: authority, controlEvidence: evidence, authorize: requireAuthorization)
                         guard result.status == .succeeded || result.status == .alreadySucceeded || result.status == .interrupted else { continue }
-                        progress = try await ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
+                        progress = try await ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider,
+                            allowRecordingInventory: environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory)
                             .recordControlTeardownWave(binding: binding, operation: entry.operationUUID, down: down, authority: authority,
                                 latencyMilliseconds: DaemonClusterWorkerLifecycleDispatch.assignmentLatency(since: startedAt), authorize: requireAuthorization)
                     } catch is CancellationError {

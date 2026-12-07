@@ -549,6 +549,8 @@ extension ClusterAssignedReadinessCollection {
         let snapshot = try await passiveInventory(adapter, provider: plan.providerID)
         let timestamp = Int64(Date().timeIntervalSince1970 * 1_000)
         let candidates = Dictionary(grouping: plan.nodes, by: { $0.clusterPlacement?.placementID })
+        let teardownFence = plan.clusterScope?.down?.assignmentUUID == binding.assignmentUUID
+            ? binding.fencingToken.uuidString.lowercased() : nil
         return try zip(targets, expected).map { target, replica in
             try Task.checkCancellation()
             let unavailable = ReplicaSample(observation: .init(target: target, observation: nil, unavailableAtMilliseconds: timestamp),
@@ -569,13 +571,14 @@ extension ClusterAssignedReadinessCollection {
                 return owner.fencingToken == plan.clusterScope?.fencingToken.uuidString.lowercased() ||
                     planned.contains {
                         $0.resourceUUID == owner.resourceUUID && $0.resourceGeneration == owner.resourceGeneration &&
-                            $0.resourceIdentifier == owner.resourceIdentifier && $0.fencingToken == owner.fencingToken
+                            $0.resourceIdentifier == owner.resourceIdentifier &&
+                            ($0.fencingToken == owner.fencingToken || ($0.action == .stop && $0.fencingToken == teardownFence))
                     }
             }
             guard matching.count == 1, let owner = matching.first, let resource = UUID(uuidString: owner.resourceUUID),
                   let native = Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID, promoted: promoted) ??
-                      predecessorFence.flatMap({ _ in Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID,
-                          promoted: nil, authorizedFence: binding.fencingToken.uuidString.lowercased()) }) else {
+                      teardownFence.flatMap({ Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID,
+                          promoted: nil, authorizedFence: $0) }) else {
                 return unavailable
             }
             let identity = RuntimeServiceIdentity(projectName: projectName, serviceName: replica.serviceName,

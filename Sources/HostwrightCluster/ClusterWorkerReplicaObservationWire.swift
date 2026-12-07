@@ -34,7 +34,7 @@ enum ClusterWorkerReplicaObservationWire {
         guard request.targets.count <= 4 else { throw ClusterEnrolledLinkError.invalidHandshake }
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
-        return try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
+        let samples = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
             try await stream.sendFrame(marker, maximumPayloadBytes: 1)
             try authorize()
             try await stream.sendFrame(bytes, maximumPayloadBytes: maximumBytes)
@@ -47,6 +47,8 @@ enum ClusterWorkerReplicaObservationWire {
             try authorize()
             return reply.samples
         } outcome: { _ in "observed" }
+        try authorize()
+        return samples
     }
 
     static func serve(
@@ -73,7 +75,9 @@ enum ClusterWorkerReplicaObservationWire {
             try requireLiveSession()
             return prepared
         } outcome: { _ in "observed" }
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
+        let response = try ControlPlaneCanonicalJSON.encode(reply)
+        try requireLiveSession()
+        try await stream.sendFrame(response, maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
     }
 }

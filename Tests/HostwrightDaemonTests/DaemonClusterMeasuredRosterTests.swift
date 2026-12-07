@@ -213,11 +213,11 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             XCTAssertEqual(confirmed.withLock { $0 }, [expected.requestUUID])
             try await session.deliverReadiness(ClusterWorkerReadinessDelivery(
                 targetNodeUUID: fixture.workerID, operationUUID: operation, binding: binding, facts: [ready]
-            ), timeout: timeout)
+            ), timeout: timeout, authorize: {})
             XCTAssertEqual(delivered.withLock { $0 }, [ready])
             let observation = try await session.collectReadiness(.init(
                 targetNodeUUID: fixture.workerID, operationUUID: operation, binding: binding, targets: [localTarget]
-            ), timeout: timeout)
+            ), timeout: timeout, authorize: {})
             XCTAssertEqual(observation, [localReady])
             let unknown = try ClusterDependencyTarget(
                 projectUUID: binding.projectUUID, nodeUUID: fixture.workerID, placementID: UUID(),
@@ -226,7 +226,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             do {
                 _ = try await session.collectReadiness(.init(
                     targetNodeUUID: fixture.workerID, operationUUID: operation, binding: binding, targets: [unknown]
-                ), timeout: timeout)
+                ), timeout: timeout, authorize: {})
                 XCTFail("The worker reply did not match the requested target.")
             } catch {}
         }
@@ -1247,6 +1247,7 @@ struct MeasuredWorkerLink: Sendable {
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
         workerExecutionAudit: (any ControlSecurityAuditRecording)? = nil,
+        workerCredentialIsCurrent: @escaping @Sendable () -> Bool = { true },
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
     ) async throws -> Result {
         let timeout = Duration.seconds(5)
@@ -1288,7 +1289,7 @@ struct MeasuredWorkerLink: Sendable {
                         return try ClusterSessionAuthority(
                             clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
                             membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
-                            credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer)
+                            credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer, isCurrent: workerCredentialIsCurrent)
                         )
                     }, sample: {
                         let now = Date()
@@ -1323,9 +1324,10 @@ struct MeasuredWorkerLink: Sendable {
 
     private struct LiveControlLeaf: ClusterSessionCredentialGenerationAuthorizing {
         let peer: ClusterCertificatePeer
+        var isCurrent: @Sendable () -> Bool = { true }
 
         func permits(_ credential: ClusterSessionCredential, nowMilliseconds: UInt64) throws -> Bool {
-            try credential == peer.sessionCredential()
+            try isCurrent() && credential == peer.sessionCredential()
                 && peer.notValidBeforeMilliseconds <= nowMilliseconds && nowMilliseconds < peer.notValidAfterMilliseconds
         }
     }

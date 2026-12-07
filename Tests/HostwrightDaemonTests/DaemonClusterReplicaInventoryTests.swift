@@ -224,6 +224,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in runtime }, allowRecordingInventory: true)
             let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
             XCTAssertEqual(samples.first?.observation?.lifecycle, .running)
+            XCTAssertEqual(samples.first?.observation?.readiness, .runningWithoutHealthChecks)
             XCTAssertNotNil(samples.first?.observation?.runtimeInstanceUUID)
             let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)
             XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "Recorded start web")))

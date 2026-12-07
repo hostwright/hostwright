@@ -201,7 +201,8 @@ the same plan. Cross-node dependencies on legacy `health` checks are refused.
 Preview teardown with `hostwright down <path> --cluster --dry-run --json` and
 confirm with the teardown preview's own digest. Use the same manifest path for
 control-side replicas. Each teardown wave waits for verified stop evidence
-from the dependent replicas before stopping their prerequisites.
+from the dependent replicas before stopping their prerequisites. Down stops
+replicas and preserves their containers and project data.
 
 ## Inspect cluster replicas
 
@@ -378,3 +379,30 @@ Tart's nested virtualization support is limited to Linux guests. The
 recording-runtime rehearsal therefore provides evidence for control actions
 and recovery, while Apple container behavior needs Macs that can run it.
 [Tart virtualization FAQ](https://tart.run/faq/#nested-virtualization-support)
+
+### Phase 1 control and worker rehearsal
+
+Use two enrolled daemons with separate homes, state stores, credentials, and
+listener ports. For a same-Mac rehearsal, use the loopback link and a
+test-flavor worker. Keep enrollment and invitation handoff out of the capture.
+Wait for the worker to report `Ready` before previewing placement.
+
+1. Preview `hostwright up <manifest> --cluster --dry-run --json`. Check that
+   `placement.replicas` contains one stateless replica on each node and that
+   `nodePlans` names both nodes. Record the project UUID from `placement` and
+   confirm the preview's `clusterPlanSHA256` with `up --confirm-plan`.
+2. Run `hostwright status --cluster --project <project-uuid> --json` and
+   verify that the operation matches the confirmed Up. Look for a fresh
+   `observed` running replica on each node. Read the worker replica with
+   `hostwright logs <service> --cluster --project <project-uuid> --replica <index> --json`.
+   Check that the reply names the worker, placement, and Up operation. A
+   test-flavor worker returns recorded lifecycle actions in its log tail.
+3. Read `hostwright cluster events --node <worker-uuid> --json` until the
+   retained events include the worker's assignment completion for that Up
+   operation. Reuse `nextCursor` via `--cursor` so the capture shows where
+   replication resumed.
+4. Preview `hostwright down <manifest> --cluster --dry-run --json` and confirm
+   its own digest with `down --confirm-plan`. Capture the per-node outcomes
+   and run project status again. Verify that both exact replicas have fresh
+   `stopped` or `exited` observations under the confirmed Down operation.
+   Record container removal separately if the rehearsal requires it.

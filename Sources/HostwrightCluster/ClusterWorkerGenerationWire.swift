@@ -7,12 +7,14 @@ package struct ClusterWorkerGenerationRequest: Codable, Sendable {
     package let requestUUID: UUID
     package let targetNodeUUID: UUID
     package let projectUUID: UUID
+    package let clusterOperationUUID: UUID
     package let controlRelease: String
 
-    package init(targetNodeUUID: UUID, projectUUID: UUID, controlRelease: String = HostwrightIdentity.version) {
+    package init(targetNodeUUID: UUID, projectUUID: UUID, clusterOperationUUID: UUID, controlRelease: String = HostwrightIdentity.version) {
         requestUUID = UUID()
         self.targetNodeUUID = targetNodeUUID
         self.projectUUID = projectUUID
+        self.clusterOperationUUID = clusterOperationUUID
         self.controlRelease = controlRelease
     }
 
@@ -26,12 +28,14 @@ enum ClusterWorkerGenerationWire {
     private static let maximumBytes = 2_048
     typealias Handler = @Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let report: ClusterWorkerAcceptedGeneration?
 
         func validate(for request: ClusterWorkerGenerationRequest) throws {
-            guard requestUUID == request.requestUUID, report?.projectUUID == request.projectUUID || report == nil else {
+            guard requestUUID == request.requestUUID, clusterOperationUUID == request.clusterOperationUUID,
+                  report?.projectUUID == request.projectUUID || report == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
         }
@@ -62,7 +66,8 @@ enum ClusterWorkerGenerationWire {
         try request.requireCompatibleRelease()
         guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let reply = Reply(requestUUID: request.requestUUID, report: try await handler(request, handoff))
+        let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.clusterOperationUUID,
+                          report: try await handler(request, handoff))
         try reply.validate(for: request)
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)

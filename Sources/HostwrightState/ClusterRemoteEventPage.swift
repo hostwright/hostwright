@@ -30,11 +30,7 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
             """
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
-                guard try connection.query("""
-                    SELECT 1 FROM cluster_membership WHERE singleton = 1 AND node_uuid = ?
-                      AND NOT EXISTS (SELECT 1 FROM cluster_identity WHERE singleton = 1)
-                      AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
-                    """, bindings: [nodeKey]) == [["1"]] else { throw ClusterRemoteEventError.unauthorizedNode }
+                try requireWorker(node: node, on: connection)
                 var anchor: Int64 = 0
                 var gap = false
                 if let requested {
@@ -70,6 +66,14 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
         }
     }
 
+    static func requireWorker(node: UUID, on connection: SQLiteConnection) throws {
+        guard try connection.query("""
+            SELECT 1 FROM cluster_membership WHERE singleton = 1 AND node_uuid = ?
+              AND NOT EXISTS (SELECT 1 FROM cluster_identity WHERE singleton = 1)
+              AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
+            """, bindings: [.text(node.uuidString.lowercased())]) == [["1"]] else { throw ClusterRemoteEventError.unauthorizedNode }
+    }
+
     func verifiedRecords(node: UUID) throws -> [EventRecord] {
         guard nodeUUID == node, events.count <= Self.maximumEvents, !retentionGap || requestedCursor != nil,
               !moreAvailable || !events.isEmpty,
@@ -96,8 +100,9 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
     package let payloadJSONRedacted: String
 
     static let workerKinds: Set<ClusterEventKind> = [
-        .linkConnected, .linkHeartbeat, .linkDisconnected,
-        .assignmentAccepted, .assignmentCompleted, .assignmentRefused,
+        .nodeJoined, .nodeRejoined, .nodeCertificateRotated,
+        .linkConnected, .linkHeartbeat, .linkDisconnected, .linkRestoreInventory,
+        .assignmentAccepted, .assignmentCompleted, .assignmentRefused, .assignmentReplicaReplaced,
         .imagePrepared, .tunnelOpened, .tunnelClosed, .serviceStreamDenied,
     ]
 
@@ -127,7 +132,7 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
             kind, operation: ClusterOperationContext(clusterOperationUUID: payload.clusterOperationUUID), nodeUUID: node,
             projectID: projectID, severity: severity, link: payload.link,
             assignmentLatencyMilliseconds: payload.assignmentLatencyMilliseconds, nodeCondition: payload.nodeCondition,
-            assignmentRefusal: payload.assignmentRefusal
+            assignmentRefusal: payload.assignmentRefusal, rolloutPermitUUID: payload.rolloutPermitUUID
         ).redacted()
         guard validated.payloadJSONRedacted == payloadJSONRedacted else { throw ClusterRemoteEventError.invalidEvent }
         let record = EventRecord(

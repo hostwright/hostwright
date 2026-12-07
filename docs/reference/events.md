@@ -73,9 +73,33 @@ Traced capacity requests and responses carry the signed session's
 heartbeat format. Capacity from a peer without an authenticated release is
 available for observation.
 The same UUID identifies that link's events in the controller and worker ledgers.
+The controller also uses it for roster condition changes caused by an accepted
+heartbeat. A condition change caused by a local timeout has its own operation UUID.
+For controller recovery, `cluster.link.restore-inventory` pairs the worker's
+inventory read with the controller's accepted receipt using the recovery UUID.
+Each ledger records one event per worker and recovery without listing workloads.
+Retention and integrity notices carry the UUID of the authenticated link that
+reported the problem in both local ledgers. The worker records one notice per
+link and cursor. The controller keeps the first notice for that worker and cursor.
+Retained event requests and replies carry the same link UUID. An older worker
+can still serve event pages using the original wire format.
 When the controller retires a link, its disconnect record includes any payload
 bytes exchanged since the last sample. A new connection clears the previous
 link's open-stream sample, even if the previous link has no disconnect record.
 Restarting the control daemon clears all previous open-stream samples and keeps
 the retained byte totals and timing history.
 The metrics omit node and operation labels.
+
+Assignment planning replies, readiness acknowledgments, generation lookup
+replies, and rolling update replies carry the lifecycle operation UUID. The
+controller checks it alongside the request UUID before accepting the reply.
+Run the same development build on both endpoints for these assignment exchanges.
+`cluster.assignment.replica-replaced` records a verified rolling replacement.
+The controller and worker events carry the same `clusterOperationUUID` and
+`rolloutPermitUUID`, which identifies the particular replacement within the operation.
+Credential rotations use the rotation UUID as the `clusterOperationUUID`.
+The controller records its roster update, and the worker records promotion
+of its new credentials. Both events use `cluster.node.certificate-rotated`.
+Join and rejoin events correlate a committed membership on both nodes using
+the cluster, worker, authority generation, and membership epoch. The events
+omit invitation tokens and their identifiers.

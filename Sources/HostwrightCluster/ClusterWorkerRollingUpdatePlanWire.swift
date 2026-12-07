@@ -84,6 +84,7 @@ enum ClusterWorkerRollingUpdatePlanWire {
 
     private struct Reply: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let plan: ClusterWorkerRollingUpdatePlan
     }
 
@@ -104,7 +105,9 @@ enum ClusterWorkerRollingUpdatePlanWire {
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+        guard reply.requestUUID == request.requestUUID,
+              reply.clusterOperationUUID == request.observation.clusterOperationUUID,
+              try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try reply.plan.validate(for: request)
@@ -173,8 +176,8 @@ enum ClusterWorkerRollingUpdatePlanWire {
         _ plan: ClusterWorkerRollingUpdatePlan, for request: ClusterWorkerRollingUpdatePlanRequest, on stream: ClusterQUICStream
     ) async throws {
         try plan.validate(for: request)
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(Reply(requestUUID: request.requestUUID, plan: plan)),
-                                   maximumPayloadBytes: maximumResponseBytes)
+        let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.observation.clusterOperationUUID, plan: plan)
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumResponseBytes)
         try await stream.finishSending()
     }
 }

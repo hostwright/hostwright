@@ -1,15 +1,23 @@
 import Foundation
 import HostwrightCluster
+import HostwrightObservability
 import HostwrightState
 
 struct DaemonClusterRemoteEvents: Sendable {
     let store: SQLiteStateStore
     let links: DaemonClusterControlLinks
 
-    static func workerPage(_ query: ClusterWorkerEventsQuery, store: SQLiteStateStore) throws -> ClusterWorkerEventsReply {
+    static func workerPage(_ query: ClusterWorkerEventsQuery, store: SQLiteStateStore, operationUUID: UUID) throws -> ClusterWorkerEventsReply {
+        let operation = ClusterOperationContext(clusterOperationUUID: operationUUID)
+        let repository = ClusterRemoteEventRepository(store: store)
         do {
-            return .page(try ClusterRemoteEventPage.readWorker(store: store, node: query.targetNodeUUID, after: query.after))
+            let page = try ClusterRemoteEventPage.readWorker(store: store, node: query.targetNodeUUID, after: query.after)
+            if page.retentionGap {
+                try repository.recordWorkerNotice(.eventRetentionGap, node: query.targetNodeUUID, cursor: query.after, operation: operation)
+            }
+            return .page(page)
         } catch ClusterRemoteEventError.eventDigestMismatch, ClusterRemoteEventError.invalidEvent {
+            try repository.recordWorkerNotice(.eventIntegrityMismatch, node: query.targetNodeUUID, cursor: query.after, operation: operation)
             return .cursorIntegrityMismatch
         }
     }
@@ -51,6 +59,7 @@ struct DaemonClusterRemoteEvents: Sendable {
         let repository = ClusterRemoteEventRepository(store: store)
         let node = link.target.nodeUUID
         let leaf = link.session.worker.certificateSHA256
+        let operation = ClusterOperationContext(clusterOperationUUID: link.session.clusterOperationUUID)
         let recorded = try links.recordIfCurrent(link) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
@@ -59,12 +68,13 @@ struct DaemonClusterRemoteEvents: Sendable {
                 switch reply {
                 case .page(let page):
                     guard page.requestedCursor == cursor else { throw ClusterRemoteEventError.cursorConflict }
-                    try repository.receive(page, node: node, authority: link.authority, serverSHA256: leaf)
+                    try repository.receive(page, node: node, authority: link.authority, serverSHA256: leaf, operation: operation)
                 case .cursorIntegrityMismatch:
                     throw ClusterRemoteEventError.eventDigestMismatch
                 }
             } catch let error as ClusterRemoteEventError where error == .eventDigestMismatch || error == .eventConflict {
-                try repository.recordIntegrityMismatch(node: node, expectedCursor: cursor, authority: link.authority, serverSHA256: leaf)
+                try repository.recordIntegrityMismatch(node: node, expectedCursor: cursor, authority: link.authority,
+                                                       serverSHA256: leaf, operation: operation)
                 throw error
             }
         }

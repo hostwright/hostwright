@@ -34,12 +34,13 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         let collector = DaemonClusterRemoteEvents(store: control, links: links)
         let persisted = ClusterRemoteEventRepository(store: control)
         let operation = ClusterOperationContext()
+        let rolloutPermit = UUID()
         try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
 
-        @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff) throws -> ClusterWorkerEventsReply {
+        @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff, _ operationUUID: UUID) throws -> ClusterWorkerEventsReply {
             XCTAssertEqual(query.targetNodeUUID, worker.workerID)
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
-            return try DaemonClusterRemoteEvents.workerPage(query, store: spool)
+            return try DaemonClusterRemoteEvents.workerPage(query, store: spool, operationUUID: operationUUID)
         }
         func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws -> DaemonClusterControlLinks.Link {
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
@@ -53,7 +54,13 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             let firstPage = try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4)
             XCTAssertEqual(firstPage.events.map(\.event.type), [ClusterEventKind.assignmentAccepted.rawValue])
             let cursor = try XCTUnwrap(firstPage.nextCursor)
+            let retainedID = try XCTUnwrap(firstPage.events.first?.event.id)
+            try spool.withValidatedConnection {
+                try $0.run("DELETE FROM event_ledger WHERE id = ?", bindings: [.text(retainedID)])
+            }
             try spool.events.appendClusterEvent(.assignmentCompleted, operation: operation, nodeUUID: worker.workerID)
+            try spool.events.append([EventLedger.clusterRecord(.assignmentReplicaReplaced, operation: operation,
+                nodeUUID: worker.workerID, rolloutPermitUUID: rolloutPermit)])
             let delayed = try await first.collectEvents(.init(targetNodeUUID: worker.workerID, after: cursor), timeout: .seconds(2))
             try await worker.withSession(workerStore: spool, collectEvents: collect) { second, _ in
                 let current = try register(second)
@@ -67,9 +74,17 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 try await resumed.collect(current)
                 try await resumed.collect(current)
                 let page = try ClusterRemoteEventRepository(store: reopened).retainedPage(node: worker.workerID, after: cursor, pageSize: 4)
-                XCTAssertEqual(page.events.map(\.event.type), [ClusterEventKind.assignmentCompleted.rawValue])
-                XCTAssertEqual(page.events.first?.clusterOperationUUID, operation.clusterOperationUUID)
+                let expectedTypes = [ClusterEventKind.assignmentCompleted.rawValue, ClusterEventKind.assignmentReplicaReplaced.rawValue]
+                XCTAssertEqual(page.events.map(\.event.type), expectedTypes)
+                XCTAssertEqual(page.events.compactMap(\.clusterOperationUUID), Array(repeating: operation.clusterOperationUUID, count: 2))
+                XCTAssertEqual(page.events.compactMap { ClusterEventPayload.decode($0.event)?.rolloutPermitUUID }, [rolloutPermit])
                 XCTAssertNotEqual(page.nextCursor, cursor)
+                let gapEvents = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.eventRetentionGap.rawValue }
+                XCTAssertEqual(gapEvents.compactMap { ClusterEventPayload.decode($0)?.clusterOperationUUID },
+                               [current.session.clusterOperationUUID])
+                let workerGaps = try spool.events.loadAll().filter { $0.type == ClusterEventKind.eventRetentionGap.rawValue }
+                XCTAssertEqual(workerGaps.compactMap { ClusterEventPayload.decode($0)?.clusterOperationUUID },
+                               [retired.session.clusterOperationUUID, current.session.clusterOperationUUID])
 
                 let stamp = ISO8601DateFormatter().string(from: Date())
                 let hash = String(repeating: "a", count: 40)
@@ -98,7 +113,9 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 XCTAssertEqual(result.exitCode, 0, result.standardError)
                 let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
                 let events = try XCTUnwrap(output["events"] as? [[String: Any]])
-                XCTAssertEqual(events.compactMap { $0["type"] as? String }, [ClusterEventKind.assignmentCompleted.rawValue])
+                XCTAssertEqual(events.compactMap { $0["type"] as? String }, expectedTypes)
+                let payload = try XCTUnwrap(events.last?["payloadJSONRedacted"] as? String)
+                XCTAssertEqual(ClusterEventPayload.decode(payload)?.rolloutPermitUUID, rolloutPermit)
                 XCTAssertEqual(output["nextCursor"] as? String, page.nextCursor)
 
                 let next = try EventLedger.clusterRecord(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
@@ -121,6 +138,9 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: cursor, pageSize: 4), page)
                 let notices = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.eventIntegrityMismatch.rawValue }
                 XCTAssertEqual(notices.compactMap { ClusterEventPayload.decode($0)?.nodeUUID }, [worker.workerID])
+                let workerNotices = try spool.events.loadAll().filter { $0.type == ClusterEventKind.eventIntegrityMismatch.rawValue }
+                XCTAssertEqual(try XCTUnwrap(notices.first).payloadJSONRedacted, try XCTUnwrap(workerNotices.first).payloadJSONRedacted)
+                XCTAssertEqual(workerNotices.count, 1)
                 try writePayload(next.payloadJSONRedacted)
                 try await resumed.collect(current)
                 let recovered = try persisted.retainedPage(node: worker.workerID, after: page.nextCursor, pageSize: 4)

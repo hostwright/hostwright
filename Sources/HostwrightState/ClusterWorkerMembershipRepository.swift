@@ -89,6 +89,7 @@ package struct ClusterWorkerMembershipRepository: Sendable {
               Self.digest(authorityDER) == invitation.authoritySHA256 else {
             throw ClusterWorkerCredentialError.invalidAuthority
         }
+        let timestamp = nowMilliseconds.map { Date(timeIntervalSince1970: Double($0) / 1_000) } ?? Date()
         try mutateEnrollment(invitation) {
             try store.withValidatedConnection { connection in
                 try connection.transaction {
@@ -138,6 +139,7 @@ package struct ClusterWorkerMembershipRepository: Sendable {
                         guard try connection.query("SELECT changes()") == [["1"]] else {
                             throw ClusterWorkerCredentialError.invalidAuthority
                         }
+                        try EventLedger.insertWorkerEnrollment(invitation, epoch: membershipEpoch, timestamp: timestamp, on: connection)
                         return
                     }
                     try activateCredentials()
@@ -158,6 +160,7 @@ package struct ClusterWorkerMembershipRepository: Sendable {
                             .int64(expiresAtMilliseconds), .text(authorityDER.base64EncodedString())
                         ]
                     )
+                    try EventLedger.insertWorkerEnrollment(invitation, epoch: membershipEpoch, timestamp: timestamp, on: connection)
                 }
             }
         }

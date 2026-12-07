@@ -132,6 +132,10 @@ package struct ClusterWorkerCertificateRotationRepository: Sendable {
                         Self.key(id), .text(installed.serverSHA256), .text(installed.clientSHA256), .int64(installed.expiresAt),
                         Self.key(active.owner), .int64(active.membershipEpoch)
                     ])
+                let event = try EventLedger.clusterRecord(.nodeCertificateRotated,
+                    operation: .init(clusterOperationUUID: id), nodeUUID: active.nodeUUID,
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(now) / 1_000))
+                try EventLedger.insert(event.redacted(), on: connection)
             }
         }
     }

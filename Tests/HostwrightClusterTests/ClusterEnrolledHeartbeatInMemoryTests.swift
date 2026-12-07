@@ -12,6 +12,46 @@ import HostwrightState
 final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
     private let timeout: Duration = .seconds(5)
 
+    func testGenerationReplyBindsAnEmptyResultToItsRequestAndOperation() throws {
+        let request = ClusterWorkerGenerationRequest(targetNodeUUID: UUID(), projectUUID: UUID(), clusterOperationUUID: UUID())
+        let expected = ClusterWorkerGenerationWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: request.clusterOperationUUID, report: nil)
+        let encoded = try ControlPlaneCanonicalJSON.encode(expected)
+        let decoded = try JSONDecoder().decode(ClusterWorkerGenerationWire.Reply.self, from: encoded)
+        XCTAssertNoThrow(try decoded.validate(for: request))
+        let wrongOperation = ClusterWorkerGenerationWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: UUID(), report: nil)
+        XCTAssertThrowsError(try wrongOperation.validate(for: request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
+    func testReadinessAcknowledgmentCarriesTheLifecycleOperation() throws {
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: UUID(), generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let request = ClusterWorkerReadinessDelivery(targetNodeUUID: UUID(), operationUUID: UUID(), binding: binding, facts: [])
+        let data = try ControlPlaneCanonicalJSON.encode(ClusterWorkerReadinessWire.Acknowledgment(request))
+        XCTAssertEqual(try JSONDecoder().decode([String: UUID].self, from: data), [
+            "requestUUID": request.requestUUID,
+            "clusterOperationUUID": request.operationUUID,
+        ])
+    }
+
+    func testPlanRefusalRejectsTheRightRequestWithTheWrongOperation() throws {
+        let node = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: UUID(), generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: node, operationUUID: UUID(), binding: binding,
+            command: .up, timeoutSeconds: 30, parallelism: 1, assignmentGenerations: [node: 1])
+        let reply = ClusterWorkerPlanSliceWire.Reply(requestUUID: request.requestUUID, clusterOperationUUID: UUID(),
+            nodePlanSHA256: nil, refusal: .insufficientCapacity)
+        XCTAssertThrowsError(try reply.requireMatching(request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
     func testPinnedNativeLinkAuthenticatesChallengeAndReturnsWorkerCapacity() async throws {
         let timeout = self.timeout
         let fixture = try HeartbeatFixture()
@@ -39,7 +79,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                             membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
                             credentialGenerationAuthorizer: ExactControlCredential(peer: peer.peer)
                         )
-                    }, sample: { report }
+                    }, sample: { report }, collectEvents: { _, _, _ in .cursorIntegrityMismatch }
                 )
             }
             defer { server.cancel() }
@@ -83,6 +123,15 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             }
             let afterRejection = try await session.readCapacity(timeout: timeout)
             XCTAssertEqual(afterRejection, report)
+            try await withQUICTimeout(timeout) {
+                let stream = try await session.openStream(priority: .bulk)
+                defer { stream.cancel() }
+                let query = ClusterWorkerEventsQuery(targetNodeUUID: report.capacity.nodeID, after: nil)
+                let reply = try await ClusterWorkerEventsWire.send(query, on: stream, operation: session.clusterOperationUUID)
+                if case .page = reply {
+                    XCTFail("The traced response must preserve the exact worker integrity result.")
+                }
+            }
         } catch {
             await listener.shutdown()
             throw error
@@ -142,7 +191,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         }
     }
 
-    func testHeartbeatRejectsMismatchedTraceAndKeepsLegacyPeersObservationOnly() async throws {
+    func testHeartbeatAndEventsRejectMismatchedTracesAndKeepLegacyPeersObservable() async throws {
         let timeout = self.timeout
         let fixture = try HeartbeatFixture()
         let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
@@ -212,6 +261,37 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                     try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(response))
                     try await stream.finishSending()
                 }
+                let operation = await session.authenticatedChallengeUUID
+                let eventsHeader = try ClusterWorkerEventsWire.traceHeader(XCTUnwrap(operation))
+                let wrongStream = await incoming.next()
+                let wrongEvents = try XCTUnwrap(wrongStream)
+                defer { wrongEvents.cancel() }
+                let wrongEventsHeader = try await wrongEvents.receiveFrame()
+                XCTAssertEqual(wrongEventsHeader, eventsHeader)
+                _ = try await wrongEvents.receiveFrame()
+                let wrongEventsEnd = try await wrongEvents.receiveFrame()
+                XCTAssertNil(wrongEventsEnd)
+                try await wrongEvents.sendFrame(ClusterWorkerEventsWire.traceHeader(UUID()))
+                try await wrongEvents.finishSending()
+
+                let probeStream = await incoming.next()
+                let eventProbe = try XCTUnwrap(probeStream)
+                let probeHeader = try await eventProbe.receiveFrame()
+                XCTAssertEqual(probeHeader, eventsHeader)
+                eventProbe.cancel()
+
+                let legacyStream = await incoming.next()
+                let legacyEvents = try XCTUnwrap(legacyStream)
+                defer { legacyEvents.cancel() }
+                let legacyMarker = try await legacyEvents.receiveFrame(maximumPayloadBytes: 1)
+                XCTAssertEqual(legacyMarker, ClusterWorkerEventsWire.marker)
+                try await ClusterWorkerEventsWire.serve(
+                    on: legacyEvents, marker: ClusterWorkerEventsWire.marker, session: session
+                ) { query, _, linkOperation in
+                    XCTAssertEqual(query.targetNodeUUID, report.capacity.nodeID)
+                    XCTAssertEqual(linkOperation, operation)
+                    return .cursorIntegrityMismatch
+                }
                 try await session.close()
             }
         }
@@ -231,6 +311,16 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         let received = try await session.readCompatibleCapacity(timeout: timeout)
         XCTAssertEqual(received, report)
         XCTAssertEqual(try received.sessionMode(), .observationOnly)
+        let query = ClusterWorkerEventsQuery(targetNodeUUID: report.capacity.nodeID, after: nil)
+        do {
+            _ = try await session.collectEvents(query, timeout: timeout)
+            XCTFail("An event reply for a different link must be refused without falling back.")
+        } catch let error as ClusterEnrolledLinkError {
+            XCTAssertEqual(error, .unauthorizedPeer)
+        }
+        if case .page = try await session.collectEvents(query, timeout: timeout) {
+            XCTFail("The legacy response must preserve the exact worker integrity result.")
+        }
         try await serving.value
     }
 

@@ -178,6 +178,10 @@ package struct ClusterCertificateRotationRepository: Sendable {
                     "UPDATE cluster_control_certificate_rotations SET committed = 1 WHERE node_uuid = ? AND rotation_uuid = ?",
                     bindings: [.text(node), .text(rotationUUID.uuidString.lowercased())]
                 )
+                let event = try EventLedger.clusterRecord(.nodeCertificateRotated,
+                    operation: .init(clusterOperationUUID: rotationUUID), nodeUUID: nodeUUID,
+                    timestamp: Date(timeIntervalSince1970: TimeInterval(now) / 1_000))
+                try EventLedger.insert(event.redacted(), on: connection)
             }
         }
     }

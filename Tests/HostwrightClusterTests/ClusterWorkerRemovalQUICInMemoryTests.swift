@@ -6,7 +6,8 @@ import X509
 
 @testable import HostwrightCluster
 import HostwrightControlPlane
-import HostwrightState
+import HostwrightObservability
+@testable import HostwrightState
 
 final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
     func testOfflineResetReplaysTheSameReceiptAfterCredentialDeletionAndRestart() async throws {
@@ -95,6 +96,12 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         XCTAssertFalse(pending.completed)
         XCTAssertEqual(pending.id, intent.id)
         XCTAssertEqual(pending.removalProofSHA256, ClusterEnrollmentToken.digest(payload))
+        let removed = try fixture.controlStore.events.loadAll().filter { $0.type == ClusterEventKind.nodeRemoved.rawValue }
+        let removalEvent = try XCTUnwrap(ClusterEventPayload.decode(try XCTUnwrap(removed.first)))
+        XCTAssertEqual(removed.count, 1)
+        XCTAssertEqual(removalEvent.clusterOperationUUID, intent.id)
+        XCTAssertEqual(removalEvent.nodeUUID, intent.workerUUID)
+        XCTAssertFalse(try fixture.workerStore.events.loadAll().contains { $0.type == ClusterEventKind.nodeReset.rawValue })
         let confirmation = try repository.preview().sha256()
         XCTAssertEqual(confirmation, pending.planSHA256)
         let wrongSHA = String(repeating: confirmation.first == "0" ? "1" : "0", count: 64)
@@ -135,7 +142,11 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         let replay = try await finalReset.confirmOffline(planSHA256: confirmation, runtime: unexpectedRuntime)
         XCTAssertEqual(replay, completed)
         XCTAssertEqual(try reopenedState.stageRemoval(intent), completed)
-        XCTAssertEqual(try reopened.events.loadAll().filter { $0.type == "cluster.node.reset" }.count, 1)
+        let resetEvents = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.nodeReset.rawValue }
+        let resetEvent = try XCTUnwrap(ClusterEventPayload.decode(try XCTUnwrap(resetEvents.first)))
+        XCTAssertEqual(resetEvents.count, 1)
+        XCTAssertEqual(resetEvent.clusterOperationUUID, removalEvent.clusterOperationUUID)
+        XCTAssertEqual(resetEvent.nodeUUID, removalEvent.nodeUUID)
     }
 
     func testRevokedWorkerLosesLiveStreamsAndOnlyCleanupCanReconnect() async throws {

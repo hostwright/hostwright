@@ -90,7 +90,8 @@ package struct ClusterRemoteEventRepository: Sendable {
 
     @discardableResult
     package func receive(
-        _ page: ClusterRemoteEventPage, node: UUID, authority: ClusterWorkerRemovalAuthority, serverSHA256: String, now: Date? = nil
+        _ page: ClusterRemoteEventPage, node: UUID, authority: ClusterWorkerRemovalAuthority, serverSHA256: String,
+        operation: ClusterOperationContext = .init(), now: Date? = nil
     ) throws -> String? {
         let records = try page.verifiedRecords(node: node)
         let bytes = try ControlPlaneCanonicalJSON.encode(page)
@@ -113,7 +114,7 @@ package struct ClusterRemoteEventRepository: Sendable {
                     sequence = try mirror(event, id: record.id, node: node, after: sequence, on: connection)
                 }
                 if page.retentionGap, let requested = page.requestedCursor {
-                    try notice(.eventRetentionGap, node: node, cursor: requested, on: connection)
+                    try notice(.eventRetentionGap, node: node, scope: requested, operation: operation, on: connection)
                 }
                 try connection.run("""
                     INSERT INTO cluster_remote_event_cursors (node_uuid, cursor, last_page_sha256) VALUES (?, ?, ?)
@@ -125,7 +126,8 @@ package struct ClusterRemoteEventRepository: Sendable {
     }
 
     package func recordIntegrityMismatch(
-        node: UUID, expectedCursor: String?, authority: ClusterWorkerRemovalAuthority, serverSHA256: String, now: Date? = nil
+        node: UUID, expectedCursor: String?, authority: ClusterWorkerRemovalAuthority, serverSHA256: String,
+        operation: ClusterOperationContext = .init(), now: Date? = nil
     ) throws {
         _ = try expectedCursor.map(HostwrightEventCursor.init(token:))
         try store.withValidatedConnection { connection in
@@ -134,7 +136,21 @@ package struct ClusterRemoteEventRepository: Sendable {
                 guard try position(node, on: connection)?.cursor == expectedCursor else {
                     throw ClusterRemoteEventError.cursorConflict
                 }
-                try notice(.eventIntegrityMismatch, node: node, cursor: expectedCursor ?? HostwrightEventCursor.beginning, on: connection)
+                try notice(.eventIntegrityMismatch, node: node, scope: expectedCursor ?? HostwrightEventCursor.beginning,
+                           operation: operation, on: connection)
+            }
+        }
+    }
+
+    package func recordWorkerNotice(
+        _ kind: ClusterEventKind, node: UUID, cursor: String?, operation: ClusterOperationContext
+    ) throws {
+        guard kind == .eventRetentionGap || kind == .eventIntegrityMismatch else { throw ClusterRemoteEventError.invalidEvent }
+        let scope = "\(operation.clusterOperationUUID.uuidString.lowercased()):\(cursor ?? HostwrightEventCursor.beginning)"
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try ClusterRemoteEventPage.requireWorker(node: node, on: connection)
+                try notice(kind, node: node, scope: scope, operation: operation, on: connection)
             }
         }
     }
@@ -174,14 +190,13 @@ package struct ClusterRemoteEventRepository: Sendable {
         return sequence
     }
 
-    private func notice(_ kind: ClusterEventKind, node: UUID, cursor: String, on connection: SQLiteConnection) throws {
-        let id = HostwrightResourceUUID.legacy(kind: "cluster-event-copy-notice", identifier: "\(kind.rawValue):\(node.uuidString):\(cursor)")
+    private func notice(
+        _ kind: ClusterEventKind, node: UUID, scope: String, operation: ClusterOperationContext, on connection: SQLiteConnection
+    ) throws {
+        let id = HostwrightResourceUUID.legacy(kind: "cluster-event-copy-notice", identifier: "\(kind.rawValue):\(node.uuidString):\(scope)")
         guard try connection.query("SELECT 1 FROM event_ledger WHERE id = ?", bindings: [.text(id)]).isEmpty else { return }
-        let event = try EventLedger.clusterRecord(kind, operation: ClusterOperationContext(), nodeUUID: node, severity: .warning).redacted()
-        try EventLedger.insert(EventRecord(
-            id: id, timestamp: event.timestamp, severity: event.severity, type: event.type, source: event.source,
-            projectID: nil, serviceName: nil, runtimeAdapter: nil, message: event.message, payloadJSONRedacted: event.payloadJSONRedacted
-        ), on: connection)
+        let event = try EventLedger.clusterRecord(kind, operation: operation, nodeUUID: node, severity: .warning, eventID: id)
+        try EventLedger.insert(event.redacted(), on: connection)
     }
 
     private func position(_ node: UUID, on connection: SQLiteConnection) throws -> (cursor: String?, digest: String)? {

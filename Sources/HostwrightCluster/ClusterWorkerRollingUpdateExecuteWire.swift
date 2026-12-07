@@ -83,6 +83,7 @@ enum ClusterWorkerRollingUpdateExecuteWire {
 
     private struct Reply: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let result: ClusterWorkerRollingUpdateExecuteResult
     }
 
@@ -99,7 +100,9 @@ enum ClusterWorkerRollingUpdateExecuteWire {
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: replyLimit),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+        guard reply.requestUUID == request.requestUUID,
+              reply.clusterOperationUUID == request.authorization.dispatch.permit.operationUUID,
+              try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try reply.result.validate(for: request)
@@ -122,7 +125,8 @@ enum ClusterWorkerRollingUpdateExecuteWire {
         let result = try await handler(request, handoff, requireSession)
         try result.validate(for: request)
         try requireSession()
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(Reply(requestUUID: request.requestUUID, result: result)), maximumPayloadBytes: replyLimit)
+        let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.authorization.dispatch.permit.operationUUID, result: result)
+        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: replyLimit)
         try await stream.finishSending()
     }
 }

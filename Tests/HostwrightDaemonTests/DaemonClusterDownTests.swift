@@ -119,6 +119,14 @@ final class DaemonClusterDownTests: XCTestCase {
             let worker = workers[index]
             let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker-\(index).sqlite").path)
             try workerStore.migrate()
+            try workerStore.withValidatedConnection { connection in
+                try connection.run("""
+                    INSERT OR IGNORE INTO cluster_membership (
+                        singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256, certificate_generation, membership_epoch
+                    ) VALUES (1, ?, ?, ?, ?, ?, ?)
+                    """, bindings: [authority.clusterUUID, worker.workerID, authority.controlNodeUUID].map { .text($0.uuidString.lowercased()) }
+                        + [.text(authority.authoritySHA256), .int64(Int64(authority.authorityGeneration)), .int64(Int64(authority.membershipEpoch))])
+            }
             let digest = String(repeating: index == 0 ? "a" : "b", count: 64)
             return try await worker.withSession(workerStore: workerStore, planSlice: { request, _ in
                 let down = try XCTUnwrap(request.down)
@@ -143,6 +151,8 @@ final class DaemonClusterDownTests: XCTestCase {
                         return .init(status: .alreadySucceeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
                     }
                     state.effects.append(wave)
+                    try workerStore.events.appendClusterEvent(.assignmentCompleted,
+                        operation: .init(clusterOperationUUID: request.operationUUID), nodeUUID: worker.workerID)
                     if wave == 0 { throw LostReply.firstWave }
                     return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
                 }
@@ -198,6 +208,9 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(query.target.targetNodeUUID, worker.workerID)
                 logRequests.withLock { $0.append(query.target.operationUUID) }
                 return .tail(try ClusterReplicaLogTail(lineLimit: query.lineLimit, raw: "web ready\n"))
+            }, collectEvents: { request, _ in
+                XCTAssertEqual(request.targetNodeUUID, worker.workerID)
+                return .page(try ClusterRemoteEventPage.readWorker(store: workerStore, node: worker.workerID, after: request.after))
             }, workerExecutionAudit: workerAudit(index)) { session, _ in
                 try links.register(.init(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
                     serverSHA256: session.worker.certificateSHA256), authority: authority, session: session),
@@ -423,6 +436,16 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened)).exitCode, 0)
                 XCTAssertEqual(try completionEvents().count, 2)
                 try requireDownReadScope(reopened, operation: plan.operationUUID)
+                let collector = DaemonClusterRemoteEvents(store: reopened, links: links)
+                let retained = ClusterRemoteEventRepository(store: reopened)
+                let activeLinks = links.snapshot()
+                XCTAssertEqual(Set(activeLinks.map(\.target.nodeUUID)), Set(workers.map(\.workerID)))
+                for link in activeLinks {
+                    try await collector.collect(link)
+                    let page = try retained.retainedPage(node: link.target.nodeUUID, after: nil, pageSize: 8)
+                    XCTAssertEqual(page.events.filter { $0.event.type == ClusterEventKind.assignmentCompleted.rawValue }
+                        .map(\.clusterOperationUUID), [plan.operationUUID])
+                }
                 requireSupersededUpRefusal()
             }
         }

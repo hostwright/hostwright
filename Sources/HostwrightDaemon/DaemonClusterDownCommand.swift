@@ -158,7 +158,16 @@ final class DaemonClusterDownCommand: Sendable {
             let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: node, operationUUID: operation, offer: offer, command: .down,
                 timeoutSeconds: requested.timeoutSeconds, parallelism: requested.parallelism, assignmentGenerations: generations,
                 down: .init(predecessor: prior, previousOperationUUID: previous.operationUUID, scheduleSHA256: scheduleSHA256))
-            let hash = try await link.session.planSlice(request, timeout: .seconds(10))
+            let hash: String
+            do {
+                hash = try await link.session.planSlice(request, timeout: .seconds(10))
+            } catch let refusal as ClusterWorkerPlanRefusal {
+                guard try dispatch.currentLink(node: node, authority: authority).id == link.id else {
+                    throw ClusterAssignmentStateError.invalidAuthority
+                }
+                try store.events.recordClusterPlanningRefusal(operation: operation, worker: node, reason: refusal.reason)
+                throw refusal
+            }
             guard try dispatch.currentLink(node: node, authority: authority).id == link.id else { throw ClusterAssignmentStateError.invalidAuthority }
             assignments[node] = try offer.confirmed(nodePlanSHA256: hash)
             leaves[node] = link.session.worker.certificateSHA256

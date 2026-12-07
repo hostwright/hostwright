@@ -525,11 +525,18 @@ enum DaemonClusterHeartbeats {
                             ).planSHA256
                         }
                         if let down = request.down {
-                            return try planning.previewDown(
-                                options: options, offer: offer, operationUUID: request.operationUUID,
-                                assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
-                                previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: authority
-                            ).planSHA256
+                            do {
+                                return try planning.previewDown(
+                                    options: options, offer: offer, operationUUID: request.operationUUID,
+                                    assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
+                                    previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256, authority: authority
+                                ).planSHA256
+                            } catch ClusterAssignmentStateError.staleAssignment {
+                                _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                                try store.events.recordClusterPlanningRefusal(operation: request.operationUUID,
+                                    worker: request.targetNodeUUID, reason: .staleAssignment)
+                                throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .staleAssignment)
+                            }
                         }
                         do {
                             return try planning.preview(

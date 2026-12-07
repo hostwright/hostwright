@@ -14,7 +14,9 @@ import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterDownTests: XCTestCase {
-    private enum Scenario { case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, changedControlManifestPath }
+    private enum Scenario {
+        case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, changedControlManifestPath, staleWorkerPlan
+    }
     private enum StatusSample { case current, unavailable(Int64), earlier(Int64) }
 
     func testConfirmedDownResumesAReopenedControllerAfterTheFirstWorkerLosesItsReply() async throws {
@@ -39,6 +41,10 @@ final class DaemonClusterDownTests: XCTestCase {
 
     func testMixedDownRejectsChangedControlManifestPathBeforeDispatch() async throws {
         try await exerciseDown(.changedControlManifestPath)
+    }
+
+    func testDownPreviewTracesTheSameWorkerRefusalOnceAcrossBothLedgers() async throws {
+        try await exerciseDown(.staleWorkerPlan)
     }
 
     private func exerciseDown(_ scenario: Scenario = .down) async throws {
@@ -160,6 +166,11 @@ final class DaemonClusterDownTests: XCTestCase {
                 let down = try XCTUnwrap(request.down)
                 XCTAssertEqual(down.previousOperationUUID, previousOperation)
                 XCTAssertNil(down.wave)
+                if scenario == .staleWorkerPlan, index == 0 {
+                    try workerStore.events.recordClusterPlanningRefusal(operation: request.operationUUID,
+                        worker: worker.workerID, reason: .staleAssignment)
+                    throw ClusterWorkerPlanRefusal(nodeUUID: worker.workerID, reason: .staleAssignment)
+                }
                 observed.withLock { $0.offered[worker.workerID] = request.offer }
                 return digest
             }, executeSlice: { request, confirmation, _, requireLiveSession in
@@ -309,6 +320,29 @@ final class DaemonClusterDownTests: XCTestCase {
         try await withWorker(0) { _ in
             try await withWorker(1) { _ in
                 let cli = environment(store)
+                if scenario == .staleWorkerPlan {
+                    for _ in 0..<2 {
+                        let result = HostwrightCLI.run(arguments: arguments + ["--dry-run"], environment: cli)
+                        XCTAssertNotEqual(result.exitCode, 0)
+                        XCTAssertEqual(result.standardOutput, "")
+                    }
+                    func refusal(_ state: SQLiteStateStore) throws -> ClusterEventPayload {
+                        let events = try state.events.loadAll().filter { $0.type == ClusterEventKind.assignmentRefused.rawValue }
+                        XCTAssertEqual(events.count, 1)
+                        return try XCTUnwrap(events.first.flatMap(ClusterEventPayload.decode))
+                    }
+                    let control = try refusal(store)
+                    let worker = try refusal(SQLiteStateStore(path: root.appendingPathComponent("worker-0.sqlite").path))
+                    XCTAssertEqual(control.clusterOperationUUID, worker.clusterOperationUUID)
+                    XCTAssertNotEqual(control.clusterOperationUUID, previousOperation)
+                    XCTAssertEqual(control.nodeUUID, workers[0].workerID)
+                    XCTAssertEqual(worker.nodeUUID, control.nodeUUID)
+                    XCTAssertEqual(worker.assignmentRefusal, .staleAssignment)
+                    XCTAssertEqual(control.assignmentRefusal, worker.assignmentRefusal)
+                    XCTAssertTrue(observed.withLock { $0.effects.isEmpty })
+                    XCTAssertNil(try ClusterInitialUpJournal(store: store).loadTeardown(project: project, schedule: schedule, authority: authority))
+                    return
+                }
                 let beforeTeardown = HostwrightCLI.run(arguments: originalUp, environment: cli)
                 XCTAssertEqual(beforeTeardown.exitCode, 0, beforeTeardown.standardError)
                 XCTAssertTrue(beforeTeardown.standardOutput.contains("alreadySucceeded"), beforeTeardown.standardOutput)

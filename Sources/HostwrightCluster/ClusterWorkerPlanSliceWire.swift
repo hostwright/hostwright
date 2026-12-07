@@ -167,7 +167,7 @@ enum ClusterWorkerPlanSliceWire {
         switch (reply.nodePlanSHA256, reply.refusal) {
         case (let hash?, nil) where validDigest(hash):
             return hash
-        case (nil, let refusal?) where request.command == .up && offer:
+        case (nil, let refusal?) where allowsRefusal(refusal, for: request):
             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: refusal)
         default:
             throw ClusterEnrolledLinkError.invalidHandshake
@@ -198,7 +198,7 @@ enum ClusterWorkerPlanSliceWire {
             guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
             reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: hash, refusal: nil)
         } catch let refusal as ClusterWorkerPlanRefusal
-            where isOffer && request.command == .up && refusal.nodeUUID == request.targetNodeUUID {
+            where refusal.nodeUUID == request.targetNodeUUID && allowsRefusal(refusal.reason, for: request) {
             reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: nil, refusal: refusal.reason)
         }
         try Task.checkCancellation()
@@ -208,6 +208,11 @@ enum ClusterWorkerPlanSliceWire {
             maximumPayloadBytes: maximumResponseBytes
         )
         try await stream.finishSending()
+    }
+
+    private static func allowsRefusal(_ refusal: ClusterAssignmentRefusalReason, for request: ClusterWorkerPlanSliceRequest) -> Bool {
+        guard request.offer != nil else { return false }
+        return request.command == .up || (request.command == .down && refusal == .staleAssignment)
     }
 
     private static func validDigest(_ value: String) -> Bool {

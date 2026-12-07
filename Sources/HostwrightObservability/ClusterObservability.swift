@@ -26,6 +26,7 @@ public enum ClusterEventKind: String, CaseIterable, Sendable {
     case assignmentPlanned = "cluster.assignment.planned"
     case assignmentAccepted = "cluster.assignment.accepted"
     case assignmentCompleted = "cluster.assignment.completed"
+    case assignmentReplicaReplaced = "cluster.assignment.replica-replaced"
     case assignmentRefused = "cluster.assignment.refused"
     case placementDecided = "cluster.placement.decided"
     case secretDelivered = "cluster.secret.delivered"

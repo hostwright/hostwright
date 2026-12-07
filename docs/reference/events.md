@@ -69,3 +69,6 @@ Assignment planning replies, readiness acknowledgments, generation lookup
 replies, and rolling update replies carry the lifecycle operation UUID. The
 controller checks it alongside the request UUID before accepting the reply.
 Run the same development build on both endpoints for these assignment exchanges.
+`cluster.assignment.replica-replaced` records a verified rolling replacement.
+The controller and worker events carry the same `clusterOperationUUID` and
+`rolloutPermitUUID`, which identifies the particular replacement within the operation.

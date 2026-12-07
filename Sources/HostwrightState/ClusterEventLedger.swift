@@ -56,6 +56,12 @@ extension EventLedger {
         )])
     }
 
+    static func insertReplicaReplacement(_ permit: ClusterDisruptionPermit, timestamp: Date, on connection: SQLiteConnection) throws {
+        let event = try clusterRecord(.assignmentReplicaReplaced, operation: .init(clusterOperationUUID: permit.operationUUID),
+            nodeUUID: permit.target.nodeUUID, timestamp: timestamp, rolloutPermitUUID: permit.id)
+        try insert(event.redacted(), on: connection)
+    }
+
     static func clusterRecord(
         _ kind: ClusterEventKind,
         operation: ClusterOperationContext,
@@ -68,7 +74,8 @@ extension EventLedger {
         nodeCondition: ClusterNodeCondition? = nil,
         assignmentRefusal: ClusterAssignmentRefusalReason? = nil,
         timestamp: Date = Date(),
-        eventID: String = UUID().uuidString.lowercased()
+        eventID: String = UUID().uuidString.lowercased(),
+        rolloutPermitUUID: UUID? = nil
     ) throws -> EventRecord {
         let validLinkMeasurement = link.map { sample in
             kind == .linkHeartbeat || (kind == .linkDisconnected && sample.bytesTransferred != nil &&
@@ -77,7 +84,8 @@ extension EventLedger {
         guard validLinkMeasurement,
               assignmentLatencyMilliseconds == nil || kind == .assignmentCompleted,
               nodeCondition == nil || kind == .nodeConditionChanged,
-              assignmentRefusal == nil || kind == .assignmentRefused else {
+              assignmentRefusal == nil || kind == .assignmentRefused,
+              (rolloutPermitUUID != nil) == (kind == .assignmentReplicaReplaced) else {
             throw StateStoreError.invalidRecord("Cluster metric measurements do not match the event.")
         }
         let isSecretEvent = kind == .secretDelivered || kind == .secretRevoked
@@ -93,7 +101,8 @@ extension EventLedger {
             assignmentLatencyMilliseconds: assignmentLatencyMilliseconds,
             name: name,
             nodeCondition: nodeCondition,
-            assignmentRefusal: assignmentRefusal
+            assignmentRefusal: assignmentRefusal,
+            rolloutPermitUUID: rolloutPermitUUID
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -122,6 +131,7 @@ struct ClusterEventPayload: Codable {
     let name: String?
     let nodeCondition: ClusterNodeCondition?
     let assignmentRefusal: ClusterAssignmentRefusalReason?
+    let rolloutPermitUUID: UUID?
 
     static func decode(_ event: EventRecord) -> Self? {
         guard event.source == source, ClusterEventKind(rawValue: event.type) != nil else { return nil }

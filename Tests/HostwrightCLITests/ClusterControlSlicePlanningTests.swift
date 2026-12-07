@@ -124,6 +124,24 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
                                                                                           authority: authority), saved)
             XCTAssertEqual(try reopenedStore.operationGroups.latest(groupIdempotencyKey: downPlan.planSHA256)?.id, intent.id)
             XCTAssertEqual(try beginDown(intent), saved)
+            func requireDown(_ operation: UUID, path: String, wave: Int = 0) throws -> ClusterAcceptedAssignment {
+                try ClusterInitialUpJournal(store: reopenedStore).requireControlTeardownAssignment(
+                    binding: downBinding, operation: operation, predecessor: binding, previousOperation: previous.operationUUID,
+                    wave: wave, schedule: schedule, manifestPath: path, authority: authority)
+            }
+            XCTAssertThrowsError(try requireDown(downOperation, path: otherPath.manifestPath)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try requireDown(UUID(), path: down.manifestPath)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertThrowsError(try requireDown(downOperation, path: down.manifestPath, wave: 1)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidBinding)
+            }
+            XCTAssertEqual(try requireDown(downOperation, path: down.manifestPath).binding, downBinding)
+            XCTAssertThrowsError(try execute(confirmed)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
         }
     }

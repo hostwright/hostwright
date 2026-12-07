@@ -54,6 +54,10 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             let firstPage = try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4)
             XCTAssertEqual(firstPage.events.map(\.event.type), [ClusterEventKind.assignmentAccepted.rawValue])
             let cursor = try XCTUnwrap(firstPage.nextCursor)
+            let retainedID = try XCTUnwrap(firstPage.events.first?.event.id)
+            try spool.withValidatedConnection {
+                try $0.run("DELETE FROM event_ledger WHERE id = ?", bindings: [.text(retainedID)])
+            }
             try spool.events.appendClusterEvent(.assignmentCompleted, operation: operation, nodeUUID: worker.workerID)
             try spool.events.append([EventLedger.clusterRecord(.assignmentReplicaReplaced, operation: operation,
                 nodeUUID: worker.workerID, rolloutPermitUUID: rolloutPermit)])
@@ -75,6 +79,9 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 XCTAssertEqual(page.events.compactMap(\.clusterOperationUUID), Array(repeating: operation.clusterOperationUUID, count: 2))
                 XCTAssertEqual(page.events.compactMap { ClusterEventPayload.decode($0.event)?.rolloutPermitUUID }, [rolloutPermit])
                 XCTAssertNotEqual(page.nextCursor, cursor)
+                let gapEvents = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.eventRetentionGap.rawValue }
+                XCTAssertEqual(gapEvents.compactMap { ClusterEventPayload.decode($0)?.clusterOperationUUID },
+                               [current.session.clusterOperationUUID])
 
                 let stamp = ISO8601DateFormatter().string(from: Date())
                 let hash = String(repeating: "a", count: 40)

@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCluster
+import HostwrightObservability
 import HostwrightState
 
 struct DaemonClusterRemoteEvents: Sendable {
@@ -43,6 +44,7 @@ struct DaemonClusterRemoteEvents: Sendable {
         let repository = ClusterRemoteEventRepository(store: store)
         let node = link.target.nodeUUID
         let leaf = link.session.worker.certificateSHA256
+        let operation = ClusterOperationContext(clusterOperationUUID: link.session.clusterOperationUUID)
         let recorded = try links.recordIfCurrent(link) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
@@ -51,12 +53,13 @@ struct DaemonClusterRemoteEvents: Sendable {
                 switch reply {
                 case .page(let page):
                     guard page.requestedCursor == cursor else { throw ClusterRemoteEventError.cursorConflict }
-                    try repository.receive(page, node: node, authority: link.authority, serverSHA256: leaf)
+                    try repository.receive(page, node: node, authority: link.authority, serverSHA256: leaf, operation: operation)
                 case .cursorIntegrityMismatch:
                     throw ClusterRemoteEventError.eventDigestMismatch
                 }
             } catch let error as ClusterRemoteEventError where error == .eventDigestMismatch || error == .eventConflict {
-                try repository.recordIntegrityMismatch(node: node, expectedCursor: cursor, authority: link.authority, serverSHA256: leaf)
+                try repository.recordIntegrityMismatch(node: node, expectedCursor: cursor, authority: link.authority,
+                                                       serverSHA256: leaf, operation: operation)
                 throw error
             }
         }

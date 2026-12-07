@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightCLI
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightState
@@ -41,16 +42,23 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     let repository: ClusterWorkerRemovalRepository
     let links: DaemonClusterControlLinks
     private let imageTrustStore: SQLiteStateStore?
+    let auditRecorder: (any ControlSecurityAuditRecording)?
 
-    init(repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks, imageTrustStore: SQLiteStateStore? = nil) {
+    init(
+        repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks,
+        imageTrustStore: SQLiteStateStore? = nil,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil
+    ) {
         self.repository = repository
         self.links = links
         self.imageTrustStore = imageTrustStore
+        self.auditRecorder = auditRecorder
     }
 
     func preview(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID,
         command: ClusterWorkerPlanSliceRequest.Command, timeoutSeconds: Int, parallelism: Int,
+        subject: String? = nil,
         planControl: ((ClusterWorkerPlanSliceRequest, ClusterWorkerRemovalAuthority) throws -> LifecyclePlan)? = nil
     ) async throws -> Preview {
         guard let authority = try repository.controlAuthority() else { throw DispatchError.controlUnavailable }
@@ -79,15 +87,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 continue
             }
             let link = try currentLink(node: request.targetNodeUUID, authority: authority)
-            let hash: String
-            do {
-                hash = try await link.session.planSlice(request, timeout: .seconds(5))
-            } catch let refusal as ClusterWorkerPlanRefusal {
-                guard try currentLink(node: request.targetNodeUUID, authority: authority).id == link.id else {
-                    throw DispatchError.workerUnavailable(request.targetNodeUUID)
-                }
-                throw refusal
-            }
+            let hash = try await planRemoteSlice(request, on: link, authority: authority, subject: subject, timeout: .seconds(5))
             guard try currentLink(node: request.targetNodeUUID, authority: authority).id == link.id else {
                 throw DispatchError.workerUnavailable(request.targetNodeUUID)
             }
@@ -101,8 +101,30 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         return try buildPreview(commitment: commitment, authority: authority, requests: requests, graph: graph)
     }
 
+    func planRemoteSlice(
+        _ request: ClusterWorkerPlanSliceRequest, on link: DaemonClusterControlLinks.Link,
+        authority: ClusterWorkerRemovalAuthority, subject: String?, timeout: Duration,
+        authorize: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> String {
+        try await link.session.planSlice(request, timeout: timeout, recorder: auditRecorder, subject: subject) {
+            try authorize()
+            guard try currentLink(node: request.targetNodeUUID, authority: authority).id == link.id else {
+                throw DispatchError.workerUnavailable(request.targetNodeUUID)
+            }
+        }
+    }
+
+    func executeRemoteSlice(
+        _ request: ClusterWorkerPlanSliceRequest, on link: DaemonClusterControlLinks.Link, confirmation: String,
+        timeout: Duration, subject: String?, authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterWorkerExecuteSliceResult {
+        try await link.session.executeSlice(request, confirmation: confirmation, timeout: timeout,
+            recorder: auditRecorder, subject: subject, authorize: authorize)
+    }
+
     func execute(
         _ preview: Preview, confirmation: String, completed: Set<UUID> = [], waiting: [UUID: UUID] = [:],
+        subject: String? = nil,
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
         control: ControlCallbacks? = nil,
         record: (Outcome) throws -> Void = { _ in }
@@ -148,7 +170,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                     try save($0, node: node, latencyMilliseconds: $1)
                 }
             } else {
-                let result = try await executeSlice(request, binding: binding, preview: preview,
+                let result = try await executeSlice(request, binding: binding, preview: preview, subject: subject,
                     requireAuthorization: requireAuthorization) {
                     try save($0, node: node, latencyMilliseconds: $1)
                 }
@@ -185,6 +207,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                     preview: preview, requireAuthorization: requireAuthorization), try evidence.satisfies(gates, operation: request.operationUUID) {
                     revisited[node, default: []].insert(placement)
                     if let result = try await executeSlice(request, binding: binding, preview: preview, participants: participants,
+                         subject: subject,
                         requireAuthorization: requireAuthorization, record: { try save($0, node: node, latencyMilliseconds: $1) }) {
                         advanced = advanced || result.waitingPlacementID != placement
                     }
@@ -220,7 +243,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     private func executeSlice(
         _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview,
-        participants: [DaemonClusterControlLinks.Link] = [], requireAuthorization: @escaping @Sendable () throws -> Void,
+        participants: [DaemonClusterControlLinks.Link] = [], subject: String?,
+        requireAuthorization: @escaping @Sendable () throws -> Void,
         record: (ClusterWorkerExecuteSliceResult, UInt64?) throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult? {
         let result: ClusterWorkerExecuteSliceResult
@@ -228,13 +252,15 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         let startedAt = ContinuousClock.now
         do {
             link = try currentLink(node: request.targetNodeUUID, authority: preview.authority)
-            result = try await link.session.executeSlice(
-                request, confirmation: binding.nodePlanSHA256, timeout: .seconds(300)
-            ) {
+            let requireLiveParticipants: @Sendable () throws -> Void = {
                 try requireAuthorization()
                 try requireCurrent(preview)
                 guard links.areCurrent(participants + [link]) else { throw DispatchError.workerUnavailable(request.targetNodeUUID) }
             }
+            result = try await executeRemoteSlice(
+                request, on: link, confirmation: binding.nodePlanSHA256, timeout: .seconds(300), subject: subject,
+                authorize: requireLiveParticipants
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch {
@@ -340,9 +366,9 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                     let page = Array(requested[offset..<min(offset + 256, requested.count)])
                     let facts: [ClusterDependencyFact]
                     if let link {
-                        facts = try await link.session.collectReadiness(.init(
+                        facts = try await collectReadiness(.init(
                             targetNodeUUID: source, operationUUID: operation, binding: binding, targets: page
-                        ), timeout: .seconds(40))
+                        ), on: link, timeout: .seconds(40))
                         guard try currentLink(node: source, authority: preview.authority).id == link.id else { return nil }
                     } else {
                         guard let control else { throw DispatchError.invalidOffers }
@@ -375,10 +401,10 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             for offset in stride(from: 0, to: evidence.facts.count, by: 256) {
                 try requireAuthorization()
                 guard links.areCurrent(participants) else { return nil }
-                try await link.session.deliverReadiness(.init(
+                try await deliverReadiness(.init(
                     targetNodeUUID: request.targetNodeUUID, operationUUID: request.operationUUID, binding: binding,
                     facts: Array(evidence.facts[offset..<min(offset + 256, evidence.facts.count)])
-                ), timeout: .seconds(5))
+                ), on: link, timeout: .seconds(5))
             }
             guard links.areCurrent(participants) else { return nil }
             try requireCurrent(preview)
@@ -390,6 +416,20 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             try requireAuthorization()
             return nil
         }
+    }
+
+    func collectReadiness(
+        _ request: ClusterWorkerReadinessCollection, on link: DaemonClusterControlLinks.Link, timeout: Duration
+    ) async throws -> [ClusterDependencyFact] {
+        try await link.session.collectReadiness(request, timeout: timeout, recorder: auditRecorder,
+                                               subject: ClusterNodeID(uuid: link.authority.controlNodeUUID).rawValue)
+    }
+
+    func deliverReadiness(
+        _ request: ClusterWorkerReadinessDelivery, on link: DaemonClusterControlLinks.Link, timeout: Duration
+    ) async throws {
+        try await link.session.deliverReadiness(request, timeout: timeout, recorder: auditRecorder,
+                                               subject: ClusterNodeID(uuid: link.authority.controlNodeUUID).rawValue)
     }
 
     private func requireCurrent(_ preview: Preview) throws {

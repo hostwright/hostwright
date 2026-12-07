@@ -26,6 +26,21 @@ func quicParameters<Peer: Sendable>(
     return NWParameters(quic: options)
 }
 
+func quicPeerAddress(_ group: NWConnectionGroup) -> String? {
+    guard let members = (group.descriptor as? NWMultiplexGroup)?.members, members.count == 1,
+          case .hostPort(let host, _) = members[0] else { return nil }
+    switch host {
+    case .ipv4:
+        return host.debugDescription
+    case .ipv6:
+        return host.debugDescription.split(separator: "%", maxSplits: 1).first.map(String.init)
+    case .name:
+        return nil
+    @unknown default:
+        return nil
+    }
+}
+
 func enrolledTLS(_ adapter: ClusterNodeAgentTransportSecurityAdapter) -> QUICTLSProfile<ClusterLinkTLSPeer> {
     let tls = ClusterLinkTLSConfiguration(adapter: adapter)
     return QUICTLSProfile(

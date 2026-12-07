@@ -163,7 +163,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
         store: SQLiteStateStore, links: DaemonClusterControlLinks,
         authorization: DaemonClusterInitialUpAuthorization? = nil,
         controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil,
-        placementPressureProbe: (any HostPressureProbe)? = nil
+        placementPressureProbe: (any HostPressureProbe)? = nil,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil
     ) {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
@@ -172,7 +173,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         self.placementPressureProbe = placementPressureProbe
         controlReadiness = ClusterAssignedLiveReadiness(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(
-            repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store
+            repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store, auditRecorder: auditRecorder
         )
         teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization,
                                             controlEnvironment: controlEnvironment)
@@ -318,7 +319,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             do {
                 preview = try await dispatch.preview(
                     offers: offers, operationUUID: operation, command: .up,
-                    timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism, planControl: planControl
+                    timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism, subject: subject, planControl: planControl
                 )
             } catch let refusal as ClusterWorkerPlanRefusal {
                 try? store.events.recordClusterPlanningRefusal(operation: operation, worker: refusal.nodeUUID, reason: refusal.reason)
@@ -505,7 +506,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         } else {
             try JSONDecoder().decode(Progress.self, from: Data(group.verificationJSONRedacted.utf8))
         }
-        let outcomes = try await execute(preview, digest: digest, previous: progress.nodeOutcomes) { _, outcomes, _ in
+        let outcomes = try await execute(preview, digest: digest, previous: progress.nodeOutcomes, subject: confirmation.subject) { _, outcomes, _ in
             let evidence = try String(decoding: ControlPlaneCanonicalJSON.encode(Progress(nodeOutcomes: outcomes)), as: UTF8.self)
             try groups.recordCheckpoint(
                 groupID: operationID, expectedFencingToken: group.fencingToken, checkpoint: "worker-outcome",
@@ -575,7 +576,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         } else {
             control = nil
         }
-        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous,
+        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, subject: entry.options.subject,
                                          requireAuthorization: requireAuthorization, control: control) { reported, _, latencyMilliseconds in
             try journal.record(operation: entry.operationUUID, project: entry.projectUUID, node: reported.nodeUUID,
                                outcome: reported.journalOutcome, authority: authority, latencyMilliseconds: latencyMilliseconds)
@@ -596,7 +597,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     }
 
     private func execute(
-        _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome],
+        _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome], subject: String,
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
         control: DaemonClusterWorkerLifecycleDispatch.ControlCallbacks? = nil,
         record: (NodeOutcome, [NodeOutcome], UInt64?) throws -> Void
@@ -608,7 +609,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             outcome.waitingPlacementID.map { (outcome.nodeUUID, $0) }
         })
         _ = try await dispatch.execute(preview, confirmation: digest, completed: completed, waiting: waiting,
-                                       requireAuthorization: requireAuthorization, control: control) { outcome in
+                                       subject: subject, requireAuthorization: requireAuthorization, control: control) { outcome in
             let reported = NodeOutcome(nodeUUID: outcome.nodeUUID, status: outcome.result?.status.rawValue ?? "unconfirmed",
                                        waitingPlacementID: outcome.result?.waitingPlacementID)
             outcomes[outcome.nodeUUID] = reported

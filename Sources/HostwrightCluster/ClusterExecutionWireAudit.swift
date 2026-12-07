@@ -10,13 +10,13 @@ struct ClusterExecutionWireAudit: Sendable {
     let side: Side
 
     struct Request {
-        enum Scope: String { case status }
+        enum Scope: String { case assignment, planning, readiness, rollout, status }
 
         let scope: Scope
         let operation: UUID
         let request: UUID
         let worker: UUID
-        let planSHA256: String
+        let planSHA256: String?
         let command: String
         let payload: Data
     }
@@ -27,7 +27,8 @@ struct ClusterExecutionWireAudit: Sendable {
         let node = request.worker.uuidString.lowercased()
         let digest = SHA256.hash(data: request.payload).map { String(format: "%02x", $0) }.joined()
         try recorder.record(.init(subjectID: subject, requestID: attempt, target: "cluster.node.\(node)", action: .operation,
-            outcome: outcome, reasonCode: "cluster.\(request.scope.rawValue).\(request.command).\(outcome)", planRef: "sha256:\(request.planSHA256)",
+            outcome: outcome, reasonCode: "cluster.\(request.scope.rawValue).\(request.command).\(outcome)",
+            planRef: request.planSHA256.map { "sha256:\($0)" },
             operationRef: operation, payloadDigest: "sha256:\(digest)",
             deduplicationKey: "cluster:\(request.scope.rawValue):\(side.rawValue):\(operation):\(node):\(attempt):\(outcome)"))
     }

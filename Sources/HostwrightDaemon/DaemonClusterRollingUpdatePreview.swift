@@ -97,7 +97,9 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
             guard remaining > .zero else { break }
             let request = try ClusterWorkerRollingUpdatePlanRequest(binding: binding, observation: input.fact, canonicalManifest: canonical)
             do {
-                let plan = try await input.link.session.planRollingUpdate(request, timeout: min(remaining, .seconds(7))) {
+                let plan = try await input.link.session.planRollingUpdate(
+                    request, timeout: min(remaining, .seconds(7)), recorder: dispatch.auditRecorder, subject: operatorFence.subject
+                ) {
                     try requireCurrent()
                     guard try dispatch.currentLink(node: placement.nodeUUID, authority: authority).id == input.link.id else {
                         throw ClusterAssignmentStateError.staleAssignment
@@ -237,9 +239,9 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
                 guard remaining > .zero else { break }
                 let end = min(offset + 256, targets.count)
                 do {
-                    let facts = try await link.session.collectReadiness(.init(
+                    let facts = try await dispatch.collectReadiness(.init(
                         targetNodeUUID: node, operationUUID: entry.operationUUID, binding: binding, targets: Array(targets[offset..<end])
-                    ), timeout: min(remaining, .seconds(5)))
+                    ), on: link, timeout: min(remaining, .seconds(5)))
                     collected += zip(local[offset..<end], facts).map { ($0, $1) }
                 } catch {
                     try Task.checkCancellation()

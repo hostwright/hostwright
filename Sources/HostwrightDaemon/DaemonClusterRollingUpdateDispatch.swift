@@ -63,7 +63,8 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
 
             do {
                 _ = try await link.session.prepareRollingUpdate(
-                    .init(plan: plan, authorization: authorization), timeout: min(remaining, .seconds(7)), authorize: requireWorker
+                    .init(plan: plan, authorization: authorization), timeout: min(remaining, .seconds(7)),
+                    recorder: workers.auditRecorder, subject: approval.subjectID, authorize: requireWorker
                 )
                 let budget = try await measure(deadline)
                 let participantLeaves = Dictionary(grouping: budget.links, by: { $0.target.nodeUUID })
@@ -80,7 +81,9 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
                 let executionTime = ContinuousClock.now.duration(to: deadline)
                 guard executionTime > .zero else { break }
                 let intent: ClusterWorkerRollingUpdateExecuteRequest.Intent? = Self.isExpired(wave) ? .resumeOpened : nil
-                let response = try await link.session.executeRollingUpdate(.init(authorization, intent: intent), timeout: executionTime) {
+                let response = try await link.session.executeRollingUpdate(
+                    .init(authorization, intent: intent), timeout: executionTime, recorder: workers.auditRecorder, subject: approval.subjectID
+                ) {
                     try requireDisruption()
                     if intent == nil, Self.isExpired(wave) { throw ClusterDisruptionPermitError.stalePermit }
                 }
@@ -124,7 +127,8 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
                   link.target.serverSHA256 == authorization.serverSHA256 else { return false }
             do {
                 let reply = try await link.session.executeRollingUpdate(
-                    .init(authorization, intent: .verifyUnopenedExpiry), timeout: min(remaining, .seconds(7))
+                    .init(authorization, intent: .verifyUnopenedExpiry), timeout: min(remaining, .seconds(7)),
+                    recorder: workers.auditRecorder, subject: wave.approval.subjectID
                 ) {
                     try Task.checkCancellation()
                     try authorize()

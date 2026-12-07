@@ -4,7 +4,7 @@ import HostwrightManifest
 
 extension ClusterInitialUpJournal {
     package struct DrainOperator: Sendable {
-        let subject: String
+        package let subject: String
         let generation: Int
 
         package init(subject: String, generation: Int) {

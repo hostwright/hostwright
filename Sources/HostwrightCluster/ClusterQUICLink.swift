@@ -618,16 +618,23 @@ final class QUICGroup: Sendable {
             let stream = Self.startStream(connection, slot: slot, queue: queue, activity: activity, ready: ready,
                                           activeStreams: activeStreams, peerCredit: peerCredit)
             Task {
-                // Network.framework can deliver implicit streams. Publish only explicit peer opens.
-                let priority = try? await withQUICTimeout(.seconds(10)) {
+                // Network.framework can deliver a placeholder that stays in preparing.
+                // Pending slots bound readiness waiters. Only a ready stream has an open-marker deadline.
+                let priority: ClusterLinkStreamPriority
+                do {
                     try await ready.wait()
                     guard let quic = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
                           quic.streamIdentifier & 3 == incomingStreamBits else {
                         throw ClusterQUICLinkError.invalidNegotiation
                     }
-                    return try await stream.receiveOpenMarker()
+                    priority = try await withQUICTimeout(.seconds(10)) {
+                        try await stream.receiveOpenMarker()
+                    }
+                } catch {
+                    stream.cancel()
+                    return
                 }
-                guard let priority, let admitted = inbound.acquire(priority: priority), slot.transfer(to: admitted), stream.admit() else {
+                guard let admitted = inbound.acquire(priority: priority), slot.transfer(to: admitted), stream.admit() else {
                     stream.cancel()
                     return
                 }
@@ -756,7 +763,10 @@ final class QUICGroup: Sendable {
             default: break
             }
         }
-        guard activeStreams.insert(id, cancel: { [weak stream] in stream?.cancel() }) else {
+        guard activeStreams.insert(id, cancel: { [weak stream] in
+            ready?.fail(ClusterQUICLinkError.closed)
+            stream?.cancel()
+        }) else {
             ready?.fail(ClusterQUICLinkError.closed)
             stream.cancel()
             return stream
@@ -782,19 +792,4 @@ private func connectQUIC<Peer: Sendable>(
     let readiness = connection.start()
     let peer = try await connection.authenticate(tls: tls, readiness: readiness, timeout: handshakeTimeout)
     return (connection, peer)
-}
-
-private func quicPeerAddress(_ group: NWConnectionGroup) -> String? {
-    guard let members = (group.descriptor as? NWMultiplexGroup)?.members, members.count == 1,
-          case .hostPort(let host, _) = members[0] else { return nil }
-    switch host {
-    case .ipv4:
-        return host.debugDescription
-    case .ipv6:
-        return host.debugDescription.split(separator: "%", maxSplits: 1).first.map(String.init)
-    case .name:
-        return nil
-    @unknown default:
-        return nil
-    }
 }

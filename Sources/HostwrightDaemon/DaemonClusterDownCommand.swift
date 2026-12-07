@@ -160,7 +160,7 @@ final class DaemonClusterDownCommand: Sendable {
                 down: .init(predecessor: prior, previousOperationUUID: previous.operationUUID, scheduleSHA256: scheduleSHA256))
             let hash: String
             do {
-                hash = try await link.session.planSlice(request, timeout: .seconds(10))
+                hash = try await dispatch.planRemoteSlice(request, on: link, authority: authority, subject: requested.subject, timeout: .seconds(10))
             } catch let refusal as ClusterWorkerPlanRefusal {
                 guard try dispatch.currentLink(node: node, authority: authority).id == link.id else {
                     throw ClusterAssignmentStateError.invalidAuthority
@@ -263,15 +263,15 @@ final class DaemonClusterDownCommand: Sendable {
                     }
                     try requireParticipants()
                     let timeout = Duration.seconds(entry.options.timeoutSeconds)
-                    var result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout,
-                                                                     authorize: requireParticipants)
+                    var result = try await dispatch.executeRemoteSlice(request, on: link, confirmation: binding.nodePlanSHA256,
+                        timeout: timeout, subject: entry.options.subject, authorize: requireParticipants)
                     try requireAuthorization()
                     if let wait = result.waitingPlacementID, targetsByID.contains(wait) {
                         guard !dependencies.facts.isEmpty, try await deliver(dependencies.facts, to: link, binding: binding,
                             operation: entry.operationUUID, participants: participants, requireAuthorization: requireAuthorization) else { continue }
                         try requireParticipants()
-                        result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout,
-                                                                     authorize: requireParticipants)
+                        result = try await dispatch.executeRemoteSlice(request, on: link, confirmation: binding.nodePlanSHA256,
+                            timeout: timeout, subject: entry.options.subject, authorize: requireParticipants)
                     }
                     guard result.status == .succeeded || result.status == .alreadySucceeded ||
                             (result.status == .interrupted && result.waitingPlacementID == nil) else { continue }
@@ -352,8 +352,8 @@ final class DaemonClusterDownCommand: Sendable {
         for offset in stride(from: 0, to: facts.count, by: 256) {
             try requireAuthorization()
             guard dispatch.links.areCurrent(participants), try Self.areFresh(facts) else { return false }
-            try await link.session.deliverReadiness(.init(targetNodeUUID: link.target.nodeUUID, operationUUID: operation,
-                binding: binding, facts: Array(facts[offset..<min(offset + 256, facts.count)])), timeout: .seconds(5))
+            try await dispatch.deliverReadiness(.init(targetNodeUUID: link.target.nodeUUID, operationUUID: operation,
+                binding: binding, facts: Array(facts[offset..<min(offset + 256, facts.count)])), on: link, timeout: .seconds(5))
         }
         return true
     }
@@ -373,8 +373,8 @@ final class DaemonClusterDownCommand: Sendable {
         let sorted = targets.sorted { $0.placementID.uuidString < $1.placementID.uuidString }
         for offset in stride(from: 0, to: sorted.count, by: 256) {
             try requireAuthorization()
-            facts += try await link.session.collectReadiness(.init(targetNodeUUID: link.target.nodeUUID, operationUUID: operation,
-                binding: binding, targets: Array(sorted[offset..<min(offset + 256, sorted.count)])), timeout: .seconds(40))
+            facts += try await dispatch.collectReadiness(.init(targetNodeUUID: link.target.nodeUUID, operationUUID: operation,
+                binding: binding, targets: Array(sorted[offset..<min(offset + 256, sorted.count)])), on: link, timeout: .seconds(40))
         }
         return facts
     }

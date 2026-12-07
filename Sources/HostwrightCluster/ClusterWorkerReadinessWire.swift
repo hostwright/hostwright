@@ -51,19 +51,38 @@ enum ClusterWorkerReadinessWire {
         }
     }
 
-    static func send(_ request: ClusterWorkerReadinessDelivery, on stream: ClusterQUICStream) async throws {
-        try request.validate()
-        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(request), maximumPayloadBytes: maximumRequestBytes)
-        try await stream.finishSending()
-        let acknowledgment = try ControlPlaneCanonicalJSON.encode(Acknowledgment(request))
-        guard try await stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes) == acknowledgment,
-              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
-            throw ClusterEnrolledLinkError.invalidHandshake
-        }
+    private static func auditRequest(
+        _ request: ClusterWorkerReadinessDelivery, payload: Data
+    ) -> ClusterExecutionWireAudit.Request {
+        .init(scope: .readiness, operation: request.operationUUID, request: request.requestUUID, worker: request.targetNodeUUID,
+              planSHA256: request.binding.nodePlanSHA256, command: "deliver", payload: payload)
     }
 
-    static func serve(on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, handler: Handler) async throws {
+    static func send(
+        _ request: ClusterWorkerReadinessDelivery, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
+        requireLive: () throws -> Void
+    ) async throws {
+        try request.validate()
+        let bytes = try ControlPlaneCanonicalJSON.encode(request)
+        try requireLive()
+        try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "issued") {
+            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
+            try requireLive()
+            try await stream.sendFrame(bytes, maximumPayloadBytes: maximumRequestBytes)
+            try await stream.finishSending()
+            let acknowledgment = try ControlPlaneCanonicalJSON.encode(Acknowledgment(request))
+            guard try await stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes) == acknowledgment,
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            try requireLive()
+        } outcome: { _ in "delivered" }
+    }
+
+    static func serve(
+        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        recorder: (any ControlSecurityAuditRecording)?, handler: Handler
+    ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRequestBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
@@ -72,9 +91,15 @@ enum ClusterWorkerReadinessWire {
         let request = try JSONDecoder().decode(ClusterWorkerReadinessDelivery.self, from: bytes)
         try request.validate()
         guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        try await handler(request, handoff)
-        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let now = try ClusterEnrolledLinkHandshake.milliseconds()
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
+        let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        try requireLive()
+        let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }
+        try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "accepted") {
+            try await handler(request, handoff)
+            try requireLive()
+        } outcome: { _ in "delivered" }
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(Acknowledgment(request)), maximumPayloadBytes: maximumReplyBytes)
         try await stream.finishSending()
     }

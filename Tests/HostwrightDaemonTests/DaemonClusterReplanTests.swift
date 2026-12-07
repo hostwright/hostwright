@@ -30,7 +30,9 @@ final class DaemonClusterReplanTests: XCTestCase {
         let links = DaemonClusterControlLinks()
         let roster = ClusterNodeRepository(store: store)
         let membership = ClusterWorkerRemovalRepository(store: store)
-        let lifecycle = DaemonClusterLifecycleCommand(store: store, links: links)
+        let controlAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let workerKeys = workers.map { _ in InMemoryAuditSigningKeyStore() }
+        let lifecycle = DaemonClusterLifecycleCommand(store: store, links: links, auditRecorder: controlAudit)
         let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-replan")))
         let rejected = Mutex<Set<UUID>>([])
         let previews = Mutex<[UUID]>([])
@@ -53,6 +55,7 @@ final class DaemonClusterReplanTests: XCTestCase {
             let worker = workers[index]
             let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker-\(index).sqlite").path)
             try workerStore.migrate()
+            let workerAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: workerKeys[index])
             let digest = String(repeating: index == 0 ? "a" : "b", count: 64)
             try await worker.withSession(workerStore: workerStore, planSlice: { request, _ in
                 previews.withLock { $0.append(request.targetNodeUUID) }
@@ -63,7 +66,7 @@ final class DaemonClusterReplanTests: XCTestCase {
             }, executeSlice: { request, confirmation, _, _ in
                 executions.withLock { $0.append(request.targetNodeUUID) }
                 return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
-            }, pressureProbe: ReplanPressure()) { session, timeout in
+            }, pressureProbe: ReplanPressure(), workerExecutionAudit: workerAudit) { session, timeout in
                 let measured = try await session.readCompatibleCapacity(timeout: timeout)
                 let capacity = try SchedulerNodeCapacitySnapshot(nodeID: worker.workerID,
                     capacity: ResourceVector(["cpu": 2, "memory": 1_073_741_824]),
@@ -177,6 +180,21 @@ final class DaemonClusterReplanTests: XCTestCase {
                     .compactMap(ClusterEventPayload.decode).map(\.nodeUUID), [second])
             }
         }
+        func outcomes(_ audit: TamperEvidentAuditTrail) throws -> [String] {
+            let data = try audit.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(data).health, .healthy)
+            return try JSONDecoder().decode(AuditExportBundle.self, from: data).records.map(\.record)
+                .filter { $0.outcome == "planned" || $0.outcome == "refused" }
+                .map { [$0.outcome, $0.requestID ?? "", $0.operationRef ?? "", $0.payloadDigest].joined(separator: "|") }
+        }
+        let controllerOutcomes = try outcomes(controlAudit)
+        let workerOutcomes = try workers.indices.flatMap { index in
+            let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker-\(index).sqlite").path)
+            return try outcomes(TamperEvidentAuditTrail(store: workerStore, keyStore: workerKeys[index]))
+        }
+        XCTAssertTrue(controllerOutcomes.contains { $0.hasPrefix("refused|") })
+        XCTAssertTrue(controllerOutcomes.contains { $0.hasPrefix("planned|") })
+        XCTAssertEqual(controllerOutcomes.sorted(), workerOutcomes.sorted())
     }
 
     private struct Preview: Decodable {

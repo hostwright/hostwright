@@ -175,9 +175,7 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
         let priorRecord = try Self.lastRecord(connection)
         let priorRetention = try Self.lastRetentionAnchor(connection)
         if let deduplicationKey = input.deduplicationKey,
-          let existing = try Self.loadRecords(connection).first(where: {
-            $0.deduplicationKey == deduplicationKey
-          })
+          let existing = try Self.loadRecords(connection, deduplicationKey: deduplicationKey).first
         {
           guard existing.record.subjectID == input.subjectID,
             existing.record.requestID == input.requestID,
@@ -1015,9 +1013,9 @@ private extension TamperEvidentAuditTrail {
   static func rawDigest(_ data: Data) -> Data { Data(SHA256.hash(data: data)) }
   static func taggedDigest(_ data: Data) -> String { tagged(rawDigest(data)) }
   static func tagged(_ digest: Data) -> String {
-    "sha256:" + digest.map { String(format: "%02x", $0) }.joined()
+    let digits = Array("0123456789abcdef".utf8)
+    return "sha256:" + String(decoding: digest.flatMap { [digits[Int($0 >> 4)], digits[Int($0 & 0x0f)]] }, as: UTF8.self)
   }
-
   static func raw(_ tagged: String) throws -> Data {
     guard digest(tagged) else { throw AuditTrailError.chainCorrupt("invalid digest") }
     var bytes = Data(capacity: 32)
@@ -1060,7 +1058,7 @@ private extension TamperEvidentAuditTrail {
   }
 
   static func lastSegment(_ connection: SQLiteConnection) throws -> StoredSegment? {
-    try loadSegments(connection).last
+    try loadSegments(connection, latestOnly: true).first
   }
 
   static func segment(_ connection: SQLiteConnection, ordinal: UInt64) throws -> StoredSegment? {
@@ -1068,7 +1066,7 @@ private extension TamperEvidentAuditTrail {
   }
 
   static func lastRecord(_ connection: SQLiteConnection) throws -> StoredRecord? {
-    try loadRecords(connection).last
+    try loadRecords(connection, latestOnly: true).first
   }
 
   static func lastRetentionAnchor(_ connection: SQLiteConnection) throws -> StoredRetention? {
@@ -1094,13 +1092,13 @@ private extension TamperEvidentAuditTrail {
     }
   }
 
-  static func loadSegments(_ connection: SQLiteConnection) throws -> [StoredSegment] {
+  static func loadSegments(_ connection: SQLiteConnection, latestOnly: Bool = false) throws -> [StoredSegment] {
     try connection.query(
       """
       SELECT segment_id, ordinal, first_sequence, last_sequence, record_count,
              prior_segment_digest, first_record_digest, last_record_digest,
              segment_digest, signature_der_base64, key_id, opened_at, sealed_at
-      FROM audit_segments ORDER BY ordinal
+      FROM audit_segments ORDER BY ordinal \(latestOnly ? "DESC LIMIT 1" : "ASC")
       """
     ).map { row in
       guard row.count == 13, let id = row[0], let ordinal = row[1].flatMap(UInt64.init),
@@ -1118,15 +1116,17 @@ private extension TamperEvidentAuditTrail {
     }
   }
 
-  static func loadRecords(_ connection: SQLiteConnection) throws -> [StoredRecord] {
+  static func loadRecords(_ connection: SQLiteConnection, latestOnly: Bool = false, deduplicationKey: String? = nil) throws -> [StoredRecord] {
     try connection.query(
       """
       SELECT record_id, segment_id, sequence, timestamp, previous_digest, subject_id,
              request_id, target, action, outcome, reason_code, policy_ref, plan_ref,
              approval_ref, operation_ref, plugin_ref, payload_digest, record_digest,
              signing_key_id, deduplication_key, canonical_json
-      FROM audit_records ORDER BY sequence
-      """
+      FROM audit_records \(deduplicationKey == nil ? "" : "WHERE deduplication_key = ?")
+      ORDER BY sequence \(latestOnly ? "DESC LIMIT 1" : "ASC")
+      """,
+      bindings: deduplicationKey.map { [.text($0)] } ?? []
     ).map { row in
       guard row.count == 21, let recordID = row[0], let segmentID = row[1],
         let sequence = row[2].flatMap(UInt64.init), let timestamp = row[3], let subject = row[5],

@@ -43,12 +43,14 @@ extension HostwrightDaemonControlService {
         return local
       }
     }
-    let lifecycle = role == .control ? DaemonClusterLifecycleCommand(store: store, links: links, authorization: authorization,
-                                                                     controlEnvironment: controlEnvironment) : nil
+    let lifecycle = role == .control ? DaemonClusterLifecycleCommand(
+      store: store, links: links, authorization: authorization, controlEnvironment: controlEnvironment, auditRecorder: auditRecorder
+    ) : nil
     if let lifecycle {
-      let images = DaemonClusterWorkerImagePull(store: store, links: links)
+      let images = DaemonClusterWorkerImagePull(store: store, links: links, audit: auditRecorder)
       environment.pullClusterImage = { options, worker, caller in
-        try await images.run(options, worker: worker, authorize: authorization.imagePullFence(options, worker: worker, caller: caller))
+        try await images.run(options, worker: worker, subject: caller.actor.identifier,
+          authorize: authorization.imagePullFence(options, worker: worker, caller: caller))
       }
       environment.clusterNodeRoster = ClusterNodeRepository(store: store)
       environment.runClusterLifecycle = { options, manifest, subject, caller in
@@ -74,9 +76,9 @@ extension HostwrightDaemonControlService {
         let authorize = try authorization.projectStatusFence(options, caller: caller)
         return try await status.run(options, subject: caller.actor.identifier, authorize: authorize)
       }
-      let drain = DaemonClusterDrainAdmission(store: store, links: links)
-      environment.previewClusterDrain = { project, node, output in
-        try await drain.preview(project: project, node: node, output: output)
+      let drain = DaemonClusterDrainAdmission(store: store, links: links, auditRecorder: auditRecorder)
+      environment.previewClusterDrain = { project, node, output, caller in
+        try await drain.preview(project: project, node: node, output: output, subject: caller?.actor.identifier)
       }
       environment.confirmClusterDrain = { project, node, digest, output, caller in
         let operatorFence = try authorization.drainFence(project: project, node: node, digest: digest, caller: caller)

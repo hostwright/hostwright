@@ -428,6 +428,8 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         let links = DaemonClusterControlLinks()
         let plan = Mutex<LifecyclePlan?>(nil)
         let firstRequest = Mutex<ClusterWorkerPlanSliceRequest?>(nil)
+        let controlAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
         let text = """
             version: 3
             project: demo
@@ -448,7 +450,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             ), repository: ClusterWorkerRemovalRepository(store: store))
         }
         func environment(store: SQLiteStateStore) -> CLIEnvironment {
-            let controller = DaemonClusterLifecycleCommand(store: store, links: links)
+            let controller = DaemonClusterLifecycleCommand(store: store, links: links, auditRecorder: controlAudit)
             var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: "test-controller")
             environment.readBoundedTextFile = { _, _ in text }
             environment.runClusterLifecycle = { options, manifest, subject, _ in
@@ -497,7 +499,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
             }
             firstRequest.withLock { $0 = request }
             throw TestFailure.receiptDropped
-        }, pressureProbe: NominalWorkerPressure()) { session, timeout in
+        }, pressureProbe: NominalWorkerPressure(), workerExecutionAudit: workerAudit) { session, timeout in
             let report = try await session.readCompatibleCapacity(timeout: timeout)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerID,
@@ -549,7 +551,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 refusals.withLock { $0.append(error) }
                 throw error
             }
-        }) { session, timeout in
+        }, workerExecutionAudit: workerAudit) { session, timeout in
             try register(session)
             let reopened = environment(store: reopenedStore)
             let command = try XCTUnwrap(confirmation.retryArguments)
@@ -586,6 +588,21 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         }
         XCTAssertEqual(try reopenedWorker.operationGroups.loadAll(), [durable])
         XCTAssertTrue(try reopenedWorker.operationGroupSteps.loadAll().isEmpty)
+        func signedExecutions(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+            let export = try trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+            return try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+                .filter { $0.reasonCode.hasPrefix("cluster.assignment.up.") }
+        }
+        let controlRecords = try signedExecutions(controlAudit)
+        let attemptIDs = Set(controlRecords.compactMap(\.requestID))
+        let workerRecords = try signedExecutions(workerAudit).filter { $0.requestID.map(attemptIDs.contains) ?? false }
+        XCTAssertEqual(attemptIDs.count, 2)
+        XCTAssertEqual(controlRecords.map(\.outcome), ["issued", "unconfirmed", "issued", "alreadySucceeded"])
+        XCTAssertEqual(workerRecords.map(\.outcome), ["accepted", "unconfirmed", "accepted", "alreadySucceeded"])
+        XCTAssertEqual(controlRecords.map(\.requestID), workerRecords.map(\.requestID))
+        XCTAssertEqual(controlRecords.map(\.operationRef), workerRecords.map(\.operationRef))
+        XCTAssertEqual(controlRecords.map(\.payloadDigest), workerRecords.map(\.payloadDigest))
     }
 
     func testClusterUpSpansTwoWorkersAndResumesWithCompletedWorkerOffline() async throws {
@@ -1186,7 +1203,7 @@ struct MeasuredWorkerLink: Sendable {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
-        readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
+        readReplicaLogs: ClusterEnrolledHeartbeat.ReplicaLogsHandler? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
@@ -1223,7 +1240,7 @@ struct MeasuredWorkerLink: Sendable {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
-        readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
+        readReplicaLogs: ClusterEnrolledHeartbeat.ReplicaLogsHandler? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,

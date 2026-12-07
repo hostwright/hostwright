@@ -143,6 +143,8 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                     // The worker may reset the rejected stream instead of sending EOF.
                 }
             }
+            // Network.framework may leave a placeholder stream unready past the open-marker deadline.
+            try await Task.sleep(for: .seconds(11))
             let afterRejection = try await session.readCapacity(timeout: timeout)
             XCTAssertEqual(afterRejection, report)
             try await withQUICTimeout(timeout) {
@@ -231,7 +233,9 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         let report = fixture.report
+        let legacyPending = AsyncStream<Void>.makeStream()
         let serving = Task {
+            defer { legacyPending.continuation.finish() }
             try await withQUICTimeout(timeout) {
                 let (session, _) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
                     on: worker, timeout: timeout, authorityForEpoch: { epoch in
@@ -314,6 +318,60 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                     XCTAssertEqual(linkOperation, operation)
                     return .cursorIntegrityMismatch
                 }
+
+                let delayedProbeStream = await incoming.next()
+                let delayedProbe = try XCTUnwrap(delayedProbeStream)
+                let delayedProbeHeader = try await delayedProbe.receiveFrame()
+                XCTAssertEqual(delayedProbeHeader, eventsHeader)
+                delayedProbe.cancel()
+
+                let delayedLegacyStream = await incoming.next()
+                let delayedLegacy = try XCTUnwrap(delayedLegacyStream)
+                defer { delayedLegacy.cancel() }
+                let delayedLegacyMarker = try await delayedLegacy.receiveFrame(maximumPayloadBytes: 1)
+                XCTAssertEqual(delayedLegacyMarker, ClusterWorkerEventsWire.marker)
+                legacyPending.continuation.yield(())
+
+                let concurrentStream = await incoming.next()
+                let concurrentTrace = try XCTUnwrap(concurrentStream)
+                defer { concurrentTrace.cancel() }
+                let concurrentMarker = try await concurrentTrace.receiveFrame(maximumPayloadBytes: eventsHeader.count)
+                XCTAssertEqual(concurrentMarker, eventsHeader)
+                try await ClusterWorkerEventsWire.serve(on: concurrentTrace, marker: eventsHeader, session: session) { _, _, _ in
+                    .cursorIntegrityMismatch
+                }
+
+                // Wait for the next traced request, which the control sends only after accepting the concurrent reply.
+                let barrierStream = await incoming.next()
+                let barrier = try XCTUnwrap(barrierStream)
+                defer { barrier.cancel() }
+                let barrierMarker = try await barrier.receiveFrame(maximumPayloadBytes: eventsHeader.count)
+                XCTAssertEqual(barrierMarker, eventsHeader)
+                try await ClusterWorkerEventsWire.serve(on: delayedLegacy, marker: ClusterWorkerEventsWire.marker, session: session) { _, _, _ in
+                    .cursorIntegrityMismatch
+                }
+                try await ClusterWorkerEventsWire.serve(on: barrier, marker: eventsHeader, session: session) { _, _, _ in
+                    .cursorIntegrityMismatch
+                }
+
+                for closeWithoutReply in [true, false] {
+                    let next = await incoming.next()
+                    let stream = try XCTUnwrap(next)
+                    defer { stream.cancel() }
+                    let marker = try await stream.receiveFrame(maximumPayloadBytes: eventsHeader.count)
+                    XCTAssertEqual(marker, eventsHeader)
+                    if closeWithoutReply {
+                        _ = try await stream.receiveFrame()
+                        let end = try await stream.receiveFrame(maximumPayloadBytes: 1)
+                        XCTAssertNil(end)
+                        try await stream.finishSending()
+                    } else {
+                        try await ClusterWorkerEventsWire.serve(on: stream, marker: eventsHeader, session: session) { _, _, linkOperation in
+                            XCTAssertEqual(linkOperation, operation)
+                            return .cursorIntegrityMismatch
+                        }
+                    }
+                }
                 try await session.close()
             }
         }
@@ -342,6 +400,25 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         }
         if case .page = try await session.collectEvents(query, timeout: timeout) {
             XCTFail("The legacy response must preserve the exact worker integrity result.")
+        }
+        async let delayed = session.collectEvents(query, timeout: timeout)
+        var pending = legacyPending.stream.makeAsyncIterator()
+        let legacyStarted: Void? = await pending.next()
+        XCTAssertNotNil(legacyStarted)
+        if case .page = try await session.collectEvents(query, timeout: timeout) {
+            XCTFail("The traced response must preserve the exact worker integrity result.")
+        }
+        _ = try await session.collectEvents(query, timeout: timeout)
+        do {
+            _ = try await delayed
+            XCTFail("An in-flight legacy reply must be refused after the session verifies tracing.")
+        } catch ClusterWorkerEventsWire.TraceUnavailable.noReply {}
+        do {
+            _ = try await session.collectEvents(query, timeout: timeout)
+            XCTFail("A session with verified event tracing must never fall back to a legacy frame.")
+        } catch ClusterWorkerEventsWire.TraceUnavailable.noReply {}
+        if case .page = try await session.collectEvents(query, timeout: timeout) {
+            XCTFail("A transient missing reply must preserve event tracing on the same session.")
         }
         try await serving.value
     }

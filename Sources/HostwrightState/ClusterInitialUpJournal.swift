@@ -96,11 +96,22 @@ package struct ClusterInitialUpJournal: Sendable {
         placementPins: [UUID: ClusterNodeRepository.PlacementPin], authority: ClusterWorkerRemovalAuthority,
         volumeBindings: (localProjectID: String, owners: [String: UUID])? = nil
     ) throws -> Entry {
+        let nodes = Set(assignments.keys)
+        let control = authority.controlNodeUUID
         guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == Set(assignments.keys),
-              assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }),
-              assignments[authority.controlNodeUUID] == nil else { throw ClusterAssignmentStateError.invalidBinding }
+              assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        if nodes.contains(control) {
+            let placement = try JSONDecoder().decode(StoredPlacementMap.self, from: Data(inputs.canonicalPlacementMapJSON.utf8))
+            guard placement.projectUUID == project, Set(placement.replicas.map(\.nodeUUID)) == nodes else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+        }
         if let delegated = options.delegatedImageTrust {
-            guard Set(delegated.keys) == Set(assignments.keys.map { $0.uuidString.lowercased() }) else { throw ClusterAssignmentStateError.invalidBinding }
+            guard Set(delegated.keys) == Set(nodes.subtracting([control]).map { $0.uuidString.lowercased() }) else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
             for bundle in delegated.values { try bundle.validate() }
         }
         let manifestHash = inputs.manifestSHA256
@@ -112,7 +123,7 @@ package struct ClusterInitialUpJournal: Sendable {
         return try store.withValidatedConnection { connection in
             try connection.transaction {
                 try Self.requireAuthority(authority, on: connection)
-                try ClusterNodeRepository.requirePlacementPins(placementPins, on: connection)
+                try ClusterNodeRepository.requirePlacementPins(placementPins, controlNode: control, on: connection)
                 guard try connection.query(
                     "SELECT 1 FROM cluster_operation_groups WHERE project_uuid = ? LIMIT 1", bindings: [Self.key(project)]
                 ).isEmpty else { throw ClusterAssignmentStateError.conflictingReplay }
@@ -318,6 +329,9 @@ package struct ClusterInitialUpJournal: Sendable {
                     throw ClusterAssignmentStateError.conflictingReplay
                 }
                 if existing == outcome || existing.status == .executed { return }
+                if node == authority.controlNodeUUID && outcome.status == .executed {
+                    try Self.requireVerifiedControlUp(operation: operation, project: project, node: node, on: connection)
+                }
                 outcomes[nodeID] = outcome
                 try connection.run("""
                     UPDATE cluster_assignments SET state = ? WHERE cluster_operation_uuid = ? AND node_uuid = ?
@@ -331,6 +345,26 @@ package struct ClusterInitialUpJournal: Sendable {
                 }
             }
         }
+    }
+
+    private static func requireVerifiedControlUp(
+        operation: UUID, project: UUID, node: UUID, on connection: SQLiteConnection
+    ) throws {
+        let receipt = try connection.query("""
+            SELECT 1
+            FROM cluster_assignments AS assignment
+            JOIN projects AS project ON project.resource_uuid = assignment.project_uuid
+            JOIN operation_groups AS saga ON saga.project_id = project.id
+                AND saga.operation_id = assignment.cluster_operation_uuid
+                AND saga.group_idempotency_key = assignment.node_plan_sha256
+                AND saga.plan_hash = assignment.node_plan_sha256
+                AND saga.fencing_token = assignment.fencing_token
+            WHERE assignment.cluster_operation_uuid = ? AND assignment.project_uuid = ? AND assignment.node_uuid = ?
+                AND saga.group_kind = 'lifecycle-v1' AND saga.planned_action_type = 'up'
+                AND saga.status = 'succeeded' AND saga.checkpoint = 'verified'
+                AND saga.lock_owner IS NULL AND saga.lock_expires_at IS NULL
+            """, bindings: [key(operation), key(project), key(node)])
+        guard receipt == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
     }
 
     static func load(project: UUID, on connection: SQLiteConnection) throws -> Entry? {

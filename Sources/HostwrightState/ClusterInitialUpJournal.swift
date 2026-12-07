@@ -218,7 +218,7 @@ package struct ClusterInitialUpJournal: Sendable {
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 _ = try Self.requireControlAssignment(binding, operation: operation, authority: authority, manifestPath: manifestPath, on: connection)
-                try persistControlIntent(intent, binding: binding, on: connection)
+                try persistControlIntent(intent, binding: binding, operation: operation, node: authority.controlNodeUUID, on: connection)
             }
         }
     }
@@ -234,7 +234,8 @@ package struct ClusterInitialUpJournal: Sendable {
     }
 
     private func persistControlIntent(
-        _ intent: OperationGroupRecord, binding: ClusterAssignmentBinding, on connection: SQLiteConnection, requireExisting: Bool = false
+        _ intent: OperationGroupRecord, binding: ClusterAssignmentBinding, operation: UUID, node: UUID,
+        on connection: SQLiteConnection, requireExisting: Bool = false
     ) throws {
         let redacted = intent.redacted()
         let rows = try connection.query("""
@@ -243,6 +244,8 @@ package struct ClusterInitialUpJournal: Sendable {
             """, bindings: [.text(binding.nodePlanSHA256)])
         if rows.isEmpty, !requireExisting {
             try store.operationGroups.insert(redacted, on: connection)
+            let accepted = try EventLedger.clusterRecord(.assignmentAccepted, operation: .init(clusterOperationUUID: operation), nodeUUID: node)
+            try EventLedger.insert(accepted.redacted(), on: connection)
         } else if rows != [[redacted.id, redacted.operationID, redacted.fencingToken, redacted.planHash, redacted.intentJSONRedacted]] {
             throw ClusterAssignmentStateError.conflictingReplay
         }
@@ -569,7 +572,8 @@ extension ClusterInitialUpJournal {
                         throw ClusterAssignmentStateError.conflictingReplay
                     }
                     if let controlIntent, let binding = assignments[control] {
-                        try persistControlIntent(controlIntent, binding: binding, on: connection, requireExisting: true)
+                        try persistControlIntent(controlIntent, binding: binding, operation: operation, node: control,
+                                                 on: connection, requireExisting: true)
                     }
                     return saved
                 }
@@ -590,7 +594,8 @@ extension ClusterInitialUpJournal {
                         Self.key(operation), Self.key(project), .text(planSHA256), .text(previous.inputs.canonicalManifest),
                         .text(previous.inputs.canonicalPlacementMapJSON), .text(try Self.encode(scope)), .text(try Self.encode(TeardownProgress()))
                     ])
-                for (node, binding) in assignments {
+                let context = ClusterOperationContext(clusterOperationUUID: operation)
+                for (node, binding) in assignments.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                     try connection.run("""
                         INSERT INTO cluster_assignments (
                             assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation, fencing_token,
@@ -601,9 +606,11 @@ extension ClusterInitialUpJournal {
                             .int64(binding.generation), Self.key(binding.fencingToken), .text(binding.placementMapSHA256),
                             .text(binding.manifestSHA256), .text(binding.nodePlanSHA256)
                         ])
+                    let planned = try EventLedger.clusterRecord(.assignmentPlanned, operation: context, nodeUUID: node)
+                    try EventLedger.insert(planned.redacted(), on: connection)
                 }
                 if let controlIntent, let binding = assignments[control] {
-                    try persistControlIntent(controlIntent, binding: binding, on: connection)
+                    try persistControlIntent(controlIntent, binding: binding, operation: operation, node: control, on: connection)
                 }
                 guard let saved = try Self.loadTeardown(previous, schedule: schedule, authority: authority, on: connection) else {
                     throw ClusterAssignmentStateError.invalidBinding

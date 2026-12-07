@@ -2,9 +2,10 @@ import Foundation
 @testable import HostwrightCLI
 import HostwrightControlPlane
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
-import HostwrightState
+@testable import HostwrightState
 import XCTest
 
 final class ClusterControlSlicePlanningTests: XCTestCase {
@@ -55,6 +56,10 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
             let confirmed = fixture.options(command: .up, dryRun: false, confirmation: plan.planSHA256)
             let journal = ClusterInitialUpJournal(store: store)
+            func tracedNodes(_ kind: ClusterEventKind, operation: UUID, store: SQLiteStateStore) throws -> [UUID] {
+                try store.events.loadAll().filter { $0.type == kind.rawValue }
+                    .compactMap(ClusterEventPayload.decode).filter { $0.clusterOperationUUID == operation }.map(\.nodeUUID)
+            }
             _ = try journal.begin(operation: operation, project: project, planSHA256: plan.planSHA256, inputs: inputs,
                 options: .init(authority: authority, subject: "owner", timeoutSeconds: confirmed.timeoutSeconds,
                                parallelism: confirmed.parallelism, controlManifestPath: confirmed.manifestPath),
@@ -74,10 +79,13 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
                 XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
             }
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+            XCTAssertEqual(try tracedNodes(.assignmentPlanned, operation: operation, store: store), [node])
+            XCTAssertTrue(try tracedNodes(.assignmentAccepted, operation: operation, store: store).isEmpty)
             XCTAssertEqual(try execute(confirmed).status, .succeeded)
             let applied = try fixture.adapterSnapshot().mutations
             XCTAssertEqual(applied, [.create, .start])
             XCTAssertEqual(try execute(confirmed).status, .alreadySucceeded)
+            XCTAssertEqual(try tracedNodes(.assignmentAccepted, operation: operation, store: store), [node])
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
             let downOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 2,
                                                        fencingToken: UUID(), inputs: inputs)
@@ -140,6 +148,8 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertThrowsError(try beginDown(intent, leaves: [node: String(repeating: "a", count: 64)]))
             XCTAssertNil(try journal.loadTeardown(project: project, schedule: schedule, authority: authority))
             XCTAssertNil(try store.operationGroups.latest(groupIdempotencyKey: downPlan.planSHA256))
+            XCTAssertTrue(try tracedNodes(.assignmentPlanned, operation: downOperation, store: store).isEmpty)
+            XCTAssertTrue(try tracedNodes(.assignmentAccepted, operation: downOperation, store: store).isEmpty)
             let saved = try beginDown(intent)
             XCTAssertEqual(saved.nextWave, 0)
             XCTAssertThrowsError(try collectUp(upTarget)) {
@@ -150,6 +160,8 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
                                                                                           authority: authority), saved)
             XCTAssertEqual(try reopenedStore.operationGroups.latest(groupIdempotencyKey: downPlan.planSHA256)?.id, intent.id)
             XCTAssertEqual(try beginDown(intent), saved)
+            XCTAssertEqual(try tracedNodes(.assignmentPlanned, operation: downOperation, store: reopenedStore), [node])
+            XCTAssertEqual(try tracedNodes(.assignmentAccepted, operation: downOperation, store: reopenedStore), [node])
             func requireDown(_ operation: UUID, path: String, wave: Int = 0) throws -> ClusterAcceptedAssignment {
                 try ClusterInitialUpJournal(store: reopenedStore).requireControlTeardownAssignment(
                     binding: downBinding, operation: operation, predecessor: binding, previousOperation: previous.operationUUID,

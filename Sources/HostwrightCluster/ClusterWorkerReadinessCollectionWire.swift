@@ -67,7 +67,7 @@ enum ClusterWorkerReadinessCollectionWire {
         try request.validate()
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
         try requireLive()
-        return try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "issued") {
+        let facts = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "issued") {
             try await stream.sendFrame(marker, maximumPayloadBytes: 1)
             try requireLive()
             try await stream.sendFrame(bytes, maximumPayloadBytes: maximumBytes)
@@ -82,6 +82,8 @@ enum ClusterWorkerReadinessCollectionWire {
             try requireLive()
             return reply.facts
         } outcome: { _ in "collected" }
+        try requireLive()
+        return facts
     }
 
     static func serve(
@@ -108,7 +110,9 @@ enum ClusterWorkerReadinessCollectionWire {
             try requireLive()
             return reply
         } outcome: { _ in "collected" }
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
+        let response = try ControlPlaneCanonicalJSON.encode(reply)
+        try requireLive()
+        try await stream.sendFrame(response, maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
     }
 }

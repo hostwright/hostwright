@@ -430,14 +430,24 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         _ request: ClusterWorkerReadinessCollection, on link: DaemonClusterControlLinks.Link, timeout: Duration
     ) async throws -> [ClusterDependencyFact] {
         try await link.session.collectReadiness(request, timeout: timeout, recorder: auditRecorder,
-                                               subject: ClusterNodeID(uuid: link.authority.controlNodeUUID).rawValue)
+                                               subject: ClusterNodeID(uuid: link.authority.controlNodeUUID).rawValue) {
+            try requireCurrentReadinessLink(link)
+        }
     }
 
     func deliverReadiness(
         _ request: ClusterWorkerReadinessDelivery, on link: DaemonClusterControlLinks.Link, timeout: Duration
     ) async throws {
         try await link.session.deliverReadiness(request, timeout: timeout, recorder: auditRecorder,
-                                               subject: ClusterNodeID(uuid: link.authority.controlNodeUUID).rawValue)
+                                               subject: ClusterNodeID(uuid: link.authority.controlNodeUUID).rawValue) {
+            try requireCurrentReadinessLink(link)
+        }
+    }
+
+    private func requireCurrentReadinessLink(_ link: DaemonClusterControlLinks.Link) throws {
+        guard links.areCurrent([link]) else { throw DispatchError.workerUnavailable(link.target.nodeUUID) }
+        try repository.requireActiveWorker(link.target.nodeUUID, authority: link.authority,
+                                           presentedLeaf: .server(link.session.worker.certificateSHA256))
     }
 
     private func requireCurrent(_ preview: Preview) throws {

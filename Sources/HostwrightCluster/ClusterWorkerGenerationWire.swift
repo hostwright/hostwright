@@ -53,7 +53,7 @@ enum ClusterWorkerGenerationWire {
         try request.requireCompatibleRelease()
         let payload = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
-        return try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: payload), beginning: "issued") {
+        let report = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: payload), beginning: "issued") {
             try await stream.sendFrame(marker, maximumPayloadBytes: 1)
             try authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: maximumBytes)
@@ -68,6 +68,8 @@ enum ClusterWorkerGenerationWire {
             try authorize()
             return reply.report
         } outcome: { $0 == nil ? "absent" : "observed" }
+        try authorize()
+        return report
     }
 
     static func serve(
@@ -94,7 +96,9 @@ enum ClusterWorkerGenerationWire {
             try requireLive()
             return reply
         } outcome: { $0.report == nil ? "absent" : "observed" }
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
+        let response = try ControlPlaneCanonicalJSON.encode(reply)
+        try requireLive()
+        try await stream.sendFrame(response, maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
     }
 }

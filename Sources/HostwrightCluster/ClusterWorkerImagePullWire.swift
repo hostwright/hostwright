@@ -98,10 +98,10 @@ enum ClusterWorkerImagePullWire {
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)
         let lock = try await handler(request, handoff, requireLiveSession)
         try request.requireMatching(lock)
-        try requireLiveSession()
+        let response = try ControlPlaneCanonicalJSON.encode(Reply(requestUUID: request.requestUUID, lock: lock))
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let reply = Reply(requestUUID: request.requestUUID, lock: lock)
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
+        try requireLiveSession()
+        try await stream.sendFrame(response, maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
     }
 }

@@ -77,6 +77,7 @@ enum ClusterWorkerReadinessWire {
             }
             try requireLive()
         } outcome: { _ in "delivered" }
+        try requireLive()
     }
 
     static func serve(
@@ -100,7 +101,9 @@ enum ClusterWorkerReadinessWire {
             try await handler(request, handoff)
             try requireLive()
         } outcome: { _ in "delivered" }
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(Acknowledgment(request)), maximumPayloadBytes: maximumReplyBytes)
+        let response = try ControlPlaneCanonicalJSON.encode(Acknowledgment(request))
+        try requireLive()
+        try await stream.sendFrame(response, maximumPayloadBytes: maximumReplyBytes)
         try await stream.finishSending()
     }
 }

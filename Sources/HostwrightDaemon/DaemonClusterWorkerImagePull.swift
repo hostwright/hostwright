@@ -52,6 +52,7 @@ struct DaemonClusterWorkerImagePull: Sendable {
                 )
                 try Self.record(request, subject: subject, side: .control, outcome: .prepared, audit: audit)
             }) else { throw unavailable }
+            guard try links.recordIfCurrent(link, requiring: [link], verifyAuthority) else { throw unavailable }
         } catch {
             try Self.record(request, subject: subject, side: .control, outcome: .unconfirmed, audit: audit)
             throw error
@@ -72,9 +73,11 @@ struct DaemonClusterWorkerImagePull: Sendable {
         try authorize()
         try record(request, subject: subject, side: .worker, outcome: .accepted, audit: audit)
         do {
+            try authorize()
             let lock = try await pull()
             try authorize()
             try record(request, subject: subject, side: .worker, outcome: .prepared, audit: audit)
+            try authorize()
             return lock
         } catch {
             try record(request, subject: subject, side: .worker, outcome: .unconfirmed, audit: audit)

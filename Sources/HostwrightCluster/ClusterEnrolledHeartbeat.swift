@@ -280,7 +280,8 @@ package enum ClusterEnrolledHeartbeat {
 
         package func deliverReadiness(
             _ request: ClusterWorkerReadinessDelivery, timeout: Duration,
-            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
+            authorize: @escaping @Sendable () throws -> Void
         ) async throws {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
@@ -291,13 +292,17 @@ package enum ClusterEnrolledHeartbeat {
                 let audit = recorder.flatMap { recorder in
                     subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
                 }
-                try await ClusterWorkerReadinessWire.send(request, on: stream, audit: audit, requireLive: requireUnfenced)
+                try await ClusterWorkerReadinessWire.send(request, on: stream, audit: audit) {
+                    try requireUnfenced()
+                    try authorize()
+                }
             }
         }
 
         package func collectReadiness(
             _ request: ClusterWorkerReadinessCollection, timeout: Duration,
-            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
+            authorize: @escaping @Sendable () throws -> Void
         ) async throws -> [ClusterDependencyFact] {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
@@ -308,7 +313,10 @@ package enum ClusterEnrolledHeartbeat {
                 let audit = recorder.flatMap { recorder in
                     subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
                 }
-                return try await ClusterWorkerReadinessCollectionWire.send(request, on: stream, audit: audit, requireLive: requireUnfenced)
+                return try await ClusterWorkerReadinessCollectionWire.send(request, on: stream, audit: audit) {
+                    try requireUnfenced()
+                    try authorize()
+                }
             }
         }
 

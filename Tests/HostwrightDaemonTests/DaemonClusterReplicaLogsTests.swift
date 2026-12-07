@@ -35,6 +35,121 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
         }
     }
 
+    func testStatusReadinessAndGenerationCheckBothPeersAfterTheirFinalAuditWrite() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let control = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try control.migrate()
+        try workerStore.migrate()
+        let worker = try MeasuredWorkerLink(controlStore: control)
+        let project = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker.workerID, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: 1)
+        let dependency = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker.authority.controlNodeUUID, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: 1)
+        let operation = UUID()
+        let unassignedProject = UUID()
+        let retained = try ClusterWorkerAcceptedGeneration(
+            projectUUID: project, assignmentUUID: binding.assignmentUUID, generation: binding.generation,
+            fencingToken: binding.fencingToken, operationUUID: operation, nodePlanSHA256: digest, recoveryGroupUUID: nil
+        )
+        let controlCurrent = Mutex(true)
+        let workerCurrent = Mutex(true)
+        let fenceWorkerOnAudit = Mutex(false)
+        let controlFences = Mutex<Set<String>>([])
+        let workerFences = Mutex<Set<String>>([])
+        let outcomes: Set<String> = ["cluster.status.observe.observed", "cluster.readiness.collect.collected",
+                                     "cluster.readiness.deliver.delivered", "cluster.assignment.generation.observed",
+                                     "cluster.assignment.generation.absent"]
+        let controlAudit = ClusterReadAuditHook(
+            trail: TamperEvidentAuditTrail(store: control, keyStore: InMemoryAuditSigningKeyStore())
+        ) { event in
+            if outcomes.contains(event.reasonCode) {
+                controlFences.withLock { _ = $0.insert(event.reasonCode) }
+                controlCurrent.withLock { $0 = false }
+            }
+        }
+        let workerAudit = ClusterReadAuditHook(
+            trail: TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
+        ) { event in
+            if outcomes.contains(event.reasonCode), fenceWorkerOnAudit.withLock({ $0 }) {
+                workerFences.withLock { _ = $0.insert(event.reasonCode) }
+                workerCurrent.withLock { $0 = false }
+            }
+        }
+        enum Exchange: String, CaseIterable {
+            case status, collect, deliver, absentGeneration, retainedGeneration
+        }
+
+        for exchange in Exchange.allCases {
+            controlCurrent.withLock { $0 = true }
+            workerCurrent.withLock { $0 = true }
+            fenceWorkerOnAudit.withLock { $0 = false }
+            try await worker.withTransport(workerStore: workerStore, deliverReadiness: { _, _ in }, collectReadiness: { request, _ in
+                request.targets.map { .init(clusterOperationUUID: request.operationUUID, target: $0, sequence: 1, state: .ready,
+                                           observedAtMilliseconds: 1, resourceUUID: $0.placementID, restartVerified: nil) }
+            }, observeReplicas: { request, _ in
+                request.targets.map { .init(target: $0, observation: nil) }
+            }, acceptedGeneration: { request, _ in
+                request.projectUUID == project ? retained : nil
+            }, workerExecutionAudit: workerAudit, workerCredentialIsCurrent: { workerCurrent.withLock { $0 } }) { session, timeout, _, _ in
+                func run(_ recorder: (any ControlSecurityAuditRecording)?, _ authorize: @escaping @Sendable () throws -> Void) async throws {
+                    let request = ClusterWorkerReadinessCollection(targetNodeUUID: worker.workerID, operationUUID: operation,
+                                                                   binding: binding, targets: [target])
+                    switch exchange {
+                    case .status:
+                        let samples = try await session.observeReplicas(request, timeout: timeout, recorder: recorder,
+                                                                        subject: "owner", authorize: authorize)
+                        XCTAssertEqual(samples.map(\.target), [target])
+                    case .collect:
+                        let facts = try await session.collectReadiness(request, timeout: timeout, recorder: recorder,
+                                                                       subject: "owner", authorize: authorize)
+                        XCTAssertEqual(facts.map(\.state), [.ready])
+                    case .deliver:
+                        let fact = ClusterDependencyFact(clusterOperationUUID: operation, target: dependency, sequence: 1, state: .ready,
+                                                         observedAtMilliseconds: 1, resourceUUID: dependency.placementID, restartVerified: nil)
+                        let delivery = ClusterWorkerReadinessDelivery(targetNodeUUID: worker.workerID, operationUUID: operation,
+                                                                      binding: binding, facts: [fact])
+                        try await session.deliverReadiness(delivery, timeout: timeout, recorder: recorder, subject: "owner", authorize: authorize)
+                    case .absentGeneration, .retainedGeneration:
+                        let requestedProject = exchange == .absentGeneration ? unassignedProject : project
+                        let query = ClusterWorkerGenerationRequest(targetNodeUUID: worker.workerID, projectUUID: requestedProject,
+                                                                   clusterOperationUUID: operation)
+                        let generation = try await session.acceptedGeneration(query, timeout: timeout, recorder: recorder,
+                                                                              subject: "owner", authorize: authorize)
+                        XCTAssertEqual(generation, exchange == .absentGeneration ? nil : retained)
+                    }
+                }
+
+                try await run(nil, {})
+                do {
+                    try await run(controlAudit) {
+                        guard controlCurrent.withLock({ $0 }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                    }
+                    XCTFail("Control completed \(exchange.rawValue) after the final audit revoked authorization")
+                } catch {
+                    XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+                }
+                XCTAssertFalse(controlCurrent.withLock { $0 })
+
+                fenceWorkerOnAudit.withLock { $0 = true }
+                do {
+                    try await run(nil, {})
+                    XCTFail("Worker replied to \(exchange.rawValue) after the final audit revoked authorization")
+                } catch {
+                    XCTAssertFalse(workerCurrent.withLock { $0 })
+                }
+            }
+        }
+        XCTAssertEqual(controlFences.withLock { $0 }, outcomes)
+        XCTAssertEqual(workerFences.withLock { $0 }, outcomes)
+    }
+
     func testLogTailUsesTheAuthorizedPlacementAndIsAuditedOnBothEnds() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

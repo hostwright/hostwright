@@ -13,6 +13,35 @@ import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterImagePullTests: XCTestCase {
+    func testWorkerDoesNotStartImagePreparationAfterAuthorizationChangesDuringAcceptanceAudit() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hw-image-audit-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
+        try store.migrate()
+        let authorized = Mutex(true)
+        let audit = ClusterReadAuditHook(
+            trail: TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        ) { event in
+            if event.reasonCode == "cluster.image.pull.accepted" { authorized.withLock { $0 = false } }
+        }
+        let request = try ClusterWorkerImagePullRequest(
+            nodeUUID: UUID(), reference: "registry.invalid/fixture@sha256:\(String(repeating: "b", count: 64))",
+            platform: "linux/arm64", provider: .automatic
+        )
+        do {
+            _ = try await DaemonClusterWorkerImagePull.prepare(request, control: UUID(), audit: audit, authorize: {
+                guard authorized.withLock({ $0 }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+            }) {
+                XCTFail("Image preparation ran after worker authorization changed")
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            XCTFail("Expected authorization refusal")
+        } catch {
+            XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+    }
+
     func testNodeImagePullBindsTheWorkerAndWithholdsAReceiptAfterOperatorChange() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-image-link-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -41,10 +70,18 @@ final class DaemonClusterImagePullTests: XCTestCase {
         let route = try CLIControlRoute.classify(arguments: options)
         XCTAssertEqual(route.operation, "cluster.image.pull")
         XCTAssertTrue(route.mutating)
-        let controlAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let controlTrail = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
         let workerAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
         let captured = Mutex<[ClusterWorkerImagePullRequest]>([])
         let changeOperator = Mutex(false)
+        let changeOperatorAtAudit = Mutex(false)
+        let controlAudit = ClusterReadAuditHook(trail: controlTrail) { event in
+            if event.reasonCode == "cluster.image.pull.prepared", changeOperatorAtAudit.withLock({ $0 }) {
+                try store.withValidatedConnection {
+                    try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subject)])
+                }
+            }
+        }
         try await worker.withSession(workerStore: workerStore, workerExchangeTimeout: .seconds(1), prepareImage: { request, handoff, requireLiveSession in
             try await DaemonClusterWorkerImagePull.prepare(request, control: worker.authority.controlNodeUUID,
                                                          audit: workerAudit, authorize: requireLiveSession) {
@@ -108,21 +145,32 @@ final class DaemonClusterImagePullTests: XCTestCase {
             )
             XCTAssertNotEqual(denied.exitCode, 0)
             XCTAssertFalse(denied.standardOutput.contains(digest))
-            XCTAssertEqual(captured.withLock { $0.count }, 2)
+            changeOperator.withLock { $0 = false }
+            try store.withValidatedConnection {
+                try $0.run("UPDATE peer_identities SET generation = 1 WHERE subject_id = ?", bindings: [.text(subject)])
+            }
+            changeOperatorAtAudit.withLock { $0 = true }
+            let deniedAfterAudit = try CLIControlResultContract.result(
+                from: XCTUnwrap(CLIControlCommandExecutor.execute(request: authorized, environment: environment))
+            )
+            XCTAssertNotEqual(deniedAfterAudit.exitCode, 0)
+            XCTAssertFalse(deniedAfterAudit.standardOutput.contains(digest))
+            let imageRequests = captured.withLock { $0 }
+            XCTAssertEqual(imageRequests.count, 3)
             let eventIDs = try store.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }.map {
                 try JSONDecoder().decode(ClusterOperationContext.self, from: Data($0.payloadJSONRedacted.utf8)).clusterOperationUUID
             }
-            XCTAssertEqual(eventIDs, [receipt.operationUUID])
-            let controlExport = try controlAudit.exportVerified()
+            XCTAssertEqual(eventIDs, [receipt.operationUUID, try XCTUnwrap(imageRequests.last).requestUUID])
+            let controlExport = try controlTrail.exportVerified()
             let workerExport = try workerAudit.exportVerified()
             let controllerRecords = try JSONDecoder().decode(AuditExportBundle.self, from: controlExport).records.map(\.record)
             let workerRecords = try JSONDecoder().decode(AuditExportBundle.self, from: workerExport).records.map(\.record)
             XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(controlExport).health, .healthy)
             XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(workerExport).health, .healthy)
-            XCTAssertEqual(controllerRecords.map(\.outcome), ["issued", "prepared", "issued", "unconfirmed"])
-            XCTAssertEqual(workerRecords.map(\.outcome), ["accepted", "prepared", "accepted", "prepared"])
-            XCTAssertEqual(controllerRecords.map(\.operationRef), workerRecords.map(\.operationRef))
-            XCTAssertEqual(controllerRecords.map(\.payloadDigest), workerRecords.map(\.payloadDigest))
+            XCTAssertEqual(controllerRecords.map(\.outcome), ["issued", "prepared", "issued", "unconfirmed", "issued", "prepared", "unconfirmed"])
+            XCTAssertEqual(workerRecords.map(\.outcome), ["accepted", "prepared", "accepted", "prepared", "accepted", "prepared"])
+            XCTAssertEqual(controllerRecords.prefix(6).map(\.operationRef), workerRecords.map(\.operationRef))
+            XCTAssertEqual(controllerRecords.prefix(6).map(\.payloadDigest), workerRecords.map(\.payloadDigest))
 
         }
     }

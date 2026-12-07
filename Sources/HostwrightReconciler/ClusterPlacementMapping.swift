@@ -32,9 +32,13 @@ public struct ClusterPlacementMap: Codable, Equatable, Sendable {
         package let taints: [NodeTaint]
 
         package init(_ node: NodePlacementSnapshot) {
-            nodeUUID = node.resources.nodeID
-            labels = node.labels
-            taints = node.taints
+            self.init(nodeUUID: node.resources.nodeID, labels: node.labels, taints: node.taints)
+        }
+
+        package init(nodeUUID: UUID, labels: [String: String], taints: [NodeTaint]) {
+            self.nodeUUID = nodeUUID
+            self.labels = labels
+            self.taints = taints
         }
     }
 

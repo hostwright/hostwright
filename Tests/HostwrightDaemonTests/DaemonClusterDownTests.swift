@@ -26,7 +26,15 @@ final class DaemonClusterDownTests: XCTestCase {
         try await exerciseDown(onlyCheckRetainedStatus: true)
     }
 
-    private func exerciseDown(retireSourceDuringDelivery: Bool = false, onlyCheckRetainedStatus: Bool = false) async throws {
+    func testClusterStatusWithholdsWorkerObservationWhenAuthorizationChangesDuringTheRead() async throws {
+        try await exerciseDown(onlyCheckStatusAuthorization: true)
+    }
+
+    private func exerciseDown(
+        retireSourceDuringDelivery: Bool = false,
+        onlyCheckRetainedStatus: Bool = false,
+        onlyCheckStatusAuthorization: Bool = false
+    ) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-down-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -86,6 +94,7 @@ final class DaemonClusterDownTests: XCTestCase {
             var dependenciesDelivered = false
             var staleObservation = false
             var changeOperatorGeneration = false
+            var changeStatusOperatorGeneration = false
             var retireSourceOnDelivery = false
         }
         let observed = Mutex(WorkerEvidence(retireSourceOnDelivery: retireSourceDuringDelivery))
@@ -167,6 +176,16 @@ final class DaemonClusterDownTests: XCTestCase {
                                  resourceUUID: stopped ? target.placementID : nil, restartVerified: nil)
                 }
             }, observeReplicas: { request, _ in
+                let changeGeneration = observed.withLock { state in
+                    let change = state.changeStatusOperatorGeneration
+                    state.changeStatusOperatorGeneration = false
+                    return change
+                }
+                if changeGeneration {
+                    try store.withValidatedConnection {
+                        try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subject)])
+                    }
+                }
                 return request.targets.map { target in
                     let observation: ClusterReplicaObservation.Native? = request.operationUUID == previousOperation
                         ? .init(lifecycle: .running, resourceUUID: target.placementID, health: .init(availability: .notConfigured),
@@ -261,6 +280,15 @@ final class DaemonClusterDownTests: XCTestCase {
                     [try XCTUnwrap(record.requestID), try XCTUnwrap(record.operationRef), record.payloadDigest]
                 }
                 XCTAssertEqual(try Set(controlObservations.map(receipt)), try Set(workerObservations.map(receipt)))
+                if onlyCheckStatusAuthorization {
+                    observed.withLock { $0.changeStatusOperatorGeneration = true }
+                    let rejected = try read(["status"], state: store)
+                    XCTAssertFalse(observed.withLock { $0.changeStatusOperatorGeneration })
+                    XCTAssertNotEqual(rejected.exitCode, 0)
+                    XCTAssertEqual(rejected.standardOutput, "")
+                    XCTAssertEqual(try observedRecords(readAudit).count, controlObservations.count)
+                    return
+                }
                 if onlyCheckRetainedStatus {
                     let disconnected = workers[1].workerID
                     func replica(_ replicas: [[String: Any]]) throws -> [String: Any] {

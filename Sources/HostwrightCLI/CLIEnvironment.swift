@@ -26,6 +26,9 @@ package struct ClusterLifecycleCaller: Sendable {
 }
 
 public struct CLIEnvironment: @unchecked Sendable {
+    package var clusterRecoveryStatus: ClusterRestoreRecoveryStatusRepository?
+    package var clusterRecoveryChange: (@Sendable (ClusterRecoveryChange) throws -> Int64)?
+    package var authorizedClusterRecoveryChange: ClusterRecoveryChange?
     package var initializeCluster: (@Sendable () throws -> ClusterControlIdentity)?
     package var issueClusterInvitation: (@Sendable (String, String?, Bool, UUID?) throws -> Void)?
     package var authorizedRejoinWorkerUUID: UUID?

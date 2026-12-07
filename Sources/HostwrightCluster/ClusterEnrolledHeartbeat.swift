@@ -463,6 +463,8 @@ package enum ClusterEnrolledHeartbeat {
         authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
         removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil,
+        restoreInventoryAuthority: (@Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority)? = nil,
+        restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)? = nil,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
         planRollingUpdate: (@Sendable (ClusterWorkerRollingUpdatePlanRequest, ClusterSessionHandoff) async throws -> ClusterWorkerRollingUpdatePlan)? = nil,
         prepareRollingUpdate: (@Sendable (
@@ -484,9 +486,12 @@ package enum ClusterEnrolledHeartbeat {
         do {
             let (session, purpose) = try await ClusterEnrolledLinkHandshake.acceptEnrolledSession(
                 on: link, timeout: timeout, authorityForEpoch: authorityForEpoch,
+                restoreInventoryAuthority: restoreInventoryAuthority,
                 authorizePurpose: { purpose in
                     switch purpose {
                     case .heartbeat where rotation?.proofOnly == true, .rotation where rotation == nil:
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    case .restoreInventory where restoreInventory == nil || rotation?.proofOnly == true:
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     default: break
                     }
@@ -516,7 +521,7 @@ package enum ClusterEnrolledHeartbeat {
                                     removal: removal, rotation: rotation, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
                                     prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
                                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, acceptedGeneration: acceptedGeneration,
-                                    prepareImage: prepareImage
+                                    prepareImage: prepareImage, restoreInventory: restoreInventory
                                 )
                             }
                         } catch {}
@@ -541,8 +546,20 @@ package enum ClusterEnrolledHeartbeat {
         executeRollingUpdate: ClusterWorkerRollingUpdateExecuteWire.Handler?,
         executeSlice: ClusterWorkerExecuteSliceWire.Handler?, deliverReadiness: ClusterWorkerReadinessWire.Handler?,
         collectReadiness: ClusterWorkerReadinessCollectionWire.Handler?, acceptedGeneration: ClusterWorkerGenerationWire.Handler?,
-        prepareImage: ClusterWorkerImagePullWire.Handler?
+        prepareImage: ClusterWorkerImagePullWire.Handler?,
+        restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)?
     ) async throws {
+        if purpose == .restoreInventory {
+            guard marker == restoreInventoryRequest, let restoreInventory,
+                  let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRestoreRequestBytes),
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+            let reply = try await restoreInventory(bytes, session)
+            try await stream.sendFrame(reply, maximumPayloadBytes: maximumRestoreReplyBytes)
+            try await stream.finishSending()
+            return
+        }
         switch marker {
         case let request? where purpose == .heartbeat && [capacityRequest, versionedCapacityRequest].contains(request):
             try await serveReport(on: stream, session: session, versioned: request == versionedCapacityRequest, sample: sample)

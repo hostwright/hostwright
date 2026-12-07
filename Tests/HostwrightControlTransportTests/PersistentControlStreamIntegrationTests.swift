@@ -849,6 +849,7 @@ final class PersistentControlStreamIntegrationTests: XCTestCase {
 
   func testFullDuplexInputUsesBoundedCreditsAndServerAcknowledgements() throws {
     let permitAcknowledgement = DispatchSemaphore(value: 0)
+    let permitResponseEnd = DispatchSemaphore(value: 0)
     let fixture = try StreamITRawClientFixture { descriptor in
       let deadline = try ControlTransportDeadline(timeoutMilliseconds: 2_000)
       _ = try ControlFrameCodec.read(kind: .request, descriptor: descriptor, deadline: deadline)
@@ -889,6 +890,7 @@ final class PersistentControlStreamIntegrationTests: XCTestCase {
         ControlFrameCodec.read(kind: .request, descriptor: descriptor, deadline: deadline))
       XCTAssertEqual(inputEnd.kind, .end)
       XCTAssertEqual(inputEnd.sequence, 19)
+      guard permitResponseEnd.wait(timeout: .now() + 2) == .success else { throw POSIXError(.ETIMEDOUT) }
       try ControlFrameCodec.write(
         try ControlPlaneCanonicalJSON.encode(StreamFrame(
           streamID: "exec-input", sequence: 3, kind: .end
@@ -898,6 +900,7 @@ final class PersistentControlStreamIntegrationTests: XCTestCase {
     }
     defer {
       permitAcknowledgement.signal()
+      permitResponseEnd.signal()
       fixture.close()
     }
 
@@ -922,6 +925,7 @@ final class PersistentControlStreamIntegrationTests: XCTestCase {
     XCTAssertThrowsError(try session.sendStreamInput(streamID: "exec-input", payload: input)) {
       XCTAssertEqual($0 as? PersistentControlClientError, .invalidResponse)
     }
+    permitResponseEnd.signal()
     XCTAssertEqual(try session.nextFrame(streamID: "exec-input").kind, .end)
     XCTAssertTrue(fixture.waitForExit())
     XCTAssertNil(fixture.serverError)

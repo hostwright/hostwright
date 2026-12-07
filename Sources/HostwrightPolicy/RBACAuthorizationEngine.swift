@@ -296,6 +296,16 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       return RBACAuthorizationTarget(
         resource: .clusterNode, verb: .cordon, projectIdentifier: nil,
         resourceIdentifier: nodeID.lowercased(), profileHash: profileHash)
+    case "cluster.recovery":
+      guard commandOperation == request.operation, project == nil, resource == nil,
+        let subcommand, let declaredMutation,
+        fields["authorizationProjectID"] == .null, fields["authorizationResourceID"] == .null
+      else { throw RBACAuthorizationError.invalidTarget }
+      switch (subcommand, declaredMutation) {
+      case ("status", false): (resourceKind, verb) = (.cluster, .get)
+      case ("release", true), ("reauthorize", true): (resourceKind, verb) = (.cluster, .admin)
+      default: throw RBACAuthorizationError.invalidTarget
+      }
     case "node.label", "node.taint":
       guard commandOperation == request.operation, subcommand == String(request.operation.dropFirst(5)),
         declaredMutation == true, project == nil, resource == nil else {

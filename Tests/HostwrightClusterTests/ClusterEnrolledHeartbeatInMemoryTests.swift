@@ -12,6 +12,20 @@ import HostwrightState
 final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
     private let timeout: Duration = .seconds(5)
 
+    func testGenerationReplyBindsAnEmptyResultToItsRequestAndOperation() throws {
+        let request = ClusterWorkerGenerationRequest(targetNodeUUID: UUID(), projectUUID: UUID(), clusterOperationUUID: UUID())
+        let expected = ClusterWorkerGenerationWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: request.clusterOperationUUID, report: nil)
+        let encoded = try ControlPlaneCanonicalJSON.encode(expected)
+        let decoded = try JSONDecoder().decode(ClusterWorkerGenerationWire.Reply.self, from: encoded)
+        XCTAssertNoThrow(try decoded.validate(for: request))
+        let wrongOperation = ClusterWorkerGenerationWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: UUID(), report: nil)
+        XCTAssertThrowsError(try wrongOperation.validate(for: request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
     func testPinnedNativeLinkAuthenticatesChallengeAndReturnsWorkerCapacity() async throws {
         let timeout = self.timeout
         let fixture = try HeartbeatFixture()

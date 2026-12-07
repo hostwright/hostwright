@@ -195,6 +195,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
             if disconnect { links.discardAbsent([first.workerID]) }
         }, collectReadiness: { request, _ in facts(request, placementID: dbID) }, acceptedGeneration: { request, handoff in
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: enrolled.controlNodeUUID))
+            XCTAssertEqual(request.clusterOperationUUID, operation)
             let reopened = SQLiteStateStore(configuration: firstStore.configuration)
             let report = try ClusterWorkerAssignmentJournal(store: reopened).acceptedGeneration(
                 project: request.projectUUID, authority: workerAuthority
@@ -224,7 +225,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 let preview = try await dispatch.preview(offers: offers, operationUUID: operation, command: .up,
                                                          timeoutSeconds: 30, parallelism: 2)
                 XCTAssertEqual(preview.commitment.crossNodeDependencyEdges.count, 2)
-                let request = ClusterWorkerGenerationRequest(targetNodeUUID: first.workerID, projectUUID: project)
+                let request = ClusterWorkerGenerationRequest(targetNodeUUID: first.workerID, projectUUID: project, clusterOperationUUID: operation)
                 let unassigned = try await firstSession.acceptedGeneration(request, timeout: timeout)
                 XCTAssertNil(unassigned)
                 let offer = try XCTUnwrap(offers[first.workerID])

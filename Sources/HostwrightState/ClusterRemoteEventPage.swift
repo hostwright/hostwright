@@ -37,7 +37,7 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
                     if let row = try connection.query(
                         "SELECT \(columns) FROM event_ledger WHERE id = ? LIMIT 1", bindings: [.text(requested.eventID)]
                     ).first {
-                        let record = try streamRecord(row)
+                        let record = try workerStreamRecord(row)
                         guard record.cursor == requested.token else { throw ClusterRemoteEventError.eventDigestMismatch }
                         _ = try ClusterRemoteEvent(record).verifiedRecord(node: node)
                         guard let position = Int64(exactly: record.position) else { throw ClusterRemoteEventError.invalidEvent }
@@ -55,7 +55,7 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
                     ORDER BY rowid ASC LIMIT ?
                     """, bindings: [.int64(anchor), .text(ClusterEventPayload.source)] + kinds.map(SQLiteValue.text)
                         + [nodeKey, .int(pageSize + 1)])
-                let events = try rows.prefix(pageSize).map { try ClusterRemoteEvent(streamRecord($0)) }
+                let events = try rows.prefix(pageSize).map { try ClusterRemoteEvent(workerStreamRecord($0)) }
                 let page = Self(
                     nodeUUID: node, requestedCursor: cursor, nextCursor: events.last?.cursor ?? (gap ? nil : cursor),
                     retentionGap: gap, moreAvailable: rows.count > pageSize, events: events
@@ -63,6 +63,14 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
                 _ = try page.verifiedRecords(node: node)
                 return page
             }
+        }
+    }
+
+    private static func workerStreamRecord(_ row: [String?]) throws -> HostwrightEventStreamRecord {
+        do {
+            return try streamRecord(row)
+        } catch StateStoreError.invalidRecord, HostwrightEventStreamError.invalidCursor {
+            throw ClusterRemoteEventError.invalidEvent
         }
     }
 

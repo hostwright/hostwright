@@ -131,16 +131,30 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                                    bindings: [.text(payload), .text(next.id)])
                     }
                 }
-                try writePayload("not-json")
-                for _ in 0..<2 {
+                func requireIntegrityRefusal() async throws {
                     do {
                         try await resumed.collect(current)
                         XCTFail("A malformed worker record must stop replication.")
                     } catch {
                         XCTAssertEqual(error as? ClusterRemoteEventError, .eventDigestMismatch)
                     }
+                    XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: cursor, pageSize: 4), page)
                 }
-                XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: cursor, pageSize: 4), page)
+                try spool.withValidatedConnection {
+                    try $0.run("UPDATE event_ledger SET severity = 'invalid' WHERE id = ?", bindings: [.text(next.id)])
+                }
+                try await requireIntegrityRefusal()
+                try spool.withValidatedConnection {
+                    try $0.run("UPDATE event_ledger SET severity = ?, id = 'invalid event id' WHERE id = ?",
+                               bindings: [.text(next.severity.rawValue), .text(next.id)])
+                }
+                try await requireIntegrityRefusal()
+                try spool.withValidatedConnection {
+                    try $0.run("UPDATE event_ledger SET id = ? WHERE id = 'invalid event id'", bindings: [.text(next.id)])
+                }
+                try writePayload("not-json")
+                try await requireIntegrityRefusal()
+                try await requireIntegrityRefusal()
                 let notices = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.eventIntegrityMismatch.rawValue }
                 XCTAssertEqual(notices.compactMap { ClusterEventPayload.decode($0)?.nodeUUID }, [worker.workerID])
                 let workerNotices = try spool.events.loadAll().filter { $0.type == ClusterEventKind.eventIntegrityMismatch.rawValue }

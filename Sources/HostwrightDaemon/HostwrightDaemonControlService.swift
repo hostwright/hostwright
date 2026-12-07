@@ -162,9 +162,14 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     case .degraded, .tampered:
       throw PersistentControlServerError.persistenceFailed
     }
+    let schedulerRepository = store.schedulerAdmissions
+    let schedulerPressureCoordinator = SchedulerPressureAuthorityCoordinator(probe: SchedulerMacOSHostPressureProbe(),
+      repository: schedulerRepository, clock: { Date() })
+    let configPath = configuration.configPath
     let (enrollmentAuthority, clusterLifecycle) = Self.configureClusterControl(
       role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
       authorization: .init(store: store, rbac: rbacAuthorizer, admission: admissionEngine), auditRecorder: auditTrail,
+      schedulerContext: { LocalLifecycleScheduler.context(subjectID: $0, store: store, configPath: configPath, pressure: schedulerPressureCoordinator) },
       environment: &mutableCommandEnvironment
     )
     let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
@@ -179,12 +184,6 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       auditRecorder: auditTrail
     )
     let requestRepository = ControlRequestRepository(store: store)
-    let schedulerRepository = store.schedulerAdmissions
-    let schedulerPressureCoordinator = SchedulerPressureAuthorityCoordinator(
-      probe: SchedulerMacOSHostPressureProbe(),
-      repository: schedulerRepository,
-      clock: { Date() }
-    )
     let schedulerRuntimeMetadata = try Self.waitForSchedulerRuntime {
       await commandEnvironment.runtimeAdapter().metadata()
     }

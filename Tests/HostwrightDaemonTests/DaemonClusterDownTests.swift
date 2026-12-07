@@ -14,7 +14,7 @@ import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterDownTests: XCTestCase {
-    private enum Scenario { case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus }
+    private enum Scenario { case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, controlDependency }
     private enum StatusSample { case current, unavailable(Int64), earlier(Int64) }
 
     func testConfirmedDownResumesAReopenedControllerAfterTheFirstWorkerLosesItsReply() async throws {
@@ -37,6 +37,10 @@ final class DaemonClusterDownTests: XCTestCase {
         try await exerciseDown(.unavailableStatus)
     }
 
+    func testMixedDownRejectsControlWorkerDependenciesBeforeDispatch() async throws {
+        try await exerciseDown(.controlDependency)
+    }
+
     private func exerciseDown(_ scenario: Scenario = .down) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-down-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -53,6 +57,7 @@ final class DaemonClusterDownTests: XCTestCase {
         let actor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: code.codeDirectoryHash)
         let workers = try MeasuredWorkerLink.makeWorkers(controlStore: store, count: 2)
         let authority = workers[0].authority
+        let controlPath = scenario == .controlDependency ? root.appendingPathComponent("hostwright.yaml").path : nil
         let links = DaemonClusterControlLinks()
         let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-cluster-down")))
         let manifestText = """
@@ -75,20 +80,35 @@ final class DaemonClusterDownTests: XCTestCase {
         let manifest = try ManifestValidator.validated(manifestText)
         let placement = ClusterPlacementMap(projectUUID: project, replicas: [
             .init(serviceName: "web", replicaIndex: 0, nodeUUID: workers[0].workerID, epoch: 1),
-            .init(serviceName: "db", replicaIndex: 0, nodeUUID: workers[1].workerID, epoch: 1)
+            .init(serviceName: "db", replicaIndex: 0, nodeUUID: controlPath == nil ? workers[1].workerID : authority.controlNodeUUID, epoch: 1)
         ])
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placement, controlNodeUUID: authority.controlNodeUUID)
         let schedule = try graph.downReplicaSchedule()
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
             canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self))
         let previousOperation = UUID()
-        let previousSlices = try workers.map {
-            try ClusterNodePlanReference(nodeUUID: $0.workerID, assignmentGeneration: 1, nodePlanSHA256: String(repeating: "c", count: 64))
+        let placedNodes = Set(placement.replicas.map(\.nodeUUID))
+        let previousSlices = try placedNodes.map {
+            try ClusterNodePlanReference(nodeUUID: $0, assignmentGeneration: 1, nodePlanSHA256: String(repeating: "c", count: 64))
         }
         let previousDigest = try ClusterPlanCommitment(nodePlans: previousSlices, crossNodeDependencyEdges: Array(graph.dependencies))
             .clusterPlanSHA256
         try seedCompletedUp(store: store, project: project, operation: previousOperation, inputs: inputs,
-                            workers: workers, digest: previousDigest)
+                            nodes: placedNodes, authority: authority, controlPath: controlPath, digest: previousDigest)
+        if let controlPath {
+            let command = DaemonClusterDownCommand(store: store, dispatch: .init(repository: .init(store: store), links: links),
+                authorization: nil, controlEnvironment: { _ in preconditionFailure("Teardown must reject the graph before compiling a slice.") })
+            do {
+                _ = try await command.run(.init(command: .down, manifestPath: controlPath, dryRun: true, cluster: true),
+                                          text: manifestText, subject: subject, caller: nil)
+                XCTFail("Expected the unsupported dependency to be refused.")
+            } catch let diagnostic as HostwrightDiagnostic {
+                XCTAssertEqual(diagnostic.code, .daemonInvalid)
+                XCTAssertTrue(diagnostic.message.contains("cross-node teardown dependency"))
+            }
+            XCTAssertNil(try ClusterInitialUpJournal(store: store).loadTeardown(project: project, schedule: schedule, authority: authority))
+            return
+        }
 
         struct WorkerEvidence {
             var effects: [Int] = []
@@ -500,12 +520,12 @@ final class DaemonClusterDownTests: XCTestCase {
 
     private func seedCompletedUp(
         store: SQLiteStateStore, project: UUID, operation: UUID, inputs: ClusterAssignmentRecoveryInputs,
-        workers: [MeasuredWorkerLink], digest: String
+        nodes: Set<UUID>, authority: ClusterWorkerRemovalAuthority, controlPath: String?, digest: String
     ) throws {
-        let authority = try XCTUnwrap(workers.first?.authority)
-        let options = ClusterInitialUpJournal.Options(authority: authority, subject: "test-controller", timeoutSeconds: 60, parallelism: 1)
-        let outcomes = Dictionary(uniqueKeysWithValues: workers.map {
-            ($0.workerID.uuidString.lowercased(), ClusterInitialUpJournal.Outcome(status: .executed, result: "succeeded"))
+        let options = ClusterInitialUpJournal.Options(authority: authority, subject: "test-controller", timeoutSeconds: 60,
+            parallelism: 1, controlManifestPath: controlPath)
+        let outcomes = Dictionary(uniqueKeysWithValues: nodes.map {
+            ($0.uuidString.lowercased(), ClusterInitialUpJournal.Outcome(status: .executed, result: "succeeded"))
         })
         let projectKey = SQLiteValue.text(project.uuidString.lowercased())
         let operationKey = SQLiteValue.text(operation.uuidString.lowercased())
@@ -517,11 +537,11 @@ final class DaemonClusterDownTests: XCTestCase {
                     """, bindings: [operationKey, projectKey, .text(digest), .text(inputs.canonicalManifest), .text(inputs.canonicalPlacementMapJSON),
                         .text(String(decoding: try ControlPlaneCanonicalJSON.encode(options), as: UTF8.self)),
                         .text(String(decoding: try ControlPlaneCanonicalJSON.encode(outcomes), as: UTF8.self))])
-                for worker in workers {
+                for node in nodes {
                     try connection.run("""
                         INSERT INTO cluster_assignments (assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation, fencing_token,
                             slice_sha256, manifest_sha256, node_plan_sha256, state) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 'executed')
-                        """, bindings: [.text(UUID().uuidString.lowercased()), operationKey, projectKey, .text(worker.workerID.uuidString.lowercased()),
+                        """, bindings: [.text(UUID().uuidString.lowercased()), operationKey, projectKey, .text(node.uuidString.lowercased()),
                             .text(UUID().uuidString.lowercased()), .text(inputs.placementMapSHA256), .text(inputs.manifestSHA256),
                             .text(String(repeating: "c", count: 64))])
                 }

@@ -154,7 +154,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     init(
         store: SQLiteStateStore, links: DaemonClusterControlLinks,
-        authorization: DaemonClusterInitialUpAuthorization? = nil
+        authorization: DaemonClusterInitialUpAuthorization? = nil,
+        controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil
     ) {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
@@ -162,7 +163,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
         dispatch = DaemonClusterWorkerLifecycleDispatch(
             repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store
         )
-        teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization)
+        teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization,
+                                            controlEnvironment: controlEnvironment)
     }
 
     func run(

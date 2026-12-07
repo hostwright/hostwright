@@ -15,6 +15,7 @@ final class DaemonClusterDownCommand: Sendable {
         let options: ClusterInitialUpJournal.Options
         let assignments: [UUID: ClusterAssignmentBinding]
         let leaves: [UUID: String]
+        let controlIntent: OperationGroupRecord?
         let publishedAt: Date
     }
 
@@ -41,13 +42,16 @@ final class DaemonClusterDownCommand: Sendable {
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
+    private let controlEnvironment: (@Sendable (String) -> CLIEnvironment)?
     private let approvals = Mutex<[String: Approval]>([:])
 
-    init(store: SQLiteStateStore, dispatch: DaemonClusterWorkerLifecycleDispatch, authorization: DaemonClusterInitialUpAuthorization?) {
+    init(store: SQLiteStateStore, dispatch: DaemonClusterWorkerLifecycleDispatch, authorization: DaemonClusterInitialUpAuthorization?,
+         controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil) {
         self.store = store
         self.dispatch = dispatch
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
+        self.controlEnvironment = controlEnvironment
     }
 
     func run(_ options: LifecycleCLIOptions, text: String, subject: String, caller: ClusterLifecycleCaller?) async throws -> CLIRunResult {
@@ -71,8 +75,20 @@ final class DaemonClusterDownCommand: Sendable {
         let placements = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(previous.inputs.canonicalPlacementMapJSON.utf8))
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placements, controlNodeUUID: authority.controlNodeUUID)
         let schedule = try graph.downReplicaSchedule()
+        if previous.assignments[authority.controlNodeUUID] != nil {
+            guard controlEnvironment != nil, let path = previous.options.controlManifestPath,
+                  try HostwrightLocalPathResolver.normalizedAbsolutePath(options.manifestPath, role: "control manifest") == path else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            guard !graph.dependencies.contains(where: { edge in
+                edge.dependent.nodeUUID != edge.prerequisite.nodeUUID &&
+                    (edge.dependent.nodeUUID == authority.controlNodeUUID || edge.prerequisite.nodeUUID == authority.controlNodeUUID)
+            }) else {
+                throw HostwrightDiagnostic(code: .daemonInvalid, message: "Control and worker replicas cannot share a cross-node teardown dependency yet.")
+            }
+        }
         let requested = ClusterInitialUpJournal.Options(authority: authority, subject: subject,
-                                                       timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism)
+            timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism, controlManifestPath: previous.options.controlManifestPath)
         if let digest = options.confirmationPlanSHA256 {
             let grant = try authorization?.capture(caller, subject: subject, project: project, digest: digest,
                                                    timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism, command: .down)
@@ -95,7 +111,7 @@ final class DaemonClusterDownCommand: Sendable {
                     }
                     active = try self.journal.beginTeardown(operation: approved.operation, previous: previous, planSHA256: digest,
                         options: requested, assignments: approved.assignments, leaves: approved.leaves, schedule: schedule, authority: authority,
-                        operatorGeneration: grant?.identityGeneration)
+                        operatorGeneration: grant?.identityGeneration, controlIntent: approved.controlIntent)
                     _ = self.approvals.withLock { $0.removeValue(forKey: digest) }
                 }
                 guard active.entry.options == requested, active.entry.planSHA256 == digest else {
@@ -131,8 +147,19 @@ final class DaemonClusterDownCommand: Sendable {
         let generations = offers.mapValues(\.generation)
         var assignments: [UUID: ClusterAssignmentBinding] = [:]
         var leaves: [UUID: String] = [:]
+        var controlIntent: OperationGroupRecord?
         for (node, offer) in offers.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             guard let prior = previous.assignments[node] else { throw ClusterAssignmentStateError.invalidBinding }
+            if node == authority.controlNodeUUID {
+                guard let controlEnvironment else { throw ClusterAssignmentStateError.invalidAuthority }
+                let local = ClusterWorkerLifecyclePlanning(environment: controlEnvironment(requested.subject))
+                let plan = try local.previewControlDown(options: controlOptions(requested), offer: offer, operationUUID: operation,
+                    assignmentGenerations: generations, predecessor: prior, previousOperation: previous.operationUUID,
+                    scheduleSHA256: scheduleSHA256, authority: authority)
+                assignments[node] = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
+                controlIntent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+                continue
+            }
             let link = try dispatch.currentLink(node: node, authority: authority)
             let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: node, operationUUID: operation, offer: offer, command: .down,
                 timeoutSeconds: requested.timeoutSeconds, parallelism: requested.parallelism, assignmentGenerations: generations,
@@ -150,7 +177,7 @@ final class DaemonClusterDownCommand: Sendable {
         let digest = commitment.clusterPlanSHA256
         let now = Date()
         let approval = Approval(previous: previous, operation: operation, options: requested, assignments: assignments,
-                                leaves: leaves, publishedAt: now)
+                                leaves: leaves, controlIntent: controlIntent, publishedAt: now)
         approvals.withLock { active in
             active = active.filter { now.timeIntervalSince($0.value.publishedAt) < 600 }
             if active.count < 64 { active[digest] = approval }
@@ -166,7 +193,7 @@ final class DaemonClusterDownCommand: Sendable {
     private func resume(
         _ active: ClusterInitialUpJournal.Teardown, previous: ClusterInitialUpJournal.Entry, graph: ClusterReplicaActionGraph,
         schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int?,
-        requireAuthorization: @Sendable () throws -> Void
+        requireAuthorization: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterInitialUpJournal.Teardown {
         var progress = active
         let entry = active.entry
@@ -180,6 +207,31 @@ final class DaemonClusterDownCommand: Sendable {
                 try requireAuthorization()
                 guard let binding = entry.assignments[node], let prior = previous.assignments[node], let targets = placements[node] else {
                     throw ClusterAssignmentStateError.invalidBinding
+                }
+                if node == authority.controlNodeUUID {
+                    let startedAt = ContinuousClock.now
+                    guard let controlEnvironment, let manifestPath = entry.options.controlManifestPath else {
+                        throw ClusterAssignmentStateError.invalidAuthority
+                    }
+                    let environment = controlEnvironment(entry.options.subject)
+                    let local = ClusterWorkerLifecyclePlanning(environment: environment)
+                    let down = ClusterControlDownWave(wave: .init(predecessor: prior, index: wave), schedule: schedule,
+                        previousOperation: previous.operationUUID, manifestPath: manifestPath, operatorGeneration: operatorGeneration)
+                    do {
+                        let result = try await local.executeControlDown(options: controlOptions(entry.options, digest: binding.nodePlanSHA256),
+                            binding: binding, operationUUID: entry.operationUUID, assignmentGenerations: generations, down: down,
+                            authority: authority, authorize: requireAuthorization)
+                        guard result.status == .succeeded || result.status == .alreadySucceeded || result.status == .interrupted else { continue }
+                        progress = try await ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
+                            .recordControlTeardownWave(binding: binding, operation: entry.operationUUID, down: down, authority: authority,
+                                latencyMilliseconds: DaemonClusterWorkerLifecycleDispatch.assignmentLatency(since: startedAt), authorize: requireAuthorization)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try requireAuthorization()
+                        guard try dispatch.repository.controlAuthority() == authority else { throw ClusterAssignmentStateError.invalidAuthority }
+                    }
+                    continue
                 }
                 let offer = try ClusterAssignmentOffer(assignmentUUID: binding.assignmentUUID, projectUUID: binding.projectUUID,
                                                        generation: binding.generation, fencingToken: binding.fencingToken, inputs: entry.inputs)
@@ -239,6 +291,12 @@ final class DaemonClusterDownCommand: Sendable {
             guard progress.nextWave > wave else { return progress }
         }
         return progress
+    }
+
+    private func controlOptions(_ options: ClusterInitialUpJournal.Options, digest: String? = nil) throws -> LifecycleCLIOptions {
+        guard let path = options.controlManifestPath else { throw ClusterAssignmentStateError.invalidBinding }
+        return LifecycleCLIOptions(command: .down, manifestPath: path, confirmationPlanSHA256: digest, dryRun: digest == nil,
+                                   timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism)
     }
 
     private func dependencyEvidence(

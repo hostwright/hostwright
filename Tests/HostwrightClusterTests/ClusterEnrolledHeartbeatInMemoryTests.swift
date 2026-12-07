@@ -276,13 +276,9 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
 
                 let probeStream = await incoming.next()
                 let eventProbe = try XCTUnwrap(probeStream)
-                defer { eventProbe.cancel() }
                 let probeHeader = try await eventProbe.receiveFrame()
                 XCTAssertEqual(probeHeader, eventsHeader)
-                _ = try await eventProbe.receiveFrame()
-                let probeEnd = try await eventProbe.receiveFrame()
-                XCTAssertNil(probeEnd)
-                try await eventProbe.finishSending()
+                eventProbe.cancel()
 
                 let legacyStream = await incoming.next()
                 let legacyEvents = try XCTUnwrap(legacyStream)

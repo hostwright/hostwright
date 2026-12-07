@@ -11,6 +11,26 @@ import HostwrightScheduler
 @testable import HostwrightState
 
 final class ClusterRotationQUICInMemoryTests: XCTestCase {
+    func testRotationFramesDistinguishTheLinkAndPersistedRotationTraces() throws {
+        let link = UUID()
+        let rotation = UUID()
+        let prepare = ClusterWorkerRotationWire.Request(id: UUID(), clusterOperationUUID: link, action: .prepare)
+        XCTAssertNoThrow(try prepare.requireMatchingLink(link))
+        XCTAssertThrowsError(try prepare.requireMatchingLink(UUID()))
+
+        let confirm = ClusterWorkerRotationWire.Request(id: UUID(), clusterOperationUUID: rotation, action: .confirm(rotation))
+        XCTAssertNoThrow(try confirm.requireMatchingLink(link))
+        XCTAssertNoThrow(try confirm.requireMatchingLink(UUID()))
+        let wrongRequest = ClusterWorkerRotationWire.Request(id: confirm.id, clusterOperationUUID: link, action: .confirm(rotation))
+        XCTAssertThrowsError(try wrongRequest.requireMatchingLink(link))
+
+        let reply = ClusterWorkerRotationWire.Reply(id: confirm.id, clusterOperationUUID: rotation, outcome: .confirmed(rotation))
+        let encoded = try ControlPlaneCanonicalJSON.encode(reply)
+        let decoded = try JSONDecoder().decode(ClusterWorkerRotationWire.Reply.self, from: encoded)
+        XCTAssertNoThrow(try decoded.requireMatching(confirm))
+        XCTAssertThrowsError(try decoded.requireMatching(wrongRequest))
+    }
+
     func testRotationRecoversFromInterruptedSQLiteWrites() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-rotation-state-\(UUID().uuidString)", isDirectory: true
@@ -614,7 +634,7 @@ private struct RotationLoopbackFixture: Sendable {
             let available = await streams.next()
             let prepareStream = try XCTUnwrap(available)
             defer { prepareStream.cancel() }
-            let prepare = try await Self.readRequest(on: prepareStream)
+            let prepare = try await Self.readRequest(on: prepareStream, session: session)
             guard case .prepare = prepare.action else { throw Failure.unexpectedRequest }
             let timestamp = try ClusterEnrollmentToken.milliseconds(Date())
             let pending = try workerRotation.begin(now: timestamp, expectedMembershipEpoch: membershipEpoch) { record in
@@ -626,7 +646,7 @@ private struct RotationLoopbackFixture: Sendable {
                 let available = await streams.next()
                 let stageStream = try XCTUnwrap(available)
                 defer { stageStream.cancel() }
-                let prepareStage = try await Self.readRequest(on: stageStream)
+                let prepareStage = try await Self.readRequest(on: stageStream, session: session)
                 guard case .stage(let id, let certificates) = prepareStage.action, id == pending.id else {
                     throw Failure.unexpectedRequest
                 }
@@ -653,7 +673,7 @@ private struct RotationLoopbackFixture: Sendable {
             let available = await streams.next()
             let stream = try XCTUnwrap(available)
             defer { stream.cancel() }
-            let request = try await Self.readRequest(on: stream)
+            let request = try await Self.readRequest(on: stream, session: session)
             guard case .confirm(let id) = request.action, id == rotationUUID else { throw Failure.unexpectedRequest }
             XCTAssertEqual(try candidate(id).committed, true, "Publish must be durable before the confirmation crosses the link")
             XCTAssertEqual(try membership.workerCredential().owner, originalOwner)
@@ -714,30 +734,23 @@ private struct RotationLoopbackFixture: Sendable {
         )
     }
 
-    private struct Request: Codable {
-        let id: UUID
-        let action: ClusterWorkerRotationWire.Action
-    }
-
-    private struct Reply: Encodable {
-        let id: UUID
-        let outcome: ClusterWorkerRotationWire.Outcome
-    }
-
-    private static func readRequest(on stream: ClusterQUICStream) async throws -> Request {
+    private static func readRequest(on stream: ClusterQUICStream, session: ClusterLinkWorkerSession) async throws -> ClusterWorkerRotationWire.Request {
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == ClusterWorkerRotationWire.marker,
               let data = try await stream.receiveFrame(maximumPayloadBytes: 300 * 1_024),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw Failure.unexpectedRequest }
-        let request = try JSONDecoder().decode(Request.self, from: data)
+        let request = try JSONDecoder().decode(ClusterWorkerRotationWire.Request.self, from: data)
         guard try ControlPlaneCanonicalJSON.encode(request) == data else { throw Failure.unexpectedRequest }
+        let linkOperationUUID = await session.authenticatedChallengeUUID
+        try request.requireMatchingLink(XCTUnwrap(linkOperationUUID))
         return request
     }
 
     private static func reply(
-        _ outcome: ClusterWorkerRotationWire.Outcome, to request: Request, on stream: ClusterQUICStream
+        _ outcome: ClusterWorkerRotationWire.Outcome, to request: ClusterWorkerRotationWire.Request, on stream: ClusterQUICStream
     ) async throws {
+        let reply = ClusterWorkerRotationWire.Reply(id: request.id, clusterOperationUUID: request.clusterOperationUUID, outcome: outcome)
         try await stream.sendFrame(
-            ControlPlaneCanonicalJSON.encode(Reply(id: request.id, outcome: outcome)), maximumPayloadBytes: 300 * 1_024
+            ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: 300 * 1_024
         )
         try await stream.finishSending()
     }

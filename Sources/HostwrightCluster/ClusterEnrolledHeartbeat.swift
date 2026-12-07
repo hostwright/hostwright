@@ -383,7 +383,7 @@ package enum ClusterEnrolledHeartbeat {
             try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let result = try await ClusterWorkerRotationWire.send(action, on: stream)
+                let result = try await ClusterWorkerRotationWire.send(action, linkOperationUUID: clusterOperationUUID, on: stream)
                 try requireUnfenced()
                 return result
             }
@@ -494,14 +494,15 @@ package enum ClusterEnrolledHeartbeat {
         defer { link.cancel() }
         guard case .server(let worker) = link.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         try await withQUICTimeout(timeout) {
-            _ = try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+            let linkOperationUUID = try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
                 on: link, identity: controlIdentity, membershipEpoch: membershipEpoch, purpose: .rotation, timeout: timeout
             )
             try Task.checkCancellation()
             try publish(worker)
             let stream = try await link.openStream()
             defer { stream.cancel() }
-            guard case .confirmed(let id) = try await ClusterWorkerRotationWire.send(.confirm(rotationUUID), on: stream),
+            guard case .confirmed(let id) = try await ClusterWorkerRotationWire.send(
+                .confirm(rotationUUID), linkOperationUUID: linkOperationUUID, on: stream),
                   id == rotationUUID else { throw ClusterEnrolledLinkError.invalidHandshake }
         }
     }

@@ -203,6 +203,9 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
         let links = DaemonClusterControlLinks()
         let repository = ClusterWorkerRemovalRepository(store: store)
         let dispatch = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+        let controlAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: firstStore, keyStore: InMemoryAuditSigningKeyStore())
+        let subject = "worker-generation-recovery"
         let project = UUID()
         let operation = UUID()
         let firstDigest = String(repeating: "a", count: 64)
@@ -320,7 +323,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 projectUUID: report.projectUUID, assignmentUUID: UUID(), generation: report.generation + 1,
                 fencingToken: UUID(), operationUUID: UUID(), nodePlanSHA256: report.nodePlanSHA256, recoveryGroupUUID: nil
             )
-        }) { firstSession, timeout in
+        }, workerExecutionAudit: workerAudit) { firstSession, timeout in
             try register(first, firstSession)
             try await second.withSession(workerStore: secondStore, planSlice: { _, _ in secondDigest }, executeSlice: { request, hash, _, _ in
                 XCTAssertEqual(request.operationUUID, operation)
@@ -341,14 +344,19 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                                                          timeoutSeconds: 30, parallelism: 2)
                 XCTAssertEqual(preview.commitment.crossNodeDependencyEdges.count, 2)
                 let request = ClusterWorkerGenerationRequest(targetNodeUUID: first.workerID, projectUUID: project, clusterOperationUUID: operation)
-                let unassigned = try await firstSession.acceptedGeneration(request, timeout: timeout)
+                let unassigned = try await firstSession.acceptedGeneration(
+                    request, timeout: timeout, recorder: controlAudit, subject: subject
+                )
                 XCTAssertNil(unassigned)
                 let offer = try XCTUnwrap(offers[first.workerID])
                 let binding = try offer.confirmed(nodePlanSHA256: firstDigest)
                 XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: firstStore).accept(
                     binding, inputs: inputs, operationUUID: operation, authority: workerAuthority
                 ), .accepted)
-                let retained = try await firstSession.acceptedGeneration(request, timeout: timeout)
+                let retained = try await firstSession.acceptedGeneration(
+                    .init(targetNodeUUID: first.workerID, projectUUID: project, clusterOperationUUID: operation),
+                    timeout: timeout, recorder: controlAudit, subject: subject
+                )
                 XCTAssertTrue(retained?.matches(binding, operationUUID: operation) == true)
                 let digest = preview.commitment.clusterPlanSHA256
                 let waiting = try await dispatch.execute(preview, confirmation: digest)
@@ -357,7 +365,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 XCTAssertEqual(waiting.first { $0.nodeUUID == first.workerID }?.result?.waitingPlacementID, webID)
                 XCTAssertEqual(waiting.first { $0.nodeUUID == second.workerID }?.result?.status, .succeeded)
 
-                let reopened = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+                let reopened = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links, auditRecorder: controlAudit)
                 let authority = first.authority
                 func restore(_ commitment: ClusterPlanCommitment) throws -> DaemonClusterWorkerLifecycleDispatch.Preview {
                     try reopened.restore(
@@ -378,7 +386,7 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                 let restored = try restore(preview.commitment)
                 func resume() async throws -> [DaemonClusterWorkerLifecycleDispatch.Outcome] {
                     try await reopened.execute(
-                        restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID],
+                        restored, confirmation: digest, completed: [second.workerID], waiting: [first.workerID: webID], subject: subject,
                         requireAuthorization: {
                             let retire = state.withLock { state in
                                 guard state.disconnectBeforeDispatch, state.received[apiID] == .ready else { return false }
@@ -415,6 +423,23 @@ final class DaemonClusterReadinessDispatchTests: XCTestCase {
                     XCTAssertEqual(state.withLock { $0.actions }, ["db", "api", "web"])
                     XCTAssertEqual(finished.first { $0.nodeUUID == first.workerID }?.result?.status, .succeeded)
                     XCTAssertEqual(finished.first { $0.nodeUUID == second.workerID }?.result?.status, .alreadySucceeded)
+                }
+                func verifiedRecords(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+                    let export = try trail.exportVerified()
+                    XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+                    return try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+                }
+                let controlRecords = try verifiedRecords(controlAudit)
+                let workerRecords = try verifiedRecords(workerAudit)
+                for (outcome, count) in [("absent", 1), ("observed", 5)] {
+                    let reasonCode = "cluster.assignment.generation.\(outcome)"
+                    let recorded = controlRecords.filter { $0.reasonCode == reasonCode }
+                    let accepted = workerRecords.filter { $0.reasonCode == reasonCode }
+                    XCTAssertEqual(recorded.count, count)
+                    XCTAssertEqual(recorded.map(\.requestID), accepted.map(\.requestID))
+                    XCTAssertEqual(recorded.map(\.payloadDigest), accepted.map(\.payloadDigest))
+                    XCTAssertEqual(recorded.map(\.operationRef), Array(repeating: operation.uuidString.lowercased(), count: count))
+                    XCTAssertEqual(recorded.map(\.operationRef), accepted.map(\.operationRef))
                 }
             }
         }

@@ -41,22 +41,39 @@ enum ClusterWorkerGenerationWire {
         }
     }
 
-    static func send(_ request: ClusterWorkerGenerationRequest, on stream: ClusterQUICStream) async throws -> ClusterWorkerAcceptedGeneration? {
-        try request.requireCompatibleRelease()
-        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(request), maximumPayloadBytes: maximumBytes)
-        try await stream.finishSending()
-        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
-              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
-            throw ClusterEnrolledLinkError.invalidHandshake
-        }
-        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
-        try reply.validate(for: request)
-        return reply.report
+    private static func auditRequest(_ request: ClusterWorkerGenerationRequest, payload: Data) -> ClusterExecutionWireAudit.Request {
+        .init(scope: .assignment, operation: request.clusterOperationUUID, request: request.requestUUID, worker: request.targetNodeUUID,
+              planSHA256: nil, command: "generation", payload: payload)
     }
 
-    static func serve(on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, handler: Handler) async throws {
+    static func send(
+        _ request: ClusterWorkerGenerationRequest, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
+        authorize: () throws -> Void
+    ) async throws -> ClusterWorkerAcceptedGeneration? {
+        try request.requireCompatibleRelease()
+        let payload = try ControlPlaneCanonicalJSON.encode(request)
+        try authorize()
+        return try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: payload), beginning: "issued") {
+            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
+            try authorize()
+            try await stream.sendFrame(payload, maximumPayloadBytes: maximumBytes)
+            try await stream.finishSending()
+            guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+            guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try reply.validate(for: request)
+            try authorize()
+            return reply.report
+        } outcome: { $0 == nil ? "absent" : "observed" }
+    }
+
+    static func serve(
+        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        recorder: (any ControlSecurityAuditRecording)?, handler: Handler
+    ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
@@ -65,11 +82,18 @@ enum ClusterWorkerGenerationWire {
         let request = try JSONDecoder().decode(ClusterWorkerGenerationRequest.self, from: bytes)
         try request.requireCompatibleRelease()
         guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.clusterOperationUUID,
-                          report: try await handler(request, handoff))
-        try reply.validate(for: request)
-        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let now = try ClusterEnrolledLinkHandshake.milliseconds()
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
+        let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        try requireLive()
+        let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }
+        let reply = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "accepted") {
+            let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.clusterOperationUUID,
+                              report: try await handler(request, handoff))
+            try reply.validate(for: request)
+            try requireLive()
+            return reply
+        } outcome: { $0.report == nil ? "absent" : "observed" }
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
     }

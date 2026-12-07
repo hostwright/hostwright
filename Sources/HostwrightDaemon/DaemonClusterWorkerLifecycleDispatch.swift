@@ -189,7 +189,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 let onControl = node == preview.authority.controlNodeUUID
                 if !onControl, waiting[node] == placement {
                     try requireAuthorization()
-                    guard try await workerRetainsWait(request, binding: binding, authority: preview.authority) else { continue }
+                    guard try await workerRetainsWait(request, binding: binding, authority: preview.authority,
+                        subject: subject, requireAuthorization: requireAuthorization) else { continue }
                 }
                 let gates = preview.gates[node, default: []].filter { $0.waitingPlacementID == placement }
                 guard let evidence = try await gather(gates, operation: request.operationUUID, bindings: bindings,
@@ -289,20 +290,27 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     }
 
     private func workerRetainsWait(
-        _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, authority: ClusterWorkerRemovalAuthority
+        _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, authority: ClusterWorkerRemovalAuthority,
+        subject: String?, requireAuthorization: @escaping @Sendable () throws -> Void
     ) async throws -> Bool {
         let node = request.targetNodeUUID
         do {
             let link = try currentLink(node: node, authority: authority)
             let report = try await link.session.acceptedGeneration(
                 .init(targetNodeUUID: node, projectUUID: binding.projectUUID, clusterOperationUUID: request.operationUUID),
-                timeout: .seconds(5)
-            )
+                timeout: .seconds(5), recorder: auditRecorder, subject: subject
+            ) {
+                try requireAuthorization()
+                guard try currentLink(node: node, authority: authority).id == link.id else {
+                    throw DispatchError.workerUnavailable(node)
+                }
+            }
             return try currentLink(node: node, authority: authority).id == link.id
                 && report?.matches(binding, operationUUID: request.operationUUID) == true
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try requireAuthorization()
             guard try repository.controlAuthority() == authority else { throw DispatchError.controlUnavailable }
             return false
         }

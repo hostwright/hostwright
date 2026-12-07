@@ -59,8 +59,9 @@ and reports a retention gap if the supplied cursor can no longer be resumed.
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
 A confirmed cluster Up records the placement decision and each node's planned
-assignment under the confirmed operation UUID. Authenticated planning refusals
-carry the affected worker and a bounded reason code under the preview operation UUID.
+assignment under the confirmed operation UUID. The controller and worker record
+authenticated planning refusals under the preview operation UUID, with the
+affected worker and a bounded reason code.
 For a confirmed assignment, the controller records the time spent obtaining
 and checking the worker's final receipt. Interrupted attempts leave the
 completion event unset. Exact retries keep any previously verified completion.

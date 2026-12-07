@@ -6,6 +6,30 @@ import HostwrightObservability
 import XCTest
 
 final class ClusterRemoteEventRepositoryTests: XCTestCase {
+    func testPlanningRefusalSharesTheOperationAndDeduplicatesOnEachLedger() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            let operation = UUID()
+            for ledger in [fixture.store.events, worker.store.events] {
+                for _ in 0..<2 {
+                    try ledger.recordClusterPlanningRefusal(operation: operation, worker: worker.node, reason: .insufficientCapacity)
+                }
+                let refusals = try ledger.loadAll().filter { $0.type == ClusterEventKind.assignmentRefused.rawValue }
+                XCTAssertEqual(refusals.count, 1)
+                let event = try XCTUnwrap(refusals.first)
+                let payload = try XCTUnwrap(ClusterEventPayload.decode(event))
+                XCTAssertEqual(payload.clusterOperationUUID, operation)
+                XCTAssertEqual(payload.nodeUUID, worker.node)
+                XCTAssertEqual(payload.assignmentRefusal, .insufficientCapacity)
+            }
+            let page = try worker.read()
+            XCTAssertEqual(page.events.count, 1)
+            _ = try fixture.receive(page, from: worker)
+            let retained = try fixture.repository.retainedPage(node: worker.node, after: nil, pageSize: 1)
+            XCTAssertEqual(retained.events.map(\.clusterOperationUUID), [operation])
+        }
+    }
+
     func testRetainedWorkerViewPagesOnlyThatWorkersVerifiedRecordsAfterRemoval() throws {
         try withFixture { fixture in
             let first = try fixture.worker(), second = try fixture.worker()

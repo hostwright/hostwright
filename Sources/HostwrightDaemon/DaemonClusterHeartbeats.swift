@@ -536,8 +536,12 @@ enum DaemonClusterHeartbeats {
                                 assignmentGenerations: request.assignmentGenerations, authority: authority, imageTrust: request.imageTrust
                             ).planSHA256
                         } catch SchedulerAdmissionError.insufficientCapacity(let node, _, _) where node == request.targetNodeUUID {
+                            _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                            try store.events.recordClusterPlanningRefusal(operation: request.operationUUID, worker: node, reason: .insufficientCapacity)
                             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .insufficientCapacity)
                         } catch LifecycleCommandRunnerError.invalidLocalImageEvidence, LifecycleCommandRunnerError.missingLocalImage {
+                            _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                            try store.events.recordClusterPlanningRefusal(operation: request.operationUUID, worker: request.targetNodeUUID, reason: .imageUnavailable)
                             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .imageUnavailable)
                         }
                     }

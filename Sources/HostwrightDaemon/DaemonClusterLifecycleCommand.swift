@@ -643,6 +643,18 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private static func makePlacement(
         project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode]
     ) throws -> ClusterPlacementMap {
+        let candidateNodes = Set(candidates.map(\.nodeID))
+        if let admission = admissions.first(where: {
+            $0.workload.requirements.controlHostNodeID.map { !candidateNodes.contains($0) } ?? false
+        }) {
+            let requirements = admission.workload.requirements
+            let reasons = SchedulerControlHostFeature.allCases
+                .filter { requirements.requiredCapabilities.contains($0.rawValue) }
+                .map(\.description)
+            let message = (["Service '\(admission.serviceName)' requires placement on the control node."] + reasons)
+                .joined(separator: " ")
+            throw HostwrightDiagnostic(code: .daemonUnavailable, message: message)
+        }
         guard !workloads.isEmpty, !candidates.isEmpty else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "No enrolled worker is available for this project.")
         }

@@ -563,6 +563,10 @@ the control daemon tries one alternate placement and names the refusing worker
 and reason. Confirm the revised hash. The previous preview cannot be confirmed
 after its worker refused.
 
+If the cluster preview cannot place a service on the control Mac, it names
+the service and reports its bind mounts, `hostAccess`, or file-backed secret
+requirements. Image trust material alone leaves a service eligible for workers.
+
 ## `hostwright down --cluster`
 
 Run on the control node with the same complete manifest used for a successful

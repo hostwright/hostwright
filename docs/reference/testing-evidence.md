@@ -116,6 +116,10 @@ The test-flavor worker can report replica status and return bounded tails of
 its recorded lifecycle actions. Those tails describe actions from the
 recording ledger. Use the signed artifact and native workloads for live
 cluster log evidence.
+Keep the test-flavor worker's bootstrap manifest stateless. A confirmed worker
+assignment can use `hostwright-local` named volumes inside that worker's
+private node home. This exercises storage lifecycle and placement without
+mounting a volume in a native guest container.
 The trusted release workflow requires a regular daemon at the declared
 artifact path and scans all Mach-O files in the archive for recording-runtime
 markers.

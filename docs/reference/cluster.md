@@ -198,6 +198,8 @@ with `--from-replica` to advance. A cached observation for the same assignment
 and enrolled credential keeps its original timestamp and appears as
 `last-known` while the worker is disconnected. A newer authoritative inventory
 that cannot verify the replica replaces the older status with `unavailable`.
+Text status shows the cluster operation UUID and distinguishes unavailable
+observations from the recorded assignment outcome.
 
 Run `hostwright logs <service> --cluster --project <name-or-uuid> --replica 0
 --tail 100 --json` to read a bounded, redacted tail from the current native

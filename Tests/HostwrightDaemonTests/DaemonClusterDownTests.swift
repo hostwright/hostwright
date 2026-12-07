@@ -325,6 +325,11 @@ final class DaemonClusterDownTests: XCTestCase {
                     }
                     observed.withLock { $0.secondWorkerStatus = .unavailable(sampledAt + 1) }
                     try requireUnavailable(store)
+                    let rendered = try read(["status"], state: store, output: .text)
+                    XCTAssertEqual(rendered.exitCode, 0, rendered.standardError)
+                    XCTAssertTrue(rendered.standardOutput.contains("Cluster up operation \(previousOperation.uuidString.lowercased())"))
+                    let renderedReplica = try XCTUnwrap(rendered.standardOutput.split(separator: "\n").first { $0.contains(node) })
+                    XCTAssertTrue(renderedReplica.contains("unavailable (assignment executed)"), String(renderedReplica))
                     observed.withLock { $0.secondWorkerStatus = .earlier(sampledAt) }
                     try requireUnavailable(store)
                     links.discardAbsent([workers[0].workerID])

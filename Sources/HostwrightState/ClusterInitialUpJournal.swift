@@ -35,8 +35,12 @@ package struct ClusterInitialUpJournal: Sendable {
         }
 
         package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
+            membershipEpoch == authority.membershipEpoch && matchesStatusAuthority(authority)
+        }
+
+        func matchesStatusAuthority(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
             initialUpVersion == 1 && clusterUUID == authority.clusterUUID && controlNodeUUID == authority.controlNodeUUID
-                && membershipEpoch == authority.membershipEpoch && certificateGeneration == authority.authorityGeneration
+                && membershipEpoch > 0 && membershipEpoch <= authority.membershipEpoch && certificateGeneration == authority.authorityGeneration
                 && authoritySHA256 == authority.authoritySHA256
         }
     }
@@ -564,6 +568,28 @@ extension ClusterInitialUpJournal {
     private static func loadTeardown(
         _ previous: Entry, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
     ) throws -> Teardown? {
+        guard let (entry, scope, progress) = try readTeardownEntry(previous, authority: authority, on: connection) else { return nil }
+        let nodes = Set(previous.assignments.keys)
+        guard scope.scheduleSHA256 == (try schedule.sha256()) else { throw ClusterAssignmentStateError.invalidBinding }
+        try schedule.requireMatchingPlacements(in: previous.inputs, project: previous.projectUUID, nodes: nodes)
+        let pending = try progress.pendingNodes(in: schedule)
+        guard entry.outcomes.allSatisfy({ pending.contains($0.key) ? $0.value.status == .pending : $0.value.status == .executed }) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        return Teardown(entry: entry, previousOperationUUID: previous.operationUUID, nextWave: progress.nextWave,
+                        verifiedNodesInWave: Set(progress.verifiedNodes))
+    }
+
+    static func teardownEntryForStatus(
+        _ previous: Entry, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
+    ) throws -> Entry? {
+        try readTeardownEntry(previous, authority: authority, on: connection, allowsHistoricalEpoch: true)?.0
+    }
+
+    private static func readTeardownEntry(
+        _ previous: Entry, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection,
+        allowsHistoricalEpoch: Bool = false
+    ) throws -> (Entry, TeardownScope, TeardownProgress)? {
         let project = previous.projectUUID
         let rows = try connection.query("""
             SELECT cluster_operation_uuid, cluster_plan_sha256, canonical_manifest, placement_map_json,
@@ -579,12 +605,10 @@ extension ClusterInitialUpJournal {
         let scope = try JSONDecoder().decode(TeardownScope.self, from: Data(options.utf8))
         let progress = try JSONDecoder().decode(TeardownProgress.self, from: Data(outcomes.utf8))
         let nodes = Set(previous.assignments.keys)
-        guard scope.previousOperationUUID == previous.operationUUID, scope.scheduleSHA256 == (try schedule.sha256()),
-              scope.options.matches(authority), scope.options.recoveryAuthorization == nil else {
+        let currentScope = allowsHistoricalEpoch ? scope.options.matchesStatusAuthority(authority) : scope.options.matches(authority)
+        guard scope.previousOperationUUID == previous.operationUUID, currentScope, scope.options.recoveryAuthorization == nil else {
             throw ClusterAssignmentStateError.invalidBinding
         }
-        try schedule.requireMatchingPlacements(in: previous.inputs, project: project, nodes: nodes)
-        let pending = try progress.pendingNodes(in: schedule)
         var assignments: [UUID: ClusterAssignmentBinding] = [:]
         var perNode: [UUID: Outcome] = [:]
         for assignment in try connection.query("""
@@ -597,8 +621,8 @@ extension ClusterInitialUpJournal {
                   let manifest = assignment[4], let placement = assignment[5], let plan = assignment[6] else {
                 throw ClusterAssignmentStateError.invalidBinding
             }
-            let status: Outcome.Status = pending.contains(node) ? .pending : .executed
-            guard assignment[7] == status.rawValue else { throw ClusterAssignmentStateError.invalidBinding }
+            guard let status = assignment[7].flatMap(Outcome.Status.init(rawValue:)),
+                  status == .pending || status == .executed else { throw ClusterAssignmentStateError.invalidBinding }
             let binding = try ClusterAssignmentBinding(
                 assignmentUUID: identifier, projectUUID: project, generation: generation, fencingToken: fence,
                 manifestSHA256: manifest, placementMapSHA256: placement, nodePlanSHA256: plan
@@ -610,7 +634,6 @@ extension ClusterInitialUpJournal {
         guard Set(assignments.keys) == nodes else { throw ClusterAssignmentStateError.invalidBinding }
         let entry = Entry(operationUUID: operation, projectUUID: project, planSHA256: hash, inputs: previous.inputs,
                           options: scope.options, assignments: assignments, outcomes: perNode)
-        return Teardown(entry: entry, previousOperationUUID: previous.operationUUID, nextWave: progress.nextWave,
-                        verifiedNodesInWave: Set(progress.verifiedNodes))
+        return (entry, scope, progress)
     }
 }

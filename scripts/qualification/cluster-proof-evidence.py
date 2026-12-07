@@ -1554,12 +1554,12 @@ def audit_export_records(document, head_sha256, scenario):
     return [export["record"] for export in exports]
 
 
-def s7_audit_records(document, head_sha256, request, target, phases):
+def s7_audit_records(document, head_sha256, request, assignment, target, phases):
     records = [record for record in audit_export_records(document, head_sha256, "S7")
-               if record.get("operationRef") == request]
+               if record.get("requestID") == request]
     require([record.get("outcome") for record in records] == list(phases), "S7 audit phases do not match the log request")
     require(all(record.get("action") == "operation" and record.get("reasonCode") == f"cluster.logs.{phase}"
-                and record.get("requestID") == request and record.get("target") == target
+                and record.get("operationRef") == assignment and record.get("target") == target
                 and isinstance(record.get("payloadDigest"), str) and record["payloadDigest"].startswith("sha256:")
                 and digest(record["payloadDigest"][7:])
                 and isinstance(record.get("planRef"), str) and record["planRef"].startswith("sha256:")
@@ -1603,10 +1603,10 @@ def validate_operator_observability(receipt, documents, config):
             "S7 needs distinct audit heads for the control and observed worker")
     target = f"cluster.node.{worker}.placement.{placement}"
     control_records = s7_audit_records(
-        documents[S7_CONTROL_AUDIT], nodes[control]["auditHeadSHA256"], request, target, ("issued", "succeeded"),
+        documents[S7_CONTROL_AUDIT], nodes[control]["auditHeadSHA256"], request, assignment, target, ("issued", "succeeded"),
     )
     worker_records = s7_audit_records(
-        documents[S7_WORKER_AUDIT], nodes[worker]["auditHeadSHA256"], request, target, ("accepted", "succeeded"),
+        documents[S7_WORKER_AUDIT], nodes[worker]["auditHeadSHA256"], request, assignment, target, ("accepted", "succeeded"),
     )
     require(len(control_records) == 1 and control_records == worker_records, "S7 audit payload or plan digests differ")
 

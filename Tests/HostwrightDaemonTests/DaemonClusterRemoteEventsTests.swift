@@ -40,7 +40,7 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff) throws -> ClusterWorkerEventsReply {
             XCTAssertEqual(query.targetNodeUUID, worker.workerID)
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
-            return .page(try ClusterRemoteEventPage.readWorker(store: spool, node: worker.workerID, after: query.after))
+            return try DaemonClusterRemoteEvents.workerPage(query, store: spool)
         }
         func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws -> DaemonClusterControlLinks.Link {
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
@@ -114,6 +114,31 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 let payload = try XCTUnwrap(events.last?["payloadJSONRedacted"] as? String)
                 XCTAssertEqual(ClusterEventPayload.decode(payload)?.rolloutPermitUUID, rolloutPermit)
                 XCTAssertEqual(output["nextCursor"] as? String, page.nextCursor)
+
+                let next = try EventLedger.clusterRecord(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
+                try spool.events.append([next])
+                func writePayload(_ payload: String) throws {
+                    try spool.withValidatedConnection {
+                        try $0.run("UPDATE event_ledger SET payload_json_redacted = ? WHERE id = ?",
+                                   bindings: [.text(payload), .text(next.id)])
+                    }
+                }
+                try writePayload("not-json")
+                for _ in 0..<2 {
+                    do {
+                        try await resumed.collect(current)
+                        XCTFail("A malformed worker record must stop replication.")
+                    } catch {
+                        XCTAssertEqual(error as? ClusterRemoteEventError, .eventDigestMismatch)
+                    }
+                }
+                XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: cursor, pageSize: 4), page)
+                let notices = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.eventIntegrityMismatch.rawValue }
+                XCTAssertEqual(notices.compactMap { ClusterEventPayload.decode($0)?.nodeUUID }, [worker.workerID])
+                try writePayload(next.payloadJSONRedacted)
+                try await resumed.collect(current)
+                let recovered = try persisted.retainedPage(node: worker.workerID, after: page.nextCursor, pageSize: 4)
+                XCTAssertEqual(recovered.events.map(\.event.id), [next.id])
             }
         }
     }

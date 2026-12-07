@@ -54,7 +54,8 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
                     SELECT \(columns) FROM event_ledger
                     WHERE rowid > ? AND source = ? AND type IN (\(placeholders))
                         AND CASE WHEN json_valid(payload_json_redacted)
-                            THEN lower(json_extract(payload_json_redacted, '$.nodeUUID')) END = ?
+                            THEN COALESCE(lower(json_extract(payload_json_redacted, '$.nodeUUID')) = ?, 1)
+                            ELSE 1 END
                     ORDER BY rowid ASC LIMIT ?
                     """, bindings: [.int64(anchor), .text(ClusterEventPayload.source)] + kinds.map(SQLiteValue.text)
                         + [nodeKey, .int(pageSize + 1)])

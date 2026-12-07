@@ -97,18 +97,18 @@ package struct ClusterRemoteEventRepository: Sendable {
         let bytes = try ControlPlaneCanonicalJSON.encode(page)
         guard bytes.count <= ClusterRemoteEventPage.maximumEncodedBytes else { throw ClusterRemoteEventError.invalidPage }
         let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
-        if page.events.isEmpty && !page.retentionGap {
-            let current = try cursor(node: node, authority: authority, serverSHA256: serverSHA256, now: now)
-            guard current == page.requestedCursor else { throw ClusterRemoteEventError.cursorConflict }
-            return current
-        }
-        return try store.withValidatedConnection { connection in
+        let updatesCursor = !page.events.isEmpty || page.retentionGap
+        return try store.withValidatedConnection(readOnly: !updatesCursor) { connection in
             try connection.transaction {
                 try requireWorker(node, authority: authority, serverSHA256: serverSHA256, now: now ?? Date(), on: connection)
                 let prior = try position(node, on: connection)
-                if prior?.digest == digest { return prior?.cursor }
+                if updatesCursor, prior?.digest == digest {
+                    _ = try retainedSequence(node: node, cursor: prior?.cursor, on: connection)
+                    return prior?.cursor
+                }
                 guard prior?.cursor == page.requestedCursor else { throw ClusterRemoteEventError.cursorConflict }
                 let retained = try retainedSequence(node: node, cursor: page.requestedCursor, on: connection)
+                guard updatesCursor else { return prior?.cursor }
                 var sequence = page.retentionGap ? 0 : retained
                 for (event, record) in zip(page.events, records) {
                     sequence = try mirror(event, id: record.id, node: node, after: sequence, on: connection)

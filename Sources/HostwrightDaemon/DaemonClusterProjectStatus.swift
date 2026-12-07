@@ -181,7 +181,7 @@ struct DaemonClusterProjectStatus: Sendable {
         }
         try authorize()
         var accepted: [ClusterReplicaObservation] = []
-        let recorded = try dispatch.links.recordIfCurrent(link) {
+        let recorded = try dispatch.links.recordIfCurrent(link, requiring: [link]) {
             try authorize()
             accepted = try cache.record(observations, node: node, serverSHA256: link.target.serverSHA256,
                                         expected: status, authority: authority)

@@ -104,7 +104,7 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
                                    bindings: [.text(subject.identifier)])
             }
         }
-        let issueAudit = ReplicaLogAuditHook(trail: controllerAudit) { event in
+        let issueAudit = ClusterReadAuditHook(trail: controllerAudit) { event in
             if event.reasonCode == "cluster.logs.issued", retireOperatorOnIssue.withLock({ $0 }) {
                 try retireOperator()
             }
@@ -242,7 +242,7 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
     }
 }
 
-private struct ReplicaLogAuditHook: ControlSecurityAuditRecording {
+struct ClusterReadAuditHook: ControlSecurityAuditRecording {
     let trail: TamperEvidentAuditTrail
     let onRecord: @Sendable (ControlSecurityAuditEvent) throws -> Void
 

@@ -15,7 +15,8 @@ import XCTest
 
 final class DaemonClusterDownTests: XCTestCase {
     private enum Scenario {
-        case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, changedControlManifestPath, staleWorkerPlan
+        case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, fencedStatusReply
+        case changedControlManifestPath, staleWorkerPlan
     }
     private enum StatusSample { case current, unavailable(Int64), earlier(Int64) }
 
@@ -37,6 +38,10 @@ final class DaemonClusterDownTests: XCTestCase {
 
     func testClusterStatusKeepsNewerUnavailabilityAfterAnOlderReplyAndDisconnect() async throws {
         try await exerciseDown(.unavailableStatus)
+    }
+
+    func testClusterStatusKeepsLastKnownSampleWhenTheReplySourceIsFenced() async throws {
+        try await exerciseDown(.fencedStatusReply)
     }
 
     func testMixedDownRejectsChangedControlManifestPathBeforeDispatch() async throws {
@@ -131,11 +136,23 @@ final class DaemonClusterDownTests: XCTestCase {
             var changeStatusOperatorGeneration = false
             var retireSourceOnDelivery = false
             var secondWorkerStatus: StatusSample = .current
+            var fenceSecondWorkerStatusReply = false
         }
         let observed = Mutex(WorkerEvidence(retireSourceOnDelivery: scenario == .retiredDependency))
         let nativeInstances = [UUID(), UUID()]
         let logRequests = Mutex<[UUID]>([])
         let readAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let secondWorkerID = workers[1].workerID
+        let statusAudit = ClusterReadAuditHook(trail: readAudit) { event in
+            guard event.reasonCode == "cluster.status.observe.observed",
+                  event.target == "cluster.node.\(secondWorkerID.uuidString.lowercased())" else { return }
+            let fence = observed.withLock { state in
+                let fence = state.fenceSecondWorkerStatusReply
+                state.fenceSecondWorkerStatusReply = false
+                return fence
+            }
+            if fence { links.link(for: secondWorkerID)?.session.fence() }
+        }
         let workerAuditKeys = workers.map { _ in InMemoryAuditSigningKeyStore() }
         func workerAudit(_ index: Int) -> TamperEvidentAuditTrail {
             let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker-\(index).sqlite").path)
@@ -270,7 +287,7 @@ final class DaemonClusterDownTests: XCTestCase {
             let authorization = DaemonClusterInitialUpAuthorization(store: state, rbac: RBACAuthorizationEngine(repository: state.rbac),
                 admission: AdmissionPolicyEngine(repository: state.admission))
             let lifecycle = DaemonClusterLifecycleCommand(store: state, links: links, authorization: authorization, auditRecorder: readAudit)
-            let status = DaemonClusterProjectStatus(store: state, links: links, auditRecorder: readAudit)
+            let status = DaemonClusterProjectStatus(store: state, links: links, auditRecorder: statusAudit)
             let logs = DaemonClusterReplicaLogs(store: state, links: links, authorization: authorization, audit: readAudit)
             var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: subject)
             environment.clusterProjectStatus = { options, caller in
@@ -385,6 +402,27 @@ final class DaemonClusterDownTests: XCTestCase {
                     XCTAssertNotEqual(rejected.exitCode, 0)
                     XCTAssertEqual(rejected.standardOutput, "")
                     XCTAssertEqual(try observedRecords(readAudit).count, controlObservations.count)
+                    return
+                }
+                if scenario == .fencedStatusReply {
+                    func replica(_ rows: [[String: Any]]) throws -> [String: Any] {
+                        try XCTUnwrap(rows.first { ($0["nodeUUID"] as? String).flatMap(UUID.init(uuidString:)) == secondWorkerID })
+                    }
+                    let original = try XCTUnwrap(try replica(activeReplicas)["observation"] as? [String: Any])
+                    let sampledAt = try XCTUnwrap(original["observedAtMilliseconds"] as? Int64)
+                    observed.withLock {
+                        $0.secondWorkerStatus = .unavailable(sampledAt + 1)
+                        $0.fenceSecondWorkerStatusReply = true
+                    }
+                    let result = try read(["status"], state: store)
+                    XCTAssertFalse(observed.withLock { $0.fenceSecondWorkerStatusReply })
+                    XCTAssertEqual(result.exitCode, 0, result.standardError)
+                    let reopened = SQLiteStateStore(configuration: store.configuration)
+                    let rows = try XCTUnwrap(try projectStatus(reopened)["replicas"] as? [[String: Any]])
+                    let retained = try replica(rows)
+                    XCTAssertEqual(retained["observationStatus"] as? String, "last-known")
+                    let observation = try XCTUnwrap(retained["observation"] as? [String: Any])
+                    XCTAssertEqual(observation["observedAtMilliseconds"] as? Int64, sampledAt)
                     return
                 }
                 if scenario == .unavailableStatus {

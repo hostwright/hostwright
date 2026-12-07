@@ -1,0 +1,106 @@
+import Foundation
+import HostwrightCLI
+import HostwrightCluster
+import HostwrightCommandTransport
+import HostwrightControlPlane
+import HostwrightObservability
+import HostwrightPolicy
+import XCTest
+@testable import HostwrightDaemon
+@testable import HostwrightState
+
+final class DaemonClusterRemoteEventsTests: XCTestCase {
+    func testResumesThroughTheEnrolledLinkAndRejectsTheRetiredLinksReply() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let control = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let spool = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try control.migrate()
+        try spool.migrate()
+        let worker = try MeasuredWorkerLink(controlStore: control)
+        let authority = worker.authority
+        try spool.withValidatedConnection { connection in
+            try connection.run("""
+                INSERT INTO cluster_membership (
+                    singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256, certificate_generation, membership_epoch
+                ) VALUES (1, ?, ?, ?, ?, 1, 1)
+                """, bindings: [authority.clusterUUID, worker.workerID, authority.controlNodeUUID].map { .text($0.uuidString.lowercased()) }
+                    + [.text(authority.authoritySHA256)])
+        }
+
+        let links = DaemonClusterControlLinks()
+        let repository = ClusterWorkerRemovalRepository(store: control)
+        let collector = DaemonClusterRemoteEvents(store: control, links: links)
+        let persisted = ClusterRemoteEventRepository(store: control)
+        let operation = ClusterOperationContext()
+        try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
+
+        @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff) throws -> ClusterWorkerEventsReply {
+            XCTAssertEqual(query.targetNodeUUID, worker.workerID)
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            return .page(try ClusterRemoteEventPage.readWorker(store: spool, node: worker.workerID, after: query.after))
+        }
+        func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws -> DaemonClusterControlLinks.Link {
+            let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
+                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
+            try links.register(link, repository: repository)
+            return link
+        }
+        try await worker.withSession(workerStore: spool, collectEvents: collect) { first, _ in
+            let retired = try register(first)
+            try await collector.collect(retired)
+            let firstPage = try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4)
+            XCTAssertEqual(firstPage.events.map(\.event.type), [ClusterEventKind.assignmentAccepted.rawValue])
+            let cursor = try XCTUnwrap(firstPage.nextCursor)
+            try spool.events.appendClusterEvent(.assignmentCompleted, operation: operation, nodeUUID: worker.workerID)
+            let delayed = try await first.collectEvents(.init(targetNodeUUID: worker.workerID, after: cursor), timeout: .seconds(2))
+            try await worker.withSession(workerStore: spool, collectEvents: collect) { second, _ in
+                let current = try register(second)
+                let reopened = SQLiteStateStore(configuration: control.configuration)
+                let resumed = DaemonClusterRemoteEvents(store: reopened, links: links)
+                XCTAssertThrowsError(try resumed.accept(delayed, after: cursor, from: retired,
+                                                        deadline: ContinuousClock.now + .seconds(1))) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .unauthorizedNode)
+                }
+                XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4), firstPage)
+                try await resumed.collect(current)
+                try await resumed.collect(current)
+                let page = try ClusterRemoteEventRepository(store: reopened).retainedPage(node: worker.workerID, after: cursor, pageSize: 4)
+                XCTAssertEqual(page.events.map(\.event.type), [ClusterEventKind.assignmentCompleted.rawValue])
+                XCTAssertEqual(page.events.first?.clusterOperationUUID, operation.clusterOperationUUID)
+                XCTAssertNotEqual(page.nextCursor, cursor)
+
+                let stamp = ISO8601DateFormatter().string(from: Date())
+                let hash = String(repeating: "a", count: 40)
+                try control.controlIdentities.bootstrap(.init(subjectID: "owner", userID: 501,
+                    codeIdentity: .init(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-events-fixture",
+                                        codeDirectoryHash: hash, validationMode: .installedRequirement),
+                    declaredBySubjectID: "owner", declaredAt: stamp, updatedAt: stamp))
+                try control.rbac.bootstrapDefaultRolesAndOwner(subjectID: "owner", timestamp: stamp)
+                let subject = LocalSubject(identifier: "owner", userID: 501, codeIdentityHash: hash)
+                let rbac = RBACAuthorizationEngine(repository: control.rbac)
+                let authorization = DaemonClusterInitialUpAuthorization(store: control, rbac: rbac, admission: AdmissionPolicyEngine(repository: control.admission))
+                let route = try CLIControlRoute.classify(arguments: ["cluster", "events", "--node", worker.workerID.uuidString,
+                                                                      "--cursor", cursor, "--json"])
+                XCTAssertEqual(route.authorizationScope.resourceIdentifier, worker.workerID.uuidString.lowercased())
+                XCTAssertFalse(route.mutating)
+                let request = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
+                    operation: route.operation, timeoutMilliseconds: 5_000, body: route.requestBody())
+                var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: "owner", caller: .init(request: request, actor: subject))
+                environment.clusterWorkerEvents = { options, caller in
+                    try authorization.workerEventsFence(options, caller: caller)()
+                    return try persisted.retainedPage(node: options.node, after: options.cursor, pageSize: options.limit)
+                }
+                let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: environment))
+                XCTAssertEqual(try rbac.authorize(subject: subject, request: prepared.request, at: Date()).effect, .allow)
+                let result = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepared))
+                XCTAssertEqual(result.exitCode, 0, result.standardError)
+                let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+                let events = try XCTUnwrap(output["events"] as? [[String: Any]])
+                XCTAssertEqual(events.compactMap { $0["type"] as? String }, [ClusterEventKind.assignmentCompleted.rawValue])
+                XCTAssertEqual(output["nextCursor"] as? String, page.nextCursor)
+            }
+        }
+    }
+}

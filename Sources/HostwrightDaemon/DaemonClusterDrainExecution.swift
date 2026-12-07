@@ -103,6 +103,7 @@ struct DaemonClusterDrainExecution: Sendable {
                 }
             }
             try requireStop()
+            let startedAt = ContinuousClock.now
             let receipt: ClusterWorkerExecuteSliceResult
             do {
                 receipt = try await source.session.executeSlice(request, confirmation: reservation.sourceBinding.nodePlanSHA256,
@@ -120,7 +121,8 @@ struct DaemonClusterDrainExecution: Sendable {
                 try requireCurrent()
                 try source.session.requireUnfenced()
                 try journal.recordDrainSourceStop(saved, operation: receipt.operationUUID, planSHA256: receipt.nodePlanSHA256,
-                    serverSHA256: source.session.worker.certificateSHA256, authority: authority, operatorIdentity: operatorIdentity)
+                    serverSHA256: source.session.worker.certificateSHA256, authority: authority, operatorIdentity: operatorIdentity,
+                    latencyMilliseconds: DaemonClusterWorkerLifecycleDispatch.assignmentLatency(since: startedAt))
             }
             guard recorded else { return try render(saved, project: project, output: output) }
         }
@@ -135,6 +137,7 @@ struct DaemonClusterDrainExecution: Sendable {
                 timeoutSeconds: previous.options.timeoutSeconds, parallelism: 1, assignmentGenerations: [peer.node: peer.binding.generation],
                 supersededStop: .init(predecessor: binding, previousOperationUUID: previous.operationUUID, retainsLocalPlacements: true)
             )
+            let startedAt = ContinuousClock.now
             let receipt: ClusterWorkerExecuteSliceResult
             do {
                 receipt = try await link.session.executeSlice(request, confirmation: peer.binding.nodePlanSHA256,
@@ -154,7 +157,8 @@ struct DaemonClusterDrainExecution: Sendable {
             let recorded = try dispatch.links.recordIfCurrent(link, requiring: [link]) {
                 try requireCurrent()
                 try journal.recordDrainRetainedPeer(afterSource, node: peer.node, operation: receipt.operationUUID,
-                    planSHA256: receipt.nodePlanSHA256, serverSHA256: link.target.serverSHA256, authority: authority, operatorIdentity: operatorIdentity)
+                    planSHA256: receipt.nodePlanSHA256, serverSHA256: link.target.serverSHA256, authority: authority, operatorIdentity: operatorIdentity,
+                    latencyMilliseconds: DaemonClusterWorkerLifecycleDispatch.assignmentLatency(since: startedAt))
             }
             guard recorded else { return try render(afterSource, project: project, output: output) }
         }
@@ -174,7 +178,8 @@ struct DaemonClusterDrainExecution: Sendable {
             guard let result = outcome.result, result.status == .succeeded || result.status == .alreadySucceeded,
                   let target = reservation.destinations.first(where: { $0.node == outcome.nodeUUID }) else { return }
             try journal.recordDrainDestination(ready, node: target.node, operation: result.operationUUID,
-                planSHA256: result.nodePlanSHA256, serverSHA256: target.serverSHA256, authority: authority, operatorIdentity: operatorIdentity)
+                planSHA256: result.nodePlanSHA256, serverSHA256: target.serverSHA256, authority: authority, operatorIdentity: operatorIdentity,
+                latencyMilliseconds: outcome.latencyMilliseconds)
         }
         guard let final = try journal.loadDrain(project: project, confirmation: saved.confirmation, authority: authority) else {
             throw ClusterAssignmentStateError.staleAssignment

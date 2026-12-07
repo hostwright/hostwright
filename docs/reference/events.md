@@ -50,8 +50,23 @@ returned `nextCursor` for subsequent pages. The JSON response uses
 `clusterOperationUUID` for correlation across records. Secret delivery and
 revocation events carry the secret name only.
 
+Run `hostwright cluster events --node <uuid> --json` through the control
+daemon to read the retained records for one enrolled worker. The controller
+keeps a separate cursor for each worker, so authorized operators can read
+retained events while the worker is offline. The response identifies the worker
+and reports a retention gap if the supplied cursor can no longer be resumed.
+
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
+A confirmed cluster Up records the placement decision and each node's planned
+assignment under the confirmed operation UUID. The controller and worker record
+authenticated planning refusals under the preview operation UUID, with the
+affected worker and a bounded reason code.
+For a confirmed assignment, the controller records the time spent obtaining
+and checking the worker's final receipt. Interrupted attempts leave the
+completion event unset. Exact retries keep any previously verified completion.
+Each drain receipt carries the operation UUID of its source stop, retained
+peer, or destination request.
 An authenticated heartbeat samples application payload bytes and open streams.
 Traced capacity requests and responses carry the signed session's
 `clusterOperationUUID`. During upgrades, the controller can read an older

@@ -12,6 +12,7 @@ import HostwrightControlPlane
 import HostwrightCore
 import HostwrightHealth
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightScheduler
@@ -757,6 +758,11 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(applied.exitCode, 1)
                 XCTAssertEqual(partial.status, "incomplete")
                 XCTAssertEqual(Set(partial.nodeOutcomes.map(\.status)), ["succeeded", "interrupted"])
+                func completions(_ state: SQLiteStateStore) throws -> [ClusterEventPayload] {
+                    try state.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                        .compactMap(ClusterEventPayload.decode).filter { $0.clusterOperationUUID == preview.operationUUID }
+                }
+                XCTAssertEqual(try completions(store).map(\.nodeUUID), [first.workerID])
                 let receiptsBeforeRetry = firstRequests.withLock { $0.count } + secondRequests.withLock { $0.count }
                 let savedPreview = try await initial.run(options(), text: manifest, subject: subjectID)
                 let stored = try JSONDecoder().decode(ClusterUpResult.self, from: Data(savedPreview.standardOutput.utf8))
@@ -865,6 +871,10 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
                 XCTAssertEqual(complete.operationUUID, preview.operationUUID)
                 XCTAssertEqual(Set(complete.nodeOutcomes.map(\.status)), ["alreadySucceeded"])
                 XCTAssertEqual(complete.nodes?.map(\.outcome.status), [.executed, .executed])
+                let completedEvents = try completions(reopened)
+                XCTAssertEqual(completedEvents.count, 2)
+                XCTAssertEqual(Set(completedEvents.map(\.nodeUUID)), [first.workerID, second.workerID])
+                XCTAssertTrue(completedEvents.allSatisfy { $0.assignmentLatencyMilliseconds != nil })
                 XCTAssertEqual(firstRequests.withLock { $0.count }, 2)
                 XCTAssertEqual(secondRequests.withLock { $0.count }, 4)
                 let attempts = secondRequests.withLock { $0.filter { $0.operationUUID == preview.operationUUID } }
@@ -1163,6 +1173,7 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -1172,7 +1183,7 @@ struct MeasuredWorkerLink: Sendable {
         try await withTransport(
             workerStore: workerStore, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
             prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
-            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
+            deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, collectEvents: collectEvents,
             acceptedGeneration: acceptedGeneration, pressureProbe: pressureProbe,
             workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage
         ) { session, timeout, _, _ in
@@ -1195,6 +1206,7 @@ struct MeasuredWorkerLink: Sendable {
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -1250,7 +1262,7 @@ struct MeasuredWorkerLink: Sendable {
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
                     }, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
                     prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
-                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
+                    deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, collectEvents: collectEvents,
                     acceptedGeneration: acceptedGeneration, prepareImage: prepareImage, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {
                             DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)

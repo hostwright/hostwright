@@ -6,6 +6,7 @@ import HostwrightControlPlane
 import HostwrightCore
 import HostwrightHealth
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightPolicy
 import HostwrightReconciler
 import HostwrightScheduler
@@ -685,6 +686,15 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                         XCTAssertEqual(waveStops.withLock { $0.count }, wave)
                         XCTAssertEqual(waveStarts.withLock { $0.count }, wave)
                         XCTAssertEqual(peerVerifications.withLock { $0.count }, wave)
+                        let stopOperation = try XCTUnwrap(waveStops.withLock { $0.last })
+                        let completions = try control.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                            .compactMap(ClusterEventPayload.decode)
+                        let stops = completions.filter { $0.clusterOperationUUID == stopOperation && $0.nodeUUID == source.workerID }
+                        XCTAssertEqual(stops.map(\.nodeUUID), [source.workerID])
+                        let starts = completions.filter { $0.clusterOperationUUID == active.operationUUID && $0.nodeUUID != source.workerID }
+                        XCTAssertEqual(starts.count, 2)
+                        XCTAssertEqual(Set(starts.map(\.nodeUUID)), [survivor.workerID, peer.workerID])
+                        XCTAssertTrue((stops + starts).allSatisfy { $0.assignmentLatencyMilliseconds != nil })
                     }
                     XCTAssertEqual(staleWaveReadiness.withLock { $0 }, 1)
                 }

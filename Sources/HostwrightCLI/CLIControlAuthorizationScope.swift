@@ -97,6 +97,9 @@ public enum CLIControlAuthorizationScopeResolver {
             let worker = try environment.clusterWorkerRemovals?.workerUUID(nameOrUUID: options.identifier)
             return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: worker?.uuidString.lowercased())
         }
+        if case .clusterWorkerEvents(let options) = command {
+            return CLIControlAuthorizationScope(projectIdentifier: nil, resourceIdentifier: options.node.uuidString.lowercased())
+        }
         if case .clusterSecretPolicy(let options) = command {
             do {
                 let scope = try environment.clusterNodeRoster?.secretPolicy.resolve(node: options.node, project: options.project)

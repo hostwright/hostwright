@@ -600,11 +600,12 @@ public struct LifecycleSagaExecutor: Sendable {
             checkpoint: "verified",
             hint: "",
             updatedAt: finishedAt,
-            metadata: try jsonObject([
+            metadata: try Self.json([
                 "lifecyclePlanSchemaVersion": LifecyclePlan.currentSchemaVersion,
                 "planSHA256": plan.planSHA256,
                 "result": LifecycleSagaExecutionStatus.succeeded.rawValue
-            ])
+            ]),
+            clusterAssignmentNode: (plan.command == .up || plan.command == .down || plan.clusterScope?.supersededStop != nil) ? plan.clusterScope?.nodeUUID : nil
         )
         return result(
             status: .succeeded,
@@ -653,7 +654,7 @@ public struct LifecycleSagaExecutor: Sendable {
             expectedFencingToken: group.fencingToken,
             expectedLockOwner: lockOwner,
             checkpoint: checkpoint,
-            verificationJSONRedacted: try jsonObject([
+            verificationJSONRedacted: try Self.json([
                 "checkpoint": checkpoint
             ]),
             lockExpiresAt: try Self.leaseExpiration(after: now),
@@ -1425,7 +1426,7 @@ public struct LifecycleSagaExecutor: Sendable {
                 finishedAt: status == .started ? nil : now,
                 lastErrorRedacted: failure?.diagnostic,
                 manualRecoveryHintRedacted: failure?.guidance ?? "",
-                metadataJSONRedacted: try jsonObject(metadata)
+                metadataJSONRedacted: try Self.json(metadata)
             ),
             expectedFencingToken: group.fencingToken,
             expectedLockOwner: group.lockOwner ?? ""
@@ -1457,7 +1458,7 @@ public struct LifecycleSagaExecutor: Sendable {
             expectedFencingToken: group.fencingToken,
             expectedLockOwner: lockOwner,
             checkpoint: "\(node.key):\(suffix)",
-            verificationJSONRedacted: try jsonObject(payload),
+            verificationJSONRedacted: try Self.json(payload),
             lockExpiresAt: try Self.leaseExpiration(after: now),
             updatedAt: now
         )
@@ -1716,7 +1717,7 @@ public struct LifecycleSagaExecutor: Sendable {
                     expectedFencingToken: group.fencingToken,
                     expectedLockOwner: lockOwner,
                     checkpoint: "rollback-restored-health-verified",
-                    verificationJSONRedacted: try jsonObject([
+                    verificationJSONRedacted: try Self.json([
                         "reasonCode": "rollback.restored-health-verified",
                         "summary": verification.summaryRedacted,
                         "observationSHA256": verification.observationSHA256 ?? ""
@@ -1742,7 +1743,7 @@ public struct LifecycleSagaExecutor: Sendable {
             checkpoint: "compensated",
             hint: reason,
             updatedAt: clock.now(),
-            metadata: try jsonObject([
+            metadata: try Self.json([
                 "result": LifecycleSagaExecutionStatus.compensated.rawValue,
                 "planSHA256": plan.planSHA256,
                 "restoredHealth": restoredHealth
@@ -1794,7 +1795,7 @@ public struct LifecycleSagaExecutor: Sendable {
             checkpoint: checkpoint,
             hint: hint,
             updatedAt: clock.now(),
-            metadata: try jsonObject([
+            metadata: try Self.json([
                 "result": LifecycleSagaExecutionStatus.interrupted.rawValue,
                 "planSHA256": plan.planSHA256
             ])
@@ -1831,7 +1832,7 @@ public struct LifecycleSagaExecutor: Sendable {
             checkpoint: checkpoint,
             hint: hint,
             updatedAt: clock.now(),
-            metadata: try jsonObject(metadata)
+            metadata: try Self.json(metadata)
         )
         return result(
             status: .safeHold,
@@ -1851,7 +1852,8 @@ public struct LifecycleSagaExecutor: Sendable {
         checkpoint: String,
         hint: String,
         updatedAt: String,
-        metadata: String
+        metadata: String,
+        clusterAssignmentNode: UUID? = nil
     ) throws {
         guard let expectedOwner = group.lockOwner,
               let current = try store.operationGroups.load(id: group.id),
@@ -1872,7 +1874,8 @@ public struct LifecycleSagaExecutor: Sendable {
             checkpoint: checkpoint,
             manualRecoveryHintRedacted: hint,
             updatedAt: updatedAt,
-            metadataJSONRedacted: metadata
+            metadataJSONRedacted: metadata,
+            clusterAssignmentNode: clusterAssignmentNode
         )
     }
 
@@ -1919,9 +1922,4 @@ public struct LifecycleSagaExecutor: Sendable {
             recoveryReasonCode: reasonCode
         )
     }
-
-    private func jsonObject(_ object: [String: Any]) throws -> String {
-        try Self.json(object)
-    }
-
 }

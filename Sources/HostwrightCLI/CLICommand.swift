@@ -241,6 +241,7 @@ public enum CLICommand: Equatable, Sendable {
     case clusterSecretPolicy(ClusterSecretPolicyOptions)
     case clusterRecoveryStatus(output: CLIOutputFormat)
     case clusterRecoveryChange(ClusterRecoveryChange)
+    case clusterWorkerEvents(ClusterWorkerEventsOptions)
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeRemove(ClusterNodeRemoveOptions)
@@ -2729,49 +2730,6 @@ public enum CLICommand: Equatable, Sendable {
             manifestPath: manifestPath,
             output: output
         ))
-    }
-}
-
-public enum EventSortOrder: String, Equatable, Sendable {
-    case ascending = "asc"
-    case descending = "desc"
-}
-
-public struct EventFilters: Equatable, Sendable {
-    public let type: String?
-    public let serviceName: String?
-    public let severity: StateEventSeverity?
-    public let limit: Int?
-    public let sort: EventSortOrder
-
-    public init(type: String? = nil, serviceName: String? = nil, severity: StateEventSeverity? = nil, limit: Int? = nil, sort: EventSortOrder = .ascending) {
-        self.type = type
-        self.serviceName = serviceName
-        self.severity = severity
-        self.limit = limit
-        self.sort = sort
-    }
-}
-
-public struct EventStreamCLIOptions: Equatable, Sendable {
-    public static let defaultTimeoutSeconds = 30
-    public static let maximumTimeoutSeconds = 300
-
-    public let cursor: String?
-    public let watch: Bool
-    public let timeoutSeconds: Int
-    public let clusterOnly: Bool
-
-    public init(
-        cursor: String? = nil,
-        watch: Bool = false,
-        timeoutSeconds: Int = EventStreamCLIOptions.defaultTimeoutSeconds,
-        clusterOnly: Bool = false
-    ) {
-        self.cursor = cursor
-        self.watch = watch
-        self.timeoutSeconds = timeoutSeconds
-        self.clusterOnly = clusterOnly
     }
 }
 

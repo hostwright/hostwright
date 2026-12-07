@@ -536,8 +536,12 @@ enum DaemonClusterHeartbeats {
                                 assignmentGenerations: request.assignmentGenerations, authority: authority, imageTrust: request.imageTrust
                             ).planSHA256
                         } catch SchedulerAdmissionError.insufficientCapacity(let node, _, _) where node == request.targetNodeUUID {
+                            _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                            try store.events.recordClusterPlanningRefusal(operation: request.operationUUID, worker: node, reason: .insufficientCapacity)
                             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .insufficientCapacity)
                         } catch LifecycleCommandRunnerError.invalidLocalImageEvidence, LifecycleCommandRunnerError.missingLocalImage {
+                            _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                            try store.events.recordClusterPlanningRefusal(operation: request.operationUUID, worker: request.targetNodeUUID, reason: .imageUnavailable)
                             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .imageUnavailable)
                         }
                     }
@@ -599,6 +603,20 @@ enum DaemonClusterHeartbeats {
                     return try await collector.collect(
                         request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority
                     )
+                },
+                collectEvents: { request, handoff in
+                    guard request.targetNodeUUID == credential.nodeUUID,
+                          handoff.clusterID == ClusterID(uuid: credential.clusterUUID),
+                          handoff.nodeID == ClusterNodeID(uuid: credential.controlNodeUUID),
+                          try transport.isCurrent(membership: membership, rotation: rotation) else {
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    }
+                    do {
+                        let page = try ClusterRemoteEventPage.readWorker(store: store, node: credential.nodeUUID, after: request.after)
+                        return .page(page)
+                    } catch ClusterRemoteEventError.eventDigestMismatch {
+                        return .cursorIntegrityMismatch
+                    }
                 },
                 acceptedGeneration: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)

@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 
 package struct ClusterInitialUpJournal: Sendable {
     package struct Options: Codable, Equatable, Sendable {
@@ -130,7 +131,10 @@ package struct ClusterInitialUpJournal: Sendable {
                         .text(inputs.canonicalPlacementMapJSON), .text(try Self.encode(options)),
                         .text(try Self.encodeOutcomes(outcomes))
                     ])
-                for (node, binding) in assignments {
+                let context = ClusterOperationContext(clusterOperationUUID: operation)
+                let decision = try EventLedger.clusterRecord(.placementDecided, operation: context, nodeUUID: authority.controlNodeUUID)
+                try EventLedger.insert(decision.redacted(), on: connection)
+                for (node, binding) in assignments.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
                     try connection.run("""
                         INSERT INTO cluster_assignments (
                             assignment_uuid, cluster_operation_uuid, project_uuid, node_uuid, generation, fencing_token,
@@ -141,6 +145,8 @@ package struct ClusterInitialUpJournal: Sendable {
                             .int64(binding.generation), Self.key(binding.fencingToken), .text(binding.placementMapSHA256),
                             .text(binding.manifestSHA256), .text(binding.nodePlanSHA256)
                         ])
+                    let planned = try EventLedger.clusterRecord(.assignmentPlanned, operation: context, nodeUUID: node)
+                    try EventLedger.insert(planned.redacted(), on: connection)
                 }
                 return Entry(operationUUID: operation, projectUUID: project, planSHA256: planSHA256,
                              inputs: inputs, options: options, assignments: assignments, outcomes: outcomes)
@@ -283,7 +289,8 @@ package struct ClusterInitialUpJournal: Sendable {
     }
 
     package func record(
-        operation: UUID, project: UUID, node: UUID, outcome: Outcome, authority: ClusterWorkerRemovalAuthority
+        operation: UUID, project: UUID, node: UUID, outcome: Outcome, authority: ClusterWorkerRemovalAuthority,
+        latencyMilliseconds: UInt64? = nil
     ) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
@@ -314,6 +321,10 @@ package struct ClusterInitialUpJournal: Sendable {
                 try connection.run("""
                     UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?
                     """, bindings: [.text(try Self.encode(outcomes)), Self.key(operation)])
+                if outcome.status == .executed {
+                    try EventLedger.insertAssignmentCompletion(operation: operation, node: node, timestamp: Date(),
+                        latencyMilliseconds: latencyMilliseconds, on: connection)
+                }
             }
         }
     }
@@ -494,9 +505,11 @@ extension ClusterInitialUpJournal {
 
     package func recordTeardownReceipt(
         operation: UUID, wave: Int, node: UUID, binding: ClusterAssignmentBinding, placements: Set<UUID>,
-        leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil
+        leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil,
+        latencyMilliseconds: UInt64? = nil
     ) throws -> Teardown {
-        guard schedule.waves.indices.contains(wave), let now = ClusterNodeRepository.milliseconds(Date()) else {
+        let timestamp = Date()
+        guard schedule.waves.indices.contains(wave), let now = ClusterNodeRepository.milliseconds(timestamp) else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         let receipts = schedule.waves[wave].filter { $0.nodeUUID == node }
@@ -518,10 +531,13 @@ extension ClusterInitialUpJournal {
                 let progress = TeardownProgress(nextWave: wave + (advance ? 1 : 0),
                                                 verifiedNodes: advance ? [] : verified.sorted { $0.uuidString < $1.uuidString })
                 let pending = try progress.pendingNodes(in: schedule)
-                for (completed, prior) in saved.entry.outcomes where prior.status != .executed && !pending.contains(completed) {
+                for (completed, prior) in saved.entry.outcomes.sorted(by: { $0.key.uuidString < $1.key.uuidString })
+                    where prior.status != .executed && !pending.contains(completed) {
                     try connection.run("""
                         UPDATE cluster_assignments SET state = 'executed' WHERE cluster_operation_uuid = ? AND node_uuid = ?
                         """, bindings: [Self.key(operation), Self.key(completed)])
+                    try EventLedger.insertAssignmentCompletion(operation: operation, node: completed, timestamp: timestamp,
+                        latencyMilliseconds: completed == node ? latencyMilliseconds : nil, on: connection)
                 }
                 try connection.run("""
                     UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?

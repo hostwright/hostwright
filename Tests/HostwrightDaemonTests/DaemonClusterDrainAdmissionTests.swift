@@ -18,6 +18,14 @@ import XCTest
 
 final class DaemonClusterDrainAdmissionTests: XCTestCase {
     func testDrainPreviewRequiresFreshReadinessFromTheSurvivingWorker() async throws {
+        try await exerciseDrain(progressive: false)
+    }
+
+    func testProgressiveDrainRecoversAcrossWorkerReceiptLoss() async throws {
+        try await exerciseDrain(progressive: true)
+    }
+
+    private func exerciseDrain(progressive: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-drain-admission-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -275,6 +283,143 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                                            outcome: .init(status: .executed, result: "succeeded"), authority: source.authority)
                     }
                 }
+                let authorizer = DaemonClusterInitialUpAuthorization(store: control,
+                    rbac: RBACAuthorizationEngine(repository: control.rbac), admission: AdmissionPolicyEngine(repository: control.admission))
+                if progressive {
+                    let partialManifest = try ManifestValidator.validated("""
+                        version: 3
+                        project: drain-partial
+                        services:
+                          web:
+                            image: local/web:latest
+                            replicas: 3
+                            resources:
+                              requests: {cpus: 1, memory: 256MiB}
+                              limits: {cpus: 1, memory: 256MiB}
+                            scheduling:
+                              disruption: {minAvailable: 2}
+                          bystander:
+                            image: local/bystander:latest
+                            resources:
+                              requests: {cpus: 1, memory: 256MiB}
+                              limits: {cpus: 1, memory: 256MiB}
+                        """)
+                    let partialPlacement = ClusterPlacementMap(projectUUID: partialProject, replicas: [
+                        .init(serviceName: "web", replicaIndex: 0, nodeUUID: source.workerID, epoch: 1),
+                        .init(serviceName: "web", replicaIndex: 1, nodeUUID: source.workerID, epoch: 1),
+                        .init(serviceName: "web", replicaIndex: 2, nodeUUID: survivor.workerID, epoch: 1),
+                        .init(serviceName: "bystander", replicaIndex: 0, nodeUUID: peer.workerID, epoch: 1),
+                    ])
+                    let partialInputs = try ClusterAssignmentRecoveryInputs(
+                        canonicalManifest: ManifestCanonicalEncoder.encode(partialManifest),
+                        canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(partialPlacement), as: UTF8.self)
+                    )
+                    let partialAssignments = try Dictionary(uniqueKeysWithValues: enrolled.map { worker in
+                        let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: partialProject, generation: 1,
+                            fencingToken: UUID(), inputs: partialInputs)
+                        return (worker.workerID, try offer.confirmed(nodePlanSHA256: plan))
+                    })
+                    let peerPlan = String(repeating: "f", count: 64)
+                    try await peer.withSession(workerStore: peerStore, planSlice: { request, _ in
+                        XCTAssertEqual(request.command, .stop)
+                        XCTAssertEqual(request.supersededStop?.retainsLocalPlacements, true)
+                        let offer = try XCTUnwrap(request.offer)
+                        XCTAssertEqual(offer.projectUUID, partialProject)
+                        let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(offer.inputs.canonicalPlacementMapJSON.utf8))
+                        XCTAssertEqual(map.replicas.filter { $0.nodeUUID == peer.workerID },
+                                       partialPlacement.replicas.filter { $0.nodeUUID == peer.workerID })
+                        return peerPlan
+                    }, executeSlice: { request, confirmation, _, requireLive in
+                        try requireLive()
+                        XCTAssertEqual(request.command, .stop)
+                        XCTAssertEqual(request.supersededStop?.retainsLocalPlacements, true)
+                        XCTAssertEqual(confirmation, peerPlan)
+                        let attempt = peerVerifications.withLock { operations -> Int? in
+                            guard !operations.contains(request.operationUUID) else { return nil }
+                            operations.append(request.operationUUID)
+                            return operations.count
+                        }
+                        if attempt == 1 { throw DrainFixtureError.lostPeerReceipt }
+                        return .init(status: attempt == nil ? .alreadySucceeded : .succeeded,
+                                     operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
+                    }, pressureProbe: DrainTestHostPressure()) { peerSession, peerTimeout in
+                        _ = try await register(peer, session: peerSession, timeout: peerTimeout)
+                        let partialPins = try Dictionary(uniqueKeysWithValues: enrolled.map { worker in
+                            let node = try XCTUnwrap(roster.load(nameOrUUID: worker.workerID.uuidString))
+                            return (worker.workerID, ClusterNodeRepository.PlacementPin(name: node.name,
+                                metadataDigest: try XCTUnwrap(node.placementMetadataDigest()), report: try XCTUnwrap(node.capacity)))
+                        })
+                        try recordDeployment(UUID(), project: partialProject, inputs: partialInputs, assignments: partialAssignments, placementPins: partialPins)
+                        try roster.metadata.setCordoned(true, to: source.workerID)
+                        try roster.metadata.setCordoned(true, to: peer.workerID)
+                        func charged(on node: UUID) throws -> Int {
+                            let usage = try journal.placementUsage(on: [node], excluding: UUID(), authority: source.authority)
+                            return try usage.filter { $0.projectUUID == partialProject }.map { item in
+                                let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(item.inputs.canonicalPlacementMapJSON.utf8))
+                                return map.replicas.count { $0.nodeUUID == node }
+                            }.reduce(0, +)
+                        }
+                        for wave in 1...2 {
+                            let partial = try await drain.preview(project: partialProject, node: source.workerID, output: .json)
+                            let partialBody = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(partial.standardOutput.utf8)) as? [String: Any])
+                            XCTAssertEqual(partial.exitCode, 0)
+                            XCTAssertEqual((partialBody["held"] as? [[String: Any]])?.count, wave == 1 ? 1 : 0)
+                            XCTAssertEqual((partialBody["destinations"] as? [[String: Any]])?.count, 1)
+                            let digest = try XCTUnwrap(partialBody["drainPlanSHA256"] as? String)
+                            let route = try CLIControlRoute.classify(arguments: ["node", "drain", source.workerID.uuidString, "--project",
+                                partialProject.uuidString, "--confirm-plan", digest, "--json"])
+                                .withAuthorizationScope(.init(projectIdentifier: partialProject.uuidString.lowercased(),
+                                                              resourceIdentifier: source.workerID.uuidString.lowercased()))
+                            let request = ControlRequestEnvelope(requestID: "drain-wave-\(wave)", operation: route.operation,
+                                                                 timeoutMilliseconds: 15_000, body: route.requestBody())
+                            let fence = try authorizer.drainFence(project: partialProject, node: source.workerID, digest: digest,
+                                                                 caller: .init(request: request, actor: subject))
+                            for attempt in 0..<(wave == 1 ? 4 : 2) {
+                                let controller = DaemonClusterDrainAdmission(store: SQLiteStateStore(configuration: control.configuration), links: links)
+                                let applied: CLIRunResult
+                                do {
+                                    applied = try await controller.confirm(project: partialProject, node: source.workerID, digest: digest,
+                                                                           output: .json, operatorFence: fence)
+                                } catch {
+                                    XCTFail("Progressive drain wave \(wave), attempt \(attempt + 1) failed: \(error)")
+                                    throw error
+                                }
+                                if wave == 1, attempt < 2 {
+                                    XCTAssertNotEqual(applied.exitCode, 0)
+                                    XCTAssertEqual(waveStarts.withLock { $0.count }, 0)
+                                    XCTAssertEqual(try journal.load(project: partialProject)?.assignments, partialAssignments)
+                                    XCTAssertEqual(try charged(on: source.workerID), 2 - attempt)
+                                    XCTAssertEqual(try charged(on: peer.workerID), 1)
+                                    continue
+                                }
+                                XCTAssertEqual(applied.exitCode, 0, applied.standardOutput)
+                                let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(applied.standardOutput.utf8)) as? [String: Any])
+                                XCTAssertEqual(result["remainingSourceReplicas"] as? Int, 2 - wave)
+                            }
+                            let active = try XCTUnwrap(journal.load(project: partialProject))
+                            XCTAssertEqual(active.assignments[source.workerID]?.generation, wave == 1 ? 2 : nil)
+                            XCTAssertEqual(active.assignments[survivor.workerID]?.generation, Int64(wave + 1))
+                            XCTAssertEqual(active.assignments[peer.workerID]?.generation, Int64(wave + 1))
+                            XCTAssertEqual(try charged(on: source.workerID), 2 - wave)
+                            XCTAssertEqual(try charged(on: peer.workerID), 1)
+                            XCTAssertEqual(waveStops.withLock { $0.count }, wave)
+                            XCTAssertEqual(waveStarts.withLock { $0.count }, wave)
+                            XCTAssertEqual(peerVerifications.withLock { $0.count }, wave)
+                            let stopOperation = try XCTUnwrap(waveStops.withLock { $0.last })
+                            let completions = try control.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                                .compactMap(ClusterEventPayload.decode)
+                            let stops = completions.filter { $0.clusterOperationUUID == stopOperation && $0.nodeUUID == source.workerID }
+                            XCTAssertEqual(stops.map(\.nodeUUID), [source.workerID])
+                            let starts = completions.filter { $0.clusterOperationUUID == active.operationUUID && $0.nodeUUID != source.workerID }
+                            XCTAssertEqual(starts.count, 2)
+                            XCTAssertEqual(Set(starts.map(\.nodeUUID)), [survivor.workerID, peer.workerID])
+                            XCTAssertTrue((stops + starts).allSatisfy { $0.assignmentLatencyMilliseconds != nil })
+                        }
+                        XCTAssertEqual(staleWaveReadiness.withLock { $0 }, 1)
+                    }
+                    return
+                }
+
                 try recordDeployment(operation, project: project, inputs: inputs, assignments: assignments)
                 let saved = try XCTUnwrap(journal.load(project: project))
                 let protectedProject = UUID()
@@ -512,8 +657,6 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                                                                      resourceIdentifier: source.workerID.uuidString.lowercased()))
                 let envelope = ControlRequestEnvelope(requestID: "drain-confirm", operation: scoped.operation,
                                                       timeoutMilliseconds: 15_000, body: scoped.requestBody())
-                let authorizer = DaemonClusterInitialUpAuthorization(store: control,
-                    rbac: RBACAuthorizationEngine(repository: control.rbac), admission: AdmissionPolicyEngine(repository: control.admission))
                 let caller = ClusterLifecycleCaller(request: envelope, actor: subject)
                 let fence = try authorizer.drainFence(project: project, node: source.workerID, digest: exact, caller: caller)
                 XCTAssertThrowsError(try authorizer.drainFence(project: project, node: survivor.workerID, digest: exact, caller: caller))
@@ -572,132 +715,6 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                 XCTAssertEqual(stopExecutions.withLock { $0 }, 2)
                 XCTAssertEqual(destinationExecutions.withLock { $0 }, 1)
                 XCTAssertNoThrow(try roster.metadata.setCordoned(false, to: source.workerID))
-
-                let partialManifest = try ManifestValidator.validated("""
-                    version: 3
-                    project: drain-partial
-                    services:
-                      web:
-                        image: local/web:latest
-                        replicas: 3
-                        resources:
-                          requests: {cpus: 1, memory: 256MiB}
-                          limits: {cpus: 1, memory: 256MiB}
-                        scheduling:
-                          disruption: {minAvailable: 2}
-                      bystander:
-                        image: local/bystander:latest
-                        resources:
-                          requests: {cpus: 1, memory: 256MiB}
-                          limits: {cpus: 1, memory: 256MiB}
-                    """)
-                let partialPlacement = ClusterPlacementMap(projectUUID: partialProject, replicas: [
-                    .init(serviceName: "web", replicaIndex: 0, nodeUUID: source.workerID, epoch: 1),
-                    .init(serviceName: "web", replicaIndex: 1, nodeUUID: source.workerID, epoch: 1),
-                    .init(serviceName: "web", replicaIndex: 2, nodeUUID: survivor.workerID, epoch: 1),
-                    .init(serviceName: "bystander", replicaIndex: 0, nodeUUID: peer.workerID, epoch: 1),
-                ])
-                let partialInputs = try ClusterAssignmentRecoveryInputs(
-                    canonicalManifest: ManifestCanonicalEncoder.encode(partialManifest),
-                    canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(partialPlacement), as: UTF8.self)
-                )
-                let partialAssignments = try Dictionary(uniqueKeysWithValues: enrolled.map { worker in
-                    let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: partialProject, generation: 1,
-                        fencingToken: UUID(), inputs: partialInputs)
-                    return (worker.workerID, try offer.confirmed(nodePlanSHA256: plan))
-                })
-                let peerPlan = String(repeating: "f", count: 64)
-                try await peer.withSession(workerStore: peerStore, planSlice: { request, _ in
-                    XCTAssertEqual(request.command, .stop)
-                    XCTAssertEqual(request.supersededStop?.retainsLocalPlacements, true)
-                    let offer = try XCTUnwrap(request.offer)
-                    XCTAssertEqual(offer.projectUUID, partialProject)
-                    let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(offer.inputs.canonicalPlacementMapJSON.utf8))
-                    XCTAssertEqual(map.replicas.filter { $0.nodeUUID == peer.workerID },
-                                   partialPlacement.replicas.filter { $0.nodeUUID == peer.workerID })
-                    return peerPlan
-                }, executeSlice: { request, confirmation, _, requireLive in
-                    try requireLive()
-                    XCTAssertEqual(request.command, .stop)
-                    XCTAssertEqual(request.supersededStop?.retainsLocalPlacements, true)
-                    XCTAssertEqual(confirmation, peerPlan)
-                    let attempt = peerVerifications.withLock { operations -> Int? in
-                        guard !operations.contains(request.operationUUID) else { return nil }
-                        operations.append(request.operationUUID)
-                        return operations.count
-                    }
-                    if attempt == 1 { throw DrainFixtureError.lostPeerReceipt }
-                    return .init(status: attempt == nil ? .alreadySucceeded : .succeeded,
-                                 operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
-                }, pressureProbe: DrainTestHostPressure()) { peerSession, peerTimeout in
-                    _ = try await register(peer, session: peerSession, timeout: peerTimeout)
-                    let partialPins = try Dictionary(uniqueKeysWithValues: enrolled.map { worker in
-                        let node = try XCTUnwrap(roster.load(nameOrUUID: worker.workerID.uuidString))
-                        return (worker.workerID, ClusterNodeRepository.PlacementPin(name: node.name,
-                            metadataDigest: try XCTUnwrap(node.placementMetadataDigest()), report: try XCTUnwrap(node.capacity)))
-                    })
-                    try recordDeployment(UUID(), project: partialProject, inputs: partialInputs, assignments: partialAssignments, placementPins: partialPins)
-                    try roster.metadata.setCordoned(true, to: source.workerID)
-                    try roster.metadata.setCordoned(true, to: peer.workerID)
-                    func charged(on node: UUID) throws -> Int {
-                        let usage = try journal.placementUsage(on: [node], excluding: UUID(), authority: source.authority)
-                        return try usage.filter { $0.projectUUID == partialProject }.map { item in
-                            let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(item.inputs.canonicalPlacementMapJSON.utf8))
-                            return map.replicas.count { $0.nodeUUID == node }
-                        }.reduce(0, +)
-                    }
-                    for wave in 1...2 {
-                        let partial = try await resumed.preview(project: partialProject, node: source.workerID, output: .json)
-                        let partialBody = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(partial.standardOutput.utf8)) as? [String: Any])
-                        XCTAssertEqual(partial.exitCode, 0)
-                        XCTAssertEqual((partialBody["held"] as? [[String: Any]])?.count, wave == 1 ? 1 : 0)
-                        XCTAssertEqual((partialBody["destinations"] as? [[String: Any]])?.count, 1)
-                        let digest = try XCTUnwrap(partialBody["drainPlanSHA256"] as? String)
-                        let route = try CLIControlRoute.classify(arguments: ["node", "drain", source.workerID.uuidString, "--project",
-                            partialProject.uuidString, "--confirm-plan", digest, "--json"])
-                            .withAuthorizationScope(.init(projectIdentifier: partialProject.uuidString.lowercased(),
-                                                          resourceIdentifier: source.workerID.uuidString.lowercased()))
-                        let request = ControlRequestEnvelope(requestID: "drain-wave-\(wave)", operation: route.operation,
-                                                             timeoutMilliseconds: 15_000, body: route.requestBody())
-                        let fence = try authorizer.drainFence(project: partialProject, node: source.workerID, digest: digest,
-                                                             caller: .init(request: request, actor: subject))
-                        for attempt in 0..<(wave == 1 ? 4 : 2) {
-                            let controller = DaemonClusterDrainAdmission(store: SQLiteStateStore(configuration: control.configuration), links: links)
-                            let applied = try await controller.confirm(project: partialProject, node: source.workerID, digest: digest,
-                                                                       output: .json, operatorFence: fence)
-                            if wave == 1, attempt < 2 {
-                                XCTAssertNotEqual(applied.exitCode, 0)
-                                XCTAssertEqual(waveStarts.withLock { $0.count }, 0)
-                                XCTAssertEqual(try journal.load(project: partialProject)?.assignments, partialAssignments)
-                                XCTAssertEqual(try charged(on: source.workerID), 2 - attempt)
-                                XCTAssertEqual(try charged(on: peer.workerID), 1)
-                                continue
-                            }
-                            XCTAssertEqual(applied.exitCode, 0, applied.standardOutput)
-                            let result = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(applied.standardOutput.utf8)) as? [String: Any])
-                            XCTAssertEqual(result["remainingSourceReplicas"] as? Int, 2 - wave)
-                        }
-                        let active = try XCTUnwrap(journal.load(project: partialProject))
-                        XCTAssertEqual(active.assignments[source.workerID]?.generation, wave == 1 ? 2 : nil)
-                        XCTAssertEqual(active.assignments[survivor.workerID]?.generation, Int64(wave + 1))
-                        XCTAssertEqual(active.assignments[peer.workerID]?.generation, Int64(wave + 1))
-                        XCTAssertEqual(try charged(on: source.workerID), 2 - wave)
-                        XCTAssertEqual(try charged(on: peer.workerID), 1)
-                        XCTAssertEqual(waveStops.withLock { $0.count }, wave)
-                        XCTAssertEqual(waveStarts.withLock { $0.count }, wave)
-                        XCTAssertEqual(peerVerifications.withLock { $0.count }, wave)
-                        let stopOperation = try XCTUnwrap(waveStops.withLock { $0.last })
-                        let completions = try control.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
-                            .compactMap(ClusterEventPayload.decode)
-                        let stops = completions.filter { $0.clusterOperationUUID == stopOperation && $0.nodeUUID == source.workerID }
-                        XCTAssertEqual(stops.map(\.nodeUUID), [source.workerID])
-                        let starts = completions.filter { $0.clusterOperationUUID == active.operationUUID && $0.nodeUUID != source.workerID }
-                        XCTAssertEqual(starts.count, 2)
-                        XCTAssertEqual(Set(starts.map(\.nodeUUID)), [survivor.workerID, peer.workerID])
-                        XCTAssertTrue((stops + starts).allSatisfy { $0.assignmentLatencyMilliseconds != nil })
-                    }
-                    XCTAssertEqual(staleWaveReadiness.withLock { $0 }, 1)
-                }
             }
         }
     }

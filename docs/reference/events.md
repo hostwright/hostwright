@@ -81,6 +81,8 @@ Each ledger records one event per worker and recovery without listing workloads.
 Retention and integrity notices carry the UUID of the authenticated link that
 reported the problem in both local ledgers. The worker records one notice per
 link and cursor. The controller keeps the first notice for that worker and cursor.
+Retained event requests and replies carry the same link UUID. An older worker
+can still serve event pages using the original wire format.
 When the controller retires a link, its disconnect record includes any payload
 bytes exchanged since the last sample. A new connection clears the previous
 link's open-stream sample, even if the previous link has no disconnect record.

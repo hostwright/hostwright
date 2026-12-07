@@ -543,25 +543,27 @@ final class DaemonClusterLifecycleCommand: Sendable {
         let requireAuthorization: @Sendable () throws -> Void = { [authorization] in
             _ = try authorization?.require(entry)
         }
-        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, requireAuthorization: requireAuthorization,
-            executeControl: { request, binding in
-                guard let controlEnvironment = self.controlEnvironment, let path = entry.options.controlManifestPath else {
-                    throw ClusterAssignmentStateError.invalidAuthority
-                }
-                let local = ClusterWorkerLifecyclePlanning(environment: controlEnvironment(entry.options.subject))
-                let localOptions = LifecycleCLIOptions(command: .up, manifestPath: path, confirmationPlanSHA256: binding.nodePlanSHA256,
+        let control: DaemonClusterWorkerLifecycleDispatch.ControlCallbacks?
+        if let controlEnvironment, let path = entry.options.controlManifestPath {
+            let environment = controlEnvironment(entry.options.subject)
+            let local = ClusterWorkerLifecyclePlanning(environment: environment)
+            let collector = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
+            control = .init(collect: { targets, binding, operation in
+                try await collector.collectControlUp(targets, binding: binding, operation: operation, authority: authority,
+                                                     authorize: requireAuthorization)
+            }, execute: { request, binding, evidence in
+                let options = LifecycleCLIOptions(command: .up, manifestPath: path, confirmationPlanSHA256: binding.nodePlanSHA256,
                     dryRun: false, timeoutSeconds: entry.options.timeoutSeconds, parallelism: entry.options.parallelism)
-                let result = try await local.executeControlUp(options: localOptions, binding: binding, operationUUID: request.operationUUID,
-                    assignmentGenerations: request.assignmentGenerations, authority: authority, authorize: requireAuthorization)
-                let status: ClusterWorkerExecuteSliceResult.Status = switch result.status {
-                case .succeeded: .succeeded
-                case .alreadySucceeded: .alreadySucceeded
-                case .compensated: .compensated
-                case .interrupted: .interrupted
-                case .safeHold: .safeHold
-                }
-                return .init(status: status, operationUUID: request.operationUUID, nodePlanSHA256: result.planSHA256)
-            }) { reported, _, latencyMilliseconds in
+                let result = try await local.executeControlUp(options: options, binding: binding, operationUUID: request.operationUUID,
+                    assignmentGenerations: request.assignmentGenerations, authority: authority, controlEvidence: evidence,
+                    authorize: requireAuthorization)
+                return try DaemonWorkerLifecycleExecution.sliceResult(result, operation: request.operationUUID, store: self.store)
+            })
+        } else {
+            control = nil
+        }
+        let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous,
+                                         requireAuthorization: requireAuthorization, control: control) { reported, _, latencyMilliseconds in
             try journal.record(operation: entry.operationUUID, project: entry.projectUUID, node: reported.nodeUUID,
                                outcome: reported.journalOutcome, authority: authority, latencyMilliseconds: latencyMilliseconds)
         }
@@ -583,7 +585,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private func execute(
         _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome],
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
-        executeControl: ((ClusterWorkerPlanSliceRequest, ClusterAssignmentBinding) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        control: DaemonClusterWorkerLifecycleDispatch.ControlCallbacks? = nil,
         record: (NodeOutcome, [NodeOutcome], UInt64?) throws -> Void
     ) async throws -> [NodeOutcome] {
         guard Set(previous.map(\.nodeUUID)).count == previous.count else { throw ClusterAssignmentStateError.invalidBinding }
@@ -593,7 +595,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             outcome.waitingPlacementID.map { (outcome.nodeUUID, $0) }
         })
         _ = try await dispatch.execute(preview, confirmation: digest, completed: completed, waiting: waiting,
-                                       requireAuthorization: requireAuthorization, executeControl: executeControl) { outcome in
+                                       requireAuthorization: requireAuthorization, control: control) { outcome in
             let reported = NodeOutcome(nodeUUID: outcome.nodeUUID, status: outcome.result?.status.rawValue ?? "unconfirmed",
                                        waitingPlacementID: outcome.result?.waitingPlacementID)
             outcomes[outcome.nodeUUID] = reported

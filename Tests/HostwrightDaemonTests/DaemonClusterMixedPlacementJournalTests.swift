@@ -166,12 +166,15 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
                 serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
             try links.register(link, repository: repository)
             defer { links.discard(link) }
-            let first = try await dispatch.execute(restored, confirmation: digest, executeControl: { request, binding in
+            let first = try await dispatch.execute(restored, confirmation: digest, control: .init(collect: { _, _, _ in
+                XCTFail("Independent replicas need no dependency evidence.")
+                throw ClusterDependencyFactError.invalidFact
+            }, execute: { request, binding, _ in
                 XCTAssertEqual(request.targetNodeUUID, controlNode)
                 XCTAssertEqual(binding, local)
                 effects.withLock { $0.append(request.targetNodeUUID) }
                 return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: binding.nodePlanSHA256)
-            }) { outcome in
+            })) { outcome in
                 XCTAssertEqual(outcome.result?.status, .succeeded)
                 try complete(outcome.nodeUUID)
             }

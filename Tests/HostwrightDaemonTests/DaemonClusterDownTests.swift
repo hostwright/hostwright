@@ -14,7 +14,7 @@ import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterDownTests: XCTestCase {
-    private enum Scenario { case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, controlDependency }
+    private enum Scenario { case down, retiredDependency, retainedStatus, changedStatusAuthorization, unavailableStatus, changedControlManifestPath }
     private enum StatusSample { case current, unavailable(Int64), earlier(Int64) }
 
     func testConfirmedDownResumesAReopenedControllerAfterTheFirstWorkerLosesItsReply() async throws {
@@ -37,8 +37,8 @@ final class DaemonClusterDownTests: XCTestCase {
         try await exerciseDown(.unavailableStatus)
     }
 
-    func testMixedDownRejectsControlWorkerDependenciesBeforeDispatch() async throws {
-        try await exerciseDown(.controlDependency)
+    func testMixedDownRejectsChangedControlManifestPathBeforeDispatch() async throws {
+        try await exerciseDown(.changedControlManifestPath)
     }
 
     private func exerciseDown(_ scenario: Scenario = .down) async throws {
@@ -57,7 +57,7 @@ final class DaemonClusterDownTests: XCTestCase {
         let actor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: code.codeDirectoryHash)
         let workers = try MeasuredWorkerLink.makeWorkers(controlStore: store, count: 2)
         let authority = workers[0].authority
-        let controlPath = scenario == .controlDependency ? root.appendingPathComponent("hostwright.yaml").path : nil
+        let controlPath = scenario == .changedControlManifestPath ? root.appendingPathComponent("hostwright.yaml").path : nil
         let links = DaemonClusterControlLinks()
         let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-cluster-down")))
         let manifestText = """
@@ -97,19 +97,18 @@ final class DaemonClusterDownTests: XCTestCase {
                             nodes: placedNodes, authority: authority, controlPath: controlPath, digest: previousDigest)
         if let controlPath {
             let command = DaemonClusterDownCommand(store: store, dispatch: .init(repository: .init(store: store), links: links),
-                authorization: nil, controlEnvironment: { _ in preconditionFailure("Teardown must reject the graph before compiling a slice.") })
+                authorization: nil, controlEnvironment: { _ in preconditionFailure("Teardown must reject the changed path before compiling a slice.") })
             let route = try CLIControlRoute.classify(arguments: ["down", "hostwright.yaml", "--cluster", "--dry-run"])
                 .withWorkingDirectory(root.path)
             let caller = ClusterLifecycleCaller(request: .init(requestID: UUID().uuidString.lowercased(), operation: route.operation,
                                                               body: route.requestBody()), actor: actor)
             XCTAssertEqual(try daemonClusterControlManifestPath("hostwright.yaml", caller: caller), controlPath)
             do {
-                _ = try await command.run(.init(command: .down, dryRun: true, cluster: true),
+                _ = try await command.run(.init(command: .down, manifestPath: "another.yaml", dryRun: true, cluster: true),
                                           text: manifestText, subject: subject, caller: caller)
-                XCTFail("Expected the unsupported dependency to be refused.")
-            } catch let diagnostic as HostwrightDiagnostic {
-                XCTAssertEqual(diagnostic.code, .daemonInvalid)
-                XCTAssertTrue(diagnostic.message.contains("cross-node teardown dependency"))
+                XCTFail("Expected the changed control manifest path to be refused.")
+            } catch let error as ClusterAssignmentStateError {
+                XCTAssertEqual(error, .staleAssignment)
             }
             XCTAssertNil(try ClusterInitialUpJournal(store: store).loadTeardown(project: project, schedule: schedule, authority: authority))
             return

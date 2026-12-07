@@ -4,12 +4,127 @@ import HostwrightControlPlane
 import HostwrightCore
 @testable import HostwrightDaemon
 import HostwrightManifest
-import HostwrightReconciler
+@testable import HostwrightReconciler
 @testable import HostwrightState
 import Synchronization
 import XCTest
 
 final class DaemonClusterReadinessDispatchTests: XCTestCase {
+    func testClusterUpRelaysDependenciesInBothDirectionsAcrossControlBoundary() async throws {
+        try await exerciseMixedDependencyChain(retireSource: false)
+    }
+
+    func testControlWaitDoesNotApplyAfterItsWorkerEvidenceSourceRetires() async throws {
+        try await exerciseMixedDependencyChain(retireSource: true)
+    }
+
+    private func exerciseMixedDependencyChain(retireSource: Bool) async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-control-chain-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try store.migrate()
+        try workerStore.migrate()
+        let worker = try MeasuredWorkerLink(controlStore: store)
+        let authority = worker.authority
+        let control = authority.controlNodeUUID
+        let links = DaemonClusterControlLinks()
+        let repository = ClusterWorkerRemovalRepository(store: store)
+        let dispatch = DaemonClusterWorkerLifecycleDispatch(repository: repository, links: links)
+        let project = UUID()
+        let operation = UUID()
+        let workerHash = String(repeating: "a", count: 64)
+        let manifest = try ManifestValidator.validated("""
+            version: 3
+            project: mixed-chain
+            services:
+              db:
+                image: local/db:latest
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
+              api:
+                image: local/api:latest
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
+                dependsOn: {db: ready}
+              web:
+                image: local/web:latest
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
+                dependsOn: {api: ready}
+            """)
+        let db = ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: worker.workerID, epoch: 1)
+        let api = ClusterReplicaPlacement(serviceName: "api", replicaIndex: 0, nodeUUID: control, epoch: 1)
+        let web = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: worker.workerID, epoch: 1)
+        let dbID = try XCTUnwrap(UUID(uuidString: db.placementID(projectUUID: project)))
+        let apiID = try XCTUnwrap(UUID(uuidString: api.placementID(projectUUID: project)))
+        let webID = try XCTUnwrap(UUID(uuidString: web.placementID(projectUUID: project)))
+        let placements = ClusterPlacementMap(projectUUID: project, replicas: [db, api, web])
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+            canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(placements), as: UTF8.self))
+        let offers = try Dictionary(uniqueKeysWithValues: [worker.workerID, control].map { node in
+            (node, try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(), inputs: inputs))
+        })
+        let controlOffer = try XCTUnwrap(offers[control])
+        let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placements, controlNodeUUID: control)
+        let gates = try graph.lifecycleGates(for: control, projectUUID: project, generations: offers.mapValues(\.generation), direction: .start)
+        let scope = ClusterLifecyclePlanScope(nodeUUID: control, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
+            fencingToken: controlOffer.fencingToken, operationUUID: operation, remoteGates: gates)
+        let localPlan = try LifecyclePlan(command: .up, projectID: "project-mixed-chain", projectName: "mixed-chain",
+            projectResourceUUID: project.uuidString.lowercased(), projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1,
+            manifestSHA256: inputs.manifestSHA256, observationSHA256: workerHash, capabilitySHA256: workerHash, nodes: [], clusterScope: scope)
+        let gate = try XCTUnwrap(gates.first)
+        let state = Mutex((actions: [String](), delivered: false))
+        @Sendable func ready(_ target: ClusterDependencyTarget) -> ClusterDependencyFact {
+            ClusterDependencyFact(clusterOperationUUID: operation, target: target, sequence: 1, state: .ready,
+                observedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1000), resourceUUID: target.placementID, restartVerified: nil)
+        }
+        try await worker.withSession(workerStore: workerStore, planSlice: { _, _ in workerHash }, executeSlice: { request, hash, _, _ in
+            state.withLock { state in
+                if !state.actions.contains("db") { state.actions.append("db") }
+                guard state.delivered else {
+                    return .init(status: .interrupted, operationUUID: request.operationUUID, nodePlanSHA256: hash, waitingPlacementID: webID)
+                }
+                state.actions.append("web")
+                return .init(status: .succeeded, operationUUID: request.operationUUID, nodePlanSHA256: hash)
+            }
+        }, deliverReadiness: { request, _ in
+            XCTAssertEqual(request.facts.map(\.target.placementID), [apiID])
+            state.withLock { $0.delivered = request.facts.first?.state == .ready }
+        }, collectReadiness: { request, _ in
+            XCTAssertEqual(request.targets.map(\.placementID), [dbID])
+            XCTAssertTrue(state.withLock { $0.actions.contains("db") })
+            return request.targets.map(ready)
+        }) { session, _ in
+            let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
+                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
+            try links.register(link, repository: repository)
+            let preview = try await dispatch.preview(offers: offers, operationUUID: operation, command: .up, timeoutSeconds: 30, parallelism: 1) { _, _ in localPlan }
+            let callbacks = DaemonClusterWorkerLifecycleDispatch.ControlCallbacks(collect: { targets, binding, operation in
+                XCTAssertEqual(binding.nodePlanSHA256, localPlan.planSHA256)
+                XCTAssertEqual(operation, scope.operationUUID)
+                XCTAssertEqual(targets.map(\.placementID), [apiID])
+                guard state.withLock({ $0.actions.contains("api") }) else {
+                    return targets.map { target in
+                        ClusterDependencyFact(clusterOperationUUID: operation, target: target, sequence: 1, state: .unavailable,
+                            observedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1000), resourceUUID: nil, restartVerified: nil)
+                    }
+                }
+                return targets.map(ready)
+            }, execute: { _, binding, evidence in
+                try evidence.requireScope(scope)
+                guard try evidence.matches(gate, operation: operation, now: Date()) else {
+                    return .init(status: .interrupted, operationUUID: operation, nodePlanSHA256: binding.nodePlanSHA256, waitingPlacementID: apiID)
+                }
+                if retireSource { links.discard(link) }
+                try evidence.requireCurrent()
+                state.withLock { $0.actions.append("api") }
+                return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: binding.nodePlanSHA256)
+            })
+            let result = try await dispatch.execute(preview, confirmation: preview.commitment.clusterPlanSHA256, control: callbacks)
+            XCTAssertEqual(state.withLock { $0.actions }, retireSource ? ["db"] : ["db", "api", "web"])
+            XCTAssertEqual(result.filter { $0.result?.status == .succeeded }.count, retireSource ? 0 : 2)
+        }
+    }
+
     func testClusterUpRefusesRemoteLegacyHealthBeforeWorkerPlanning() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-remote-health-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

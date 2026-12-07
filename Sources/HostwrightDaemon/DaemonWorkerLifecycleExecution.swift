@@ -32,6 +32,10 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             result = try await executeOrdinary(request, options: options, confirmation: confirmation,
                                                authority: authority, requireLiveSession: requireLiveSession)
         }
+        return try Self.sliceResult(result, operation: request.operationUUID, store: store)
+    }
+
+    static func sliceResult(_ result: LifecycleSagaExecutionResult, operation: UUID, store: SQLiteStateStore) throws -> ClusterWorkerExecuteSliceResult {
         let status: ClusterWorkerExecuteSliceResult.Status = switch result.status {
         case .succeeded: .succeeded
         case .alreadySucceeded: .alreadySucceeded
@@ -54,7 +58,7 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             waitingPlacementID = placement.placementID
         }
         return ClusterWorkerExecuteSliceResult(
-            status: status, operationUUID: request.operationUUID, nodePlanSHA256: result.planSHA256, waitingPlacementID: waitingPlacementID
+            status: status, operationUUID: operation, nodePlanSHA256: result.planSHA256, waitingPlacementID: waitingPlacementID
         )
     }
 

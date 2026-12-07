@@ -80,12 +80,6 @@ final class DaemonClusterDownCommand: Sendable {
                   try daemonClusterControlManifestMatches(previous.options.controlManifestPath, options: options, caller: caller) else {
                 throw ClusterAssignmentStateError.staleAssignment
             }
-            guard !graph.dependencies.contains(where: { edge in
-                edge.dependent.nodeUUID != edge.prerequisite.nodeUUID &&
-                    (edge.dependent.nodeUUID == authority.controlNodeUUID || edge.prerequisite.nodeUUID == authority.controlNodeUUID)
-            }) else {
-                throw HostwrightDiagnostic(code: .daemonInvalid, message: "Control and worker replicas cannot share a cross-node teardown dependency yet.")
-            }
         }
         let requested = ClusterInitialUpJournal.Options(authority: authority, subject: subject,
             timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism, controlManifestPath: previous.options.controlManifestPath)
@@ -208,6 +202,9 @@ final class DaemonClusterDownCommand: Sendable {
                 guard let binding = entry.assignments[node], let prior = previous.assignments[node], let targets = placements[node] else {
                     throw ClusterAssignmentStateError.invalidBinding
                 }
+                let targetsByID = Set(targets.map(\.placementID))
+                let gates = try graph.lifecycleGates(for: node, projectUUID: entry.projectUUID, generations: generations, direction: .teardown)
+                    .filter { targetsByID.contains($0.waitingPlacementID) }
                 if node == authority.controlNodeUUID {
                     let startedAt = ContinuousClock.now
                     guard let controlEnvironment, let manifestPath = entry.options.controlManifestPath else {
@@ -218,9 +215,12 @@ final class DaemonClusterDownCommand: Sendable {
                     let down = ClusterControlDownWave(wave: .init(predecessor: prior, index: wave), schedule: schedule,
                         previousOperation: previous.operationUUID, manifestPath: manifestPath, operatorGeneration: operatorGeneration)
                     do {
+                        guard let dependencies = try await dependencyEvidence(gates, entry: entry, previous: previous, schedule: schedule,
+                            authority: authority, requireAuthorization: requireAuthorization) else { continue }
+                        let evidence = try dependencies.controlEvidence(dispatch: dispatch, authority: authority, authorize: requireAuthorization)
                         let result = try await local.executeControlDown(options: controlOptions(entry.options, digest: binding.nodePlanSHA256),
                             binding: binding, operationUUID: entry.operationUUID, assignmentGenerations: generations, down: down,
-                            authority: authority, authorize: requireAuthorization)
+                            authority: authority, controlEvidence: evidence, authorize: requireAuthorization)
                         guard result.status == .succeeded || result.status == .alreadySucceeded || result.status == .interrupted else { continue }
                         progress = try await ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
                             .recordControlTeardownWave(binding: binding, operation: entry.operationUUID, down: down, authority: authority,
@@ -238,28 +238,31 @@ final class DaemonClusterDownCommand: Sendable {
                 let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: node, operationUUID: entry.operationUUID, offer: offer, command: .down,
                     timeoutSeconds: entry.options.timeoutSeconds, parallelism: entry.options.parallelism, assignmentGenerations: generations,
                     down: .init(predecessor: prior, previousOperationUUID: previous.operationUUID, scheduleSHA256: scheduleSHA256, wave: wave))
-                let targetsByID = Set(targets.map(\.placementID))
-                let gates = try graph.lifecycleGates(for: node, projectUUID: entry.projectUUID, generations: generations, direction: .teardown)
-                    .filter { targetsByID.contains($0.waitingPlacementID) }
                 let link: DaemonClusterControlLinks.Link
                 let observations: [ClusterDependencyFact]
                 let startedAt = ContinuousClock.now
                 do {
                     link = try dispatch.currentLink(node: node, authority: authority)
-                    guard let dependencies = try await dependencyEvidence(gates, entry: entry, authority: authority,
-                                                                           requireAuthorization: requireAuthorization) else { continue }
+                    guard let dependencies = try await dependencyEvidence(gates, entry: entry, previous: previous, schedule: schedule,
+                        authority: authority, requireAuthorization: requireAuthorization) else { continue }
                     let participants = dependencies.sources + [link]
-                    try requireAuthorization()
-                    guard dispatch.links.areCurrent(participants), try Self.areFresh(dependencies.facts) else { continue }
+                    let requireParticipants: @Sendable () throws -> Void = { [dispatch] in
+                        try requireAuthorization()
+                        guard dispatch.links.areCurrent(participants), try Self.areFresh(dependencies.facts) else {
+                            throw ClusterDependencyFactError.unauthorizedSource
+                        }
+                    }
+                    try requireParticipants()
                     let timeout = Duration.seconds(entry.options.timeoutSeconds)
-                    var result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout)
+                    var result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout,
+                                                                     authorize: requireParticipants)
                     try requireAuthorization()
                     if let wait = result.waitingPlacementID, targetsByID.contains(wait) {
                         guard !dependencies.facts.isEmpty, try await deliver(dependencies.facts, to: link, binding: binding,
                             operation: entry.operationUUID, participants: participants, requireAuthorization: requireAuthorization) else { continue }
-                        try requireAuthorization()
-                        guard dispatch.links.areCurrent(participants), try Self.areFresh(dependencies.facts) else { continue }
-                        result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout)
+                        try requireParticipants()
+                        result = try await link.session.executeSlice(request, confirmation: binding.nodePlanSHA256, timeout: timeout,
+                                                                     authorize: requireParticipants)
                     }
                     guard result.status == .succeeded || result.status == .alreadySucceeded ||
                             (result.status == .interrupted && result.waitingPlacementID == nil) else { continue }
@@ -300,14 +303,28 @@ final class DaemonClusterDownCommand: Sendable {
     }
 
     private func dependencyEvidence(
-        _ gates: [ClusterLifecycleDependencyGate], entry: ClusterInitialUpJournal.Entry, authority: ClusterWorkerRemovalAuthority,
+        _ gates: [ClusterLifecycleDependencyGate], entry: ClusterInitialUpJournal.Entry, previous: ClusterInitialUpJournal.Entry,
+        schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority,
         requireAuthorization: @Sendable () throws -> Void
-    ) async throws -> (facts: [ClusterDependencyFact], sources: [DaemonClusterControlLinks.Link])? {
+    ) async throws -> DaemonClusterWorkerLifecycleDispatch.DependencyEvidence? {
         let targets = Dictionary(grouping: Set(gates.map(\.required)), by: \.nodeUUID)
         var facts: [ClusterDependencyFact] = []
         var sources: [DaemonClusterControlLinks.Link] = []
         for (source, requested) in targets.sorted(by: { $0.key.uuidString < $1.key.uuidString }) {
             guard let sourceBinding = entry.assignments[source] else { throw ClusterAssignmentStateError.invalidBinding }
+            if source == authority.controlNodeUUID {
+                guard let controlEnvironment, let predecessor = previous.assignments[source] else {
+                    throw ClusterAssignmentStateError.invalidAuthority
+                }
+                let collector = ClusterAssignedReadinessCollection(store: store, runtime: controlEnvironment(entry.options.subject).runtimeAdapterForProvider)
+                for offset in stride(from: 0, to: requested.count, by: 256) {
+                    let page = Array(requested[offset..<min(offset + 256, requested.count)])
+                    facts += try await collector.collectControlDown(page, binding: sourceBinding, operation: entry.operationUUID,
+                        predecessor: predecessor, previousOperation: previous.operationUUID, schedule: schedule, authority: authority,
+                        authorize: requireAuthorization)
+                }
+                continue
+            }
             let sourceLink = try dispatch.currentLink(node: source, authority: authority)
             let observed = try await collect(requested, from: sourceLink, binding: sourceBinding, operation: entry.operationUUID,
                                              requireAuthorization: requireAuthorization)
@@ -315,12 +332,8 @@ final class DaemonClusterDownCommand: Sendable {
             sources.append(sourceLink)
             facts.append(contentsOf: observed)
         }
-        let byTarget = Dictionary(uniqueKeysWithValues: facts.map { ($0.target, $0) })
-        guard try gates.allSatisfy({ gate in
-            guard let fact = byTarget[gate.required] else { return false }
-            return try gate.matches(fact, operationUUID: entry.operationUUID)
-        }) else { return nil }
-        return (facts, sources)
+        let evidence = DaemonClusterWorkerLifecycleDispatch.DependencyEvidence(facts: facts, sources: sources)
+        return try evidence.satisfies(gates, operation: entry.operationUUID) ? evidence : nil
     }
 
     private func deliver(

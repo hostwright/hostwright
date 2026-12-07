@@ -30,11 +30,7 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
             """
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
-                guard try connection.query("""
-                    SELECT 1 FROM cluster_membership WHERE singleton = 1 AND node_uuid = ?
-                      AND NOT EXISTS (SELECT 1 FROM cluster_identity WHERE singleton = 1)
-                      AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
-                    """, bindings: [nodeKey]) == [["1"]] else { throw ClusterRemoteEventError.unauthorizedNode }
+                try requireWorker(node: node, on: connection)
                 var anchor: Int64 = 0
                 var gap = false
                 if let requested {
@@ -68,6 +64,14 @@ package struct ClusterRemoteEventPage: Codable, Equatable, Sendable {
                 return page
             }
         }
+    }
+
+    static func requireWorker(node: UUID, on connection: SQLiteConnection) throws {
+        guard try connection.query("""
+            SELECT 1 FROM cluster_membership WHERE singleton = 1 AND node_uuid = ?
+              AND NOT EXISTS (SELECT 1 FROM cluster_identity WHERE singleton = 1)
+              AND NOT EXISTS (SELECT 1 FROM cluster_worker_reset WHERE completed = 0)
+            """, bindings: [.text(node.uuidString.lowercased())]) == [["1"]] else { throw ClusterRemoteEventError.unauthorizedNode }
     }
 
     func verifiedRecords(node: UUID) throws -> [EventRecord] {

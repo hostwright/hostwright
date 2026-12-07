@@ -7,10 +7,17 @@ struct DaemonClusterRemoteEvents: Sendable {
     let store: SQLiteStateStore
     let links: DaemonClusterControlLinks
 
-    static func workerPage(_ query: ClusterWorkerEventsQuery, store: SQLiteStateStore) throws -> ClusterWorkerEventsReply {
+    static func workerPage(_ query: ClusterWorkerEventsQuery, store: SQLiteStateStore, operationUUID: UUID) throws -> ClusterWorkerEventsReply {
+        let operation = ClusterOperationContext(clusterOperationUUID: operationUUID)
+        let repository = ClusterRemoteEventRepository(store: store)
         do {
-            return .page(try ClusterRemoteEventPage.readWorker(store: store, node: query.targetNodeUUID, after: query.after))
+            let page = try ClusterRemoteEventPage.readWorker(store: store, node: query.targetNodeUUID, after: query.after)
+            if page.retentionGap {
+                try repository.recordWorkerNotice(.eventRetentionGap, node: query.targetNodeUUID, cursor: query.after, operation: operation)
+            }
+            return .page(page)
         } catch ClusterRemoteEventError.eventDigestMismatch, ClusterRemoteEventError.invalidEvent {
+            try repository.recordWorkerNotice(.eventIntegrityMismatch, node: query.targetNodeUUID, cursor: query.after, operation: operation)
             return .cursorIntegrityMismatch
         }
     }

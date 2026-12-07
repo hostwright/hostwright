@@ -31,7 +31,7 @@ enum ClusterWorkerEventsWire {
     static let marker = Data([75])
     private static let maximumRequest = 4_096
     private static let maximumReply = ClusterRemoteEventPage.maximumEncodedBytes + 4_096
-    typealias Handler = @Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply
+    typealias Handler = @Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply
 
     private struct Envelope: Codable {
         let request: ClusterWorkerEventsQuery
@@ -71,7 +71,8 @@ enum ClusterWorkerEventsWire {
         try query.validate()
         guard try ControlPlaneCanonicalJSON.encode(query) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let envelope = Envelope(request: query, workerRelease: HostwrightIdentity.version, reply: try await handler(query, handoff))
+        guard let operation = await session.authenticatedChallengeUUID else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let envelope = Envelope(request: query, workerRelease: HostwrightIdentity.version, reply: try await handler(query, handoff, operation))
         try envelope.validate(for: query)
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(envelope), maximumPayloadBytes: maximumReply)

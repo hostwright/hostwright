@@ -1175,7 +1175,7 @@ struct MeasuredWorkerLink: Sendable {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
         readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
-        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -1212,7 +1212,7 @@ struct MeasuredWorkerLink: Sendable {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
         readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
-        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)

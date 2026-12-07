@@ -76,7 +76,8 @@ The same UUID identifies that link's events in the controller and worker ledgers
 The controller also uses it for roster condition changes caused by an accepted
 heartbeat. A condition change caused by a local timeout has its own operation UUID.
 Retention and integrity notices carry the UUID of the authenticated link that
-reported the problem.
+reported the problem in both local ledgers. The worker records one notice per
+link and cursor. The controller keeps the first notice for that worker and cursor.
 When the controller retires a link, its disconnect record includes any payload
 bytes exchanged since the last sample. A new connection clears the previous
 link's open-stream sample, even if the previous link has no disconnect record.

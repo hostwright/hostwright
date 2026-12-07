@@ -114,7 +114,7 @@ package struct ClusterRemoteEventRepository: Sendable {
                     sequence = try mirror(event, id: record.id, node: node, after: sequence, on: connection)
                 }
                 if page.retentionGap, let requested = page.requestedCursor {
-                    try notice(.eventRetentionGap, node: node, cursor: requested, operation: operation, on: connection)
+                    try notice(.eventRetentionGap, node: node, scope: requested, operation: operation, on: connection)
                 }
                 try connection.run("""
                     INSERT INTO cluster_remote_event_cursors (node_uuid, cursor, last_page_sha256) VALUES (?, ?, ?)
@@ -136,8 +136,21 @@ package struct ClusterRemoteEventRepository: Sendable {
                 guard try position(node, on: connection)?.cursor == expectedCursor else {
                     throw ClusterRemoteEventError.cursorConflict
                 }
-                try notice(.eventIntegrityMismatch, node: node, cursor: expectedCursor ?? HostwrightEventCursor.beginning,
+                try notice(.eventIntegrityMismatch, node: node, scope: expectedCursor ?? HostwrightEventCursor.beginning,
                            operation: operation, on: connection)
+            }
+        }
+    }
+
+    package func recordWorkerNotice(
+        _ kind: ClusterEventKind, node: UUID, cursor: String?, operation: ClusterOperationContext
+    ) throws {
+        guard kind == .eventRetentionGap || kind == .eventIntegrityMismatch else { throw ClusterRemoteEventError.invalidEvent }
+        let scope = "\(operation.clusterOperationUUID.uuidString.lowercased()):\(cursor ?? HostwrightEventCursor.beginning)"
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try ClusterRemoteEventPage.requireWorker(node: node, on: connection)
+                try notice(kind, node: node, scope: scope, operation: operation, on: connection)
             }
         }
     }
@@ -178,9 +191,9 @@ package struct ClusterRemoteEventRepository: Sendable {
     }
 
     private func notice(
-        _ kind: ClusterEventKind, node: UUID, cursor: String, operation: ClusterOperationContext, on connection: SQLiteConnection
+        _ kind: ClusterEventKind, node: UUID, scope: String, operation: ClusterOperationContext, on connection: SQLiteConnection
     ) throws {
-        let id = HostwrightResourceUUID.legacy(kind: "cluster-event-copy-notice", identifier: "\(kind.rawValue):\(node.uuidString):\(cursor)")
+        let id = HostwrightResourceUUID.legacy(kind: "cluster-event-copy-notice", identifier: "\(kind.rawValue):\(node.uuidString):\(scope)")
         guard try connection.query("SELECT 1 FROM event_ledger WHERE id = ?", bindings: [.text(id)]).isEmpty else { return }
         let event = try EventLedger.clusterRecord(kind, operation: operation, nodeUUID: node, severity: .warning, eventID: id)
         try EventLedger.insert(event.redacted(), on: connection)

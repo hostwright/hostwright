@@ -619,14 +619,14 @@ enum DaemonClusterHeartbeats {
                         _ = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
                     }
                 },
-                collectEvents: { request, handoff in
+                collectEvents: { request, handoff, operation in
                     guard request.targetNodeUUID == credential.nodeUUID,
                           handoff.clusterID == ClusterID(uuid: credential.clusterUUID),
                           handoff.nodeID == ClusterNodeID(uuid: credential.controlNodeUUID),
                           try transport.isCurrent(membership: membership, rotation: rotation) else {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
-                    return try DaemonClusterRemoteEvents.workerPage(request, store: store)
+                    return try DaemonClusterRemoteEvents.workerPage(request, store: store, operationUUID: operation)
                 },
                 acceptedGeneration: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)

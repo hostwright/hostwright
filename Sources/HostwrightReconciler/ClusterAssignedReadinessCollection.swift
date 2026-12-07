@@ -3,6 +3,17 @@ import HostwrightManifest
 import HostwrightRuntime
 import HostwrightState
 
+package struct ClusterReadinessNativeInstance: Hashable, Sendable {
+    let runtimeID: String
+    let timestamps: RuntimeContainerTimestamps?
+
+    package init?(_ container: RuntimeInventoryContainer) {
+        guard UUID(uuidString: container.runtimeID) != nil || container.timestamps != nil else { return nil }
+        runtimeID = container.runtimeID
+        timestamps = container.timestamps
+    }
+}
+
 package struct ClusterAssignedReadinessProbeContext: Sendable {
     package let groupID: String
     package let owner: OwnershipRecord
@@ -367,14 +378,16 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             guard service.probes.startup != nil || service.probes.readiness != nil else {
                 return Observation(state: .ready, resource: resource)
             }
-            guard let desired else { return Observation(state: .started, resource: resource) }
+            guard let desired, let instance = ClusterReadinessNativeInstance(container) else {
+                return Observation(state: .started, resource: resource)
+            }
             let ready = try await probe(.init(
                 groupID: groupID, owner: owner, desired: desired, native: container, capability: capability
             ))
             let recheckedAt = Date()
             let latest = try await adapter.inventory()
             guard let current = ownedContainer(in: latest), current.lifecycle == .running,
-                  current.runtimeID == container.runtimeID, current.ports == container.ports else {
+                  ClusterReadinessNativeInstance(current) == instance, current.ports == container.ports else {
                 return Observation(state: .unavailable, resource: nil, recheckedAt: recheckedAt)
             }
             return Observation(

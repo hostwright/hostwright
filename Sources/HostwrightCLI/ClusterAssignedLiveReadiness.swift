@@ -12,6 +12,7 @@ package actor ClusterAssignedLiveReadiness {
     }
 
     private struct Sample {
+        let instance: ClusterReadinessNativeInstance
         let capturedAt: Int64
         let consecutiveSuccesses: Int
     }
@@ -48,6 +49,7 @@ package actor ClusterAssignedLiveReadiness {
         )
         guard context.native.lifecycle == .running, context.native.ownership == binding.ownershipEvidence,
               context.native.name == binding.resourceIdentifier || context.native.runtimeID == binding.resourceIdentifier,
+              let instance = ClusterReadinessNativeInstance(context.native),
               let probe = probes[kind], Self.ownsEndpoint(probe.action, context: context) else {
             samples.removeValue(forKey: key)
             return false
@@ -66,7 +68,7 @@ package actor ClusterAssignedLiveReadiness {
         }
 
         let interval = Int64(probe.intervalSeconds) * 1_000
-        let previous = samples[key]
+        let previous = samples[key].flatMap { $0.instance == instance ? $0 : nil }
         if let previous, started < previous.capturedAt + interval { return false }
         guard inFlight.insert(key).inserted else { return false }
         defer { inFlight.remove(key) }
@@ -81,11 +83,11 @@ package actor ClusterAssignedLiveReadiness {
             0
         }
         let successes = result.outcome == .succeeded ? min(consecutive + 1, probe.successThreshold) : 0
-        if samples.count >= 2_048, previous == nil,
+        if samples.count >= 2_048, samples[key] == nil,
            let oldest = samples.min(by: { $0.value.capturedAt < $1.value.capturedAt }) {
             samples.removeValue(forKey: oldest.key)
         }
-        samples[key] = Sample(capturedAt: nowMilliseconds(), consecutiveSuccesses: successes)
+        samples[key] = Sample(instance: instance, capturedAt: nowMilliseconds(), consecutiveSuccesses: successes)
         return successes >= probe.successThreshold
     }
 

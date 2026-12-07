@@ -268,6 +268,17 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         XCTAssertEqual(observed.readiness, hasReadinessProbe ? nil : usesConfiguredName ? .runningWithoutHealthChecks : .nativeHealth)
         XCTAssertEqual(observed.resourceUUID, resource)
         XCTAssertEqual(observed.runtimeInstanceUUID, usesConfiguredName ? nil : originalInstance)
+        if hasReadinessProbe {
+            let probing = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter }, probe: { _ in
+                adapter.inventoryChanged.withLock { $0 = true }
+                return true
+            })
+            let facts = try await probing.collectControlUp([target], binding: binding, operation: operation,
+                authority: XCTUnwrap(control), authorize: {})
+            XCTAssertEqual(facts.map(\.state), [.unavailable])
+            XCTAssertTrue(adapter.inventoryChanged.withLock { $0 }, "The instance changed during a successful probe")
+            adapter.inventoryChanged.withLock { $0 = false }
+        }
         func log() async throws -> ClusterReplicaLogRead {
             if let worker {
                 return try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)

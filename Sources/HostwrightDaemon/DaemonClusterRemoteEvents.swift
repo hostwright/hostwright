@@ -70,7 +70,7 @@ struct DaemonClusterRemoteEvents: Sendable {
         let node = link.target.nodeUUID
         let leaf = link.session.worker.certificateSHA256
         let operation = ClusterOperationContext(clusterOperationUUID: link.session.clusterOperationUUID)
-        let recorded = try links.recordIfCurrent(link) {
+        let recorded = try links.recordIfCurrent(link, requiring: [link]) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
             guard leaf == link.target.serverSHA256 else { throw ClusterRemoteEventError.unauthorizedNode }

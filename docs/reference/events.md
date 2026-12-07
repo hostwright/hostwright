@@ -59,6 +59,7 @@ Current peers carry the authenticated link's operation UUID in the event stream
 marker, request body frame, and reply frame. When a worker closes a stream
 without replying, the controller can try an older event format only if the
 link has yet to verify a reply in a newer one. A mismatched trace is refused.
+A page from a fenced session cannot advance the retained cursor.
 
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.

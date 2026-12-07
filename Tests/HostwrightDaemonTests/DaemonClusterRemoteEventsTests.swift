@@ -67,6 +67,13 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             try spool.events.append([EventLedger.clusterRecord(.assignmentReplicaReplaced, operation: operation,
                 nodeUUID: worker.workerID, rolloutPermitUUID: rolloutPermit)])
             let delayed = try await first.collectEvents(.init(targetNodeUUID: worker.workerID, after: cursor), timeout: .seconds(2))
+            first.fence()
+            XCTAssertEqual(links.link(for: worker.workerID)?.id, retired.id)
+            XCTAssertThrowsError(try collector.accept(delayed, after: cursor, from: retired,
+                                                       deadline: ContinuousClock.now + .seconds(1))) {
+                XCTAssertEqual($0 as? ClusterRemoteEventError, .unauthorizedNode)
+            }
+            XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4), firstPage)
             try await worker.withSession(workerStore: spool, collectEvents: collect) { second, _ in
                 let current = try register(second)
                 let reopened = SQLiteStateStore(configuration: control.configuration)

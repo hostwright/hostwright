@@ -599,7 +599,7 @@ extension ClusterAssignedReadinessCollection {
 
     package func replicaLogs(
         _ target: ClusterDependencyTarget, binding: ClusterAssignmentBinding, operationUUID: UUID, lineLimit: Int,
-        authority: ClusterWorkerAssignmentAuthority
+        authority: ClusterWorkerAssignmentAuthority, authorize: () throws -> Void
     ) async throws -> ClusterReplicaLogRead {
         guard (1...ClusterReplicaLogTail.maximumLines).contains(lineLimit) else { throw ClusterAssignmentStateError.invalidBinding }
         let journal = ClusterWorkerAssignmentJournal(store: store)
@@ -607,6 +607,7 @@ extension ClusterAssignedReadinessCollection {
             try await readReplicaLogs(target, assignment: assignment, lineLimit: lineLimit, observe: {
                 try await sampleWorkerReplicas([target], assignment: assignment, journal: journal, authority: authority)
             }, requireCurrent: {
+                try authorize()
                 try journal.requireCurrent(assignment, authority: authority)
             })
         }

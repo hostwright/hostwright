@@ -210,7 +210,7 @@ struct DaemonClusterReplicaLogs: Sendable {
         let read: ClusterReplicaLogRead
         do {
             read = try await collector.replicaLogs(replica, binding: query.target.binding, operationUUID: query.target.operationUUID,
-                                                  lineLimit: query.lineLimit, authority: authority)
+                                                  lineLimit: query.lineLimit, authority: authority, authorize: authorize)
             try authorize()
             try entry.record(.init(read), subject: subject, using: audit)
             try authorize()

@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
@@ -226,7 +227,8 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             XCTAssertEqual(samples.first?.observation?.lifecycle, .running)
             XCTAssertEqual(samples.first?.observation?.readiness, .runningWithoutHealthChecks)
             XCTAssertNotNil(samples.first?.observation?.runtimeInstanceUUID)
-            let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)
+            let tail = try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1,
+                                                    authority: worker, authorize: {})
             XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "Recorded start web")))
 
             let reopened = HostwrightTestRecordingRuntime(homeDirectory: root, useLifecycleBinding: true)
@@ -281,13 +283,33 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         }
         func log() async throws -> ClusterReplicaLogRead {
             if let worker {
-                return try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)
+                return try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1,
+                                                    authority: worker, authorize: {})
             }
             return try await reader.controlReplicaLogs(target, expected: XCTUnwrap(controlStatus), lineLimit: 1,
                                                        authority: XCTUnwrap(control), authorize: {})
         }
         let tail = try await log()
         XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "token=fixture-native-secret\n")))
+
+        if let worker {
+            let initialInventoryReads = adapter.inventoryReads.withLock { $0 }
+            let initialLogReads = adapter.logReads.withLock { $0 }
+            let query = ClusterWorkerReplicaLogsQuery(target: .init(targetNodeUUID: target.nodeUUID,
+                operationUUID: operation, binding: binding, targets: [target]), lineLimit: 1)
+            let audit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+            do {
+                _ = try await DaemonClusterReplicaLogs.workerRead(query, authority: worker, collector: reader, audit: audit) {
+                    guard adapter.inventoryReads.withLock({ $0 }) == initialInventoryReads else {
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    }
+                }
+                XCTFail("Retired authorization must refuse the log read.")
+            } catch let error as ClusterEnrolledLinkError {
+                XCTAssertEqual(error, .unauthorizedPeer)
+            }
+            XCTAssertEqual(adapter.logReads.withLock { $0 }, initialLogReads)
+        }
 
         if usesConfiguredName && !hasReadinessProbe {
             let readsBeforeReplacement = adapter.logReads.withLock { $0 }
@@ -473,6 +495,7 @@ private final class ReplicaReadAdapter: RuntimeAdapter {
     let changeDuringLog = Mutex(LogChange.none)
     let inventoryChanged = Mutex(false)
     let readsUntilReplacement = Mutex(0)
+    let inventoryReads = Mutex(0)
     let logReads = Mutex(0)
     private let changeOwnership: @Sendable () throws -> Void
     let snapshot: RuntimeInventory
@@ -501,6 +524,7 @@ private final class ReplicaReadAdapter: RuntimeAdapter {
     }
 
     func inventory() async throws -> RuntimeInventory {
+        inventoryReads.withLock { $0 += 1 }
         let replace = readsUntilReplacement.withLock { remaining in
             guard remaining > 0 else { return false }
             remaining -= 1

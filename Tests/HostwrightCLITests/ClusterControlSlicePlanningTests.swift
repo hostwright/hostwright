@@ -3,6 +3,7 @@ import Foundation
 import HostwrightControlPlane
 import HostwrightManifest
 import HostwrightReconciler
+import HostwrightRuntime
 import HostwrightState
 import XCTest
 
@@ -144,6 +145,18 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             }
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
             let confirmedDown = fixture.options(command: .down, dryRun: false, confirmation: downPlan.planSHA256)
+            let downAuthority = ClusterControlDownWave(wave: .init(predecessor: binding, index: 0), schedule: schedule,
+                previousOperation: previous.operationUUID, manifestPath: down.manifestPath, operatorGeneration: nil)
+            let evidence = ClusterAssignedReadinessCollection(store: reopenedStore, runtime: environment.runtimeAdapterForProvider)
+            func recordDown() throws -> ClusterInitialUpJournal.Teardown {
+                try hostwrightWaitForAsync {
+                    try await evidence.recordControlTeardownWave(binding: downBinding, operation: downOperation,
+                        down: downAuthority, authority: authority, authorize: {})
+                }
+            }
+            XCTAssertThrowsError(try recordDown()) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
             func executeDown(wave: Int) throws -> LifecycleSagaExecutionResult {
                 try hostwrightWaitForAsync {
                     try await planner.executeControlDown(options: confirmedDown, binding: downBinding, operationUUID: downOperation,
@@ -157,6 +170,16 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertEqual(try executeDown(wave: 0).status, .succeeded)
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied + [.stop])
             XCTAssertEqual(try executeDown(wave: 0).status, .alreadySucceeded)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied + [.stop])
+            XCTAssertThrowsError(try recordDown()) {
+                XCTAssertEqual($0 as? RuntimeInventoryError, .invalidAuthority)
+            }
+            try hostwrightWaitForAsync { await fixture.adapter.useAuthoritativeInventory() }
+            let complete = try recordDown()
+            XCTAssertEqual(complete.nextWave, 1)
+            XCTAssertEqual(complete.entry.outcomes[node]?.status, .executed)
+            XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority), complete)
+            XCTAssertThrowsError(try executeDown(wave: 0))
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied + [.stop])
         }
     }

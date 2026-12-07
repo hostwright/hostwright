@@ -36,6 +36,60 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         self.probe = probe
     }
 
+    package func recordControlTeardownWave(
+        binding: ClusterAssignmentBinding, operation: UUID, down: ClusterControlDownWave, authority: ClusterWorkerRemovalAuthority,
+        latencyMilliseconds: UInt64? = nil, authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterInitialUpJournal.Teardown {
+        let journal = ClusterInitialUpJournal(store: store)
+        return try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            try authorize()
+            let assignment = try down.requireAssignment(journal: journal, binding: binding, operation: operation, authority: authority)
+            guard let group = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256),
+                  (group.status == .succeeded && group.checkpoint == "verified") ||
+                      (group.status == .interrupted && group.checkpoint.hasSuffix(":cluster-teardown-wave-wait")),
+                  group.operationID == operation.uuidString.lowercased(),
+                  group.fencingToken == binding.fencingToken.uuidString.lowercased(), group.planHash == binding.nodePlanSHA256 else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+            guard plan.clusterScope?.down?.previousOperationUUID == down.previousOperation else { throw ClusterAssignmentStateError.invalidBinding }
+            _ = try ClusterAssignedLifecycleAuthority(controlAssignment: assignment, store: store, plan: plan,
+                downWave: (down.schedule, down.wave), validateCurrent: authorize)
+            let steps = try store.operationGroupSteps.load(groupID: group.id).filter { $0.direction == .forward }
+            let latest = Dictionary(grouping: steps, by: \.stepKey).compactMapValues(\.last)
+            let owners = try store.ownership.clusterContainers(projectUUID: binding.projectUUID, nodeUUID: assignment.nodeUUID)
+            let inventory = try await passiveInventory(runtime(plan.providerID), provider: plan.providerID)
+            let targets = down.schedule.waves[down.wave.index].filter { $0.nodeUUID == assignment.nodeUUID }
+            let allowedFences = Set([down.wave.predecessor.fencingToken, binding.fencingToken].map { $0.uuidString.lowercased() })
+            for target in targets {
+                let actions = plan.nodes.filter { $0.clusterPlacement == target }
+                let matchingOwners = owners.filter { owner in
+                    owner.clusterPlacement == target && owner.providerGeneration == plan.providerGeneration &&
+                        RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID && allowedFences.contains(owner.fencingToken)
+                }
+                guard matchingOwners.count == 1, let owner = matchingOwners.first,
+                      try OwnershipAuthorityMetadata.decode(from: owner.metadataJSONRedacted)?.deletionTimestamp == nil,
+                      actions.allSatisfy({ node in
+                          guard let step = latest[node.key] else { return false }
+                          return step.status == .succeeded && step.plannedActionType == node.action.rawValue &&
+                              step.resourceIdentifier == node.resourceIdentifier && node.resourceUUID == owner.resourceUUID &&
+                              node.resourceGeneration == owner.resourceGeneration && node.resourceIdentifier == owner.resourceIdentifier
+                      }),
+                      let native = Self.ownedContainer(in: inventory, owner: owner, provider: plan.providerID, promoted: nil) ??
+                          Self.ownedContainer(in: inventory, owner: owner, provider: plan.providerID, promoted: nil,
+                                              authorizedFence: binding.fencingToken.uuidString.lowercased()),
+                      native.lifecycle == .stopped || native.lifecycle == .exited else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            try authorize()
+            return try journal.recordVerifiedControlTeardownReceipt(binding: binding, operation: operation,
+                predecessor: down.wave.predecessor, previousOperation: down.previousOperation, wave: down.wave.index,
+                placements: Set(targets.map(\.placementID)), schedule: down.schedule, manifestPath: down.manifestPath,
+                authority: authority, operatorGeneration: down.operatorGeneration, latencyMilliseconds: latencyMilliseconds)
+        }
+    }
+
     package func collect(
         _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding,
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority
@@ -440,13 +494,13 @@ extension ClusterAssignedReadinessCollection {
 
     private static func ownedContainer(
         in inventory: RuntimeInventory, owner: OwnershipRecord, provider: RuntimeProviderID,
-        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?
+        promoted: ClusterWorkerRolloutPreparationRepository.Candidate?, authorizedFence: String? = nil
     ) -> RuntimeInventoryContainer? {
         guard let project = owner.projectResourceUUID else { return nil }
         let evidence = RuntimeInventoryOwnershipEvidence(
             resourceUUID: owner.resourceUUID, projectUUID: project, resourceGeneration: owner.resourceGeneration,
             projectGeneration: owner.projectGeneration, providerID: provider,
-            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken
+            providerGeneration: owner.providerGeneration, fencingToken: authorizedFence ?? owner.fencingToken
         )
         let matches = inventory.containers.filter {
             $0.ownership?.resourceUUID == owner.resourceUUID || $0.name == owner.resourceIdentifier || $0.runtimeID == owner.resourceIdentifier

@@ -625,43 +625,25 @@ extension ClusterInitialUpJournal {
         }
     }
 
-    package func requireControlTeardownAssignment(
-        binding: ClusterAssignmentBinding, operation: UUID, predecessor: ClusterAssignmentBinding,
-        previousOperation: UUID, wave: Int, schedule: ClusterDownReplicaSchedule, manifestPath: String,
-        authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil
-    ) throws -> ClusterAcceptedAssignment {
-        let node = authority.controlNodeUUID
-        guard schedule.waves.indices.contains(wave), schedule.waves[wave].contains(where: { $0.nodeUUID == node }) else {
-            throw ClusterAssignmentStateError.invalidBinding
-        }
-        return try store.withValidatedConnection(readOnly: true) { connection in
-            try connection.transaction {
-                try Self.requireAuthority(authority, on: connection)
-                guard let previous = try Self.load(project: binding.projectUUID, on: connection), previous.options.matches(authority),
-                      previous.operationUUID == previousOperation, previous.assignments[node] == predecessor,
-                      let saved = try Self.loadTeardown(previous, schedule: schedule, authority: authority, on: connection),
-                      saved.entry.operationUUID == operation, saved.entry.assignments[node] == binding,
-                      saved.entry.options.controlManifestPath == manifestPath,
-                      saved.nextWave == wave, !saved.verifiedNodesInWave.contains(node) else {
-                    throw ClusterAssignmentStateError.staleAssignment
-                }
-                try Self.requireCurrentOperator(saved.entry.options.subject, generation: operatorGeneration, on: connection)
-                let intents = try connection.query("""
-                    SELECT 1 FROM operation_groups
-                    WHERE group_kind = 'lifecycle-v1' AND planned_action_type = 'down' AND group_idempotency_key = ?
-                        AND plan_hash = ? AND operation_id = ? AND fencing_token = ? LIMIT 2
-                    """, bindings: [.text(binding.nodePlanSHA256), .text(binding.nodePlanSHA256), Self.key(operation), Self.key(binding.fencingToken)])
-                guard intents == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
-                return ClusterAcceptedAssignment(binding: binding, inputs: saved.entry.inputs, nodeUUID: node,
-                                                 controlNodeUUID: node, clusterOperationUUID: operation)
-            }
-        }
-    }
-
     package func recordTeardownReceipt(
         operation: UUID, wave: Int, node: UUID, binding: ClusterAssignmentBinding, placements: Set<UUID>,
         leaf: String, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, operatorGeneration: Int? = nil,
         latencyMilliseconds: UInt64? = nil
+    ) throws -> Teardown {
+        try recordTeardownReceipt(operation: operation, wave: wave, node: node, binding: binding, placements: placements,
+            source: .worker(leaf: leaf), schedule: schedule, authority: authority, operatorGeneration: operatorGeneration,
+            latencyMilliseconds: latencyMilliseconds)
+    }
+
+    enum TeardownReceiptSource {
+        case worker(leaf: String)
+        case control(predecessor: ClusterAssignmentBinding, previousOperation: UUID, manifestPath: String)
+    }
+
+    func recordTeardownReceipt(
+        operation: UUID, wave: Int, node: UUID, binding: ClusterAssignmentBinding, placements: Set<UUID>,
+        source: TeardownReceiptSource, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority,
+        operatorGeneration: Int?, latencyMilliseconds: UInt64?
     ) throws -> Teardown {
         let timestamp = Date()
         guard schedule.waves.indices.contains(wave), let now = ClusterNodeRepository.milliseconds(timestamp) else {
@@ -671,13 +653,22 @@ extension ClusterInitialUpJournal {
         guard !receipts.isEmpty, placements == Set(receipts.map(\.placementID)) else { throw ClusterAssignmentStateError.invalidBinding }
         return try store.withValidatedConnection { connection in
             try connection.transaction {
-                try ClusterWorkerRemovalRepository.requireActiveWorker(
-                    node, authority: authority, presentedLeaf: .server(leaf), nowMilliseconds: now, on: connection
-                )
+                try Self.requireAuthority(authority, on: connection)
+                if case .worker(let leaf) = source {
+                    try ClusterWorkerRemovalRepository.requireActiveWorker(
+                        node, authority: authority, presentedLeaf: .server(leaf), nowMilliseconds: now, on: connection
+                    )
+                }
                 guard let previous = try Self.load(project: binding.projectUUID, on: connection), previous.options.matches(authority),
                       let saved = try Self.loadTeardown(previous, schedule: schedule, authority: authority, on: connection), saved.entry.operationUUID == operation,
                       saved.entry.assignments[node] == binding, wave <= saved.nextWave else {
                     throw ClusterAssignmentStateError.staleAssignment
+                }
+                if case .control(let predecessor, let previousOperation, let manifestPath) = source {
+                    guard node == authority.controlNodeUUID, previous.assignments[node] == predecessor,
+                          previous.operationUUID == previousOperation, saved.entry.options.controlManifestPath == manifestPath else {
+                        throw ClusterAssignmentStateError.staleAssignment
+                    }
                 }
                 try Self.requireCurrentOperator(saved.entry.options.subject, generation: operatorGeneration, on: connection)
                 guard wave == saved.nextWave, !saved.verifiedNodesInWave.contains(node) else { return saved }
@@ -716,7 +707,7 @@ extension ClusterInitialUpJournal {
         ) == [["1"]] else { throw ClusterAssignmentStateError.invalidAuthority }
     }
 
-    private static func loadTeardown(
+    static func loadTeardown(
         _ previous: Entry, schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
     ) throws -> Teardown? {
         guard let (entry, scope, progress) = try readTeardownEntry(previous, authority: authority, on: connection) else { return nil }

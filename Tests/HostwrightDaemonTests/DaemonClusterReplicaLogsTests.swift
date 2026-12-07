@@ -113,7 +113,10 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
         let webID = web.placementID(projectUUID: project)
         let secretID = secret.placementID(projectUUID: project)
         let retireOperatorOnReply = Mutex(false)
-        @Sendable func respond(_ query: ClusterWorkerReplicaLogsQuery, _ handoff: ClusterSessionHandoff) throws -> ClusterReplicaLogRead {
+        @Sendable func respond(
+            _ query: ClusterWorkerReplicaLogsQuery, _ handoff: ClusterSessionHandoff, _ requireLive: @escaping @Sendable () throws -> Void
+        ) throws -> ClusterReplicaLogRead {
+            try requireLive()
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
             XCTAssertEqual(query.target.binding, binding)
             XCTAssertEqual(query.target.operationUUID, operation)
@@ -196,6 +199,25 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
                     XCTAssertFalse(preimage.contains("test-fixture-token"))
                 }
             }
+
+            let placement = try XCTUnwrap(UUID(uuidString: webID))
+            let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker.workerID,
+                placementID: placement, placementEpoch: web.epoch, assignmentGeneration: binding.generation)
+            let query = ClusterWorkerReplicaLogsQuery(target: .init(
+                targetNodeUUID: worker.workerID, operationUUID: operation, binding: binding, targets: [target]
+            ), lineLimit: 2)
+            let checks = Mutex(0)
+            do {
+                _ = try await session.readReplicaLogs(query, timeout: .seconds(5)) {
+                    let check = checks.withLock { $0 += 1; return $0 }
+                    guard check == 1 else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                }
+                XCTFail("Authorization retired after the marker must refuse the query.")
+            } catch let error as ClusterEnrolledLinkError {
+                XCTAssertEqual(error, .unauthorizedPeer)
+            }
+            XCTAssertEqual(checks.withLock { $0 }, 2)
+            XCTAssertEqual(try auditRecords(workerAudit).map(\.requestID), workerEntries.map(\.requestID))
 
             retireOperatorOnIssue.withLock { $0 = true }
             let notDispatched = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepare("web")))

@@ -41,25 +41,30 @@ final class DaemonClusterImagePullTests: XCTestCase {
         let route = try CLIControlRoute.classify(arguments: options)
         XCTAssertEqual(route.operation, "cluster.image.pull")
         XCTAssertTrue(route.mutating)
+        let controlAudit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
         let captured = Mutex<[ClusterWorkerImagePullRequest]>([])
         let changeOperator = Mutex(false)
         try await worker.withSession(workerStore: workerStore, workerExchangeTimeout: .seconds(1), prepareImage: { request, handoff, requireLiveSession in
-            try requireLiveSession()
-            try await Task.sleep(for: .milliseconds(1_250))
-            try requireLiveSession()
-            XCTAssertEqual(request.nodeUUID, worker.workerID)
-            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: worker.authority.controlNodeUUID))
-            XCTAssertEqual(request.reference, reference)
-            XCTAssertEqual(request.platform, "linux/arm64")
-            captured.withLock { $0.append(request) }
-            if changeOperator.withLock({ $0 }) {
-                try store.withValidatedConnection {
-                    try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subject)])
+            try await DaemonClusterWorkerImagePull.prepare(request, control: worker.authority.controlNodeUUID,
+                                                         audit: workerAudit, authorize: requireLiveSession) {
+                try requireLiveSession()
+                try await Task.sleep(for: .milliseconds(1_250))
+                try requireLiveSession()
+                XCTAssertEqual(request.nodeUUID, worker.workerID)
+                XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: worker.authority.controlNodeUUID))
+                XCTAssertEqual(request.reference, reference)
+                XCTAssertEqual(request.platform, "linux/arm64")
+                captured.withLock { $0.append(request) }
+                if changeOperator.withLock({ $0 }) {
+                    try store.withValidatedConnection {
+                        try $0.run("UPDATE peer_identities SET generation = 2 WHERE subject_id = ?", bindings: [.text(subject)])
+                    }
                 }
+                return try RuntimeImageDigestLock(requestedReference: reference, resolvedReference: reference, descriptorDigest: digest,
+                    variantDigest: digest, operatingSystem: "linux", architecture: "arm64", providerID: .appleContainerCLI,
+                    capabilitySHA256: String(repeating: "c", count: 64), nodeUUID: worker.workerID)
             }
-            return try RuntimeImageDigestLock(requestedReference: reference, resolvedReference: reference, descriptorDigest: digest,
-                variantDigest: digest, operatingSystem: "linux", architecture: "arm64", providerID: .appleContainerCLI,
-                capabilitySHA256: String(repeating: "c", count: 64), nodeUUID: worker.workerID)
         }) { session, _ in
             try links.register(.init(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
                     serverSHA256: session.worker.certificateSHA256), authority: worker.authority, session: session),
@@ -74,7 +79,7 @@ final class DaemonClusterImagePullTests: XCTestCase {
             let authorized = request(worker.workerID)
             var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: subject, caller: .init(request: authorized, actor: actor))
             _ = HostwrightDaemonControlService.configureClusterControl(role: .control, store: store, clusterKeychain: nil,
-                links: links, authorization: authorization, environment: &environment)
+                links: links, authorization: authorization, auditRecorder: controlAudit, environment: &environment)
             let unscoped = ControlRequestEnvelope(protocolRevision: .current, requestID: "prepare-worker-image",
                 operation: route.operation, timeoutMilliseconds: 30_000, body: route.requestBody())
             let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: unscoped, environment: environment))
@@ -108,6 +113,17 @@ final class DaemonClusterImagePullTests: XCTestCase {
                 try JSONDecoder().decode(ClusterOperationContext.self, from: Data($0.payloadJSONRedacted.utf8)).clusterOperationUUID
             }
             XCTAssertEqual(eventIDs, [receipt.operationUUID])
+            let controlExport = try controlAudit.exportVerified()
+            let workerExport = try workerAudit.exportVerified()
+            let controllerRecords = try JSONDecoder().decode(AuditExportBundle.self, from: controlExport).records.map(\.record)
+            let workerRecords = try JSONDecoder().decode(AuditExportBundle.self, from: workerExport).records.map(\.record)
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(controlExport).health, .healthy)
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(workerExport).health, .healthy)
+            XCTAssertEqual(controllerRecords.map(\.outcome), ["issued", "prepared", "issued", "unconfirmed"])
+            XCTAssertEqual(workerRecords.map(\.outcome), ["accepted", "prepared", "accepted", "prepared"])
+            XCTAssertEqual(controllerRecords.map(\.operationRef), workerRecords.map(\.operationRef))
+            XCTAssertEqual(controllerRecords.map(\.payloadDigest), workerRecords.map(\.payloadDigest))
+
         }
     }
 }

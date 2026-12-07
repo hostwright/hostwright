@@ -324,6 +324,8 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         let workers = try MeasuredWorkerLink.makeWorkers(controlStore: control, count: 2)
         let authority = workers[0].authority
         let workerStores = try [store("first"), store("second")]
+        let audit = TamperEvidentAuditTrail(store: control, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudits = workerStores.map { TamperEvidentAuditTrail(store: $0, keyStore: InMemoryAuditSigningKeyStore()) }
         let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-rollout-preview")))
         let manifestText = """
             version: 3
@@ -376,7 +378,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         let roster = ClusterNodeRepository(store: control)
         let removal = ClusterWorkerRemovalRepository(store: control)
         let journal = ClusterInitialUpJournal(store: control)
-        let lifecycle = DaemonClusterLifecycleCommand(store: control, links: links, authorization: authorizer)
+        let lifecycle = DaemonClusterLifecycleCommand(store: control, links: links, authorization: authorizer, auditRecorder: audit)
         let ageOfFirstWorker = Mutex<Int64>(0)
         let requests = Mutex(0)
         let workerPlans = Mutex(0)
@@ -518,11 +520,11 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         try await workers[0].withSession(
             workerStore: workerStores[0], planRollingUpdate: planUpdate(workers[0]),
             prepareRollingUpdate: prepareUpdate(workers[0].workerID), executeRollingUpdate: executeUpdate(),
-            collectReadiness: observe(workers[0]), pressureProbe: RolloutPreviewPressure()
+            collectReadiness: observe(workers[0]), pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[0]
         ) { first, timeout in
             let firstPin = try await register(workers[0], session: first, timeout: timeout)
             try await workers[1].withSession(workerStore: workerStores[1], planRollingUpdate: planUpdate(workers[1]), collectReadiness: observe(workers[1]),
-                                             pressureProbe: RolloutPreviewPressure()) { second, timeout in
+                                             pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[1]) { second, timeout in
                 let secondPin = try await register(workers[1], session: second, timeout: timeout)
                 _ = try journal.begin(
                     operation: operation, project: project, planSHA256: plan, inputs: inputs,
@@ -579,16 +581,16 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                     XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
                 }
                 do {
-                    _ = try await second.prepareRollingUpdate(prepareRequest, timeout: timeout, authorize: {})
+                    _ = try await second.prepareRollingUpdate(prepareRequest, timeout: timeout, recorder: audit, subject: owner, authorize: {})
                     XCTFail("A wire preparation must name the authenticated worker.")
                 } catch ClusterEnrolledLinkError.unauthorizedPeer {}
                 XCTAssertEqual(preparations.withLock { $0 }, 0)
-                let acknowledgment = try await first.prepareRollingUpdate(prepareRequest, timeout: timeout, authorize: {})
+                let acknowledgment = try await first.prepareRollingUpdate(prepareRequest, timeout: timeout, recorder: audit, subject: owner, authorize: {})
                 XCTAssertEqual(acknowledgment.planSHA256, workerPlan)
                 XCTAssertEqual(preparations.withLock { $0 }, 1)
                 let executeRequest = try ClusterWorkerRollingUpdateExecuteRequest(prepareRequest.authorization)
                 do {
-                    _ = try await second.executeRollingUpdate(executeRequest, timeout: timeout, authorize: {})
+                    _ = try await second.executeRollingUpdate(executeRequest, timeout: timeout, recorder: audit, subject: owner, authorize: {})
                     XCTFail("An unrelated worker cannot acknowledge rollout execution.")
                 } catch ClusterEnrolledLinkError.unauthorizedPeer {}
                 ageOfFirstWorker.withLock { $0 = 60_000 }
@@ -642,7 +644,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                 detachSurvivor.withLock { $0 = false }
                 try await workers[1].withSession(workerStore: workerStores[1], planRollingUpdate: planUpdate(workers[1]),
                     prepareRollingUpdate: prepareUpdate(workers[1].workerID), executeRollingUpdate: executeUpdate(),
-                    collectReadiness: observe(workers[1]), pressureProbe: RolloutPreviewPressure()) { reconnected, timeout in
+                    collectReadiness: observe(workers[1]), pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[1]) { reconnected, timeout in
                     _ = try await register(workers[1], session: reconnected, timeout: timeout)
                     func confirm(_ digest: String, extraArguments: [String] = []) throws -> CLIRunResult {
                         let mutation = ["update", manifestPath.path, "--cluster", "--confirm-plan", digest, "--parallelism", "2", "--json"]
@@ -664,16 +666,17 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                                 assignment: try XCTUnwrap(bindings[worker.workerID]), serverSHA256: link.target.serverSHA256,
                                 receivedAtMilliseconds: Int64(now.timeIntervalSince1970 * 1_000))
                         }
+                        let expiryTimeoutSeconds = 4
                         let shortApproval = try ClusterRollingUpdateApproval(operation: saved, authority: authority,
                             desiredManifestSHA256: approval.desiredManifestSHA256, subjectID: owner, operatorGeneration: 1,
-                            timeoutSeconds: 1, parallelism: 2, targets: [approvedTarget])
+                            timeoutSeconds: expiryTimeoutSeconds, parallelism: 2, targets: [approvedTarget])
                         let digest = try shortApproval.sha256()
                         let repository = ClusterDisruptionPermitRepository(store: control)
                         _ = try repository.authorizeWave(approval: shortApproval, confirmation: digest, desiredManifest: canonicalDesired,
                             operation: saved, authority: authority, observations: budget, now: now)
-                        try await Task.sleep(for: .milliseconds(1_100))
+                        try await Task.sleep(for: .seconds(expiryTimeoutSeconds) + .milliseconds(100))
                         func applyExpiredApproval() throws -> String? {
-                            let result = try confirm(digest, extraArguments: ["--timeout", "1"])
+                            let result = try confirm(digest, extraArguments: ["--timeout", String(expiryTimeoutSeconds)])
                             XCTAssertEqual(result.exitCode, CLIExitCode.partialFailure.rawValue, result.standardError)
                             let body = try JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any]
                             return body?["status"] as? String
@@ -693,33 +696,86 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                             XCTAssertEqual($0 as? ClusterDisruptionPermitError, .stalePermit)
                         }
                     }
-                    for (index, worker) in workers.enumerated() {
-                        let (fresh, _) = try executePreview()
-                        let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(fresh.standardOutput.utf8)) as? [String: Any])
-                        let confirmation = try XCTUnwrap(report["confirmationPlanSHA256"] as? String)
-                        for _ in 0..<2 {
-                            let applied = try confirm(confirmation)
-                            XCTAssertEqual(applied.exitCode, 0, applied.standardError)
-                            let proof = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(applied.standardOutput.utf8)) as? [String: Any])
-                            XCTAssertEqual(proof["status"] as? String, "completed")
+                    func verifyCompletedWaves() throws {
+                        for (index, worker) in workers.enumerated() {
+                            let (fresh, _) = try executePreview()
+                            let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(fresh.standardOutput.utf8)) as? [String: Any])
+                            let confirmation = try XCTUnwrap(report["confirmationPlanSHA256"] as? String)
+                            for _ in 0..<2 {
+                                let applied = try confirm(confirmation)
+                                XCTAssertEqual(applied.exitCode, 0, applied.standardError)
+                                let proof = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(applied.standardOutput.utf8)) as? [String: Any])
+                                XCTAssertEqual(proof["status"] as? String, "completed")
+                            }
+                            XCTAssertTrue(executedNodes.withLock { $0.contains(worker.workerID) })
+                            XCTAssertEqual(executedNodes.withLock { $0.count }, index + 1)
                         }
-                        XCTAssertTrue(executedNodes.withLock { $0.contains(worker.workerID) })
-                        XCTAssertEqual(executedNodes.withLock { $0.count }, index + 1)
+                        let (finished, finishedWave) = try executePreview()
+                        XCTAssertEqual(finished.exitCode, 0)
+                        XCTAssertEqual(finishedWave["status"] as? String, "unchanged")
+                        XCTAssertTrue(try ClusterDisruptionPermitRepository(store: control).unsettled(
+                            operation: saved, authority: authority, now: Date()).isEmpty)
+                        let reopened = SQLiteStateStore(configuration: control.configuration)
+                        let events = try replacementEvents(reopened)
+                        XCTAssertEqual(events.map(\.clusterOperationUUID), [saved.operationUUID, saved.operationUUID])
+                        XCTAssertEqual(Set(events.map(\.nodeUUID)), Set(workers.map(\.workerID)))
+                        let completedPermits = try reopened.withValidatedConnection(readOnly: true) {
+                            try $0.query("SELECT permit_uuid FROM cluster_disruption_permits WHERE completed_at_ms IS NOT NULL")
+                                .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
+                        }
+                        XCTAssertEqual(Set(events.compactMap(\.rolloutPermitUUID)), Set(completedPermits))
+                        func rolloutRecords(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+                            let export = try trail.exportVerified()
+                            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+                            return try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+                                .filter { $0.reasonCode.hasPrefix("cluster.rollout.") }
+                        }
+                        let controlRecords = try rolloutRecords(audit)
+                        let workerRecords = try workerAudits.flatMap(rolloutRecords)
+                        XCTAssertTrue(controlRecords.allSatisfy { $0.subjectID == owner })
+                        XCTAssertEqual(Set(controlRecords.compactMap(\.operationRef)), [operation.uuidString.lowercased()])
+                        let commands = ["plan", "prepare", "execute"] + (verifyExpiry ? ["verifyUnopenedExpiry", "resumeOpened"] : [])
+                        for command in commands {
+                            let issued = controlRecords.filter { $0.reasonCode == "cluster.rollout.\(command).issued" }
+                            let accepted = workerRecords.filter { $0.reasonCode == "cluster.rollout.\(command).accepted" }
+                            let issuedIDs = Set(issued.compactMap(\.requestID))
+                            XCTAssertFalse(issuedIDs.isEmpty)
+                            XCTAssertEqual(issuedIDs.count, issued.count)
+                            XCTAssertEqual(issuedIDs, Set(accepted.compactMap(\.requestID)))
+                            for start in issued {
+                                let receipt = try XCTUnwrap(accepted.first { $0.requestID == start.requestID })
+                                XCTAssertEqual(receipt.target, start.target)
+                                XCTAssertEqual(receipt.operationRef, start.operationRef)
+                                XCTAssertEqual(receipt.payloadDigest, start.payloadDigest)
+                                XCTAssertEqual(receipt.planRef, start.planRef)
+                                XCTAssertEqual(start.planRef, command == "plan" ? nil : "sha256:\(workerPlan)")
+                            }
+                        }
+                        XCTAssertEqual(controlRecords.filter { $0.reasonCode == "cluster.rollout.execute.completed" }.count, 2)
+                        XCTAssertTrue(controlRecords.contains { $0.reasonCode == "cluster.rollout.plan.unconfirmed" })
+                        if verifyExpiry {
+                            XCTAssertEqual(controlRecords.filter { $0.reasonCode == "cluster.rollout.verifyUnopenedExpiry.expiredUnopened" }.count, 1)
+                        }
                     }
-                    let (finished, finishedWave) = try executePreview()
-                    XCTAssertEqual(finished.exitCode, 0)
-                    XCTAssertEqual(finishedWave["status"] as? String, "unchanged")
-                    XCTAssertTrue(try ClusterDisruptionPermitRepository(store: control).unsettled(
-                        operation: saved, authority: authority, now: Date()).isEmpty)
-                    let reopened = SQLiteStateStore(configuration: control.configuration)
-                    let events = try replacementEvents(reopened)
-                    XCTAssertEqual(events.map(\.clusterOperationUUID), [saved.operationUUID, saved.operationUUID])
-                    XCTAssertEqual(Set(events.map(\.nodeUUID)), Set(workers.map(\.workerID)))
-                    let completedPermits = try reopened.withValidatedConnection(readOnly: true) {
-                        try $0.query("SELECT permit_uuid FROM cluster_disruption_permits WHERE completed_at_ms IS NOT NULL")
-                            .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
+                    if verifyExpiry {
+                        try await workers[0].withSession(
+                            workerStore: workerStores[0], planRollingUpdate: planUpdate(workers[0]),
+                            prepareRollingUpdate: prepareUpdate(workers[0].workerID), executeRollingUpdate: executeUpdate(),
+                            collectReadiness: observe(workers[0]), pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[0]
+                        ) { refreshedFirst, timeout in
+                            _ = try await register(workers[0], session: refreshedFirst, timeout: timeout)
+                            try await workers[1].withSession(
+                                workerStore: workerStores[1], planRollingUpdate: planUpdate(workers[1]),
+                                prepareRollingUpdate: prepareUpdate(workers[1].workerID), executeRollingUpdate: executeUpdate(),
+                                collectReadiness: observe(workers[1]), pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[1]
+                            ) { refreshedSecond, timeout in
+                                _ = try await register(workers[1], session: refreshedSecond, timeout: timeout)
+                                try verifyCompletedWaves()
+                            }
+                        }
+                    } else {
+                        try verifyCompletedWaves()
                     }
-                    XCTAssertEqual(Set(events.compactMap(\.rolloutPermitUUID)), Set(completedPermits))
                 }
             }
         }

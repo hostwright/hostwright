@@ -238,7 +238,9 @@ cluster Down makes the prior workload's logs unavailable. The daemon refuses the
 read when it cannot redact a declared secret exactly.
 
 For a live read, each daemon's audit identifies the assignment operation and
-the exact request UUID and digest. Log text stays out of the audit.
+the exact request UUID and digest. The controller checks the operator's access
+before sending the query and before releasing the tail. The worker checks its
+enrolled link during the native read. Log text stays out of the audit.
 
 ## Inspect named-volume placement
 
@@ -252,6 +254,9 @@ request with diagnostic `HW-SECURITY-001` and exit code 71.
 For a project that declares `imageTrust`, verify each digest-pinned image on
 the control Mac before previewing cluster Up. Prepare the exact digest on its
 assigned worker with `hostwright image pull <digest-pinned-reference> --node <name>`.
+Both audit trails use the preparation operation UUID and request digest. If
+operator authorization changes during preparation, the worker can record its
+completed pull while the controller records an unconfirmed attempt.
 
 The control daemon sends each worker the matching verified records for its
 assignment. The worker checks the image digest, policy, and operation against

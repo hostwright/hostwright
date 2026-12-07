@@ -22,7 +22,8 @@ struct DaemonClusterDrainSourcePlan: Encodable, Equatable, Sendable {
     static func preview(
         moves: [DaemonClusterDrainDestinationPlanner.Move], placement: ClusterPlacementMap,
         destinationMetadata: [ClusterPlacementMap.NodeMetadata], manifest: HostwrightManifest, entry: ClusterInitialUpJournal.Entry,
-        source: DaemonClusterControlLinks.Link
+        source: DaemonClusterControlLinks.Link,
+        planRemote: (ClusterWorkerPlanSliceRequest, DaemonClusterControlLinks.Link) async throws -> String
     ) async throws -> Prepared? {
         guard !moves.isEmpty else { return nil }
         let target = source.target.nodeUUID
@@ -73,7 +74,7 @@ struct DaemonClusterDrainSourcePlan: Encodable, Equatable, Sendable {
             timeoutSeconds: entry.options.timeoutSeconds, parallelism: 1, assignmentGenerations: [target: offer.generation],
             supersededStop: .init(predecessor: predecessor, previousOperationUUID: entry.operationUUID)
         )
-        let digest = try await source.session.planSlice(request, timeout: .seconds(5))
+        let digest = try await planRemote(request, source)
         let plan = Self(operationUUID: operation, assignmentGeneration: offer.generation, nodePlanSHA256: digest)
         return Prepared(plan: plan, binding: try offer.confirmed(nodePlanSHA256: digest), inputs: inputs, placement: map)
     }

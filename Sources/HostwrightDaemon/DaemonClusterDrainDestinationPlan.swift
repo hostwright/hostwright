@@ -21,7 +21,8 @@ struct DaemonClusterDrainDestinationPlan: Encodable, Equatable, Sendable {
     static func preview(
         moves: [DaemonClusterDrainDestinationPlanner.Move], source: DaemonClusterDrainSourcePlan.Prepared,
         entry: ClusterInitialUpJournal.Entry, manifest: HostwrightManifest, authority: ClusterWorkerRemovalAuthority,
-        store: SQLiteStateStore, link: (UUID) throws -> DaemonClusterControlLinks.Link
+        store: SQLiteStateStore, link: (UUID) throws -> DaemonClusterControlLinks.Link,
+        planRemote: (ClusterWorkerPlanSliceRequest, DaemonClusterControlLinks.Link) async throws -> String
     ) async throws -> [Prepared] {
         let destinations = Set(moves.map(\.destination.nodeUUID))
         let sourceNode = moves.first?.source.nodeUUID
@@ -63,7 +64,7 @@ struct DaemonClusterDrainDestinationPlan: Encodable, Equatable, Sendable {
                 timeoutSeconds: entry.options.timeoutSeconds, parallelism: entry.options.parallelism,
                 assignmentGenerations: generations, imageTrust: imageTrust[node]
             )
-            let digest = try await candidate.session.planSlice(request, timeout: .seconds(5))
+            let digest = try await planRemote(request, candidate)
             observed[node] = candidate.id
             plans.append(Prepared(
                 plan: .init(nodeUUID: node, operationUUID: operation, assignmentGeneration: offer.generation, nodePlanSHA256: digest),
@@ -79,7 +80,8 @@ struct DaemonClusterDrainDestinationPlan: Encodable, Equatable, Sendable {
 
     static func previewRetainedPeers(
         _ nodes: Set<UUID>, operation: UUID, inputs: ClusterAssignmentRecoveryInputs, entry: ClusterInitialUpJournal.Entry,
-        link: (UUID) throws -> DaemonClusterControlLinks.Link
+        link: (UUID) throws -> DaemonClusterControlLinks.Link,
+        planRemote: (ClusterWorkerPlanSliceRequest, DaemonClusterControlLinks.Link) async throws -> String
     ) async throws -> [ClusterInitialUpJournal.DrainReservation.RetainedPeer] {
         var peers: [ClusterInitialUpJournal.DrainReservation.RetainedPeer] = []
         for node in nodes.sorted(by: { $0.uuidString < $1.uuidString }) {
@@ -95,7 +97,7 @@ struct DaemonClusterDrainDestinationPlan: Encodable, Equatable, Sendable {
                 timeoutSeconds: entry.options.timeoutSeconds, parallelism: 1, assignmentGenerations: [node: offer.generation],
                 supersededStop: .init(predecessor: prior, previousOperationUUID: entry.operationUUID, retainsLocalPlacements: true)
             )
-            let digest = try await registered.session.planSlice(request, timeout: .seconds(5))
+            let digest = try await planRemote(request, registered)
             guard try link(node).id == registered.id else { throw ClusterAssignmentStateError.staleAssignment }
             peers.append(.init(node: node, binding: try offer.confirmed(nodePlanSHA256: digest), serverSHA256: registered.target.serverSHA256))
         }

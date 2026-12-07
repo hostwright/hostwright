@@ -113,18 +113,21 @@ struct DaemonClusterDrainAdmission: Sendable {
     private let execution: DaemonClusterDrainExecution
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
 
-    init(store: SQLiteStateStore, links: DaemonClusterControlLinks) {
+    init(store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil) {
         self.store = store
         reservations = store.schedulerAdmissions
         schedulerNodes = ClusterLifecycleSchedulerNodes(store: store)
         roster = ClusterNodeRepository(store: store)
         journal = ClusterInitialUpJournal(store: store)
-        dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
-        execution = DaemonClusterDrainExecution(store: store, links: links)
+        let dispatch = DaemonClusterWorkerLifecycleDispatch(
+            repository: ClusterWorkerRemovalRepository(store: store), links: links, auditRecorder: auditRecorder
+        )
+        self.dispatch = dispatch
+        execution = DaemonClusterDrainExecution(store: store, dispatch: dispatch)
     }
 
-    func preview(project: UUID, node: UUID, output: CLIOutputFormat) async throws -> CLIRunResult {
-        let (report, _) = try await plan(project: project, node: node)
+    func preview(project: UUID, node: UUID, output: CLIOutputFormat, subject: String? = nil) async throws -> CLIRunResult {
+        let (report, _) = try await plan(project: project, node: node, subject: subject)
         return try render(report, output: output)
     }
 
@@ -142,7 +145,7 @@ struct DaemonClusterDrainAdmission: Sendable {
                 guard saved.reservation.source == node else { throw ClusterPlanCommitmentError.confirmationMismatch }
                 work = saved
             } else {
-                let (_, planned) = try await self.plan(project: project, node: node)
+                let (_, planned) = try await self.plan(project: project, node: node, subject: operatorFence.subject, authorize: authorize)
                 guard let planned, planned.reservation.confirmation == digest, planned.authority == authority else {
                     throw HostwrightDiagnostic(code: .daemonConflict,
                         message: "This confirmation requires a fresh preview covering every departing replica and every remaining worker.")
@@ -157,7 +160,9 @@ struct DaemonClusterDrainAdmission: Sendable {
         }
     }
 
-    private func plan(project: UUID, node: UUID) async throws -> (Report, Approval?) {
+    private func plan(
+        project: UUID, node: UUID, subject: String?, authorize: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> (Report, Approval?) {
         guard let authority = try dispatch.repository.controlAuthority(),
               let entry = try journal.load(project: project), entry.options.matches(authority),
               entry.assignments[node] != nil else {
@@ -209,11 +214,15 @@ struct DaemonClusterDrainAdmission: Sendable {
             return (Report(node: node, entry: entry, wave: wave, destinations: destinations.moves,
                            heldForDestination: destinations.held, unplannedNodes: nodes), nil)
         }
+        let planRemote: (ClusterWorkerPlanSliceRequest, DaemonClusterControlLinks.Link) async throws -> String = { request, link in
+            try await dispatch.planRemoteSlice(request, on: link, authority: authority, subject: subject, timeout: .seconds(5),
+                                               authorize: authorize)
+        }
         let preparedSource: DaemonClusterDrainSourcePlan.Prepared?
         do {
             preparedSource = try await DaemonClusterDrainSourcePlan.preview(
                 moves: destinations.moves, placement: placement, destinationMetadata: destinations.pins.map(\.metadata),
-                manifest: manifest, entry: entry, source: source
+                manifest: manifest, entry: entry, source: source, planRemote: planRemote
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -225,7 +234,7 @@ struct DaemonClusterDrainAdmission: Sendable {
             do {
                 preparedDestinations = try await DaemonClusterDrainDestinationPlan.preview(
                     moves: destinations.moves, source: preparedSource, entry: entry, manifest: manifest, authority: authority, store: store,
-                    link: { try liveLink($0, authority: authority) }
+                    link: { try liveLink($0, authority: authority) }, planRemote: planRemote
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -254,7 +263,7 @@ struct DaemonClusterDrainAdmission: Sendable {
         let peers: [ClusterInitialUpJournal.DrainReservation.RetainedPeer]
         if let preparedSource, let operation = destinationPlans.first?.operationUUID {
             peers = try await DaemonClusterDrainDestinationPlan.previewRetainedPeers(retainedNodes, operation: operation,
-                inputs: preparedSource.inputs, entry: entry, link: { try liveLink($0, authority: authority) })
+                inputs: preparedSource.inputs, entry: entry, link: { try liveLink($0, authority: authority) }, planRemote: planRemote)
             try requireCurrent(entry, node: node, authority: authority)
             guard try liveLink(node, authority: authority).id == source.id,
                   available == readyReplicas(readiness, authority: authority) else {
@@ -400,10 +409,10 @@ struct DaemonClusterDrainAdmission: Sendable {
                 let link = try liveLink(node, authority: authority)
                 for offset in stride(from: 0, to: targets.count, by: 256) {
                     let end = min(offset + 256, targets.count)
-                    let facts = try await link.session.collectReadiness(.init(
+                    let facts = try await dispatch.collectReadiness(.init(
                         targetNodeUUID: node, operationUUID: entry.operationUUID, binding: binding,
                         targets: Array(targets[offset..<end])
-                    ), timeout: .seconds(5))
+                    ), on: link, timeout: .seconds(5))
                     guard try liveLink(node, authority: authority).id == link.id else { break }
                     observations.append(contentsOf: zip(local[offset..<end], facts).map {
                         ReadinessObservation(replica: $0, fact: $1, linkID: link.id)

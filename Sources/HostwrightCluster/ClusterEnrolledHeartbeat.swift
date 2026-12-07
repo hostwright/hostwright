@@ -28,6 +28,7 @@ package enum ClusterEnrolledHeartbeat {
         fileprivate final class Admission: Sendable {
             struct State {
                 var fenced = false
+                var workerEventsTraceVerified = false
                 var lastAcceptedHeartbeat: ContinuousClock.Instant?
                 var lastSample: ContinuousClock.Instant?
                 var publishedPayloadBytes: UInt64 = 0
@@ -150,26 +151,30 @@ package enum ClusterEnrolledHeartbeat {
             UInt64(exactly: (duration / .milliseconds(1)).rounded(.down))
         }
 
-        package func planSlice(_ request: ClusterWorkerPlanSliceRequest, timeout: Duration) async throws -> String {
+        package func planSlice(
+            _ request: ClusterWorkerPlanSliceRequest, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
+            authorize: @escaping @Sendable () throws -> Void = {}
+        ) async throws -> String {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                do {
-                    let hash = try await ClusterWorkerPlanSliceWire.send(request, on: stream)
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                return try await ClusterWorkerPlanSliceWire.send(request, on: stream, audit: audit) {
                     try requireUnfenced()
-                    return hash
-                } catch let refusal as ClusterWorkerPlanRefusal {
-                    try requireUnfenced()
-                    throw refusal
+                    try authorize()
                 }
             }
         }
 
         package func planRollingUpdate(
             _ request: ClusterWorkerRollingUpdatePlanRequest, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
             authorize: @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerRollingUpdatePlan {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.observation.target.nodeUUID) else {
@@ -178,17 +183,19 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let plan = try await ClusterWorkerRollingUpdatePlanWire.send(request, on: stream) {
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                return try await ClusterWorkerRollingUpdatePlanWire.send(request, on: stream, audit: audit, authorize: {
                     try requireUnfenced()
                     try authorize()
-                }
-                try requireUnfenced()
-                return plan
+                }, requireLive: requireUnfenced)
             }
         }
 
         package func prepareRollingUpdate(
             _ request: ClusterWorkerRollingUpdatePrepareRequest, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
             authorize: @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerRollingUpdatePlan {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.plan.observation.target.nodeUUID),
@@ -198,7 +205,10 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                return try await ClusterWorkerRollingUpdatePlanWire.prepare(request, on: stream) {
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                return try await ClusterWorkerRollingUpdatePlanWire.prepare(request, on: stream, audit: audit) {
                     try requireUnfenced()
                     try authorize()
                 }
@@ -207,6 +217,7 @@ package enum ClusterEnrolledHeartbeat {
 
         package func executeRollingUpdate(
             _ request: ClusterWorkerRollingUpdateExecuteRequest, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
             authorize: @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerRollingUpdateExecuteResult {
             let authorization = request.authorization
@@ -215,17 +226,19 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let result = try await ClusterWorkerRollingUpdateExecuteWire.send(request, on: stream) {
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                return try await ClusterWorkerRollingUpdateExecuteWire.send(request, on: stream, audit: audit, authorize: {
                     try requireUnfenced()
                     try authorize()
-                }
-                try requireUnfenced()
-                return result
+                }, requireLive: requireUnfenced)
             }
         }
 
         package func executeSlice(
             _ request: ClusterWorkerPlanSliceRequest, confirmation: String, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
             authorize: @escaping @Sendable () throws -> Void = {}
         ) async throws -> ClusterWorkerExecuteSliceResult {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
@@ -234,12 +247,13 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let result = try await ClusterWorkerExecuteSliceWire.send(request, confirmation: confirmation, on: stream) {
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                return try await ClusterWorkerExecuteSliceWire.send(request, confirmation: confirmation, on: stream, audit: audit) {
                     try requireUnfenced()
                     try authorize()
                 }
-                try requireUnfenced()
-                return result
             }
         }
 
@@ -258,20 +272,26 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
 
-        package func deliverReadiness(_ request: ClusterWorkerReadinessDelivery, timeout: Duration) async throws {
+        package func deliverReadiness(
+            _ request: ClusterWorkerReadinessDelivery, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil
+        ) async throws {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
             try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                try await ClusterWorkerReadinessWire.send(request, on: stream)
-                try requireUnfenced()
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                try await ClusterWorkerReadinessWire.send(request, on: stream, audit: audit, requireLive: requireUnfenced)
             }
         }
 
         package func collectReadiness(
-            _ request: ClusterWorkerReadinessCollection, timeout: Duration
+            _ request: ClusterWorkerReadinessCollection, timeout: Duration,
+            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil
         ) async throws -> [ClusterDependencyFact] {
             guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
@@ -279,9 +299,10 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream()
                 defer { stream.cancel() }
-                let facts = try await ClusterWorkerReadinessCollectionWire.send(request, on: stream)
-                try requireUnfenced()
-                return facts
+                let audit = recorder.flatMap { recorder in
+                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+                }
+                return try await ClusterWorkerReadinessCollectionWire.send(request, on: stream, audit: audit, requireLive: requireUnfenced)
             }
         }
 
@@ -315,12 +336,10 @@ package enum ClusterEnrolledHeartbeat {
             return try await withQUICTimeout(timeout) {
                 let stream = try await openStream(priority: .bulk)
                 defer { stream.cancel() }
-                try authorize()
-                try requireUnfenced()
-                let read = try await ClusterWorkerReplicaLogsWire.send(query, on: stream)
-                try requireUnfenced()
-                try authorize()
-                return read
+                return try await ClusterWorkerReplicaLogsWire.send(query, on: stream) {
+                    try requireUnfenced()
+                    try authorize()
+                }
             }
         }
 
@@ -332,9 +351,12 @@ package enum ClusterEnrolledHeartbeat {
                 let reply: ClusterWorkerEventsReply
                 do {
                     reply = try await collectEvents(query, operation: clusterOperationUUID)
-                } catch is ClusterWorkerEventsWire.TraceUnavailable {
+                    admission.state.withLock { $0.workerEventsTraceVerified = true }
+                } catch let error as ClusterWorkerEventsWire.TraceUnavailable {
                     try Task.checkCancellation()
+                    guard !admission.state.withLock({ $0.workerEventsTraceVerified }) else { throw error }
                     reply = try await collectEvents(query, operation: nil)
+                    guard !admission.state.withLock({ $0.workerEventsTraceVerified }) else { throw error }
                 }
                 try requireUnfenced()
                 return reply
@@ -437,6 +459,10 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
     }
+
+    package typealias ReplicaLogsHandler = @Sendable (
+        ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+    ) async throws -> ClusterReplicaLogRead
 
     package static let capacityHeaderBytes = 17
     private static let capacityRequest = Data([2])
@@ -542,7 +568,7 @@ package enum ClusterEnrolledHeartbeat {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
-        readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
+        readReplicaLogs: ReplicaLogsHandler? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -617,7 +643,7 @@ package enum ClusterEnrolledHeartbeat {
         executeRollingUpdate: ClusterWorkerRollingUpdateExecuteWire.Handler?,
         executeSlice: ClusterWorkerExecuteSliceWire.Handler?, deliverReadiness: ClusterWorkerReadinessWire.Handler?,
         collectReadiness: ClusterWorkerReadinessCollectionWire.Handler?, observeReplicas: ClusterWorkerReplicaObservationWire.Handler?,
-        readReplicaLogs: ClusterWorkerReplicaLogsWire.Handler?, collectEvents: ClusterWorkerEventsWire.Handler?,
+        readReplicaLogs: ReplicaLogsHandler?, collectEvents: ClusterWorkerEventsWire.Handler?,
         acceptedGeneration: ClusterWorkerGenerationWire.Handler?,
         prepareImage: ClusterWorkerImagePullWire.Handler?, executionAuditRecorder: (any ControlSecurityAuditRecording)?,
         restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)?,
@@ -641,26 +667,39 @@ package enum ClusterEnrolledHeartbeat {
         case ClusterWorkerPlanSliceWire.marker, ClusterWorkerPlanSliceWire.offerMarker:
             guard purpose == .heartbeat, let planSlice else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerPlanSliceWire.serve(
-                on: stream, session: session, isOffer: marker == ClusterWorkerPlanSliceWire.offerMarker, planner: planSlice
+                on: stream, link: link, session: session, isOffer: marker == ClusterWorkerPlanSliceWire.offerMarker,
+                recorder: executionAuditRecorder, planner: planSlice
             )
         case ClusterWorkerRollingUpdatePlanWire.marker where purpose == .heartbeat:
             guard let planRollingUpdate else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerRollingUpdatePlanWire.serve(on: stream, session: session, handler: planRollingUpdate)
+            try await ClusterWorkerRollingUpdatePlanWire.serve(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: planRollingUpdate
+            )
         case ClusterWorkerRollingUpdatePlanWire.prepareMarker where purpose == .heartbeat:
             guard let prepareRollingUpdate else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerRollingUpdatePlanWire.servePreparation(on: stream, link: link, session: session, handler: prepareRollingUpdate)
+            try await ClusterWorkerRollingUpdatePlanWire.servePreparation(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: prepareRollingUpdate
+            )
         case ClusterWorkerRollingUpdateExecuteWire.marker where purpose == .heartbeat:
             guard let executeRollingUpdate else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerRollingUpdateExecuteWire.serve(on: stream, link: link, session: session, handler: executeRollingUpdate)
+            try await ClusterWorkerRollingUpdateExecuteWire.serve(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: executeRollingUpdate
+            )
         case ClusterWorkerExecuteSliceWire.marker where purpose == .heartbeat:
             guard let executeSlice else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerExecuteSliceWire.serve(on: stream, link: link, session: session, handler: executeSlice)
+            try await ClusterWorkerExecuteSliceWire.serve(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: executeSlice
+            )
         case ClusterWorkerReadinessWire.marker where purpose == .heartbeat:
             guard let deliverReadiness else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerReadinessWire.serve(on: stream, session: session, handler: deliverReadiness)
+            try await ClusterWorkerReadinessWire.serve(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: deliverReadiness
+            )
         case ClusterWorkerReadinessCollectionWire.marker where purpose == .heartbeat:
             guard let collectReadiness else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerReadinessCollectionWire.serve(on: stream, session: session, handler: collectReadiness)
+            try await ClusterWorkerReadinessCollectionWire.serve(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: collectReadiness
+            )
         case ClusterWorkerReplicaObservationWire.marker where purpose == .heartbeat:
             guard let observeReplicas else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerReplicaObservationWire.serve(
@@ -668,7 +707,7 @@ package enum ClusterEnrolledHeartbeat {
             )
         case ClusterWorkerReplicaLogsWire.marker where purpose == .heartbeat:
             guard let readReplicaLogs else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerReplicaLogsWire.serve(on: stream, session: session, handler: readReplicaLogs)
+            try await ClusterWorkerReplicaLogsWire.serve(on: stream, link: link, session: session, handler: readReplicaLogs)
         case let request? where purpose == .heartbeat &&
             (request == ClusterWorkerEventsWire.marker || request.first == ClusterWorkerEventsWire.tracedMarker):
             guard let collectEvents else { throw ClusterEnrolledLinkError.invalidHandshake }

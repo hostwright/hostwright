@@ -43,6 +43,6 @@ public struct ClusterNodeDrainPreviewOptions: Equatable, Sendable {
         guard let preview = environment.previewClusterDrain else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "Drain preview requires the cluster control daemon.")
         }
-        return try hostwrightWaitForAsync { try await preview(projectUUID, node, output) }
+        return try hostwrightWaitForAsync { try await preview(projectUUID, node, output, environment.clusterLifecycleCaller) }
     }
 }

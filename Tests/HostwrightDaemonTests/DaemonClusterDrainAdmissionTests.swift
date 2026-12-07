@@ -91,7 +91,11 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
         let roster = ClusterNodeRepository(store: control)
         let authorityRepository = ClusterWorkerRemovalRepository(store: control)
         let links = DaemonClusterControlLinks()
-        let drain = DaemonClusterDrainAdmission(store: control, links: links)
+        let controlAudit = TamperEvidentAuditTrail(store: control, keyStore: InMemoryAuditSigningKeyStore())
+        let drain = DaemonClusterDrainAdmission(store: control, links: links, auditRecorder: controlAudit)
+        let sourceAudit = TamperEvidentAuditTrail(store: sourceStore, keyStore: InMemoryAuditSigningKeyStore())
+        let survivorAudit = TamperEvidentAuditTrail(store: survivorStore, keyStore: InMemoryAuditSigningKeyStore())
+        let peerAudit = TamperEvidentAuditTrail(store: peerStore, keyStore: InMemoryAuditSigningKeyStore())
         let readiness = Mutex<(state: ClusterDependencyState, age: Int64)>((.started, 0))
         let observations = Mutex(0)
         let stopPlan = String(repeating: "e", count: 64)
@@ -208,7 +212,7 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                 throw ClusterAssignmentStateError.staleAssignment
             }
             return waveReadiness(request)
-        }, pressureProbe: DrainTestHostPressure()) { sourceSession, sourceTimeout in
+        }, pressureProbe: DrainTestHostPressure(), workerExecutionAudit: sourceAudit) { sourceSession, sourceTimeout in
             let sourcePin = try await register(source, session: sourceSession, timeout: sourceTimeout)
             try await survivor.withSession(workerStore: survivorStore, planSlice: { request, _ in
                 if request.offer?.projectUUID == partialProject { return destinationPlan }
@@ -273,7 +277,7 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                         observedAtMilliseconds: now - sample.age, resourceUUID: $0.placementID, restartVerified: nil
                     )
                 }
-            }, pressureProbe: DrainTestHostPressure()) { survivorSession, survivorTimeout in
+            }, pressureProbe: DrainTestHostPressure(), workerExecutionAudit: survivorAudit) { survivorSession, survivorTimeout in
                 let survivorPin = try await register(survivor, session: survivorSession, timeout: survivorTimeout)
                 survivorLeaf.withLock { $0 = survivorSession.worker.certificateSHA256 }
                 func recordDeployment(
@@ -350,7 +354,7 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                         if attempt == 1 { throw DrainFixtureError.lostPeerReceipt }
                         return .init(status: attempt == nil ? .alreadySucceeded : .succeeded,
                                      operationUUID: request.operationUUID, nodePlanSHA256: confirmation)
-                    }, pressureProbe: DrainTestHostPressure()) { peerSession, peerTimeout in
+                    }, pressureProbe: DrainTestHostPressure(), workerExecutionAudit: peerAudit) { peerSession, peerTimeout in
                         _ = try await register(peer, session: peerSession, timeout: peerTimeout)
                         let partialPins = try Dictionary(uniqueKeysWithValues: enrolled.map { worker in
                             let node = try XCTUnwrap(roster.load(nameOrUUID: worker.workerID.uuidString))
@@ -368,7 +372,7 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                             }.reduce(0, +)
                         }
                         for wave in 1...2 {
-                            let partial = try await drain.preview(project: partialProject, node: source.workerID, output: .json)
+                            let partial = try await drain.preview(project: partialProject, node: source.workerID, output: .json, subject: owner)
                             let partialBody = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(partial.standardOutput.utf8)) as? [String: Any])
                             XCTAssertEqual(partial.exitCode, 0)
                             XCTAssertEqual((partialBody["held"] as? [[String: Any]])?.count, wave == 1 ? 1 : 0)
@@ -383,7 +387,9 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                             let fence = try authorizer.drainFence(project: partialProject, node: source.workerID, digest: digest,
                                                                  caller: .init(request: request, actor: subject))
                             for attempt in 0..<(wave == 1 ? 4 : 2) {
-                                let controller = DaemonClusterDrainAdmission(store: SQLiteStateStore(configuration: control.configuration), links: links)
+                                let controller = DaemonClusterDrainAdmission(
+                                    store: SQLiteStateStore(configuration: control.configuration), links: links, auditRecorder: controlAudit
+                                )
                                 let applied: CLIRunResult
                                 do {
                                     applied = try await controller.confirm(project: partialProject, node: source.workerID, digest: digest,
@@ -424,6 +430,27 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
                             XCTAssertTrue((stops + starts).allSatisfy { $0.assignmentLatencyMilliseconds != nil })
                         }
                         XCTAssertEqual(staleWaveReadiness.withLock { $0 }, 1)
+                        func records(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+                            let export = try trail.exportVerified()
+                            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+                            return try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+                        }
+                        let controlRecords = try records(controlAudit)
+                        for (trail, command) in [(sourceAudit, "stop"), (peerAudit, "stop"), (survivorAudit, "up")] {
+                            let workerRecords = try records(trail)
+                            for scope in ["planning", "assignment"] {
+                                let accepted = workerRecords.filter { $0.reasonCode == "cluster.\(scope).\(command).accepted" }
+                                XCTAssertGreaterThanOrEqual(accepted.count, 2)
+                                XCTAssertEqual(Set(accepted.compactMap(\.requestID)).count, accepted.count)
+                                for record in accepted {
+                                    let issued = try XCTUnwrap(controlRecords.first {
+                                        $0.reasonCode == "cluster.\(scope).\(command).issued" && $0.requestID == record.requestID
+                                    })
+                                    XCTAssertEqual(issued.operationRef, record.operationRef)
+                                    XCTAssertEqual(issued.payloadDigest, record.payloadDigest)
+                                }
+                            }
+                        }
                     }
                     return
                 }
@@ -495,8 +522,8 @@ final class DaemonClusterDrainAdmissionTests: XCTestCase {
 
                 var environment = CLIEnvironment.live
                 environment.clusterWorkerRemovals = authorityRepository
-                environment.previewClusterDrain = { project, node, output in
-                    try await drain.preview(project: project, node: node, output: output)
+                environment.previewClusterDrain = { project, node, output, caller in
+                    try await drain.preview(project: project, node: node, output: output, subject: caller?.actor.identifier)
                 }
                 let arguments = ["node", "drain", source.workerID.uuidString, "--project", project.uuidString, "--dry-run", "--json"]
                 let route = try CLIControlRoute.classify(arguments: arguments)

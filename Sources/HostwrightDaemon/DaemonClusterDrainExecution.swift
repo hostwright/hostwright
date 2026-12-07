@@ -27,9 +27,9 @@ struct DaemonClusterDrainExecution: Sendable {
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let roster: ClusterNodeRepository
 
-    init(store: SQLiteStateStore, links: DaemonClusterControlLinks) {
+    init(store: SQLiteStateStore, dispatch: DaemonClusterWorkerLifecycleDispatch) {
         journal = ClusterInitialUpJournal(store: store)
-        dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)
+        self.dispatch = dispatch
         roster = ClusterNodeRepository(store: store)
     }
 
@@ -106,8 +106,8 @@ struct DaemonClusterDrainExecution: Sendable {
             let startedAt = ContinuousClock.now
             let receipt: ClusterWorkerExecuteSliceResult
             do {
-                receipt = try await source.session.executeSlice(request, confirmation: reservation.sourceBinding.nodePlanSHA256,
-                    timeout: .seconds(previous.options.timeoutSeconds), authorize: requireStop)
+                receipt = try await dispatch.executeRemoteSlice(request, on: source, confirmation: reservation.sourceBinding.nodePlanSHA256,
+                    timeout: .seconds(previous.options.timeoutSeconds), subject: operatorIdentity.subject, authorize: requireStop)
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
@@ -140,8 +140,8 @@ struct DaemonClusterDrainExecution: Sendable {
             let startedAt = ContinuousClock.now
             let receipt: ClusterWorkerExecuteSliceResult
             do {
-                receipt = try await link.session.executeSlice(request, confirmation: peer.binding.nodePlanSHA256,
-                    timeout: .seconds(previous.options.timeoutSeconds)) {
+                receipt = try await dispatch.executeRemoteSlice(request, on: link, confirmation: peer.binding.nodePlanSHA256,
+                    timeout: .seconds(previous.options.timeoutSeconds), subject: operatorIdentity.subject) {
                     try requireCurrent()
                     guard try currentPeerLink(peer, authority: authority).id == link.id else { throw ClusterAssignmentStateError.staleAssignment }
                 }
@@ -174,7 +174,7 @@ struct DaemonClusterDrainExecution: Sendable {
             }
         }
         _ = try await dispatch.execute(preview, confirmation: reservation.destinationPlanSHA256,
-            completed: ready.destinationsStarted.union(retained), requireAuthorization: requireDestination, record: { outcome in
+            completed: ready.destinationsStarted.union(retained), subject: operatorIdentity.subject, requireAuthorization: requireDestination, record: { outcome in
             guard let result = outcome.result, result.status == .succeeded || result.status == .alreadySucceeded,
                   let target = reservation.destinations.first(where: { $0.node == outcome.nodeUUID }) else { return }
             try journal.recordDrainDestination(ready, node: target.node, operation: result.operationUUID,
@@ -230,9 +230,9 @@ struct DaemonClusterDrainExecution: Sendable {
                 let byTarget = Dictionary(uniqueKeysWithValues: zip(targets, replicas))
                 var observations: [(ClusterReplicaPlacement, ClusterDependencyFact)] = []
                 for offset in stride(from: 0, to: targets.count, by: 256) {
-                    let facts = try await link.session.collectReadiness(
+                    let facts = try await dispatch.collectReadiness(
                         .init(targetNodeUUID: node, operationUUID: operation, binding: selected,
-                              targets: Array(targets[offset..<min(offset + 256, targets.count)])), timeout: .seconds(5)
+                              targets: Array(targets[offset..<min(offset + 256, targets.count)])), on: link, timeout: .seconds(5)
                     )
                     observations += facts.compactMap { fact in byTarget[fact.target].map { ($0, fact) } }
                 }

@@ -38,7 +38,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         let generation: Int64
     }
 
-    package let requestUUID: UUID
+    package private(set) var requestUUID: UUID
     package let targetNodeUUID: UUID
     package let operationUUID: UUID
     package let binding: ClusterAssignmentBinding?
@@ -74,6 +74,12 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
             .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
         try validate()
+    }
+
+    func executionAttempt() -> Self {
+        var attempt = self
+        attempt.requestUUID = UUID()
+        return attempt
     }
 
     package var assignmentGenerations: [UUID: Int64] {
@@ -145,37 +151,50 @@ enum ClusterWorkerPlanSliceWire {
         }
     }
 
-    static func send(_ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream) async throws -> String {
+    private static func auditRequest(_ request: ClusterWorkerPlanSliceRequest, bytes: Data) -> ClusterExecutionWireAudit.Request {
+        .init(scope: .planning, operation: request.operationUUID, request: request.requestUUID, worker: request.targetNodeUUID,
+              planSHA256: request.binding?.nodePlanSHA256, command: request.command.rawValue, payload: bytes)
+    }
+
+    static func send(
+        _ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
+        authorize: @Sendable () throws -> Void
+    ) async throws -> String {
         try request.validate()
         guard request.down?.wave == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let offer = request.offer != nil
-        try await stream.sendFrame(offer ? offerMarker : marker, maximumPayloadBytes: 1)
-        try await stream.sendFrame(
-            ControlPlaneCanonicalJSON.encode(request),
-            maximumPayloadBytes: offer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
-        )
-        try await stream.finishSending()
-        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
-              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
-            throw ClusterEnrolledLinkError.invalidHandshake
-        }
-        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
-            throw ClusterEnrolledLinkError.invalidHandshake
-        }
-        try reply.requireMatching(request)
-        switch (reply.nodePlanSHA256, reply.refusal) {
-        case (let hash?, nil) where validDigest(hash):
-            return hash
-        case (nil, let refusal?) where allowsRefusal(refusal, for: request):
+        let bytes = try ControlPlaneCanonicalJSON.encode(request)
+        try authorize()
+        let reply = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
+            try await stream.sendFrame(offer ? offerMarker : marker, maximumPayloadBytes: 1)
+            try authorize()
+            try await stream.sendFrame(bytes, maximumPayloadBytes: offer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes)
+            try await stream.finishSending()
+            guard let response = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            let reply = try JSONDecoder().decode(Reply.self, from: response)
+            guard try ControlPlaneCanonicalJSON.encode(reply) == response else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try reply.requireMatching(request)
+            switch (reply.nodePlanSHA256, reply.refusal) {
+            case (let hash?, nil) where validDigest(hash): break
+            case (nil, let refusal?) where allowsRefusal(refusal, for: request): break
+            default: throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            try authorize()
+            return reply
+        } outcome: { $0.refusal == nil ? "planned" : "refused" }
+        if let refusal = reply.refusal {
             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: refusal)
-        default:
-            throw ClusterEnrolledLinkError.invalidHandshake
         }
+        guard let hash = reply.nodePlanSHA256 else { throw ClusterEnrolledLinkError.invalidHandshake }
+        return hash
     }
 
     static func serve(
-        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, isOffer: Bool,
+        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, isOffer: Bool,
+        recorder: (any ControlSecurityAuditRecording)?,
         planner: @Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
@@ -191,18 +210,25 @@ enum ClusterWorkerPlanSliceWire {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.controlRelease).require(.assignment)
-        let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let reply: Reply
-        do {
-            let hash = try await planner(request, handoff)
-            guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
-            reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: hash, refusal: nil)
-        } catch let refusal as ClusterWorkerPlanRefusal
-            where refusal.nodeUUID == request.targetNodeUUID && allowsRefusal(refusal.reason, for: request) {
-            reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: nil, refusal: refusal.reason)
-        }
-        try Task.checkCancellation()
-        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let now = try ClusterEnrolledLinkHandshake.milliseconds()
+        let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
+        let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        try requireLive()
+        let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }
+        let reply = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "accepted") {
+            let reply: Reply
+            do {
+                let hash = try await planner(request, handoff)
+                guard validDigest(hash) else { throw ClusterEnrolledLinkError.invalidHandshake }
+                reply = .init(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: hash, refusal: nil)
+            } catch let refusal as ClusterWorkerPlanRefusal
+                where refusal.nodeUUID == request.targetNodeUUID && allowsRefusal(refusal.reason, for: request) {
+                reply = .init(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID, nodePlanSHA256: nil, refusal: refusal.reason)
+            }
+            try Task.checkCancellation()
+            try requireLive()
+            return reply
+        } outcome: { $0.refusal == nil ? "planned" : "refused" }
         try await stream.sendFrame(
             ControlPlaneCanonicalJSON.encode(reply),
             maximumPayloadBytes: maximumResponseBytes

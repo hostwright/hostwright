@@ -623,7 +623,7 @@ enum DaemonClusterHeartbeats {
                         request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority
                     )
                 },
-                readReplicaLogs: { request, handoff in
+                readReplicaLogs: { request, handoff, requireLive in
                     let target = request.target
                     let authority = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
                     let collector = ClusterAssignedReadinessCollection(
@@ -632,6 +632,7 @@ enum DaemonClusterHeartbeats {
                     )
                     return try await DaemonClusterReplicaLogs.workerRead(request, authority: authority, collector: collector,
                                                                          audit: auditRecorder) {
+                        try requireLive()
                         _ = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
                     }
                 },
@@ -651,11 +652,16 @@ enum DaemonClusterHeartbeats {
                     )
                 }, prepareImage: { request, handoff, requireLiveSession in
                     let authority = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
-                    return try await ClusterWorkerImagePreparation.pull(request, authority: authority, store: store,
-                        environment: execution.environment, requireLiveSession: {
-                            try requireLiveSession()
-                            _ = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
-                        })
+                    let authorize: @Sendable () throws -> Void = {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
+                    }
+                    return try await DaemonClusterWorkerImagePull.prepare(
+                        request, control: authority.controlNodeUUID, audit: auditRecorder, authorize: authorize
+                    ) {
+                        try await ClusterWorkerImagePreparation.pull(request, authority: authority, store: store,
+                            environment: execution.environment, requireLiveSession: authorize)
+                    }
                 }, executionAuditRecorder: auditRecorder, onOrdinaryLinkState: { state, operationUUID in
                     recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: credential.nodeUUID, events: store.events)
                 }

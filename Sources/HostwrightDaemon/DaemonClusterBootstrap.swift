@@ -63,7 +63,8 @@ extension HostwrightDaemonControlService {
         return page
       }
       if let auditRecorder {
-        let logs = DaemonClusterReplicaLogs(store: store, links: links, authorization: authorization, audit: auditRecorder)
+        let logs = DaemonClusterReplicaLogs(store: store, links: links, authorization: authorization, audit: auditRecorder,
+                                            controlRuntime: baseEnvironment.runtimeAdapterForProvider)
         environment.clusterReplicaLogScope = { try logs.scope($0) }
         environment.readClusterReplicaLogs = { try await logs.read($0, caller: $1) }
       }

@@ -7,15 +7,36 @@ import HostwrightReconciler
 @testable import HostwrightState
 import Synchronization
 import XCTest
+@testable import HostwrightDaemon
 
 final class DaemonClusterReplicaInventoryTests: XCTestCase {
     func testWorkerReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
+        try await exerciseExactReplicaRead(onControl: false)
+    }
+
+    func testControlReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
+        try await exerciseExactReplicaRead(onControl: true)
+    }
+
+    private func exerciseExactReplicaRead(onControl: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try store.migrate()
-        let authority = try workerAuthority(store)
+        let worker = try onControl ? nil : workerAuthority(store)
+        let control: ClusterWorkerRemovalAuthority?
+        if onControl {
+            _ = try ClusterControlIdentityRepository(store: store).initialize(
+                productVersion: HostwrightIdentity.version, hasPersistedCredentials: { false }, recover: { _, _ in nil }
+            ) { cluster, node in
+                try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: Data([1]))
+            }
+            control = try XCTUnwrap(ClusterWorkerRemovalRepository(store: store).controlAuthority())
+        } else {
+            control = nil
+        }
+        let nodeID = try XCTUnwrap(worker?.nodeUUID ?? control?.controlNodeUUID)
         let project = UUID()
         let operation = UUID()
         let resource = UUID()
@@ -30,7 +51,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
             """))
-        let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: authority.nodeUUID, epoch: 1)
+        let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: nodeID, epoch: 1)
         let placementID = try XCTUnwrap(UUID(uuidString: placement.placementID(projectUUID: project)))
         let map = ClusterPlacementMap(projectUUID: project, replicas: [placement])
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
@@ -40,21 +61,34 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         let node = try LifecyclePlanNode(
             key: "create-web", action: .create, serviceName: "web", resourceIdentifier: identifier,
             resourceUUID: resource.uuidString.lowercased(), resourceGeneration: 1, fencingToken: fence.uuidString.lowercased(),
-            clusterPlacement: .init(nodeUUID: authority.nodeUUID, placementID: placementID, epoch: 1)
+            clusterPlacement: .init(nodeUUID: nodeID, placementID: placementID, epoch: 1)
         )
         let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: fence, inputs: inputs)
         let plan = try LifecyclePlan(
             command: .up, projectID: "project-replica", projectName: "replica", projectResourceUUID: project.uuidString.lowercased(),
             projectGeneration: 1, providerID: .appleContainerCLI, providerGeneration: 1, manifestSHA256: inputs.manifestSHA256,
             observationSHA256: String(repeating: "a", count: 64), capabilitySHA256: String(repeating: "b", count: 64), nodes: [node],
-            clusterScope: .init(nodeUUID: authority.nodeUUID, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
+            clusterScope: .init(nodeUUID: nodeID, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
                                 fencingToken: fence, operationUUID: operation, remoteGates: [])
         )
         let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
         let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
-        XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: store).accept(
-            binding, inputs: inputs, operationUUID: operation, authority: authority, intent: intent
-        ), .accepted)
+        let journal = ClusterInitialUpJournal(store: store)
+        if let worker {
+            XCTAssertEqual(try ClusterWorkerAssignmentJournal(store: store).accept(
+                binding, inputs: inputs, operationUUID: operation, authority: worker, intent: intent
+            ), .accepted)
+        } else if let control {
+            try ClusterControlCapacitySampler(store: store).sample()
+            let row = try XCTUnwrap(ClusterNodeRepository(store: store).load(nameOrUUID: nodeID.uuidString))
+            let pin = ClusterNodeRepository.PlacementPin(name: row.name, metadataDigest: try XCTUnwrap(row.placementMetadataDigest()),
+                                                        report: try XCTUnwrap(row.capacity))
+            let path = root.appendingPathComponent("hostwright.yaml").path
+            _ = try journal.begin(operation: operation, project: project, planSHA256: plan.planSHA256, inputs: inputs,
+                options: .init(authority: control, subject: "operator", timeoutSeconds: 30, parallelism: 1, controlManifestPath: path),
+                assignments: [nodeID: binding], placementPins: [nodeID: pin], authority: control)
+            try journal.stageControlUpIntent(intent, binding: binding, operation: operation, authority: control, manifestPath: path)
+        }
         let timestamp = ISO8601DateFormatter().string(from: Date())
         _ = try store.operationGroups.resumeInterrupted(
             groupID: intent.id, expectedFencingToken: intent.fencingToken, lockOwner: "replica-reader-fixture",
@@ -75,6 +109,9 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             resourceUUID: resource.uuidString.lowercased(), projectResourceUUID: project.uuidString.lowercased(),
             fencingToken: fence.uuidString.lowercased(), clusterPlacement: node.clusterPlacement
         ))
+        if let control {
+            try journal.record(operation: operation, project: project, node: nodeID, outcome: .init(status: .executed), authority: control)
+        }
 
         let evidence = RuntimeInventoryOwnershipEvidence(
             resourceUUID: resource.uuidString.lowercased(), projectUUID: project.uuidString.lowercased(),
@@ -91,16 +128,27 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
             }
         }
         let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter })
-        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: authority.nodeUUID,
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: nodeID,
             placementID: placementID, placementEpoch: 1, assignmentGeneration: binding.generation)
 
-        let samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: authority)
+        let controlStatus = try control.flatMap { try journal.projectStatus(project: project, authority: $0) }
+        let samples: [ClusterReplicaObservation]
+        if let worker {
+            samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
+        } else {
+            samples = try await reader.observeControlReplicas([target], expected: XCTUnwrap(controlStatus),
+                                                             authority: XCTUnwrap(control), authorize: {})
+        }
         let observed = try XCTUnwrap(samples.first?.observation)
         XCTAssertEqual(observed.lifecycle, .running)
         XCTAssertEqual(observed.resourceUUID, resource)
         XCTAssertEqual(observed.runtimeInstanceUUID, originalInstance)
         func log() async throws -> ClusterReplicaLogRead {
-            try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: authority)
+            if let worker {
+                return try await reader.replicaLogs(target, binding: binding, operationUUID: operation, lineLimit: 1, authority: worker)
+            }
+            return try await reader.controlReplicaLogs(target, expected: XCTUnwrap(controlStatus), lineLimit: 1,
+                                                       authority: XCTUnwrap(control), authorize: {})
         }
         let tail = try await log()
         XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "token=fixture-native-secret\n")))

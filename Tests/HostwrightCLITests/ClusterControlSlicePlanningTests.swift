@@ -104,6 +104,27 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertEqual(downPlan.clusterScope?.operationUUID, downOperation)
             XCTAssertEqual(downPlan.nodes.filter { $0.action == .stop }.count, 1)
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
+            let previous = try XCTUnwrap(journal.load(project: project))
+            let downBinding = try downOffer.confirmed(nodePlanSHA256: downPlan.planSHA256)
+            let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(downPlan)
+            func beginDown(_ intent: OperationGroupRecord?, leaves: [UUID: String] = [:]) throws -> ClusterInitialUpJournal.Teardown {
+                try journal.beginTeardown(operation: downOperation, previous: previous, planSHA256: downPlan.planSHA256,
+                    options: previous.options, assignments: [node: downBinding], leaves: leaves, schedule: schedule,
+                    authority: authority, controlIntent: intent)
+            }
+            XCTAssertThrowsError(try beginDown(nil))
+            XCTAssertThrowsError(try beginDown(LifecycleSagaExecutor.acceptedWorkerIntent(plan)))
+            XCTAssertThrowsError(try beginDown(intent, leaves: [node: String(repeating: "a", count: 64)]))
+            XCTAssertNil(try journal.loadTeardown(project: project, schedule: schedule, authority: authority))
+            XCTAssertNil(try store.operationGroups.latest(groupIdempotencyKey: downPlan.planSHA256))
+            let saved = try beginDown(intent)
+            XCTAssertEqual(saved.nextWave, 0)
+            let reopenedStore = SQLiteStateStore(configuration: store.configuration)
+            XCTAssertEqual(try ClusterInitialUpJournal(store: reopenedStore).loadTeardown(project: project, schedule: schedule,
+                                                                                          authority: authority), saved)
+            XCTAssertEqual(try reopenedStore.operationGroups.latest(groupIdempotencyKey: downPlan.planSHA256)?.id, intent.id)
+            XCTAssertEqual(try beginDown(intent), saved)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
         }
     }
 

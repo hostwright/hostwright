@@ -214,25 +214,37 @@ package struct ClusterInitialUpJournal: Sendable {
         _ intent: OperationGroupRecord, binding: ClusterAssignmentBinding, operation: UUID,
         authority: ClusterWorkerRemovalAuthority, manifestPath: String
     ) throws {
-        guard intent.groupKind == "lifecycle-v1", intent.plannedActionType == "up", intent.operationID == operation.uuidString.lowercased(),
+        try Self.validateControlIntent(intent, command: "up", binding: binding, operation: operation)
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                _ = try Self.requireControlAssignment(binding, operation: operation, authority: authority, manifestPath: manifestPath, on: connection)
+                try persistControlIntent(intent, binding: binding, on: connection)
+            }
+        }
+    }
+
+    private static func validateControlIntent(
+        _ intent: OperationGroupRecord, command: String, binding: ClusterAssignmentBinding, operation: UUID
+    ) throws {
+        guard intent.groupKind == "lifecycle-v1", intent.plannedActionType == command, intent.operationID == operation.uuidString.lowercased(),
               intent.planHash == binding.nodePlanSHA256, intent.groupIdempotencyKey == binding.nodePlanSHA256,
               intent.fencingToken == binding.fencingToken.uuidString.lowercased(),
               intent.status == .interrupted, intent.checkpoint == "intent-persisted", intent.lockOwner == nil,
               intent.lockExpiresAt == nil else { throw ClusterAssignmentStateError.invalidBinding }
-        try store.withValidatedConnection { connection in
-            try connection.transaction {
-                _ = try Self.requireControlAssignment(binding, operation: operation, authority: authority, manifestPath: manifestPath, on: connection)
-                let redacted = intent.redacted()
-                let rows = try connection.query("""
-                    SELECT id, operation_id, fencing_token, plan_hash, intent_json_redacted
-                    FROM operation_groups WHERE group_idempotency_key = ?
-                    """, bindings: [.text(binding.nodePlanSHA256)])
-                if rows.isEmpty {
-                    try store.operationGroups.insert(redacted, on: connection)
-                } else if rows != [[redacted.id, redacted.operationID, redacted.fencingToken, redacted.planHash, redacted.intentJSONRedacted]] {
-                    throw ClusterAssignmentStateError.conflictingReplay
-                }
-            }
+    }
+
+    private func persistControlIntent(
+        _ intent: OperationGroupRecord, binding: ClusterAssignmentBinding, on connection: SQLiteConnection, requireExisting: Bool = false
+    ) throws {
+        let redacted = intent.redacted()
+        let rows = try connection.query("""
+            SELECT id, operation_id, fencing_token, plan_hash, intent_json_redacted
+            FROM operation_groups WHERE group_idempotency_key = ?
+            """, bindings: [.text(binding.nodePlanSHA256)])
+        if rows.isEmpty, !requireExisting {
+            try store.operationGroups.insert(redacted, on: connection)
+        } else if rows != [[redacted.id, redacted.operationID, redacted.fencingToken, redacted.planHash, redacted.intentJSONRedacted]] {
+            throw ClusterAssignmentStateError.conflictingReplay
         }
     }
 
@@ -524,15 +536,20 @@ extension ClusterInitialUpJournal {
     package func beginTeardown(
         operation: UUID, previous: Entry, planSHA256: String, options: Options, assignments: [UUID: ClusterAssignmentBinding],
         leaves: [UUID: String], schedule: ClusterDownReplicaSchedule, authority: ClusterWorkerRemovalAuthority,
-        operatorGeneration: Int? = nil
+        operatorGeneration: Int? = nil, controlIntent: OperationGroupRecord? = nil
     ) throws -> Teardown {
         let project = previous.projectUUID
         let nodes = Set(assignments.keys)
+        let control = authority.controlNodeUUID
         guard previous.options.matches(authority), options.matches(authority), options.recoveryAuthorization == nil,
               previous.outcomes.values.allSatisfy({ $0.status == .executed }),
-              operation != previous.operationUUID, nodes == Set(previous.assignments.keys), nodes == Set(leaves.keys),
-              !nodes.contains(authority.controlNodeUUID), planSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+              operation != previous.operationUUID, nodes == Set(previous.assignments.keys), nodes.subtracting([control]) == Set(leaves.keys),
+              (controlIntent != nil) == nodes.contains(control), (options.controlManifestPath != nil) == nodes.contains(control),
+              options.controlManifestPath == previous.options.controlManifestPath, planSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
               let now = ClusterNodeRepository.milliseconds(Date()) else { throw ClusterAssignmentStateError.invalidBinding }
+        if let controlIntent, let binding = assignments[control] {
+            try Self.validateControlIntent(controlIntent, command: "down", binding: binding, operation: operation)
+        }
         try schedule.requireMatchingPlacements(in: previous.inputs, project: project, nodes: nodes)
         for (node, binding) in assignments {
             guard let prior = previous.assignments[node], prior.generation < Int64.max, binding.generation == prior.generation + 1,
@@ -550,6 +567,9 @@ extension ClusterInitialUpJournal {
                     guard saved.entry.operationUUID == operation, saved.entry.planSHA256 == planSHA256,
                           saved.entry.options == options, saved.entry.assignments == assignments else {
                         throw ClusterAssignmentStateError.conflictingReplay
+                    }
+                    if let controlIntent, let binding = assignments[control] {
+                        try persistControlIntent(controlIntent, binding: binding, on: connection, requireExisting: true)
                     }
                     return saved
                 }
@@ -581,6 +601,9 @@ extension ClusterInitialUpJournal {
                             .int64(binding.generation), Self.key(binding.fencingToken), .text(binding.placementMapSHA256),
                             .text(binding.manifestSHA256), .text(binding.nodePlanSHA256)
                         ])
+                }
+                if let controlIntent, let binding = assignments[control] {
+                    try persistControlIntent(controlIntent, binding: binding, on: connection)
                 }
                 guard let saved = try Self.loadTeardown(previous, schedule: schedule, authority: authority, on: connection) else {
                     throw ClusterAssignmentStateError.invalidBinding
@@ -701,7 +724,9 @@ extension ClusterInitialUpJournal {
         let progress = try JSONDecoder().decode(TeardownProgress.self, from: Data(outcomes.utf8))
         let nodes = Set(previous.assignments.keys)
         let currentScope = allowsHistoricalEpoch ? scope.options.matchesStatusAuthority(authority) : scope.options.matches(authority)
-        guard scope.previousOperationUUID == previous.operationUUID, currentScope, scope.options.recoveryAuthorization == nil else {
+        guard scope.previousOperationUUID == previous.operationUUID, currentScope, scope.options.recoveryAuthorization == nil,
+              scope.options.controlManifestPath == previous.options.controlManifestPath,
+              (scope.options.controlManifestPath != nil) == nodes.contains(authority.controlNodeUUID) else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         var assignments: [UUID: ClusterAssignmentBinding] = [:]

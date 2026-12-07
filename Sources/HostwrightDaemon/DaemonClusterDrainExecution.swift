@@ -174,13 +174,13 @@ struct DaemonClusterDrainExecution: Sendable {
             }
         }
         _ = try await dispatch.execute(preview, confirmation: reservation.destinationPlanSHA256,
-            completed: ready.destinationsStarted.union(retained), requireAuthorization: requireDestination) { outcome in
+            completed: ready.destinationsStarted.union(retained), requireAuthorization: requireDestination, record: { outcome in
             guard let result = outcome.result, result.status == .succeeded || result.status == .alreadySucceeded,
                   let target = reservation.destinations.first(where: { $0.node == outcome.nodeUUID }) else { return }
             try journal.recordDrainDestination(ready, node: target.node, operation: result.operationUUID,
                 planSHA256: result.nodePlanSHA256, serverSHA256: target.serverSHA256, authority: authority, operatorIdentity: operatorIdentity,
                 latencyMilliseconds: outcome.latencyMilliseconds)
-        }
+        })
         guard let final = try journal.loadDrain(project: project, confirmation: saved.confirmation, authority: authority) else {
             throw ClusterAssignmentStateError.staleAssignment
         }

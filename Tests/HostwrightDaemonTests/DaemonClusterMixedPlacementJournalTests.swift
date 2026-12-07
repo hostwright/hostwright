@@ -1,8 +1,10 @@
 import Foundation
+import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightScheduler
+import Synchronization
 @testable import HostwrightDaemon
 @testable import HostwrightState
 import XCTest
@@ -131,7 +133,6 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         XCTAssertThrowsError(try complete(controlNode)) {
             XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
         }
-        try complete(worker.workerID)
         let projectID = "project-mixed"
         try reopenedStore.desiredStates.registerProjectForAdmission(.init(
             id: projectID, name: "mixed", manifestPath: nil, manifestHash: inputs.manifestSHA256, createdAt: stamp, updatedAt: stamp,
@@ -150,8 +151,36 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         try insertReceipt(fence: remote.fencingToken)
         XCTAssertThrowsError(try complete(controlNode))
         try insertReceipt(fence: local.fencingToken)
-        try complete(controlNode)
-        try complete(controlNode)
+        let effects = Mutex<[UUID]>([])
+        let digest = preview.commitment.clusterPlanSHA256
+        let restored = try dispatch.restore(offers: offers, operationUUID: operation, timeoutSeconds: 30, parallelism: 2,
+            nodePlans: preview.commitment.nodePlans, expectedClusterSHA256: digest, authority: authority, includesControl: true)
+        try await worker.withSession(workerStore: workerStore, executeSlice: { request, confirmation, _, requireLiveSession in
+            try requireLiveSession()
+            XCTAssertEqual(request.targetNodeUUID, worker.workerID)
+            XCTAssertEqual(confirmation, remote.nodePlanSHA256)
+            effects.withLock { $0.append(request.targetNodeUUID) }
+            return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: confirmation)
+        }) { session, _ in
+            let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
+                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
+            try links.register(link, repository: repository)
+            defer { links.discard(link) }
+            let first = try await dispatch.execute(restored, confirmation: digest, executeControl: { request, binding in
+                XCTAssertEqual(request.targetNodeUUID, controlNode)
+                XCTAssertEqual(binding, local)
+                effects.withLock { $0.append(request.targetNodeUUID) }
+                return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: binding.nodePlanSHA256)
+            }) { outcome in
+                XCTAssertEqual(outcome.result?.status, .succeeded)
+                try complete(outcome.nodeUUID)
+            }
+            XCTAssertEqual(first.count, 2)
+            let replay = try await dispatch.execute(restored, confirmation: digest, completed: [controlNode, worker.workerID])
+            XCTAssertEqual(replay.map { $0.result?.status }, [.alreadySucceeded, .alreadySucceeded])
+        }
+        XCTAssertEqual(effects.withLock { $0.sorted { $0.uuidString < $1.uuidString } },
+                       [controlNode, worker.workerID].sorted { $0.uuidString < $1.uuidString })
         let finished = try XCTUnwrap(reopened.projectStatus(project: project, authority: authority))
         XCTAssertEqual(finished.nodes[controlNode]?.outcome, .executed)
         XCTAssertEqual(finished.nodes[worker.workerID]?.outcome, .executed)

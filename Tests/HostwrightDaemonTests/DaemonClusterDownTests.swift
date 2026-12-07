@@ -98,9 +98,14 @@ final class DaemonClusterDownTests: XCTestCase {
         if let controlPath {
             let command = DaemonClusterDownCommand(store: store, dispatch: .init(repository: .init(store: store), links: links),
                 authorization: nil, controlEnvironment: { _ in preconditionFailure("Teardown must reject the graph before compiling a slice.") })
+            let route = try CLIControlRoute.classify(arguments: ["down", "hostwright.yaml", "--cluster", "--dry-run"])
+                .withWorkingDirectory(root.path)
+            let caller = ClusterLifecycleCaller(request: .init(requestID: UUID().uuidString.lowercased(), operation: route.operation,
+                                                              body: route.requestBody()), actor: actor)
+            XCTAssertEqual(try daemonClusterControlManifestPath("hostwright.yaml", caller: caller), controlPath)
             do {
-                _ = try await command.run(.init(command: .down, manifestPath: controlPath, dryRun: true, cluster: true),
-                                          text: manifestText, subject: subject, caller: nil)
+                _ = try await command.run(.init(command: .down, dryRun: true, cluster: true),
+                                          text: manifestText, subject: subject, caller: caller)
                 XCTFail("Expected the unsupported dependency to be refused.")
             } catch let diagnostic as HostwrightDiagnostic {
                 XCTAssertEqual(diagnostic.code, .daemonInvalid)

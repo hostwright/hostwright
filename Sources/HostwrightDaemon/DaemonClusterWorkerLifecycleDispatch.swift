@@ -99,6 +99,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     func execute(
         _ preview: Preview, confirmation: String, completed: Set<UUID> = [], waiting: [UUID: UUID] = [:],
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
+        executeControl: ((ClusterWorkerPlanSliceRequest, ClusterAssignmentBinding) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
         record: (Outcome) throws -> Void = { _ in }
     ) async throws -> [Outcome] {
         try preview.commitment.requireConfirmation(confirmation)
@@ -136,6 +137,14 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             } else if let placement = waiting[node] {
                 try save(.init(status: .interrupted, operationUUID: request.operationUUID, nodePlanSHA256: binding.nodePlanSHA256,
                                waitingPlacementID: placement), node: node)
+            } else if node == preview.authority.controlNodeUUID {
+                guard let executeControl else { throw DispatchError.invalidOffers }
+                let startedAt = ContinuousClock.now
+                let result = try await executeControl(request, binding)
+                guard result.operationUUID == request.operationUUID, result.nodePlanSHA256 == binding.nodePlanSHA256,
+                      result.waitingPlacementID == nil else { throw DispatchError.invalidOffers }
+                try requireCurrent(preview)
+                try save(result, node: node, latencyMilliseconds: Self.assignmentLatency(since: startedAt))
             } else {
                 let result = try await executeSlice(request, binding: binding, preview: preview,
                     requireAuthorization: requireAuthorization) {
@@ -299,7 +308,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     func restore(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
         commitment: ClusterPlanCommitment, expectedClusterSHA256: String, clusterUUID: UUID, membershipEpoch: Int64,
-        authoritySHA256: String, authorityGeneration: Int64, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil
+        authoritySHA256: String, authorityGeneration: Int64, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil,
+        includesControl: Bool = false
     ) throws -> Preview {
         try commitment.requireConfirmation(expectedClusterSHA256)
         guard let authority = try repository.controlAuthority(), authority.clusterUUID == clusterUUID,
@@ -307,18 +317,19 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
               authority.authorityGeneration == authorityGeneration else { throw DispatchError.controlUnavailable }
         return try restore(offers: offers, operationUUID: operationUUID, timeoutSeconds: timeoutSeconds,
                            parallelism: parallelism, nodePlans: commitment.nodePlans,
-                           expectedClusterSHA256: expectedClusterSHA256, authority: authority, delegatedImageTrust: delegatedImageTrust)
+                           expectedClusterSHA256: expectedClusterSHA256, authority: authority, delegatedImageTrust: delegatedImageTrust,
+                           includesControl: includesControl)
     }
 
     func restore(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
         nodePlans: [ClusterNodePlanReference], expectedClusterSHA256: String, authority: ClusterWorkerRemovalAuthority,
-        delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = []
+        delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [], includesControl: Bool = false
     ) throws -> Preview {
         let (requests, graph) = try prepare(
             offers: offers, operationUUID: operationUUID, command: .up,
             timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority,
-            restoredTrust: delegatedImageTrust ?? [:], externallyVerified: externallyVerified
+            restoredTrust: delegatedImageTrust ?? [:], externallyVerified: externallyVerified, includesControl: includesControl
         )
         let edges = graph.dependencies.filter { $0.dependent.nodeUUID != $0.prerequisite.nodeUUID }
         let commitment = try ClusterPlanCommitment(nodePlans: nodePlans, crossNodeDependencyEdges: Array(edges))
@@ -373,6 +384,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         if let edge = graph.dependencies.first(where: { edge in
             guard edge.dependent.nodeUUID != edge.prerequisite.nodeUUID else { return false }
             guard command == .up else { return true }
+            if edge.dependent.nodeUUID == authority.controlNodeUUID || edge.prerequisite.nodeUUID == authority.controlNodeUUID { return true }
             guard edge.condition == .ready, let source = services[edge.prerequisite.serviceName] else { return false }
             return source.health != nil
         }) {

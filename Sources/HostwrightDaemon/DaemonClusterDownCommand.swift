@@ -76,8 +76,8 @@ final class DaemonClusterDownCommand: Sendable {
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placements, controlNodeUUID: authority.controlNodeUUID)
         let schedule = try graph.downReplicaSchedule()
         if previous.assignments[authority.controlNodeUUID] != nil {
-            guard controlEnvironment != nil, let path = previous.options.controlManifestPath,
-                  try HostwrightLocalPathResolver.normalizedAbsolutePath(options.manifestPath, role: "control manifest") == path else {
+            guard controlEnvironment != nil, previous.options.controlManifestPath != nil,
+                  try daemonClusterControlManifestMatches(previous.options.controlManifestPath, options: options, caller: caller) else {
                 throw ClusterAssignmentStateError.staleAssignment
             }
             guard !graph.dependencies.contains(where: { edge in

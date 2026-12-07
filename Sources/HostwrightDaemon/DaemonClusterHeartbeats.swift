@@ -668,6 +668,7 @@ enum DaemonClusterHeartbeats {
     ) {
         let kind: ClusterEventKind = switch state {
         case .connected: .linkConnected
+        case .heartbeatServed: .linkHeartbeat
         case .disconnected: .linkDisconnected
         }
         try? events.appendClusterEvent(kind, operation: .init(clusterOperationUUID: operationUUID), nodeUUID: nodeUUID)

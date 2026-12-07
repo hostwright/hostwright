@@ -179,7 +179,11 @@ extension MeasuredWorkerLink {
 
             let heartbeats = controlEvents.filter { $0.type == ClusterEventKind.linkHeartbeat.rawValue }
             XCTAssertEqual(heartbeats.count, 2)
-            let payloads = try (heartbeats + controlLinkEvents + workerLinkEvents).map {
+            let workerHeartbeats = workerEvents.filter { $0.type == ClusterEventKind.linkHeartbeat.rawValue }
+            XCTAssertEqual(workerHeartbeats.count, 4)
+            let workerSamples = try workerHeartbeats.map { try XCTUnwrap(ClusterEventPayload.decode($0)) }
+            XCTAssertTrue(workerSamples.allSatisfy { $0.link == nil })
+            let payloads = try (heartbeats + controlLinkEvents + workerLinkEvents + workerHeartbeats).map {
                 try XCTUnwrap(ClusterEventPayload.decode($0))
             }
             XCTAssertTrue(payloads.allSatisfy { $0.clusterOperationUUID == session.clusterOperationUUID && $0.nodeUUID == workerID })

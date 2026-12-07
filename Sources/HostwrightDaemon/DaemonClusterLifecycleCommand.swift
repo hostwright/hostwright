@@ -265,8 +265,11 @@ final class DaemonClusterLifecycleCommand: Sendable {
             let constrained = try DaemonClusterVolumePlacement.constrain(
                 manifest: manifest, projectUUID: project, projectID: projectID, store: store, admissions: admissions, candidates: nodes
             )
-            let placement = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
-                                                   candidates: constrained.nodes)
+            let proposed = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
+                                                  candidates: constrained.nodes)
+            let placed = Set(proposed.replicas.map(\.nodeUUID))
+            let placement = ClusterPlacementMap(projectUUID: project, replicas: proposed.replicas, nodeMetadata: constrained.nodes
+                .filter { placed.contains($0.nodeID) }.map { .init($0.snapshot) })
             do {
                 _ = try placement.volumeBindings(for: manifest)
             } catch ClusterPlacementError.volumeCoLocationRequired(let volumes) {

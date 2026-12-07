@@ -45,7 +45,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         let fixture = try MeasuredWorkerLink(controlStore: controlStore)
         let authority = fixture.authority
         try ClusterNodeRepository(store: controlStore).metadata.apply(
-            .setTaint(try NodeTaint(key: "local-only", effect: .noSchedule)), to: authority.controlNodeUUID)
+            .label(key: "pool", value: "portable"), to: fixture.workerID)
         try workerStore.withValidatedConnection { connection in
             try connection.run("""
                 INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
@@ -91,7 +91,8 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         let manifest = stateless + "\n" + """
                 scheduling:
                   requiredAffinity:
-                    - {key: hostwright.io/architecture, operator: in, values: [arm64]}
+                    - {key: hostwright.io/node, operator: in, values: [measured-worker-0]}
+                    - {key: pool, operator: in, values: [portable]}
               bound:
                 image: \(reference)
                 resources:
@@ -99,9 +100,6 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                   limits: {cpus: 1, memory: 256MiB}
                 volumes:
                   - {type: bind, source: ./data, target: /data, readOnly: true}
-                scheduling:
-                  tolerations:
-                    - {key: local-only, operator: exists, effect: no-schedule}
             """
         @Sendable func workerOptions(_ request: ClusterWorkerPlanSliceRequest, confirmation: String?) -> LifecycleCLIOptions {
             .init(command: .up, stateDatabasePath: workerStore.path, confirmationPlanSHA256: confirmation,

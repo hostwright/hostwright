@@ -629,7 +629,7 @@ enum DaemonClusterHeartbeats {
                     do {
                         let page = try ClusterRemoteEventPage.readWorker(store: store, node: credential.nodeUUID, after: request.after)
                         return .page(page)
-                    } catch ClusterRemoteEventError.eventDigestMismatch {
+                    } catch ClusterRemoteEventError.eventDigestMismatch, ClusterRemoteEventError.invalidEvent {
                         return .cursorIntegrityMismatch
                     }
                 },

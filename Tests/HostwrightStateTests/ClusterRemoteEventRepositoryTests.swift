@@ -166,6 +166,27 @@ final class ClusterRemoteEventRepositoryTests: XCTestCase {
         }
     }
 
+    func testWorkerPageCannotSkipAMalformedClusterEventBeforeValidEvents() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            try worker.append()
+            let cursor = try XCTUnwrap(fixture.receive(worker.read(), from: worker))
+            try worker.store.events.appendClusterEvent(.assignmentCompleted, operation: ClusterOperationContext(), nodeUUID: UUID())
+            let damaged = UUID().uuidString.lowercased()
+            try worker.append(id: damaged)
+            try worker.append()
+            for payload in ["not-json", "{}"] {
+                try worker.change("UPDATE event_ledger SET payload_json_redacted = ? WHERE id = ?", [.text(payload), .text(damaged)])
+                XCTAssertThrowsError(try worker.read(after: cursor)) {
+                    XCTAssertEqual($0 as? ClusterRemoteEventError, .invalidEvent)
+                }
+                XCTAssertEqual(try fixture.cursor(worker), cursor)
+            }
+            try worker.change("DELETE FROM event_ledger WHERE id = ?", [.text(damaged)])
+            XCTAssertEqual(try worker.read(after: cursor).events.count, 1)
+        }
+    }
+
     func testRemoteEventIntakeCannotAdvancePastACorruptSavedAnchor() throws {
         try withFixture { fixture in
             let worker = try fixture.worker()

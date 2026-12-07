@@ -205,13 +205,14 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     }
     let workerScoped = request.operation == "cluster.image.pull"
     let isDrain = request.operation == "node.drain"
-    let projectKeys = workerScoped || isDrain || request.operation == "explain.placement"
+    let workerEvents = request.operation == "cluster.events.worker"
+    let projectKeys = workerScoped || isDrain || workerEvents || request.operation == "explain.placement"
       ? ["authorizationProjectID"] : ["projectUUID", "projectID", "project"]
-    let project = workerScoped && fields["authorizationProjectID"] == .null
+    let project = (workerScoped || workerEvents) && fields["authorizationProjectID"] == .null
       ? nil : try string(in: fields, keys: projectKeys)
     let resource = try string(
       in: fields,
-      keys: workerScoped || isDrain ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
+      keys: workerScoped || isDrain || workerEvents ? ["authorizationResourceID"] : ["resourceUUID", "resourceID", "serviceUUID", "service", "identifier"])
     let profileHash = try string(in: fields, keys: ["profileHash"])
     let subcommand = try string(in: fields, keys: ["subcommand", "action", "verb"])
     let commandOperation = try string(in: fields, keys: ["commandOperation"])
@@ -252,6 +253,11 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
     case "scheduler.apply", "scheduler.release":
       (resourceKind, verb) = (.project, .update)
     case "status": (resourceKind, verb) = (.project, .get)
+    case "cluster.events.worker":
+      guard commandOperation == request.operation, subcommand == "events", declaredMutation == false, profileHash == nil,
+            let resource, UUID(uuidString: resource)?.uuidString.lowercased() == resource,
+            project == nil, fields["authorizationProjectID"] == .null else { throw RBACAuthorizationError.invalidTarget }
+      (resourceKind, verb) = (.observability, .list)
     case "events": (resourceKind, verb) = (.observability, .list)
     case "cluster.image.pull":
       guard commandOperation == request.operation, subcommand == "pull", declaredMutation == true,
@@ -296,6 +302,16 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
       return RBACAuthorizationTarget(
         resource: .clusterNode, verb: .cordon, projectIdentifier: nil,
         resourceIdentifier: nodeID.lowercased(), profileHash: profileHash)
+    case "cluster.recovery":
+      guard commandOperation == request.operation, project == nil, resource == nil,
+        let subcommand, let declaredMutation,
+        fields["authorizationProjectID"] == .null, fields["authorizationResourceID"] == .null
+      else { throw RBACAuthorizationError.invalidTarget }
+      switch (subcommand, declaredMutation) {
+      case ("status", false): (resourceKind, verb) = (.cluster, .get)
+      case ("release", true), ("reauthorize", true): (resourceKind, verb) = (.cluster, .admin)
+      default: throw RBACAuthorizationError.invalidTarget
+      }
     case "node.label", "node.taint":
       guard commandOperation == request.operation, subcommand == String(request.operation.dropFirst(5)),
         declaredMutation == true, project == nil, resource == nil else {

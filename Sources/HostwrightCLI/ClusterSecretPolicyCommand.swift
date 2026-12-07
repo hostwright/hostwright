@@ -7,8 +7,9 @@ extension CLICommand {
         switch arguments.dropFirst().first {
         case "init": return try ClusterInitCommand.parse(arguments: arguments)
         case "events": return try eventsCommand(arguments: Array(arguments.dropFirst()), clusterOnly: true)
+        case "recover": return try clusterRecoveryStatusCommand(arguments: arguments)
         case "policy": return .clusterSecretPolicy(try ClusterSecretPolicyOptions.parse(arguments))
-        default: throw CLIUsageError("Use cluster init, cluster events, or cluster policy secrets.")
+        default: throw CLIUsageError("Use cluster init, cluster events, cluster recover, or cluster policy.")
         }
     }
 }

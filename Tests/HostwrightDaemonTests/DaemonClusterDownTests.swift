@@ -5,6 +5,7 @@ import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightPolicy
 import HostwrightReconciler
 @testable import HostwrightState
@@ -203,6 +204,11 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(observed.withLock { $0.effects }, [0])
                 let reopened = SQLiteStateStore(configuration: store.configuration)
                 let journal = ClusterInitialUpJournal(store: reopened)
+                func completionEvents() throws -> [ClusterEventPayload] {
+                    try reopened.events.loadAll().filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                        .compactMap(ClusterEventPayload.decode).filter { $0.clusterOperationUUID == plan.operationUUID }
+                }
+                XCTAssertTrue(try completionEvents().isEmpty)
                 let saved = try XCTUnwrap(journal.loadTeardown(project: project, schedule: schedule, authority: authority))
                 XCTAssertEqual(saved.nextWave, 0)
                 func requireSupersededUpRefusal() {
@@ -235,6 +241,7 @@ final class DaemonClusterDownTests: XCTestCase {
                     XCTAssertEqual(retry.exitCode, CLIExitCode.partialFailure.rawValue, retry.standardError + retry.standardOutput)
                     XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 1)
                     XCTAssertEqual(observed.withLock { $0.effects }, [0])
+                    XCTAssertEqual(try completionEvents().map(\.nodeUUID), [workers[0].workerID])
                     let offline = HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened))
                     XCTAssertEqual(offline.exitCode, CLIExitCode.partialFailure.rawValue, offline.standardError)
                     XCTAssertEqual(observed.withLock { $0.effects }, [0])
@@ -250,6 +257,10 @@ final class DaemonClusterDownTests: XCTestCase {
                         XCTAssertEqual(receipt.operationUUID, plan.operationUUID)
                         XCTAssertEqual(receipt.nodes?.map(\.outcome.status), ["executed", "executed"])
                         XCTAssertEqual(observed.withLock { $0.effects }, [0, 1])
+                        let events = try completionEvents()
+                        XCTAssertEqual(events.count, 2)
+                        XCTAssertEqual(Set(events.map(\.nodeUUID)), Set(workers.map(\.workerID)))
+                        XCTAssertTrue(events.allSatisfy { $0.assignmentLatencyMilliseconds != nil })
                     }
                     return
                 }
@@ -260,6 +271,12 @@ final class DaemonClusterDownTests: XCTestCase {
                 XCTAssertEqual(observed.withLock { $0.effects }, [0, 1])
                 XCTAssertEqual(observed.withLock { $0.requests.map(\.operationUUID) }, Array(repeating: plan.operationUUID, count: 6))
                 XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority)?.nextWave, 2)
+                let events = try completionEvents()
+                XCTAssertEqual(events.count, 2)
+                XCTAssertEqual(Set(events.map(\.nodeUUID)), Set(workers.map(\.workerID)))
+                XCTAssertTrue(events.allSatisfy { $0.assignmentLatencyMilliseconds != nil })
+                XCTAssertEqual(HostwrightCLI.run(arguments: retryArguments, environment: environment(reopened)).exitCode, 0)
+                XCTAssertEqual(try completionEvents().count, 2)
                 requireSupersededUpRefusal()
             }
         }

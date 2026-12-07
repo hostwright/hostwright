@@ -107,6 +107,13 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return try liveFence(caller, route: route, mutating: true, project: project, resource: node, denial: denial)
     }
 
+    func workerEventsFence(_ options: ClusterWorkerEventsOptions, caller: ClusterLifecycleCaller) throws -> @Sendable () throws -> Void {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Worker events require current access to the exact worker.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == ClusterWorkerEventsOptions.operation,
+              case .clusterWorkerEvents(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        return try liveFence(caller, route: route, mutating: false, project: nil, resource: options.node, denial: denial).validate
+    }
+
     private func liveFence(
         _ caller: ClusterLifecycleCaller, route: CLIControlRoute, mutating: Bool, project: UUID?, resource: UUID?,
         denial: HostwrightDiagnostic

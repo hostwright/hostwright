@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightControlPlane
 import HostwrightSecrets
 import HostwrightState
 @preconcurrency import Security
@@ -171,6 +172,79 @@ public struct ClusterEnrollmentAuthority: @unchecked Sendable {
         ) else { throw ClusterEnrollmentStateError.controlUnavailable }
         return (try controlLeafRenewal.identity(authority: authority, lifecycle: lifecycle, metadata: metadata, now: clock()),
                 try metadata.trustBundle())
+    }
+
+    package func restoreInventoryTransportMaterial(for target: ClusterRestoreInventoryRepository.DialTarget) throws -> (
+        identity: ClusterCertificateIdentityHandle, trust: ClusterCertificateTrustBundle
+    ) {
+        try withStoredRestoreAuthority(
+            clusterUUID: target.request.clusterUUID, controlNodeUUID: target.request.controlNodeUUID,
+            generation: target.authorityGeneration, authoritySHA256: target.authoritySHA256
+        ) { stored, retained, now in
+            let cluster = retained.clusterID
+            let node = retained.nodeID
+            let generation = retained.generation
+            let authority = retained.authority.authority
+            let trust = try ClusterCertificateTrustBundle(clusterID: cluster, activeGeneration: generation, authorities: [authority])
+            if let existing = target.existingControlLeaf {
+                try stored.validateGeneration(retained, authorityOnly: true)
+                let bytes = Data(existing.certificatesJSON.utf8)
+                let certificates = try JSONDecoder().decode(ClusterWorkerEnrollmentCertificates.self, from: bytes)
+                guard try ControlPlaneCanonicalJSON.encode(certificates) == bytes,
+                      certificates.authorityDER == authority.certificateDER,
+                      try certificates.leafExpiresAtMilliseconds() == existing.expiresAtMilliseconds else {
+                    throw ClusterCertificateRotationError.invalidCertificate
+                }
+                let verifier = ClusterMutualTLSVerifier(trustBundle: trust)
+                let stamp = UInt64(try ClusterEnrollmentToken.milliseconds(now))
+                let expected = try ClusterCertificateIdentity(clusterID: cluster, nodeID: node, role: .nodeAgentClient, generation: generation)
+                let peer = try verifier.verify(peerCertificateDER: certificates.nodeAgentClientDER, expectedIdentity: expected, nowMilliseconds: stamp)
+                if let installed = try? stored.workerIdentity(
+                    clusterID: cluster, nodeID: node, generation: generation, owner: existing.owner, role: .nodeAgentClient,
+                    fingerprint: peer.certificateSHA256, authorityDER: authority.certificateDER
+                ) {
+                    return (installed, trust)
+                }
+            }
+            return (try stored.identityHandle(generation: retained, role: .nodeAgentClient, now: now), trust)
+        }
+    }
+
+    package func verifyStoredRestoreAuthority(
+        clusterUUID: UUID, controlNodeUUID: UUID, generation: Int64, authoritySHA256: String
+    ) throws {
+        try withStoredRestoreAuthority(
+            clusterUUID: clusterUUID, controlNodeUUID: controlNodeUUID, generation: generation, authoritySHA256: authoritySHA256
+        ) { stored, retained, _ in
+            try stored.validateGeneration(retained, authorityOnly: true)
+        }
+    }
+
+    private func withStoredRestoreAuthority<Value>(
+        clusterUUID: UUID, controlNodeUUID: UUID, generation rawGeneration: Int64, authoritySHA256: String,
+        _ body: (ClusterCertificateKeychainStore, ClusterCertificateGenerationCredential, Date) throws -> Value
+    ) throws -> Value {
+        let cluster = ClusterID(uuid: clusterUUID)
+        let node = ClusterNodeID(uuid: controlNodeUUID)
+        guard let value = UInt64(exactly: rawGeneration) else { throw ClusterEnrollmentStateError.controlUnavailable }
+        let generation = try ClusterCertificateGeneration(value)
+        let directory = try ClusterCertificateLifecycle.controlMetadataDirectory(for: configuration)
+        let files = try ClusterCertificateLifecycleFileStore(rootURL: directory, createIfMissing: false)
+        return try files.withLock(createIfMissing: false) {
+            let now = clock()
+            let stamp = UInt64(try ClusterEnrollmentToken.milliseconds(now))
+            guard try files.loadJournal() == nil, let metadata = try files.loadMetadata(),
+                  metadata.clusterID == cluster, metadata.nodeID == node, metadata.currentGeneration == generation,
+                  let retained = metadata.generations.first(where: { $0.generation == generation }),
+                  retained.authority.authority.certificateSHA256 == authoritySHA256,
+                  retained.authority.authority.notValidBeforeMilliseconds <= stamp,
+                  stamp < retained.authority.authority.notValidAfterMilliseconds else {
+                throw ClusterEnrollmentStateError.controlUnavailable
+            }
+            let stored = try credentialKeychain.map { ClusterCertificateKeychainStore(keychain: $0) }
+                ?? ClusterCertificateKeychainStore.productionDefault()
+            return try body(stored, retained, now)
+        }
     }
 
     private func recoveredReceipt(for invitation: ClusterEnrollmentInvitation) throws -> ClusterWorkerEnrollmentReceipt {

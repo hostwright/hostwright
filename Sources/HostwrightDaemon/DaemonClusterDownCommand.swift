@@ -191,6 +191,7 @@ final class DaemonClusterDownCommand: Sendable {
                     .filter { targetsByID.contains($0.waitingPlacementID) }
                 let link: DaemonClusterControlLinks.Link
                 let observations: [ClusterDependencyFact]
+                let startedAt = ContinuousClock.now
                 do {
                     link = try dispatch.currentLink(node: node, authority: authority)
                     guard let dependencies = try await dependencyEvidence(gates, entry: entry, authority: authority,
@@ -231,7 +232,8 @@ final class DaemonClusterDownCommand: Sendable {
                     guard try Self.areFresh(observations) else { return }
                     progress = try journal.recordTeardownReceipt(operation: entry.operationUUID, wave: wave, node: node, binding: binding,
                         placements: targetsByID, leaf: link.session.worker.certificateSHA256, schedule: schedule, authority: authority,
-                        operatorGeneration: operatorGeneration)
+                        operatorGeneration: operatorGeneration,
+                        latencyMilliseconds: DaemonClusterWorkerLifecycleDispatch.assignmentLatency(since: startedAt))
                 }
             }
             guard progress.nextWave > wave else { return progress }

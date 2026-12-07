@@ -243,7 +243,8 @@ extension ClusterInitialUpJournal {
 
     package func recordDrainSourceStop(
         _ saved: SavedDrain, operation: UUID, planSHA256: String,
-        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator, now: Date = Date()
+        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator,
+        now: Date = Date(), latencyMilliseconds: UInt64? = nil
     ) throws {
         let reservation = saved.reservation
         guard operation == reservation.sourceOperation, planSHA256 == reservation.sourceBinding.nodePlanSHA256,
@@ -269,6 +270,8 @@ extension ClusterInitialUpJournal {
                     WHERE operation_uuid = ? AND state = 'pending'
                     """, bindings: [Self.key(reservation.destinationOperation)])
                 guard try connection.query("SELECT changes()") == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
+                try EventLedger.insertAssignmentCompletion(operation: operation, node: reservation.source, timestamp: now,
+                    latencyMilliseconds: latencyMilliseconds, on: connection)
                 if reservation.retainsSource {
                     try Self.insertDrainAssignment(reservation.sourceBinding, node: reservation.source,
                                                    operation: operation, status: .executed, on: connection)
@@ -282,7 +285,8 @@ extension ClusterInitialUpJournal {
 
     package func recordDrainRetainedPeer(
         _ saved: SavedDrain, node: UUID, operation: UUID, planSHA256: String,
-        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator, now: Date = Date()
+        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator,
+        now: Date = Date(), latencyMilliseconds: UInt64? = nil
     ) throws {
         let reservation = saved.reservation
         let project = reservation.sourceBinding.projectUUID
@@ -303,6 +307,8 @@ extension ClusterInitialUpJournal {
                 if current.peersVerified.contains(node) { return }
                 guard try Self.load(project: project, on: connection)?.operationUUID == reservation.previousOperation,
                       try !Self.hasTeardown(project: project, on: connection) else { throw ClusterAssignmentStateError.staleAssignment }
+                try EventLedger.insertAssignmentCompletion(operation: operation, node: node, timestamp: now,
+                    latencyMilliseconds: latencyMilliseconds, on: connection)
                 let outcomes = Self.drainOutcomes(reservation, stopped: true, started: current.destinationsStarted,
                                                   verified: current.peersVerified.union([node]))
                 try connection.run("UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?",
@@ -313,7 +319,8 @@ extension ClusterInitialUpJournal {
 
     package func recordDrainDestination(
         _ saved: SavedDrain, node: UUID, operation: UUID, planSHA256: String,
-        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator, now: Date = Date()
+        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator,
+        now: Date = Date(), latencyMilliseconds: UInt64? = nil
     ) throws {
         let reservation = saved.reservation
         guard operation == reservation.destinationOperation, let timestamp = ClusterNodeRepository.milliseconds(now),
@@ -344,6 +351,8 @@ extension ClusterInitialUpJournal {
                     WHERE cluster_operation_uuid = ? AND node_uuid = ? AND assignment_uuid = ? AND state = 'pending'
                     """, bindings: [Self.key(operation), Self.key(node), Self.key(target.binding.assignmentUUID)])
                 guard try connection.query("SELECT changes()") == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
+                try EventLedger.insertAssignmentCompletion(operation: operation, node: node, timestamp: now,
+                    latencyMilliseconds: latencyMilliseconds, on: connection)
                 let started = current.destinationsStarted.union([node])
                 let outcomes = Self.drainOutcomes(reservation, stopped: true, started: started, verified: current.peersVerified)
                 try connection.run("UPDATE cluster_operation_groups SET node_outcomes_json = ? WHERE cluster_operation_uuid = ?",

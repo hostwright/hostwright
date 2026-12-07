@@ -1,0 +1,65 @@
+import Foundation
+import HostwrightCluster
+import HostwrightState
+
+struct DaemonClusterRemoteEvents: Sendable {
+    let store: SQLiteStateStore
+    let links: DaemonClusterControlLinks
+
+    func run() async {
+        while !Task.isCancelled {
+            let active = links.snapshot()
+            for offset in stride(from: 0, to: active.count, by: 8) {
+                guard !Task.isCancelled else { return }
+                await withDiscardingTaskGroup { batch in
+                    for link in active[offset..<min(offset + 8, active.count)] {
+                        batch.addTask { try? await collect(link) }
+                    }
+                }
+            }
+            do { try await Task.sleep(for: .seconds(5)) }
+            catch { return }
+        }
+    }
+
+    func collect(_ link: DaemonClusterControlLinks.Link) async throws {
+        try Task.checkCancellation()
+        guard links.areCurrent([link]) else { throw ClusterRemoteEventError.unauthorizedNode }
+        let node = link.target.nodeUUID
+        let authority = link.authority
+        let leaf = link.session.worker.certificateSHA256
+        guard leaf == link.target.serverSHA256 else { throw ClusterRemoteEventError.unauthorizedNode }
+        let repository = ClusterRemoteEventRepository(store: store)
+        let deadline = ContinuousClock.now + .seconds(2)
+        let cursor = try repository.cursor(node: node, authority: authority, serverSHA256: leaf)
+        let timeout = ContinuousClock.now.duration(to: deadline)
+        guard timeout > .zero else { throw ClusterQUICLinkError.timedOut }
+        let reply = try await link.session.collectEvents(.init(targetNodeUUID: node, after: cursor), timeout: timeout)
+        try accept(reply, after: cursor, from: link, deadline: deadline)
+    }
+
+    func accept(_ reply: ClusterWorkerEventsReply, after cursor: String?, from link: DaemonClusterControlLinks.Link,
+                deadline: ContinuousClock.Instant) throws {
+        let repository = ClusterRemoteEventRepository(store: store)
+        let node = link.target.nodeUUID
+        let leaf = link.session.worker.certificateSHA256
+        let recorded = try links.recordIfCurrent(link) {
+            try Task.checkCancellation()
+            guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
+            guard leaf == link.target.serverSHA256 else { throw ClusterRemoteEventError.unauthorizedNode }
+            do {
+                switch reply {
+                case .page(let page):
+                    guard page.requestedCursor == cursor else { throw ClusterRemoteEventError.cursorConflict }
+                    try repository.receive(page, node: node, authority: link.authority, serverSHA256: leaf)
+                case .cursorIntegrityMismatch:
+                    throw ClusterRemoteEventError.eventDigestMismatch
+                }
+            } catch let error as ClusterRemoteEventError where error == .eventDigestMismatch || error == .eventConflict {
+                try repository.recordIntegrityMismatch(node: node, expectedCursor: cursor, authority: link.authority, serverSHA256: leaf)
+                throw error
+            }
+        }
+        guard recorded else { throw ClusterRemoteEventError.unauthorizedNode }
+    }
+}

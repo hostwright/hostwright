@@ -18,7 +18,10 @@ extension HostwrightDaemonControlService {
     environment.clusterWorkerReset = role == .worker ? ClusterWorkerReset(
       store: store, keychain: clusterKeychain, runtimeMode: environment.clusterWorkerResetRuntimeMode
     ) : nil
+    environment.clusterRecoveryStatus = nil
+    environment.clusterRecoveryChange = nil
     environment.runClusterLifecycle = nil
+    environment.clusterWorkerEvents = nil
     environment.pullClusterImage = nil
     environment.previewClusterDrain = nil
     environment.confirmClusterDrain = nil
@@ -37,6 +40,13 @@ extension HostwrightDaemonControlService {
         try await lifecycle.run(options, text: manifest, subject: subject, caller: caller)
       }
       let removals = ClusterWorkerRemovalRepository(store: store)
+      environment.clusterWorkerEvents = { options, caller in
+        let authorize = try authorization.workerEventsFence(options, caller: caller)
+        try authorize()
+        let page = try ClusterRemoteEventRepository(store: store).retainedPage(node: options.node, after: options.cursor, pageSize: options.limit)
+        try authorize()
+        return page
+      }
       let drain = DaemonClusterDrainAdmission(store: store, links: links)
       environment.previewClusterDrain = { project, node, output in
         try await drain.preview(project: project, node: node, output: output)
@@ -59,6 +69,9 @@ extension HostwrightDaemonControlService {
         enrollment = ClusterEnrollmentAuthority(store: store)
       }
       enrollmentAuthority = enrollment
+      environment.clusterRecoveryStatus = ClusterRestoreRecoveryStatusRepository(store: store)
+      let recovery = DaemonClusterRecoveryChanges(store: store, enrollment: enrollment)
+      environment.clusterRecoveryChange = { try recovery.apply($0) }
       environment.revokeClusterWorker = { node, authority, operation in
         try Task.checkCancellation()
         let (intent, link) = try links.revoke(node, authority: authority, operation: operation, repository: removals)
@@ -92,6 +105,7 @@ extension HostwrightDaemonControlService {
         await withTaskGroup(of: Void.self) { tasks in
           tasks.addTask { await DaemonClusterEnrollment.poll(control) }
           if let lifecycle { tasks.addTask { await lifecycle.runRecovery() } }
+          tasks.addTask { await DaemonClusterRemoteEvents(store: store, links: links).run() }
           tasks.addTask {
             await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation)
           }

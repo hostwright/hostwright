@@ -25,6 +25,10 @@ final class DaemonClusterControlLinks: Sendable {
 
     func link(for node: UUID) -> Link? { links.withLock { $0[node] } }
 
+    func snapshot() -> [Link] {
+        links.withLock { $0.values.sorted { $0.target.nodeUUID.uuidString < $1.target.nodeUUID.uuidString } }
+    }
+
     func areCurrent(_ candidates: [Link]) -> Bool {
         links.withLock { Self.areCurrent(candidates, in: $0) }
     }

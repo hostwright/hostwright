@@ -131,7 +131,8 @@ public struct OperationGroupRepository: Sendable {
         checkpoint: String,
         manualRecoveryHintRedacted: String,
         updatedAt: String,
-        metadataJSONRedacted: String
+        metadataJSONRedacted: String,
+        clusterAssignmentNode: UUID? = nil
     ) throws {
         guard status != .active,
               HostwrightResourceUUID.isValid(expectedFencingToken),
@@ -181,7 +182,7 @@ public struct OperationGroupRepository: Sendable {
                     updatedAt: updatedAt,
                     on: connection
                 )
-                try connection.run(
+                let updated = try connection.query(
                     """
                     UPDATE operation_groups
                     SET status = ?, checkpoint = ?, lock_owner = NULL,
@@ -191,6 +192,7 @@ public struct OperationGroupRepository: Sendable {
                     WHERE id = ? AND status = 'active'
                       AND fencing_token = ? AND lock_owner = ?
                       AND lock_expires_at = ?
+                    RETURNING status, lock_owner, lock_expires_at
                     """,
                     bindings: [
                         .text(status.rawValue),
@@ -204,24 +206,17 @@ public struct OperationGroupRepository: Sendable {
                         .text(expectedLockExpiresAt)
                     ]
                 )
-                let updated = try connection.query(
-                    """
-                    SELECT status, lock_owner, lock_expires_at
-                    FROM operation_groups
-                    WHERE id = ? AND fencing_token = ?
-                    LIMIT 1
-                    """,
-                    bindings: [
-                        .text(groupID),
-                        .text(expectedFencingToken.lowercased())
-                    ]
-                )
                 guard updated.count == 1,
                       updated[0][0] == status.rawValue,
                       updated[0][1] == nil,
                       updated[0][2] == nil else {
                     throw StateStoreError.invalidRecord(
                         "Exact operation-group finish lost its terminal compare-and-swap."
+                    )
+                }
+                if status == .succeeded, let clusterAssignmentNode {
+                    try EventLedger.insertWorkerAssignmentCompletion(
+                        groupID: groupID, node: clusterAssignmentNode, updatedAt: updatedAt, on: connection
                     )
                 }
             }

@@ -276,10 +276,16 @@ final class DaemonClusterLifecycleCommand: Sendable {
                                        fence: Self.previewUUID(kind: "cluster-up-fence", identity: identity))
             }
             let offers = try Self.makeOffers(workers: workers, placement: placement, canonical: canonical)
-            let preview = try await dispatch.preview(
-                offers: offers, operationUUID: operation, command: .up,
-                timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
-            )
+            let preview: DaemonClusterWorkerLifecycleDispatch.Preview
+            do {
+                preview = try await dispatch.preview(
+                    offers: offers, operationUUID: operation, command: .up,
+                    timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
+                )
+            } catch let refusal as ClusterWorkerPlanRefusal {
+                try? store.events.recordClusterPlanningRefusal(operation: operation, worker: refusal.nodeUUID, reason: refusal.reason)
+                throw refusal
+            }
             let confirmation = Confirmation(
                 clusterUUID: authority.clusterUUID, membershipEpoch: authority.membershipEpoch,
                 caFingerprint: authority.authoritySHA256, certificateGeneration: authority.authorityGeneration,
@@ -458,7 +464,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         } else {
             try JSONDecoder().decode(Progress.self, from: Data(group.verificationJSONRedacted.utf8))
         }
-        let outcomes = try await execute(preview, digest: digest, previous: progress.nodeOutcomes) { _, outcomes in
+        let outcomes = try await execute(preview, digest: digest, previous: progress.nodeOutcomes) { _, outcomes, _ in
             let evidence = try String(decoding: ControlPlaneCanonicalJSON.encode(Progress(nodeOutcomes: outcomes)), as: UTF8.self)
             try groups.recordCheckpoint(
                 groupID: operationID, expectedFencingToken: group.fencingToken, checkpoint: "worker-outcome",
@@ -507,9 +513,9 @@ final class DaemonClusterLifecycleCommand: Sendable {
         }
         let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, requireAuthorization: { [authorization] in
             _ = try authorization?.require(entry)
-        }) { reported, _ in
+        }) { reported, _, latencyMilliseconds in
             try journal.record(operation: entry.operationUUID, project: entry.projectUUID, node: reported.nodeUUID,
-                               outcome: reported.journalOutcome, authority: authority)
+                               outcome: reported.journalOutcome, authority: authority, latencyMilliseconds: latencyMilliseconds)
         }
         let success = outcomes.count == entry.assignments.count && outcomes.allSatisfy(\.succeeded)
         let status = outcomes.count == 1 ? outcomes[0].status : (success ? "succeeded" : "incomplete")
@@ -529,7 +535,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private func execute(
         _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome],
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
-        record: (NodeOutcome, [NodeOutcome]) throws -> Void
+        record: (NodeOutcome, [NodeOutcome], UInt64?) throws -> Void
     ) async throws -> [NodeOutcome] {
         guard Set(previous.map(\.nodeUUID)).count == previous.count else { throw ClusterAssignmentStateError.invalidBinding }
         var outcomes = Dictionary(uniqueKeysWithValues: previous.map { ($0.nodeUUID, $0) })
@@ -542,7 +548,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             let reported = NodeOutcome(nodeUUID: outcome.nodeUUID, status: outcome.result?.status.rawValue ?? "unconfirmed",
                                        waitingPlacementID: outcome.result?.waitingPlacementID)
             outcomes[outcome.nodeUUID] = reported
-            try record(reported, outcomes.values.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString })
+            try record(reported, outcomes.values.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }, outcome.latencyMilliseconds)
         }
         return outcomes.values.sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
     }

@@ -183,6 +183,9 @@ public enum CLIControlCommandExecutor {
             }
             executionEnvironment.authorizedClusterDrainScope = route.authorizationScope
         }
+        if case .clusterRecoveryChange(let change) = command {
+            executionEnvironment.authorizedClusterRecoveryChange = change
+        }
         return try CLIControlAuthorizationScopeResolver.withExecutionAuthorizationFence(
             command: command,
             arguments: route.arguments,

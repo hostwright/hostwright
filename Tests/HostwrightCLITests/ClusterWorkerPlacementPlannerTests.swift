@@ -3,6 +3,7 @@ import Foundation
 @testable import HostwrightCLI
 import HostwrightCore
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightSecrets
@@ -366,9 +367,20 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
         XCTAssertEqual(replay.completedNodeKeys, outcome.completedNodeKeys)
         let firstEffects = await effects.applied
         XCTAssertEqual(firstEffects, ["stop-web"])
+        func completionOperations() throws -> [UUID] {
+            let reopened = SQLiteStateStore(path: database)
+            return try reopened.events.loadAll()
+                .filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                .map { try XCTUnwrap(ClusterEventPayload.decode($0)?.clusterOperationUUID) }
+        }
+        XCTAssertTrue(try completionOperations().isEmpty)
         let completed = try await execute(.init(predecessor: previous, index: 1))
         XCTAssertEqual(completed.status, .succeeded)
         XCTAssertEqual(completed.groupID, outcome.groupID)
+        XCTAssertEqual(try completionOperations(), [operation])
+        let finalReplay = try await execute(.init(predecessor: previous, index: 1))
+        XCTAssertEqual(finalReplay.status, .alreadySucceeded)
+        XCTAssertEqual(try completionOperations(), [operation])
         let allEffects = await effects.applied
         XCTAssertEqual(allEffects, ["stop-web", "stop-audit"])
     }
@@ -794,6 +806,12 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                     return engine
                 }
             })
+            func completions() throws -> [UUID] {
+                try worker.store.events.loadAll()
+                    .filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                    .map { try XCTUnwrap(ClusterEventPayload.decode($0)?.clusterOperationUUID) }
+            }
+            XCTAssertTrue(try completions().isEmpty)
             let beforeGate = try fixture.adapterSnapshot()
             XCTAssertEqual(beforeGate.mutations, [.create, .start])
             XCTAssertEqual(beforeGate.completionRequirements, [false, true])
@@ -833,6 +851,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             let desiredLocks = try worker.store.imageDigestLocks.load(projectID: waiting.projectID).filter { $0.stateKind == .desired }
             XCTAssertFalse(desiredLocks.isEmpty)
             XCTAssertTrue(desiredLocks.allSatisfy { $0.lock.nodeUUID == worker.worker })
+            XCTAssertEqual(try completions(), [worker.operation])
             let runtime = try fixture.adapterSnapshot()
             XCTAssertEqual(runtime.mutations, [.create, .start, .create, .start])
             let ownership = try worker.store.ownership.clusterContainers(projectUUID: worker.project, nodeUUID: worker.worker)
@@ -848,6 +867,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             }
             XCTAssertEqual(replay.status, .alreadySucceeded)
             XCTAssertEqual(replay.groupID, first.groupID)
+            XCTAssertEqual(try completions(), [worker.operation])
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, runtime.mutations)
 
             let wrongVerb = fixture.options(command: .rm, dryRun: false, confirmation: preview.planSHA256)
@@ -884,6 +904,8 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 }
             }
             let downResult = try executeDown()
+            XCTAssertEqual(downResult.status, .succeeded)
+            XCTAssertEqual(try completions(), [worker.operation, downOperation])
             let downTarget = try ClusterDependencyTarget(projectUUID: worker.project, nodeUUID: worker.worker, placementID: gate.waitingPlacementID,
                 placementEpoch: XCTUnwrap(dependent.clusterPlacement?.epoch), assignmentGeneration: 2)
             let stopped = try fixture.wait {
@@ -917,6 +939,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 try await collection.collect([downTarget], binding: downBinding, operationUUID: downOperation, authority: authority)
             }
             XCTAssertEqual(absent.map(\.state), [.unavailable])
+            XCTAssertEqual(try completions(), [worker.operation, downOperation])
         }
     }
 
@@ -962,7 +985,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                     secretEnv:
                       API_TOKEN: keychain://hostwright.tests/recovery-unavailable
                 """)
-            let existing = try ["recover-one", "recover-two"].map { name in
+            let existing = try ["recover-one", "recover-two"].map { name -> (project: UUID, group: OperationGroupRecord) in
                 let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(name)")))
                 return (project: project, group: try accept(name, project: project))
             }.sorted { $0.project.uuidString < $1.project.uuidString }
@@ -1003,6 +1026,10 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             XCTAssertEqual(Set(operations.map(\.id)), Set(existing.map(\.group.id)))
             XCTAssertEqual(Set(operations.map(\.operationID)), Set(existing.map(\.group.operationID)))
             XCTAssertTrue(operations.allSatisfy { $0.status == .succeeded })
+            let completedOperations = try reopened.events.loadAll()
+                .filter { $0.type == ClusterEventKind.assignmentCompleted.rawValue }
+                .map { try XCTUnwrap(ClusterEventPayload.decode($0)?.clusterOperationUUID.uuidString.lowercased()) }
+            XCTAssertEqual(completedOperations, existing.map(\.group.operationID))
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, [.create, .start, .create, .start])
         }
     }

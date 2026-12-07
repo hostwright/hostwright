@@ -1446,7 +1446,7 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
                 "verification": {"health": "healthy", "databaseHead": anchor, "externalHead": anchor, "recordCount": 2},
                 "records": [{"record": {
                     "action": "operation", "reasonCode": f"cluster.logs.{phase}", "outcome": phase,
-                    "operationRef": request, "requestID": request, "target": target,
+                    "operationRef": assignment, "requestID": request, "target": target,
                     "payloadDigest": "sha256:" + "e" * 64, "planRef": "sha256:" + "f" * 64,
                 }} for phase in phases],
             }
@@ -1480,7 +1480,13 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
         )
 
     def test_s7_binds_log_request_and_assignment_to_both_nodes(self):
-        outcome, members = self.collect(self.captures())
+        documents = self.captures()
+        audit = documents[PROOF.S7_WORKER_AUDIT]
+        unrelated = copy.deepcopy(audit["records"][0])
+        unrelated["record"]["requestID"] = "11111111-2222-3333-4444-555555555559"
+        audit["records"].append(unrelated)
+        audit["verification"]["recordCount"] += 1
+        outcome, members = self.collect(documents)
         self.assertEqual(outcome, "passed")
         self.assertTrue({f"S7/{name}" for name in PROOF.S7_RECEIPTS} <= members.keys())
 
@@ -1490,6 +1496,7 @@ class OperatorObservabilityEvidenceTests(unittest.TestCase):
             (PROOF.S7_EVENTS, ("nodeUUID",), CONTROL, "same worker"),
             (PROOF.S7_EVENTS, ("events", 0, "clusterOperationUUID"), WORKER, "page's assignment"),
             (PROOF.S7_WORKER_AUDIT, ("verification", "externalHead", "segmentDigest"), "sha256:" + "b" * 64, "audit head"),
+            (PROOF.S7_WORKER_AUDIT, ("records", 1, "record", "operationRef"), WORKER, "record differs"),
             (PROOF.S7_WORKER_AUDIT, ("records", 1, "record", "payloadDigest"), "sha256:" + "b" * 64, "digests differ"),
             (PROOF.S7_CONTROL_AUDIT, ("records", 0, "record", "target"), "cluster.node.other", "record differs"),
         ]

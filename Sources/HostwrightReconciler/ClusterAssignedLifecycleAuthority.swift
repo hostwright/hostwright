@@ -13,27 +13,18 @@ package struct ClusterAssignedDownWave: Sendable {
 }
 
 struct ClusterAssignedLifecycleAuthority: Sendable {
-    private let journal: ClusterWorkerAssignmentJournal
-    private let assignment: ClusterAcceptedAssignment
-    private let session: ClusterWorkerAssignmentAuthority
+    private let validateCurrent: @Sendable () throws -> Void
     private let wavePlacements: [UUID: ClusterOwnershipPlacement]?
     private let earlierPlacements: [UUID: ClusterOwnershipPlacement]
     let facts: ClusterDependencyFactRepository
-    let factScope: ClusterDependencyFactScope
+    let factScope: ClusterDependencyFactScope?
 
     init(
         assignment: ClusterAcceptedAssignment, session: ClusterWorkerAssignmentAuthority,
         store: SQLiteStateStore, plan: LifecyclePlan, downWave: ClusterAssignedDownWave? = nil
     ) throws {
         let binding = assignment.binding
-        guard let scope = plan.clusterScope,
-              plan.projectResourceUUID == binding.projectUUID.uuidString.lowercased(),
-              plan.manifestSHA256 == binding.manifestSHA256, plan.planSHA256 == binding.nodePlanSHA256,
-              scope.assignmentGeneration == binding.generation,
-              scope.placementMapSHA256 == binding.placementMapSHA256, scope.fencingToken == binding.fencingToken,
-              scope.nodeUUID == assignment.nodeUUID, scope.operationUUID == assignment.clusterOperationUUID else {
-            throw ClusterAssignmentStateError.invalidBinding
-        }
+        let scope = try Self.requireScope(plan, assignment: assignment)
         let journal = ClusterWorkerAssignmentJournal(store: store)
         if let stop = scope.supersededStop {
             let prior = try journal.predecessorForSupersededStop(successor: assignment, authority: session)
@@ -70,15 +61,39 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
             wavePlacements = nil
             earlierPlacements = [:]
         }
-        self.journal = journal
-        self.assignment = assignment
-        self.session = session
+        validateCurrent = { try journal.requireCurrent(assignment, authority: session) }
         facts = ClusterDependencyFactRepository(store: store)
         factScope = try ClusterDependencyFactScope(assignment: assignment, targets: Set(scope.remoteGates.map(\.required)))
     }
 
+    init(
+        controlAssignment: ClusterAcceptedAssignment, store: SQLiteStateStore, plan: LifecyclePlan,
+        validateCurrent: @escaping @Sendable () throws -> Void
+    ) throws {
+        let scope = try Self.requireScope(plan, assignment: controlAssignment)
+        guard controlAssignment.nodeUUID == controlAssignment.controlNodeUUID,
+              plan.command == .up, scope.down == nil, scope.supersededStop == nil, scope.remoteGates.isEmpty else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        self.validateCurrent = validateCurrent
+        wavePlacements = nil
+        earlierPlacements = [:]
+        facts = ClusterDependencyFactRepository(store: store)
+        factScope = nil
+    }
+
+    private static func requireScope(_ plan: LifecyclePlan, assignment: ClusterAcceptedAssignment) throws -> ClusterLifecyclePlanScope {
+        let binding = assignment.binding
+        guard let scope = plan.clusterScope, plan.projectResourceUUID == binding.projectUUID.uuidString.lowercased(),
+              plan.manifestSHA256 == binding.manifestSHA256, plan.planSHA256 == binding.nodePlanSHA256,
+              scope.assignmentGeneration == binding.generation, scope.placementMapSHA256 == binding.placementMapSHA256,
+              scope.fencingToken == binding.fencingToken, scope.nodeUUID == assignment.nodeUUID,
+              scope.operationUUID == assignment.clusterOperationUUID else { throw ClusterAssignmentStateError.invalidBinding }
+        return scope
+    }
+
     func requireCurrent() throws {
-        try journal.requireCurrent(assignment, authority: session)
+        try validateCurrent()
     }
 
     func isOutsideDownWave(_ node: LifecyclePlanNode) -> Bool {
@@ -116,7 +131,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
             guard let placement = node.clusterPlacement else { throw ClusterAssignmentStateError.invalidBinding }
             if isOutsideDownWave(node) { return true }
             for gate in gatesByPlacement[placement.placementID, default: []] {
-                guard let fact = try facts.freshFact(target: gate.required, scope: factScope, now: now),
+                guard let factScope, let fact = try facts.freshFact(target: gate.required, scope: factScope, now: now),
                       try gate.matches(fact, operationUUID: scope.operationUUID) else { return true }
             }
             return false

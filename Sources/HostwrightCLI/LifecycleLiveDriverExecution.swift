@@ -13,10 +13,31 @@ import HostwrightState
 import HostwrightStorage
 
 struct ClusterLifecycleExecutionContext: Sendable {
+    enum Authority: Sendable {
+        case worker(ClusterWorkerAssignmentAuthority)
+        case control(ClusterWorkerRemovalAuthority)
+    }
+
     let assignment: ClusterAcceptedAssignment
-    let sessionAuthority: ClusterWorkerAssignmentAuthority
+    let authority: Authority
     var requireRecoveryAuthority: (@Sendable () throws -> Void)? = nil
     var downWave: ClusterAssignedDownWave? = nil
+
+    var workerAssignment: ClusterAcceptedAssignment? {
+        if case .worker = authority { return assignment }
+        return nil
+    }
+
+    func requireCurrent(store: SQLiteStateStore) throws {
+        switch authority {
+        case .worker(let session):
+            try ClusterWorkerAssignmentJournal(store: store).requireCurrent(assignment, authority: session)
+        case .control(let control):
+            guard try ClusterInitialUpJournal(store: store).requireControlAssignment(
+                binding: assignment.binding, operation: assignment.clusterOperationUUID, authority: control
+            ) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+        }
+    }
 }
 
 extension LifecycleLiveDriver {
@@ -81,7 +102,7 @@ extension LifecycleLiveDriver {
             environment: environment,
             adapter: adapter,
             store: store,
-            manifest: validated.manifest, clusterAssignment: cluster?.assignment
+            manifest: validated.manifest, clusterAssignment: cluster?.workerAssignment
         )
         let schedulerSession: LifecycleSchedulerSession?
         if let context = environment.lifecycleScheduler {
@@ -126,7 +147,7 @@ extension LifecycleLiveDriver {
         let now = hostwrightTimestamp()
         try store.desiredStates.saveManifestSnapshot(
             projectID: preparation.projectID,
-            manifestPath: cluster == nil ? options.manifestPath : nil,
+            manifestPath: cluster?.workerAssignment == nil ? options.manifestPath : nil,
             manifestHash: preparation.manifestSHA256,
             desiredGeneration: preparation.providerGeneration,
             manifest: validated.manifest,
@@ -280,13 +301,13 @@ extension LifecycleLiveDriver {
             probeStore: probeStore,
             environment: environment,
             schedulerActivationValidator: { node in
-                if let cluster, validated.manifest.imageTrust != nil {
+                if let assignment = cluster?.workerAssignment, validated.manifest.imageTrust != nil {
                     let name = compiled.desiredServicesByNodeKey[node.key]?.logicalServiceName ?? node.serviceName
                     guard let service = validated.manifest.services.first(where: { $0.name == name }) else {
                         throw ClusterDelegatedImageTrustError.bindingMismatch
                     }
                     try ClusterWorkerImageTrust.requireCurrent(
-                        services: [service], assignment: cluster.assignment, plan: compiled.plan, store: store
+                        services: [service], assignment: assignment, plan: compiled.plan, store: store
                     )
                 }
                 if let schedulerSession {
@@ -336,10 +357,19 @@ extension LifecycleLiveDriver {
         )
         let result = try hostwrightWaitForAsync {
             if let cluster {
-                return try await executor.executeAssigned(
-                    plan: compiled.plan, binding: cluster.assignment.binding, authority: cluster.sessionAuthority,
-                    groupID: groupID, lockOwner: "hostwright-worker:\(operationID)", downWave: cluster.downWave
-                )
+                switch cluster.authority {
+                case .worker(let session):
+                    return try await executor.executeAssigned(
+                        plan: compiled.plan, binding: cluster.assignment.binding, authority: session,
+                        groupID: groupID, lockOwner: "hostwright-worker:\(operationID)", downWave: cluster.downWave
+                    )
+                case .control(let control):
+                    guard let authorize = cluster.requireRecoveryAuthority else { throw ClusterAssignmentStateError.invalidAuthority }
+                    return try await executor.executeControlUp(
+                        plan: compiled.plan, binding: cluster.assignment.binding, authority: control,
+                        groupID: groupID, lockOwner: "hostwright-control:\(operationID)", authorize: authorize
+                    )
+                }
             }
             return try await executor.execute(
                 plan: compiled.plan,

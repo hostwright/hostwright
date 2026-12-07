@@ -93,7 +93,8 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: preview.commitment.nodePlans.map { ($0.nodeUUID, $0.nodePlanSHA256) }),
                        [controlNode: local.nodePlanSHA256, worker.workerID: remote.nodePlanSHA256])
         let journal = ClusterInitialUpJournal(store: store)
-        let options = ClusterInitialUpJournal.Options(authority: authority, subject: "operator", timeoutSeconds: 30, parallelism: 2)
+        let options = ClusterInitialUpJournal.Options(authority: authority, subject: "operator", timeoutSeconds: 30, parallelism: 2,
+                                                     controlManifestPath: root.appendingPathComponent("hostwright.yaml").path)
         func begin(control: ClusterNodeRepository.PlacementPin) throws -> ClusterInitialUpJournal.Entry {
             try journal.begin(operation: operation, project: project, planSHA256: preview.commitment.clusterPlanSHA256,
                 inputs: inputs, options: options,

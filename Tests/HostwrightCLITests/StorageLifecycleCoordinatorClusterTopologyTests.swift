@@ -110,7 +110,7 @@ extension StorageLifecycleCoordinatorTests {
             _ = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
                 manifest: workerManifest, preparation: first.preparation, compiled: compiled,
                 planSHA256: plan.planSHA256, timeoutSeconds: 30, store: store, environment: environment,
-                cluster: .init(assignment: assignment, sessionAuthority: authority)
+                cluster: .init(assignment: assignment, authority: .worker(authority))
             )
             XCTFail("A confirmed worker assignment must refuse a standalone volume even for the same project.")
         } catch let error as HostwrightDiagnostic {

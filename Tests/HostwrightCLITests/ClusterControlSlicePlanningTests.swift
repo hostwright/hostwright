@@ -7,6 +7,82 @@ import HostwrightState
 import XCTest
 
 final class ClusterControlSlicePlanningTests: XCTestCase {
+    func testConfirmedControlUpStartsItsReplicaOnceAndFencesManifestPath() throws {
+        try withFixture { fixture in
+            let store = fixture.store
+            let identity = try ClusterControlIdentityRepository(store: store).initialize(
+                productVersion: "0.0.3", hasPersistedCredentials: { false }, recover: { _, _ in nil }
+            ) { cluster, node in
+                try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: Data([1, 2, 3]))
+            }
+            let authority = try XCTUnwrap(ClusterWorkerRemovalRepository(store: store).controlAuthority())
+            let node = identity.controlNodeUUID
+            let environment = try fixture.localSchedulerEnvironment(nodeID: node)
+            let fresh = try XCTUnwrap(environment.lifecycleScheduler).refresh()
+            let roster = ClusterNodeRepository(store: store)
+            let controlIdentity = try XCTUnwrap(roster.localControlIdentity())
+            try roster.recordLocalControlReport(.init(capacity: fresh.capacity, pressure: fresh.pressure),
+                                                identity: controlIdentity, now: Date())
+            let status = try XCTUnwrap(roster.load(nameOrUUID: node.uuidString))
+            let pin = ClusterNodeRepository.PlacementPin(
+                name: status.name, metadataDigest: try XCTUnwrap(status.placementMetadataDigest()), report: try XCTUnwrap(status.capacity)
+            )
+            let project = UUID()
+            let operation = UUID()
+            let placement = ClusterPlacementMap(projectUUID: project, replicas: [
+                .init(serviceName: "api", replicaIndex: 0, nodeUUID: node, epoch: 1)
+            ])
+            let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+                version: 3
+                project: demo
+                services:
+                  api:
+                    image: registry.example/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                """))
+            let inputs = try ClusterAssignmentRecoveryInputs(
+                canonicalManifest: manifest,
+                canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self)
+            )
+            let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(), inputs: inputs)
+            let planner = ClusterWorkerLifecyclePlanning(environment: environment)
+            let preview = fixture.options(command: .up, dryRun: true)
+            let plan = try planner.previewControlUp(options: preview, offer: offer, operationUUID: operation,
+                                                    assignmentGenerations: [node: 1], authority: authority)
+            let binding = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
+            let confirmed = fixture.options(command: .up, dryRun: false, confirmation: plan.planSHA256)
+            let journal = ClusterInitialUpJournal(store: store)
+            _ = try journal.begin(operation: operation, project: project, planSHA256: plan.planSHA256, inputs: inputs,
+                options: .init(authority: authority, subject: "owner", timeoutSeconds: confirmed.timeoutSeconds,
+                               parallelism: confirmed.parallelism, controlManifestPath: confirmed.manifestPath),
+                assignments: [node: binding], placementPins: [node: pin], authority: authority)
+            let otherPath = LifecycleCLIOptions(
+                command: .up, manifestPath: fixture.directory.appendingPathComponent("other.yaml").path,
+                stateDatabasePath: fixture.databasePath, confirmationPlanSHA256: plan.planSHA256, dryRun: false, runtimeProvider: .appleCLI,
+                timeoutSeconds: confirmed.timeoutSeconds, parallelism: confirmed.parallelism
+            )
+            func execute(_ options: LifecycleCLIOptions) throws -> LifecycleSagaExecutionResult {
+                try hostwrightWaitForAsync {
+                    try await planner.executeControlUp(options: options, binding: binding, operationUUID: operation,
+                                                       assignmentGenerations: [node: 1], authority: authority, authorize: {})
+                }
+            }
+            XCTAssertThrowsError(try execute(otherPath)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
+            XCTAssertEqual(try execute(confirmed).status, .succeeded)
+            let applied = try fixture.adapterSnapshot().mutations
+            XCTAssertEqual(applied, [.create, .start])
+            XCTAssertEqual(try execute(confirmed).status, .alreadySucceeded)
+            XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)
+            try journal.record(operation: operation, project: project, node: node, outcome: .init(status: .executed), authority: authority)
+            XCTAssertEqual(try journal.load(project: project)?.outcomes[node]?.status, .executed)
+        }
+    }
+
     func testMixedPreviewCompilesOnlyTheControlSliceAndResolvesItsRelativeBind() throws {
         try withFixture { fixture in
             let identity = try ClusterControlIdentityRepository(store: fixture.store).initialize(

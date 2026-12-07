@@ -16,10 +16,12 @@ package struct ClusterInitialUpJournal: Sendable {
         package let parallelism: Int
         package let recoveryAuthorization: RecoveryAuthorization?
         package let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
+        package let controlManifestPath: String?
 
         package init(
             authority: ClusterWorkerRemovalAuthority, subject: String, timeoutSeconds: Int, parallelism: Int,
-            recoveryAuthorization: RecoveryAuthorization? = nil, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil
+            recoveryAuthorization: RecoveryAuthorization? = nil, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil,
+            controlManifestPath: String? = nil
         ) {
             initialUpVersion = 1
             clusterUUID = authority.clusterUUID
@@ -32,6 +34,7 @@ package struct ClusterInitialUpJournal: Sendable {
             self.parallelism = parallelism
             self.recoveryAuthorization = recoveryAuthorization
             self.delegatedImageTrust = delegatedImageTrust
+            self.controlManifestPath = controlManifestPath
         }
 
         package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
@@ -98,11 +101,16 @@ package struct ClusterInitialUpJournal: Sendable {
     ) throws -> Entry {
         let nodes = Set(assignments.keys)
         let control = authority.controlNodeUUID
-        guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == Set(assignments.keys),
+        guard options.matches(authority), !assignments.isEmpty, Set(placementPins.keys) == nodes,
+              (options.controlManifestPath != nil) == nodes.contains(control),
               assignments.values.allSatisfy({ $0.projectUUID == project && $0.generation == 1 }) else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         if nodes.contains(control) {
+            guard let path = options.controlManifestPath,
+                  try HostwrightLocalPathResolver.normalizedAbsolutePath(path, role: "control manifest") == path else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
             let placement = try JSONDecoder().decode(StoredPlacementMap.self, from: Data(inputs.canonicalPlacementMapJSON.utf8))
             guard placement.projectUUID == project, Set(placement.replicas.map(\.nodeUUID)) == nodes else {
                 throw ClusterAssignmentStateError.invalidBinding
@@ -172,6 +180,59 @@ package struct ClusterInitialUpJournal: Sendable {
     package func load(project: UUID) throws -> Entry? {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction { try Self.load(project: project, on: connection) }
+        }
+    }
+
+    package func requireControlAssignment(
+        binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerRemovalAuthority, manifestPath: String? = nil
+    ) throws -> ClusterAcceptedAssignment {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try Self.requireControlAssignment(binding, operation: operation, authority: authority, manifestPath: manifestPath, on: connection)
+            }
+        }
+    }
+
+    private static func requireControlAssignment(
+        _ binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerRemovalAuthority,
+        manifestPath: String?, on connection: SQLiteConnection
+    ) throws -> ClusterAcceptedAssignment {
+        try requireAuthority(authority, on: connection)
+        let node = authority.controlNodeUUID
+        guard let saved = try load(project: binding.projectUUID, on: connection),
+              saved.options.matches(authority), saved.operationUUID == operation, saved.assignments[node] == binding,
+              let savedPath = saved.options.controlManifestPath, manifestPath.map({ $0 == savedPath }) ?? true,
+              try !hasTeardown(project: binding.projectUUID, on: connection),
+              try !hasUnsettledDisruptions(project: binding.projectUUID, on: connection) else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        return ClusterAcceptedAssignment(binding: binding, inputs: saved.inputs, nodeUUID: node,
+                                         controlNodeUUID: node, clusterOperationUUID: operation)
+    }
+
+    package func stageControlUpIntent(
+        _ intent: OperationGroupRecord, binding: ClusterAssignmentBinding, operation: UUID,
+        authority: ClusterWorkerRemovalAuthority, manifestPath: String
+    ) throws {
+        guard intent.groupKind == "lifecycle-v1", intent.plannedActionType == "up", intent.operationID == operation.uuidString.lowercased(),
+              intent.planHash == binding.nodePlanSHA256, intent.groupIdempotencyKey == binding.nodePlanSHA256,
+              intent.fencingToken == binding.fencingToken.uuidString.lowercased(),
+              intent.status == .interrupted, intent.checkpoint == "intent-persisted", intent.lockOwner == nil,
+              intent.lockExpiresAt == nil else { throw ClusterAssignmentStateError.invalidBinding }
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                _ = try Self.requireControlAssignment(binding, operation: operation, authority: authority, manifestPath: manifestPath, on: connection)
+                let redacted = intent.redacted()
+                let rows = try connection.query("""
+                    SELECT id, operation_id, fencing_token, plan_hash, intent_json_redacted
+                    FROM operation_groups WHERE group_idempotency_key = ?
+                    """, bindings: [.text(binding.nodePlanSHA256)])
+                if rows.isEmpty {
+                    try store.operationGroups.insert(redacted, on: connection)
+                } else if rows != [[redacted.id, redacted.operationID, redacted.fencingToken, redacted.planHash, redacted.intentJSONRedacted]] {
+                    throw ClusterAssignmentStateError.conflictingReplay
+                }
+            }
         }
     }
 

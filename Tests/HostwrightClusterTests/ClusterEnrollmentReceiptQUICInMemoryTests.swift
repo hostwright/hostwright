@@ -2,6 +2,7 @@ import Foundation
 import HostwrightClusterTestSupport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 import HostwrightScheduler
 import XCTest
 import X509
@@ -40,7 +41,18 @@ final class ClusterEnrollmentReceiptQUICInMemoryTests: XCTestCase {
             XCTAssertEqual(error as? ClusterAssignmentStateError, .invalidAuthority)
         }
         try await fixture.verifyRejoinedHeartbeat(worker: reopened, binding: worker.binding, operation: worker.operation)
-        XCTAssertEqual(try reopened.events.loadAll(), worker.events)
+        let rejoinKind = ClusterEventKind.nodeRejoined.rawValue
+        let workerEvents = try reopened.events.loadAll()
+        XCTAssertEqual(workerEvents.filter { $0.type != rejoinKind }, worker.events)
+        let kinds = [ClusterEventKind.nodeJoined.rawValue, rejoinKind]
+        let controlEnrollment = try fixture.store.events.loadAll().filter { kinds.contains($0.type) }
+        let workerEnrollment = workerEvents.filter { kinds.contains($0.type) }
+        XCTAssertEqual(controlEnrollment.map(\.type), kinds)
+        XCTAssertEqual(workerEnrollment.map(\.type), kinds)
+        let operations = try controlEnrollment.map { try XCTUnwrap(ClusterEventPayload.decode($0)).clusterOperationUUID }
+        XCTAssertEqual(try workerEnrollment.map { try XCTUnwrap(ClusterEventPayload.decode($0)).clusterOperationUUID }, operations)
+        XCTAssertEqual(Set(operations).count, 2)
+        XCTAssertTrue(Set(operations).isDisjoint(with: [fixture.originalInvitation.tokenID, fixture.invitation.tokenID]))
         XCTAssertEqual(try reopened.operationGroups.loadAll(), worker.groups)
     }
 

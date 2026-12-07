@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import HostwrightObservability
 
 public struct ClusterEnrollmentInvitation: Codable, Equatable, Sendable {
     public static let lifetimeMilliseconds: Int64 = 15 * 60 * 1_000
@@ -264,14 +263,9 @@ package struct ClusterEnrollmentRepository: Sendable {
                         .text(worker.serverDER.base64EncodedString()), .text(worker.clientDER.base64EncodedString())
                     ]
                 )
-                if expected.isRejoin {
-                    let event = try EventLedger.clusterRecord(
-                        .nodeRejoined, operation: ClusterOperationContext(), nodeUUID: expected.workerNodeUUID,
-                        timestamp: Date(timeIntervalSince1970: Double(usedAt) / 1_000)
-                    )
-                    try EventLedger.insert(event.redacted(), on: connection)
-                    try consumeRejoinSecret?()
-                }
+                try EventLedger.insertWorkerEnrollment(expected, epoch: epoch,
+                    timestamp: Date(timeIntervalSince1970: Double(usedAt) / 1_000), on: connection)
+                if expected.isRejoin { try consumeRejoinSecret?() }
                 return (worker, epoch)
             }
         }

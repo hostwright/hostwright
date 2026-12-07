@@ -126,6 +126,19 @@ extension EventLedger {
         try insert(event.redacted(), on: connection)
     }
 
+    static func insertWorkerEnrollment(
+        _ invitation: ClusterEnrollmentInvitation, epoch: Int64, timestamp: Date, on connection: SQLiteConnection
+    ) throws {
+        let scope = [invitation.clusterUUID.uuidString.lowercased(), invitation.workerNodeUUID.uuidString.lowercased(),
+                     String(invitation.authorityGeneration), String(epoch)].joined(separator: "/")
+        guard let operation = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-worker-enrollment", identifier: scope)) else {
+            throw StateStoreError.invalidRecord("Cannot identify the cluster enrollment event.")
+        }
+        let event = try clusterRecord(invitation.isRejoin ? .nodeRejoined : .nodeJoined,
+            operation: .init(clusterOperationUUID: operation), nodeUUID: invitation.workerNodeUUID, timestamp: timestamp)
+        try insert(event.redacted(), on: connection)
+    }
+
     static func clusterRecord(
         _ kind: ClusterEventKind,
         operation: ClusterOperationContext,

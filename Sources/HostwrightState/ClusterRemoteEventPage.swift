@@ -95,7 +95,7 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
     package let payloadJSONRedacted: String
 
     static let workerKinds: Set<ClusterEventKind> = [
-        .nodeCertificateRotated,
+        .nodeJoined, .nodeRejoined, .nodeCertificateRotated,
         .linkConnected, .linkHeartbeat, .linkDisconnected,
         .assignmentAccepted, .assignmentCompleted, .assignmentRefused, .assignmentReplicaReplaced,
         .imagePrepared, .tunnelOpened, .tunnelClosed, .serviceStreamDenied,

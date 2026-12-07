@@ -90,3 +90,6 @@ The controller and worker events carry the same `clusterOperationUUID` and
 Credential rotations use the rotation UUID as the `clusterOperationUUID`.
 The controller records its roster update, and the worker records promotion
 of its new credentials. Both events use `cluster.node.certificate-rotated`.
+Join and rejoin events correlate a committed membership on both nodes using
+the cluster, worker, authority generation, and membership epoch. The events
+omit invitation tokens and their identifiers.

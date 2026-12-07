@@ -4,6 +4,7 @@ import HostwrightCLI
 import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightHealth
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightScheduler
@@ -153,6 +154,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let journal: ClusterInitialUpJournal
     private let authorization: DaemonClusterInitialUpAuthorization?
     private let controlEnvironment: (@Sendable (String) -> CLIEnvironment)?
+    private let placementPressureProbe: (any HostPressureProbe)?
     private let controlReadiness: ClusterAssignedLiveReadiness
     private let teardown: DaemonClusterDownCommand
     private let pending = Mutex(PendingPreviews())
@@ -160,12 +162,14 @@ final class DaemonClusterLifecycleCommand: Sendable {
     init(
         store: SQLiteStateStore, links: DaemonClusterControlLinks,
         authorization: DaemonClusterInitialUpAuthorization? = nil,
-        controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil
+        controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil,
+        placementPressureProbe: (any HostPressureProbe)? = nil
     ) {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
         self.authorization = authorization
         self.controlEnvironment = controlEnvironment
+        self.placementPressureProbe = placementPressureProbe
         controlReadiness = ClusterAssignedLiveReadiness(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(
             repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store
@@ -244,9 +248,12 @@ final class DaemonClusterLifecycleCommand: Sendable {
         for admission in admissions { try admission.requireRuntimeAdmission() }
         let now = Date()
         var revision = pending.withLock { $0.revision }
+        let pressure = placementPressureProbe.map {
+            SchedulerPressureAuthorityCoordinator(probe: $0, repository: store.schedulerAdmissions, clock: { now })
+        }
         let roster = try ClusterLifecycleSchedulerNodes(store: store).snapshot(
             input: SchedulerEngineInput(pendingWorkloads: [], nodes: []), identity: identity,
-            provider: "unreported", runtime: "unreported", now: now
+            provider: "unreported", runtime: "unreported", now: now, pressure: pressure
         )
         var candidates = roster.input.nodes.filter {
             $0.nodeID != authority.controlNodeUUID && dispatch.links.link(for: $0.nodeID) != nil

@@ -103,7 +103,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         let slice = try ManifestRuntimeMapper.mapClusterSlice(
             manifest, placements: placements, nodeUUID: input.nodeUUID, controlNodeUUID: input.controlNodeUUID,
             bindMountBaseDirectory: bindMountBaseDirectory,
-            namedVolumeSources: namedVolumeSources(manifest, input.projectUUID)
+            namedVolumeSources: namedVolumeSources(manifest, input.projectUUID), schedulerAdmissionValidated: true
         )
         if let issue = slice.mapping.issues.first(where: { $0.severity == .blocker || $0.severity == .error }) {
             throw ClusterWorkerPlacementPlanError.mappingBlocked(issue.message)

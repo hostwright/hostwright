@@ -64,3 +64,8 @@ link's open-stream sample, even if the previous link has no disconnect record.
 Restarting the control daemon clears all previous open-stream samples and keeps
 the retained byte totals and timing history.
 The metrics omit node and operation labels.
+
+Assignment planning replies, readiness acknowledgments, generation lookup
+replies, and rolling update replies carry the lifecycle operation UUID. The
+controller checks it alongside the request UUID before accepting the reply.
+Run the same development build on both endpoints for these assignment exchanges.

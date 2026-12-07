@@ -12,7 +12,7 @@ package actor ClusterAssignedLiveReadiness {
     }
 
     private struct Sample {
-        let instance: ClusterReadinessNativeInstance
+        let instance: ClusterNativeReplicaInstance
         let capturedAt: Int64
         let consecutiveSuccesses: Int
     }
@@ -49,7 +49,7 @@ package actor ClusterAssignedLiveReadiness {
         )
         guard context.native.lifecycle == .running, context.native.ownership == binding.ownershipEvidence,
               context.native.name == binding.resourceIdentifier || context.native.runtimeID == binding.resourceIdentifier,
-              let instance = ClusterReadinessNativeInstance(context.native),
+              let instance = ClusterNativeReplicaInstance(context.native),
               let probe = probes[kind], Self.ownsEndpoint(probe.action, context: context) else {
             samples.removeValue(forKey: key)
             return false

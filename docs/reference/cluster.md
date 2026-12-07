@@ -223,8 +223,9 @@ configured probe's result, and rehearsal evidence requires a fresh observation.
 
 Run `hostwright logs <service> --cluster --project <name-or-uuid> --replica 0
 --tail 100 --json` to read a bounded, redacted tail from the current native
-instance. With Apple `container`, Hostwright compares the runtime's creation time,
-any reported start time, and the replica's ownership before and after the read. A confirmed
+instance. With Apple `container`, Hostwright pins the runtime's creation time
+and any reported start time from the initial observation through the end of the
+read. It also verifies replica ownership before and after the read. A confirmed
 cluster Down makes the prior workload's logs unavailable. The daemon refuses the
 read when it cannot redact a declared secret exactly.
 

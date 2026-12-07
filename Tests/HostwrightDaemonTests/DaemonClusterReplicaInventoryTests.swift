@@ -289,6 +289,19 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         let tail = try await log()
         XCTAssertEqual(tail, .tail(try ClusterReplicaLogTail(lineLimit: 1, raw: "token=fixture-native-secret\n")))
 
+        if usesConfiguredName && !hasReadinessProbe {
+            let readsBeforeReplacement = adapter.logReads.withLock { $0 }
+            adapter.readsUntilReplacement.withLock { $0 = 2 }
+            do {
+                _ = try await log()
+                XCTFail("A named instance replaced before the log read must be refused.")
+            } catch let error as ClusterAssignmentStateError {
+                XCTAssertEqual(error, .staleAssignment)
+            }
+            XCTAssertEqual(adapter.logReads.withLock { $0 }, readsBeforeReplacement)
+            adapter.inventoryChanged.withLock { $0 = false }
+        }
+
         adapter.changeDuringLog.withLock { $0 = .replaceInstance }
         do {
             _ = try await log()
@@ -459,6 +472,8 @@ private final class ReplicaReadAdapter: RuntimeAdapter {
 
     let changeDuringLog = Mutex(LogChange.none)
     let inventoryChanged = Mutex(false)
+    let readsUntilReplacement = Mutex(0)
+    let logReads = Mutex(0)
     private let changeOwnership: @Sendable () throws -> Void
     let snapshot: RuntimeInventory
     let replacement: RuntimeInventory
@@ -486,10 +501,17 @@ private final class ReplicaReadAdapter: RuntimeAdapter {
     }
 
     func inventory() async throws -> RuntimeInventory {
-        inventoryChanged.withLock { $0 } ? replacement : snapshot
+        let replace = readsUntilReplacement.withLock { remaining in
+            guard remaining > 0 else { return false }
+            remaining -= 1
+            return remaining == 0
+        }
+        if replace { inventoryChanged.withLock { $0 = true } }
+        return inventoryChanged.withLock { $0 } ? replacement : snapshot
     }
 
     func logs(for service: ObservedRuntimeService, tail: Int) async throws -> RuntimeLogResult {
+        logReads.withLock { $0 += 1 }
         XCTAssertEqual(service.resourceIdentifier, snapshot.containers.first?.name)
         XCTAssertEqual(service.ownership, snapshot.containers.first?.ownership)
         switch changeDuringLog.withLock({ $0 }) {

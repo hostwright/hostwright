@@ -25,12 +25,15 @@ enum ClusterWorkerReplicaLogsWire {
     private static let maximumReply = ClusterReplicaLogTail.maximumTextBytes * 6 + maximumRequest
     typealias Handler = @Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead
 
-    private struct Envelope: Codable {
+    struct Envelope: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let read: ClusterReplicaLogRead
 
         func validate(for query: ClusterWorkerReplicaLogsQuery) throws {
-            guard requestUUID == query.target.requestUUID else { throw ClusterEnrolledLinkError.invalidHandshake }
+            guard requestUUID == query.target.requestUUID, clusterOperationUUID == query.target.operationUUID else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
             if case .tail(let tail) = read { try tail.requireValid(requestedLines: query.lineLimit) }
         }
     }
@@ -56,7 +59,8 @@ enum ClusterWorkerReplicaLogsWire {
         try query.validate()
         guard try ControlPlaneCanonicalJSON.encode(query) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        let envelope = Envelope(requestUUID: query.target.requestUUID, read: try await handler(query, handoff))
+        let envelope = Envelope(requestUUID: query.target.requestUUID, clusterOperationUUID: query.target.operationUUID,
+                                read: try await handler(query, handoff))
         try envelope.validate(for: query)
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(envelope), maximumPayloadBytes: maximumReply)

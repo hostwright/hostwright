@@ -1,6 +1,6 @@
 import Foundation
 import HostwrightCLI
-import HostwrightCluster
+@testable import HostwrightCluster
 import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
@@ -13,6 +13,28 @@ import XCTest
 @testable import HostwrightState
 
 final class DaemonClusterReplicaLogsTests: XCTestCase {
+    func testReplicaReadRepliesRejectAMatchingRequestWithTheWrongOperation() throws {
+        let project = UUID()
+        let node = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: 1)
+        let request = ClusterWorkerReadinessCollection(targetNodeUUID: node, operationUUID: UUID(), binding: binding, targets: [target])
+        let wrongOperation = UUID()
+        let logs = ClusterWorkerReplicaLogsWire.Envelope(requestUUID: request.requestUUID,
+            clusterOperationUUID: wrongOperation, read: .exactRedactionUnavailable)
+        let status = ClusterWorkerReplicaObservationWire.Reply(requestUUID: request.requestUUID,
+            clusterOperationUUID: wrongOperation, samples: [.init(target: target, observation: nil)])
+        XCTAssertThrowsError(try logs.validate(for: .init(target: request, lineLimit: 20))) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+        XCTAssertThrowsError(try status.validate(for: request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
     func testLogTailUsesTheAuthorizedPlacementAndIsAuditedOnBothEnds() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

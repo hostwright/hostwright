@@ -7,12 +7,14 @@ enum ClusterWorkerReplicaObservationWire {
     private static let maximumBytes = 65_536
     typealias Handler = @Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation]
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
+        let clusterOperationUUID: UUID
         let samples: [ClusterReplicaObservation]
 
         func validate(for request: ClusterWorkerReadinessCollection) throws {
-            guard requestUUID == request.requestUUID, samples.map(\.target) == request.targets,
+            guard requestUUID == request.requestUUID, clusterOperationUUID == request.operationUUID,
+                  samples.map(\.target) == request.targets,
                   samples.allSatisfy(\.isValid) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
@@ -65,7 +67,8 @@ enum ClusterWorkerReplicaObservationWire {
         try requireLiveSession()
         let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }
         let reply = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "accepted") {
-            let prepared = Reply(requestUUID: request.requestUUID, samples: try await handler(request, handoff))
+            let prepared = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.operationUUID,
+                                 samples: try await handler(request, handoff))
             try prepared.validate(for: request)
             try requireLiveSession()
             return prepared

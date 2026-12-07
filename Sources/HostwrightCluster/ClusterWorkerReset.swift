@@ -11,6 +11,14 @@ package struct ClusterWorkerReset: @unchecked Sendable {
         #if HOSTWRIGHT_TEST_RUNTIME
         case isolatedRecording
         #endif
+
+        package var allowsRecordingInventory: Bool {
+            #if HOSTWRIGHT_TEST_RUNTIME
+            self == .isolatedRecording
+            #else
+            false
+            #endif
+        }
     }
 
     private let store: SQLiteStateStore

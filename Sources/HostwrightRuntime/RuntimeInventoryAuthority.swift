@@ -11,4 +11,11 @@ public enum RuntimeInventoryAuthority: String, Codable, Equatable, Hashable, Sen
     public var isAuthoritative: Bool {
         self == .appleContainerCLIRuntimeList || self == .appleContainerizationRuntimeList
     }
+
+    package func allowsAppleContainerCLIObservation(allowRecording: Bool) -> Bool {
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if allowRecording && self == .testRecordingRuntimeLedger { return true }
+        #endif
+        return self == .appleContainerCLIRuntimeList
+    }
 }

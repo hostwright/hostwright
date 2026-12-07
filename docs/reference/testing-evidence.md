@@ -112,6 +112,14 @@ original bindings and a recorded comparison.
 
 ## Cluster Proof Bundle
 
+The test-flavor worker can report replica status and return bounded tails of
+its recorded lifecycle actions. Those tails describe actions from the
+recording ledger. Use the signed artifact and native workloads for live
+cluster log evidence.
+The trusted release workflow requires a regular daemon at the declared
+artifact path and scans all Mach-O files in the archive for recording-runtime
+markers.
+
 Use the [cluster proof scenarios](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#proof-scenarios-v3-80)
 for operator-run checks. `python3 scripts/qualification/cluster-proof-evidence.py
 preflight --tier T3` lists the release and topology inputs and reports the

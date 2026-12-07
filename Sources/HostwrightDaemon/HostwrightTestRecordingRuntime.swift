@@ -20,6 +20,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         let image: String
         var lifecycle: RuntimeInventoryLifecycleState
         var ownership: RuntimeInventoryOwnershipEvidence?
+        var runtimeInstanceUUID: UUID?
 
         var identity: RuntimeServiceIdentity {
             RuntimeServiceIdentity(projectName: project, serviceName: service, instanceName: instance)
@@ -35,7 +36,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     static let lifecycleBinding = RuntimeProviderID.appleContainerCLI
     static let stateFile = "recording-runtime.json"
     private static let maximumStateBytes = 8 * 1_024 * 1_024
-    private static let runtimeCapabilities: [RuntimeCapability] = [.readOnlyObservation, .lifecycleMutation]
+    private static let runtimeCapabilities: [RuntimeCapability] = [.readOnlyObservation, .lifecycleMutation, .logStreaming]
     private let homeDirectory: URL
     private let bindingID: RuntimeProviderID
 
@@ -117,7 +118,8 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 labels = []
             }
             return RuntimeInventoryContainer(
-                runtimeID: identifier,
+                runtimeID: resource.runtimeInstanceUUID?.uuidString.lowercased() ??
+                    HostwrightResourceUUID.legacy(kind: "recording-runtime-instance", identifier: identifier),
                 name: identifier,
                 imageReference: resource.image,
                 lifecycle: resource.lifecycle,
@@ -168,7 +170,15 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     }
 
     func logs(for service: ObservedRuntimeService, tail: Int) async throws -> RuntimeLogResult {
-        throw RuntimeAdapterError.capabilityUnavailable(.logStreaming)
+        guard tail > 0 else { throw RuntimeAdapterError.outputParseFailed("The recording log tail must be positive.") }
+        let state = try load()
+        guard let resource = state.resources[service.resourceIdentifier], resource.identity == service.identity,
+              resource.ownership == service.ownership else { throw Self.missingResource }
+        let actions = state.actions.filter { $0.resource == service.resourceIdentifier }
+        let created = actions.lastIndex { $0.kind == PlannedRuntimeActionKind.create.rawValue } ?? actions.endIndex
+        let text = actions[created...].suffix(tail)
+            .map { "Recorded \($0.kind) \($0.service)" }.joined(separator: "\n")
+        return RuntimeLogResult(identity: service.identity, text: text, lineLimit: tail)
     }
 
     func runtimeVersion() async throws -> String { "1.1.0" }
@@ -237,16 +247,19 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         switch action.kind {
         case .create:
             guard previous == nil else { return event }
-            state.resources[identifier] = try Self.resource(action, lifecycle: .created, ownership: ownership)
+            state.resources[identifier] = try Self.resource(action, lifecycle: .created, ownership: ownership, instance: UUID())
         case .update:
             guard let previous else { throw Self.missingResource }
-            state.resources[identifier] = try Self.resource(action, lifecycle: previous.lifecycle, ownership: ownership)
+            state.resources[identifier] = try Self.resource(
+                action, lifecycle: previous.lifecycle, ownership: ownership, instance: previous.runtimeInstanceUUID
+            )
         case .start, .restart, .stop:
             guard var previous else { throw Self.missingResource }
             let next: RuntimeInventoryLifecycleState = action.kind == .stop ? .stopped : .running
             if action.kind != .restart, previous.lifecycle == next { return event }
             previous.lifecycle = next
             previous.ownership = ownership
+            if action.kind != .stop { previous.runtimeInstanceUUID = UUID() }
             state.resources[identifier] = previous
         case .remove:
             guard previous != nil else { return event }
@@ -284,7 +297,8 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     private static func resource(
         _ action: PlannedRuntimeAction,
         lifecycle: RuntimeInventoryLifecycleState,
-        ownership: RuntimeInventoryOwnershipEvidence?
+        ownership: RuntimeInventoryOwnershipEvidence?,
+        instance: UUID?
     ) throws -> Resource {
         guard let desired = action.desiredService, desired.identity == action.identity else {
             throw RuntimeAdapterError.outputParseFailed("The recording action lacks the exact desired service.")
@@ -295,7 +309,8 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
             instance: action.identity.instanceName,
             image: desired.image,
             lifecycle: lifecycle,
-            ownership: ownership
+            ownership: ownership,
+            runtimeInstanceUUID: instance
         )
     }
 

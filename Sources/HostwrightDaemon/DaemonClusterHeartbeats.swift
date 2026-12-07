@@ -626,12 +626,7 @@ enum DaemonClusterHeartbeats {
                           try transport.isCurrent(membership: membership, rotation: rotation) else {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
-                    do {
-                        let page = try ClusterRemoteEventPage.readWorker(store: store, node: credential.nodeUUID, after: request.after)
-                        return .page(page)
-                    } catch ClusterRemoteEventError.eventDigestMismatch, ClusterRemoteEventError.invalidEvent {
-                        return .cursorIntegrityMismatch
-                    }
+                    return try DaemonClusterRemoteEvents.workerPage(request, store: store)
                 },
                 acceptedGeneration: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)

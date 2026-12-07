@@ -6,6 +6,14 @@ struct DaemonClusterRemoteEvents: Sendable {
     let store: SQLiteStateStore
     let links: DaemonClusterControlLinks
 
+    static func workerPage(_ query: ClusterWorkerEventsQuery, store: SQLiteStateStore) throws -> ClusterWorkerEventsReply {
+        do {
+            return .page(try ClusterRemoteEventPage.readWorker(store: store, node: query.targetNodeUUID, after: query.after))
+        } catch ClusterRemoteEventError.eventDigestMismatch, ClusterRemoteEventError.invalidEvent {
+            return .cursorIntegrityMismatch
+        }
+    }
+
     func run() async {
         while !Task.isCancelled {
             let active = links.snapshot()

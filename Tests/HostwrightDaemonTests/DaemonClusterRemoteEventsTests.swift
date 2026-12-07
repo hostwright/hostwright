@@ -34,6 +34,7 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         let collector = DaemonClusterRemoteEvents(store: control, links: links)
         let persisted = ClusterRemoteEventRepository(store: control)
         let operation = ClusterOperationContext()
+        let rolloutPermit = UUID()
         try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
 
         @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff) throws -> ClusterWorkerEventsReply {
@@ -54,6 +55,8 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             XCTAssertEqual(firstPage.events.map(\.event.type), [ClusterEventKind.assignmentAccepted.rawValue])
             let cursor = try XCTUnwrap(firstPage.nextCursor)
             try spool.events.appendClusterEvent(.assignmentCompleted, operation: operation, nodeUUID: worker.workerID)
+            try spool.events.append([EventLedger.clusterRecord(.assignmentReplicaReplaced, operation: operation,
+                nodeUUID: worker.workerID, rolloutPermitUUID: rolloutPermit)])
             let delayed = try await first.collectEvents(.init(targetNodeUUID: worker.workerID, after: cursor), timeout: .seconds(2))
             try await worker.withSession(workerStore: spool, collectEvents: collect) { second, _ in
                 let current = try register(second)
@@ -67,8 +70,10 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 try await resumed.collect(current)
                 try await resumed.collect(current)
                 let page = try ClusterRemoteEventRepository(store: reopened).retainedPage(node: worker.workerID, after: cursor, pageSize: 4)
-                XCTAssertEqual(page.events.map(\.event.type), [ClusterEventKind.assignmentCompleted.rawValue])
-                XCTAssertEqual(page.events.first?.clusterOperationUUID, operation.clusterOperationUUID)
+                let expectedTypes = [ClusterEventKind.assignmentCompleted.rawValue, ClusterEventKind.assignmentReplicaReplaced.rawValue]
+                XCTAssertEqual(page.events.map(\.event.type), expectedTypes)
+                XCTAssertEqual(page.events.compactMap(\.clusterOperationUUID), Array(repeating: operation.clusterOperationUUID, count: 2))
+                XCTAssertEqual(page.events.compactMap { ClusterEventPayload.decode($0.event)?.rolloutPermitUUID }, [rolloutPermit])
                 XCTAssertNotEqual(page.nextCursor, cursor)
 
                 let stamp = ISO8601DateFormatter().string(from: Date())
@@ -98,7 +103,9 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 XCTAssertEqual(result.exitCode, 0, result.standardError)
                 let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
                 let events = try XCTUnwrap(output["events"] as? [[String: Any]])
-                XCTAssertEqual(events.compactMap { $0["type"] as? String }, [ClusterEventKind.assignmentCompleted.rawValue])
+                XCTAssertEqual(events.compactMap { $0["type"] as? String }, expectedTypes)
+                let payload = try XCTUnwrap(events.last?["payloadJSONRedacted"] as? String)
+                XCTAssertEqual(ClusterEventPayload.decode(payload)?.rolloutPermitUUID, rolloutPermit)
                 XCTAssertEqual(output["nextCursor"] as? String, page.nextCursor)
             }
         }

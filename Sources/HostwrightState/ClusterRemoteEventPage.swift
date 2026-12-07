@@ -96,7 +96,7 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
 
     static let workerKinds: Set<ClusterEventKind> = [
         .linkConnected, .linkHeartbeat, .linkDisconnected,
-        .assignmentAccepted, .assignmentCompleted, .assignmentRefused,
+        .assignmentAccepted, .assignmentCompleted, .assignmentRefused, .assignmentReplicaReplaced,
         .imagePrepared, .tunnelOpened, .tunnelClosed, .serviceStreamDenied,
     ]
 
@@ -126,7 +126,7 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
             kind, operation: ClusterOperationContext(clusterOperationUUID: payload.clusterOperationUUID), nodeUUID: node,
             projectID: projectID, severity: severity, link: payload.link,
             assignmentLatencyMilliseconds: payload.assignmentLatencyMilliseconds, nodeCondition: payload.nodeCondition,
-            assignmentRefusal: payload.assignmentRefusal
+            assignmentRefusal: payload.assignmentRefusal, rolloutPermitUUID: payload.rolloutPermitUUID
         ).redacted()
         guard validated.payloadJSONRedacted == payloadJSONRedacted else { throw ClusterRemoteEventError.invalidEvent }
         let record = EventRecord(

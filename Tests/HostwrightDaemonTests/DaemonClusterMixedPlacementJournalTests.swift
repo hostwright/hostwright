@@ -22,8 +22,15 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         let authority = worker.authority
         let controlNode = authority.controlNodeUUID
         let roster = ClusterNodeRepository(store: store)
-        _ = try await worker.ingestMeasurement(from: workerStore, into: roster)
-        try ClusterControlCapacitySampler(store: store).sample()
+        let pressureProbe = NominalWorkerPressure()
+        _ = try await worker.ingestMeasurement(from: workerStore, into: roster, pressureProbe: pressureProbe)
+        let identity = try XCTUnwrap(roster.localControlIdentity())
+        let sampledAt = Date()
+        let controlPressure = SchedulerPressureAuthorityCoordinator(
+            probe: pressureProbe, repository: store.schedulerAdmissions, clock: { sampledAt })
+        let controlReport = try ClusterControlCapacitySampler(store: store).measure(
+            nodeID: controlNode, now: sampledAt, pressure: controlPressure)
+        try roster.recordLocalControlReport(controlReport, identity: identity, now: sampledAt)
 
         func pin(_ node: UUID) throws -> ClusterNodeRepository.PlacementPin {
             let status = try XCTUnwrap(roster.load(nameOrUUID: node.uuidString))
@@ -32,25 +39,42 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         }
         let controlPin = try pin(controlNode)
         let workerPin = try pin(worker.workerID)
+        let workerName = try XCTUnwrap(roster.load(nameOrUUID: worker.workerID.uuidString)).name
         let project = UUID()
         let operation = UUID()
-        let placement = ClusterPlacementMap(projectUUID: project, replicas: [
-            .init(serviceName: "web", replicaIndex: 0, nodeUUID: controlNode, epoch: 1),
-            .init(serviceName: "web", replicaIndex: 1, nodeUUID: worker.workerID, epoch: 1),
-        ])
-        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+        let manifest = try ManifestValidator.validated("""
             version: 3
             project: mixed
             services:
-              web:
-                image: local/web:latest
-                replicas: 2
+              bound:
+                image: local/bound:latest
                 resources:
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
-            """))
+                volumes:
+                  - {type: bind, source: ./data, target: /data, readOnly: true}
+              web:
+                image: local/web:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                scheduling:
+                  requiredAffinity:
+                    - {key: hostwright.io/node, operator: in, values: [\(workerName)]}
+            """)
+        let admissions = try ManifestSchedulerAdmissionBridge.map(manifest: manifest, subjectID: "operator",
+            controlHostNodeID: controlNode)
+        let candidates = try ClusterLifecycleSchedulerNodes(store: store).snapshot(
+            input: SchedulerEngineInput(pendingWorkloads: [], nodes: []), identity: identity,
+            provider: "unreported", runtime: "unreported", now: Date(), refreshControl: false
+        ).input.nodes
+        let placement = try DaemonClusterLifecycleCommand.makePlacement(project: project, admissions: admissions,
+            workloads: admissions.map(\.workload), candidates: candidates)
+        XCTAssertEqual(Dictionary(uniqueKeysWithValues: placement.replicas.map { ($0.serviceName, $0.nodeUUID) }),
+            ["bound": controlNode, "web": worker.workerID])
         let inputs = try ClusterAssignmentRecoveryInputs(
-            canonicalManifest: manifest, canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self)
+            canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+            canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self)
         )
         let localOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
                                                     fencingToken: UUID(), inputs: inputs)
@@ -72,6 +96,8 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         let preview = try await worker.withSession(workerStore: workerStore, planSlice: { request, _ in
             XCTAssertEqual(request.offer, workerOffer)
             XCTAssertEqual(request.assignmentGenerations, offers.mapValues(\.generation))
+            let assigned = try ClusterSupersededStopPlan.placementMap(XCTUnwrap(request.offer).inputs, project: project)
+            XCTAssertEqual(assigned.replicas.filter { $0.nodeUUID == worker.workerID }.map(\.serviceName), ["web"])
             return workerHash
         }) { session, _ in
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
@@ -104,7 +130,6 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
                 authority: authority)
         }
 
-        let identity = try XCTUnwrap(roster.localControlIdentity())
         let original = try XCTUnwrap(roster.load(nameOrUUID: controlNode.uuidString)?.capacity)
         let now = Date()
         let stamp = ISO8601DateFormatter().string(from: now)

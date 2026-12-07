@@ -640,7 +640,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
         } catch StateStoreError.notFound {}
     }
 
-    private static func makePlacement(
+    static func makePlacement(
         project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode]
     ) throws -> ClusterPlacementMap {
         let candidateNodes = Set(candidates.map(\.nodeID))

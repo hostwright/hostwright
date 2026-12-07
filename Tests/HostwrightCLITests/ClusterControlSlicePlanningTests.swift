@@ -31,6 +31,8 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             )
             let project = UUID()
             let operation = UUID()
+            let bindSource = fixture.directory.appendingPathComponent("control-data", isDirectory: true)
+            try FileManager.default.createDirectory(at: bindSource, withIntermediateDirectories: false)
             let placement = ClusterPlacementMap(projectUUID: project, replicas: [
                 .init(serviceName: "api", replicaIndex: 0, nodeUUID: node, epoch: 1)
             ])
@@ -43,6 +45,8 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
                     resources:
                       requests: {cpus: 1, memory: 256MiB}
                       limits: {cpus: 1, memory: 256MiB}
+                    volumes:
+                      - {type: bind, source: ./control-data, target: /control, readOnly: true}
                 """))
             let inputs = try ClusterAssignmentRecoveryInputs(
                 canonicalManifest: manifest,
@@ -82,8 +86,14 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
             XCTAssertEqual(try tracedNodes(.assignmentPlanned, operation: operation, store: store), [node])
             XCTAssertTrue(try tracedNodes(.assignmentAccepted, operation: operation, store: store).isEmpty)
             XCTAssertEqual(try execute(confirmed).status, .succeeded)
-            let applied = try fixture.adapterSnapshot().mutations
+            let afterUp = try fixture.adapterSnapshot()
+            let applied = afterUp.mutations
             XCTAssertEqual(applied, [.create, .start])
+            let mounts = afterUp.observationDesiredStates.flatMap(\.services)
+                .filter { $0.logicalServiceName == "api" }.flatMap(\.mounts)
+            XCTAssertTrue(mounts.contains {
+                $0.kind == .bind && $0.source == bindSource.path && $0.target == "/control" && $0.access == .readOnly
+            })
             XCTAssertEqual(try execute(confirmed).status, .alreadySucceeded)
             XCTAssertEqual(try tracedNodes(.assignmentAccepted, operation: operation, store: store), [node])
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, applied)

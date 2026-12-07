@@ -280,7 +280,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         }
     }
 
-    func testWorkerAffinityCannotOverrideAControlHostBindMount() throws {
+    func testWorkerAffinityCannotOverrideControlHostFeaturesAndImageTrustStaysPortable() throws {
         try withFixture { fixture in
             try fixture.record(fixture.report())
             let preferredWorker = """
@@ -288,7 +288,7 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 project: demo
                 services:
                   web:
-                    image: ghcr.io/example/web:latest
+                    image: ghcr.io/example/web@sha256:\(String(repeating: "a", count: 64))
                     resources:
                       requests: {cpus: 1, memory: 256MiB}
                       limits: {cpus: 1, memory: 256MiB}
@@ -312,12 +312,37 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
                 return try XCTUnwrap(SchedulerEngine().plan(snapshot.input).workloadDecisions.first)
             }
             XCTAssertEqual(try plan(preferredWorker).chosenNodeID, fixture.worker)
-            let pinned = try plan(preferredWorker + "\n    volumes: [{type: bind, source: ./data, target: /data, readOnly: true}]")
-            XCTAssertEqual(pinned.chosenNodeID, fixture.identity.nodeUUID)
-            XCTAssertFalse(pinned.feasibleAlternatives.contains { $0.nodeID == fixture.worker })
-            XCTAssertTrue(pinned.filterFailures.contains {
-                $0.nodeID == fixture.worker && $0.message == SchedulerControlHostFeature.bindMount.description
-            })
+            let hostAccess = """
+                    networks: [guarded]
+                    hostAccess:
+                      - {hostname: local.hostwright.internal, protocol: tcp, addressClass: loopback, port: 8080}
+                networks:
+                  guarded: {}
+                """
+            let hostBoundFeatures: [(SchedulerControlHostFeature, String)] = [
+                (.bindMount, "    volumes: [{type: bind, source: ./data, target: /data, readOnly: true}]"),
+                (.hostAccess, hostAccess),
+                (.fileSecret, "    secretEnv: {TOKEN: 'local-file:///var/db/hostwright/secret'}"),
+                (.fileSecret, "    secretEnv: {TOKEN: 'env-file:///var/db/hostwright/project.env#VALUE'}"),
+            ]
+            for (feature, manifestAddition) in hostBoundFeatures {
+                let pinned = try plan(preferredWorker + "\n" + manifestAddition)
+                XCTAssertEqual(pinned.chosenNodeID, fixture.identity.nodeUUID, feature.rawValue)
+                XCTAssertFalse(pinned.feasibleAlternatives.contains { $0.nodeID == fixture.worker }, feature.rawValue)
+                XCTAssertTrue(pinned.filterFailures.contains {
+                    $0.nodeID == fixture.worker && $0.message == feature.description
+                }, feature.rawValue)
+            }
+            let imageTrust = """
+                imagePolicy: require-digest
+                imageTrust:
+                  threshold: 1
+                  authorities:
+                    - id: signer
+                      type: keyed
+                      publicKey: /var/db/hostwright/release.pub
+                """
+            XCTAssertEqual(try plan(preferredWorker + "\n" + imageTrust).chosenNodeID, fixture.worker)
         }
     }
 

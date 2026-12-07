@@ -50,6 +50,10 @@ final class DaemonClusterHeartbeatTelemetryTests: XCTestCase {
                     original, repository: membership, roster: roster, links: links, events: control.events,
                     timeout: timeout, sampleAt: start
                 )
+                let readiness = try XCTUnwrap(control.events.loadAll().last(where: { $0.type == ClusterEventKind.nodeConditionChanged.rawValue }))
+                let payload = try XCTUnwrap(ClusterEventPayload.decode(readiness))
+                XCTAssertEqual(payload.nodeCondition, .ready)
+                XCTAssertEqual(payload.clusterOperationUUID, original.session.clusterOperationUUID)
                 let delayed = try await original.session.readMeasuredCompatibleCapacity(timeout: timeout)
                 try await fixture.withLink(from: worker, into: control) { replacement, _, _ in
                     try links.register(replacement, repository: membership)

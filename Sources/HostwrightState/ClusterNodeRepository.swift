@@ -259,7 +259,7 @@ package struct ClusterNodeRepository: Sendable {
 
     package func recordWorkerReport(
         _ report: ClusterNodeCapacityReport, authenticatedWorker worker: AuthenticatedWorker,
-        authority: ClusterWorkerRemovalAuthority, now: Date = Date()
+        authority: ClusterWorkerRemovalAuthority, clusterOperationUUID: UUID = UUID(), now: Date = Date()
     ) throws {
         guard worker.nodeUUID == report.capacity.nodeID, worker.clusterUUID == authority.clusterUUID,
               worker.certificateGeneration == authority.authorityGeneration, worker.authoritySHA256 == authority.authoritySHA256 else {
@@ -292,7 +292,8 @@ package struct ClusterNodeRepository: Sendable {
                     if prior == report {
                         if condition == .versionSkew {
                             try ClusterHeartbeatRepository.transition(
-                                nodeID: nodeID, from: previousCondition, to: condition, now: now, on: connection
+                                nodeID: nodeID, from: previousCondition, to: condition, now: now,
+                                clusterOperationUUID: clusterOperationUUID, on: connection
                             )
                         }
                         return
@@ -312,7 +313,8 @@ package struct ClusterNodeRepository: Sendable {
                         .int64(receivedAt), .int64(receivedAt), .text(nodeID)
                     ])
                 try ClusterHeartbeatRepository.transition(
-                    nodeID: nodeID, from: previousCondition, to: condition, now: now, on: connection
+                    nodeID: nodeID, from: previousCondition, to: condition, now: now,
+                    clusterOperationUUID: clusterOperationUUID, on: connection
                 )
             }
         }

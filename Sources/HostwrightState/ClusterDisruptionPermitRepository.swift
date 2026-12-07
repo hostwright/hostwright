@@ -163,6 +163,7 @@ package struct ClusterDisruptionPermitRepository: Sendable {
                 bindings: [.int64(timestamp), key(row.permit.id)]
             )
             try requireChanged(on: connection)
+            try EventLedger.insertReplicaReplacement(row.permit, timestamp: now, on: connection)
         }
     }
 

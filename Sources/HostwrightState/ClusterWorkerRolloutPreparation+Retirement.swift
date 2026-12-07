@@ -120,6 +120,7 @@ extension ClusterWorkerRolloutPreparationRepository {
                 try placement.bind(to: replacement, on: connection)
                 try insertRetirementReceipt(.init(authorizationSHA256: digest, candidate: candidate, timestamp: timestamp),
                     action: RetirementReceipt.completed, authorization: authorization, on: connection)
+                try EventLedger.insertReplicaReplacement(dispatch.permit, timestamp: observedAt, on: connection)
                 try requireSession()
                 return Retirement(candidate: candidate, predecessorResourceUUID: dispatch.previousResourceUUID, retiredAtMilliseconds: timestamp)
             }

@@ -108,7 +108,8 @@ package struct ClusterHeartbeatRepository: Sendable {
     }
 
     static func transition(
-        nodeID: String, from previous: String, to condition: Condition, now: Date, on connection: SQLiteConnection
+        nodeID: String, from previous: String, to condition: Condition, now: Date,
+        clusterOperationUUID: UUID = UUID(), on connection: SQLiteConnection
     ) throws {
         guard previous != condition.rawValue else { return }
         try connection.run("UPDATE cluster_nodes SET condition = ? WHERE node_uuid = ?",
@@ -119,7 +120,7 @@ package struct ClusterHeartbeatRepository: Sendable {
             severity: condition == .ready ? .info : .warning, type: eventType, source: "cluster",
             projectID: nil, serviceName: nil, runtimeAdapter: nil, message: eventType,
             payloadJSONRedacted: try StateJSON.encode([
-                "clusterOperationUUID": UUID().uuidString.lowercased(),
+                "clusterOperationUUID": clusterOperationUUID.uuidString.lowercased(),
                 "nodeUUID": nodeID,
                 "nodeCondition": condition.rawValue
             ])

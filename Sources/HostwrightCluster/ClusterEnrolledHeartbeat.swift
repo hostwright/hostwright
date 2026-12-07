@@ -329,12 +329,22 @@ package enum ClusterEnrolledHeartbeat {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
             return try await withQUICTimeout(timeout) {
-                let stream = try await openStream(priority: .bulk)
-                defer { stream.cancel() }
-                let reply = try await ClusterWorkerEventsWire.send(query, on: stream)
+                let reply: ClusterWorkerEventsReply
+                do {
+                    reply = try await collectEvents(query, operation: clusterOperationUUID)
+                } catch is ClusterWorkerEventsWire.TraceUnavailable {
+                    try Task.checkCancellation()
+                    reply = try await collectEvents(query, operation: nil)
+                }
                 try requireUnfenced()
                 return reply
             }
+        }
+
+        private func collectEvents(_ query: ClusterWorkerEventsQuery, operation: UUID?) async throws -> ClusterWorkerEventsReply {
+            let stream = try await openStream(priority: .bulk)
+            defer { stream.cancel() }
+            return try await ClusterWorkerEventsWire.send(query, on: stream, operation: operation)
         }
 
         package func prepareImage(
@@ -532,7 +542,7 @@ package enum ClusterEnrolledHeartbeat {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
         readReplicaLogs: (@Sendable (ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff) async throws -> ClusterReplicaLogRead)? = nil,
-        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff) async throws -> ClusterWorkerEventsReply)? = nil,
+        collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
@@ -656,9 +666,10 @@ package enum ClusterEnrolledHeartbeat {
         case ClusterWorkerReplicaLogsWire.marker where purpose == .heartbeat:
             guard let readReplicaLogs else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerReplicaLogsWire.serve(on: stream, session: session, handler: readReplicaLogs)
-        case ClusterWorkerEventsWire.marker where purpose == .heartbeat:
+        case let request? where purpose == .heartbeat &&
+            (request == ClusterWorkerEventsWire.marker || request.first == ClusterWorkerEventsWire.tracedMarker):
             guard let collectEvents else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerEventsWire.serve(on: stream, session: session, handler: collectEvents)
+            try await ClusterWorkerEventsWire.serve(on: stream, marker: request, session: session, handler: collectEvents)
         case ClusterWorkerGenerationWire.marker where purpose == .heartbeat:
             guard let acceptedGeneration else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerGenerationWire.serve(on: stream, session: session, handler: acceptedGeneration)

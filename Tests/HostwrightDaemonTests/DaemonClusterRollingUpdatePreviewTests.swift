@@ -7,6 +7,7 @@ import HostwrightControlPlane
 import HostwrightCore
 import HostwrightHealth
 import HostwrightManifest
+import HostwrightObservability
 import HostwrightPolicy
 import HostwrightReconciler
 import Synchronization
@@ -269,6 +270,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         XCTAssertEqual(starts, [witness.instanceUUID])
         let creates = await probe.creates()
         XCTAssertEqual(creates, [witness.ownership.resourceUUID])
+        XCTAssertTrue(try replacementEvents(reopenedAgain).isEmpty)
         let firstRetirement = try await nativeStop.retirePredecessor(authorization, authority: authority, requireLiveSession: {})
         let retired = try XCTUnwrap(firstRetirement)
         XCTAssertEqual(retired.predecessorResourceUUID, resource)
@@ -276,6 +278,10 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         let restoredRetirement = try await ClusterWorkerRolloutNativeExecution(store: reopenedAgain, environment: workerEnvironment)
             .retirePredecessor(authorization, authority: authority, requireLiveSession: {})
         XCTAssertEqual(restoredRetirement, retired)
+        let workerEvents = try replacementEvents(reopenedAgain)
+        XCTAssertEqual(workerEvents.map(\.clusterOperationUUID), [operation])
+        XCTAssertEqual(workerEvents.map(\.nodeUUID), [node])
+        XCTAssertEqual(workerEvents.compactMap(\.rolloutPermitUUID), [dispatch.permit.id])
         let owners = try reopenedAgain.ownership.clusterContainers(projectUUID: project, nodeUUID: node)
         XCTAssertEqual(owners.map(\.resourceUUID), [witness.ownership.resourceUUID])
         XCTAssertEqual(owners.map(\.clusterPlacement), [placement])
@@ -681,6 +687,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                         XCTAssertTrue(try repository.unsettled(operation: saved, authority: authority, now: Date()).isEmpty)
                         XCTAssertEqual(try repository.latestAbandonedApproval(operation: saved, authority: authority, now: Date()), digest)
                         XCTAssertTrue(executedNodes.withLock { $0.isEmpty })
+                        XCTAssertTrue(try replacementEvents(control).isEmpty)
                         XCTAssertThrowsError(try repository.authorizeWave(approval: shortApproval, confirmation: digest, desiredManifest: canonicalDesired,
                             operation: saved, authority: authority, observations: budget, now: Date())) {
                             XCTAssertEqual($0 as? ClusterDisruptionPermitError, .stalePermit)
@@ -704,9 +711,23 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                     XCTAssertEqual(finishedWave["status"] as? String, "unchanged")
                     XCTAssertTrue(try ClusterDisruptionPermitRepository(store: control).unsettled(
                         operation: saved, authority: authority, now: Date()).isEmpty)
+                    let reopened = SQLiteStateStore(configuration: control.configuration)
+                    let events = try replacementEvents(reopened)
+                    XCTAssertEqual(events.map(\.clusterOperationUUID), [saved.operationUUID, saved.operationUUID])
+                    XCTAssertEqual(Set(events.map(\.nodeUUID)), Set(workers.map(\.workerID)))
+                    let completedPermits = try reopened.withValidatedConnection(readOnly: true) {
+                        try $0.query("SELECT permit_uuid FROM cluster_disruption_permits WHERE completed_at_ms IS NOT NULL")
+                            .compactMap { $0[0].flatMap(UUID.init(uuidString:)) }
+                    }
+                    XCTAssertEqual(Set(events.compactMap(\.rolloutPermitUUID)), Set(completedPermits))
                 }
             }
         }
+    }
+
+    private func replacementEvents(_ store: SQLiteStateStore) throws -> [ClusterEventPayload] {
+        try store.events.loadAll().filter { $0.type == ClusterEventKind.assignmentReplicaReplaced.rawValue }
+            .map { try XCTUnwrap(ClusterEventPayload.decode($0)) }
     }
 }
 

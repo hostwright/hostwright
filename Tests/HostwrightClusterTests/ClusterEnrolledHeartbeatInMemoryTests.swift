@@ -143,6 +143,8 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                     // The worker may reset the rejected stream instead of sending EOF.
                 }
             }
+            // Network.framework may leave a placeholder stream unready past the open-marker deadline.
+            try await Task.sleep(for: .seconds(11))
             let afterRejection = try await session.readCapacity(timeout: timeout)
             XCTAssertEqual(afterRejection, report)
             try await withQUICTimeout(timeout) {

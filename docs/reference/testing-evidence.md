@@ -353,8 +353,8 @@ records with the destination worker's accepted and prepared records for the
 same request, operation, request digest, and plan digest. Use the transcript
 and screen recording to review the source invocation and challenge response.
 
-For S2, `rehearse --probe --manifest <path>` runs the control CLI's plain
-`hostwright up <path> --dry-run --json`. It records the returned
+For S2, `rehearse --probe --manifest <path>` runs the control CLI command
+`hostwright up <path> --cluster --dry-run --json`. It records the returned
 `clusterPlanSHA256`, worker plans, and replica placements against the verified
 release and topology. Use its project UUID with `deploy --manifest <path>
 --project <project-uuid>` and the same release and topology inputs. Review the
@@ -368,8 +368,10 @@ same confirmed command after the worker or dependency is ready. Use
 `observe-s2 --capture <capture-root> --manifest <path>` with the same release
 and topology inputs, then save the output as `S2/deployment-observation.json`.
 Reference it from both `all-replicas-ready` and `placement-explanations`. The
-capture requires a healthy running observation for each exact replica and a
-confirmed placement explanation for every service.
+capture requires a fresh running observation with readiness evidence for each
+exact replica and a confirmed placement explanation for every service. Each
+status page must identify the confirmed Up operation for the same project,
+including the final sample after the placement explanations.
 
 After the proof, run `teardown --manifest <path> --project <project-uuid>` with
 the same tier, release, and topology inputs. Use the S2 project UUID and the

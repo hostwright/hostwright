@@ -167,7 +167,7 @@ class DeploymentEvidenceTests(unittest.TestCase):
                                                      "projectUUID": identity["projectUUID"].upper(), "replicas": []})
             page["replicas"].append({"serviceName": service, "replicaIndex": index, "nodeUUID": node.upper(), "epoch": epoch})
         status_header = {"kind": "status.cluster.project", "projectUUID": identity["projectUUID"].upper(),
-                         "operationUUID": identity["operationUUID"].upper()}
+                         "operationUUID": identity["operationUUID"].upper(), "operationKind": "up"}
         pages = [{**status_header, "replicas": status[:4], "nextReplicaOffset": 4},
                  {**status_header, "replicas": status[4:]}]
         observation = {**PROOF.s2_observation_binding(projected, CONFIG), "statusPages": pages, "explanations": explanations,
@@ -207,10 +207,11 @@ class DeploymentEvidenceTests(unittest.TestCase):
             changed["statusPages"][0]["replicas"][0]["observation"]["observedAtMilliseconds"] = timestamp
             with self.subTest(timestamp=timestamp), self.assertRaisesRegex(PROOF.Rejected, "outside the status capture window"):
                 collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
-        changed = copy.deepcopy(observation)
-        changed["statusPages"][1]["operationUUID"] = WORKER
-        with self.assertRaisesRegex(PROOF.Rejected, "status page does not identify"):
-            collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
+        for key, value in (("operationUUID", WORKER), ("operationKind", "down")):
+            changed = copy.deepcopy(observation)
+            changed["statusPages"][1][key] = value
+            with self.subTest(key=key), self.assertRaisesRegex(PROOF.Rejected, "status page does not identify"):
+                collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
         changed = copy.deepcopy(observation)
         changed["statusPages"] = [{**status_header, "replicas": status[:4]}]
         with self.assertRaisesRegex(PROOF.Rejected, "readiness is incomplete"):
@@ -235,11 +236,12 @@ class DeploymentEvidenceTests(unittest.TestCase):
                 self.assertEqual(PROOF.observe_s2("hostwright", manifest, root, CONFIG), observation)
                 self.assertEqual(command.call_count, 8)
                 self.assertEqual(command.call_args_list[2].args[0][-3:], ["--from-replica", "4", "--json"])
-            replies[-1] = PROOF.encoded({**pages[0], "operationUUID": WORKER})
-            with patch.object(PROOF, "command_output", side_effect=replies), \
-                 patch.object(PROOF.time, "time_ns", side_effect=[10_000_000_000, 11_000_000_000]), \
-                 self.assertRaisesRegex(PROOF.Rejected, "operation changed"):
-                PROOF.observe_s2("hostwright", manifest, root, CONFIG)
+            for key, value in (("operationUUID", WORKER), ("projectUUID", CONTROL), ("operationKind", "down")):
+                replies[-1] = PROOF.encoded({**pages[0], key: value})
+                with self.subTest(after_explanations=key), patch.object(PROOF, "command_output", side_effect=replies), \
+                     patch.object(PROOF.time, "time_ns", side_effect=[10_000_000_000, 11_000_000_000]), \
+                     self.assertRaisesRegex(PROOF.Rejected, "operation changed"):
+                    PROOF.observe_s2("hostwright", manifest, root, CONFIG)
         for changed in (dict(completed, operationUUID=WORKER), dict(completed, clusterPlanSHA256="f" * 64),
                         dict(completed, nodes=completed["nodes"][:1]), dict(completed, disposition="incomplete")):
             with self.subTest(changed=changed), self.assertRaisesRegex(PROOF.Rejected, "exact preview"):
@@ -283,7 +285,7 @@ class RestartEvidenceTests(unittest.TestCase):
                 status.append(row)
             return {**PROOF.restart_observation_binding(plan, CONFIG, stage), "statusPages": [{
                 "kind": "status.cluster.project", "projectUUID": plan["projectUUID"], "operationUUID": plan["operationUUID"],
-                "replicas": status,
+                "operationKind": "up", "replicas": status,
             }]}
 
         docs = {
@@ -313,6 +315,7 @@ class RestartEvidenceTests(unittest.TestCase):
         edits = [
             (PROOF.S11_RECOVERED, lambda doc: doc.update(clusterPlanSHA256="f" * 64), "exact preview"),
             (PROOF.S11_AFTER, lambda doc: doc.update(stage="before"), "restart stage"),
+            (PROOF.S11_AFTER, lambda doc: doc["statusPages"][0].update(operationKind="down"), "status page does not identify"),
             (PROOF.S11_AFTER, lambda doc: doc["statusPages"][0]["replicas"].append(doc["statusPages"][0]["replicas"][0]), "duplicate"),
             (PROOF.S11_AFTER, lambda doc: doc["statusPages"][0]["replicas"][1].update(assignmentGeneration=2), "exact assignment"),
             (PROOF.S11_AFTER, lambda doc: doc["statusPages"][0]["replicas"][0]["observation"].update(observedAtMilliseconds=100), "fresh observations"),

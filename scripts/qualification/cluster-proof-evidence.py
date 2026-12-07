@@ -1048,15 +1048,20 @@ def has_replica_readiness(sample):
     )
 
 
+def matches_deployment_status(page, plan):
+    return (isinstance(page, dict) and page.get("kind") == "status.cluster.project"
+            and page.get("operationKind") == "up"
+            and reported_uuid(page.get("projectUUID")) == plan["projectUUID"]
+            and reported_uuid(page.get("operationUUID")) == plan["operationUUID"])
+
+
 def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_readiness=False, require_native_instance=False):
     replicas = {(row["service"], row["replicaIndex"]): row for row in plan["replicas"]}
     generations = {entry["nodeUUID"]: entry["assignmentGeneration"] for entry in plan["nodePlans"]}
     require(isinstance(pages, list) and 1 <= len(pages) <= len(replicas), f"{scenario} status pages are missing")
     observed = {}
     for index, page in enumerate(pages):
-        require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
-                and reported_uuid(page.get("projectUUID")) == plan["projectUUID"]
-                and reported_uuid(page.get("operationUUID")) == plan["operationUUID"]
+        require(matches_deployment_status(page, plan)
                 and isinstance(page.get("replicas"), list) and page["replicas"],
                 f"{scenario} status page does not identify the confirmed operation")
         for row in page["replicas"]:
@@ -1179,7 +1184,7 @@ def observe_s2(hostwright, manifest, capture, config):
     report = {**s2_observation_binding(plan, config), "statusPages": pages, "explanations": explanations,
               "startedAtMilliseconds": started, "finishedAtMilliseconds": finished}
     validate_s2_observation(report, plan, config)
-    require(reported_uuid(read_project_status(hostwright, plan["projectUUID"], 0).get("operationUUID")) == plan["operationUUID"],
+    require(matches_deployment_status(read_project_status(hostwright, plan["projectUUID"], 0), plan),
             "S2 confirmed operation changed while reading placement explanations")
     return report
 

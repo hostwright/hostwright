@@ -358,13 +358,10 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                                         authorizedFence: fence.uuidString.lowercased())
                 }
         }
-        func allowsReady(_ container: RuntimeInventoryContainer) -> Bool {
-            [.notConfigured, .unsupported].contains(container.health.availability) || container.health.state == .healthy
-        }
         guard let container = ownedContainer(in: inventory) else { return unavailable }
         switch container.lifecycle {
         case .running:
-            guard service.health == nil, allowsReady(container) else {
+            guard service.health == nil, Self.inventoryReadiness(container) != nil else {
                 return Observation(state: .started, resource: resource)
             }
             guard service.probes.startup != nil || service.probes.readiness != nil else {
@@ -381,7 +378,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                 return Observation(state: .unavailable, resource: nil, recheckedAt: recheckedAt)
             }
             return Observation(
-                state: ready && allowsReady(current) ? .ready : .started, resource: resource, recheckedAt: recheckedAt
+                state: ready && Self.inventoryReadiness(current) != nil ? .ready : .started, resource: resource, recheckedAt: recheckedAt
             )
         case .stopped:
             return Observation(state: .stopped, resource: resource)
@@ -402,6 +399,15 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             return Observation(state: .completed, resource: resource)
         default:
             return unavailable
+        }
+    }
+
+    private static func inventoryReadiness(_ container: RuntimeInventoryContainer) -> ClusterReplicaObservation.Native.Readiness? {
+        guard container.lifecycle == .running else { return nil }
+        switch (container.health.availability, container.health.state) {
+        case (.available, .healthy): return .nativeHealth
+        case (.notConfigured, nil), (.unsupported, nil): return .runningWithoutHealthChecks
+        default: return nil
         }
     }
 }
@@ -506,9 +512,11 @@ extension ClusterAssignedReadinessCollection {
             }
             return replica
         }
-        guard let projectName = try ManifestValidator.validated(assignment.inputs.canonicalManifest).project else {
+        let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
+        guard let projectName = manifest.project else {
             throw ClusterAssignmentStateError.invalidBinding
         }
+        let services = Dictionary(uniqueKeysWithValues: manifest.services.map { ($0.name, $0) })
         let owners = try store.ownership.clusterContainers(projectUUID: binding.projectUUID, nodeUUID: assignment.nodeUUID)
         let adapter = try runtime(plan.providerID)
         let snapshot = try await passiveInventory(adapter, provider: plan.providerID)
@@ -548,9 +556,13 @@ extension ClusterAssignedReadinessCollection {
                   RuntimeManagedResourceIdentity.labelsMatch(labels, identity: identity, resourceIdentifier: owner.resourceIdentifier) else {
                 return ClusterReplicaObservation(target: target, observation: nil, unavailableAtMilliseconds: timestamp)
             }
+            let readiness = services[replica.serviceName].flatMap { service in
+                service.health == nil && service.probes.startup == nil && service.probes.readiness == nil
+                    ? Self.inventoryReadiness(native) : nil
+            }
             return ClusterReplicaObservation(target: target, observation: .init(
                 lifecycle: native.lifecycle, resourceUUID: resource, health: native.health,
-                observedAtMilliseconds: timestamp, runtimeInstanceUUID: UUID(uuidString: native.runtimeID)
+                observedAtMilliseconds: timestamp, runtimeInstanceUUID: UUID(uuidString: native.runtimeID), readiness: readiness
             ))
         }
     }

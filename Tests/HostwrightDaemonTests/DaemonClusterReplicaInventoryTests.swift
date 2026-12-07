@@ -22,6 +22,10 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         try await exerciseExactReplicaRead(onControl: true, usesConfiguredName: true)
     }
 
+    func testPassiveObservationDoesNotCertifyAConfiguredReadinessProbe() async throws {
+        try await exerciseExactReplicaRead(onControl: true, usesConfiguredName: true, hasReadinessProbe: true)
+    }
+
     func testWorkerDownReportsOnlyVerifiedStoppedSuccessorFence() async throws {
         try await exerciseExactReplicaRead(onControl: false, down: .production)
     }
@@ -39,7 +43,8 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     private enum DownInventory { case production, recording }
 
     private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
-                                         hasWorkerDependency: Bool = false, recording: Bool = false) async throws {
+                                         hasWorkerDependency: Bool = false, recording: Bool = false,
+                                         hasReadinessProbe: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -87,7 +92,13 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
             """
-        let manifest = try ManifestValidator.validated(baseManifest + (dependency == nil ? "" : "\n" + dependencyManifest))
+        let probeManifest = """
+                probes:
+                  readiness:
+                    exec: ["/bin/check-ready"]
+            """
+        let manifest = try ManifestValidator.validated(baseManifest + (hasReadinessProbe ? "\n" + probeManifest : "")
+            + (dependency == nil ? "" : "\n" + dependencyManifest))
         let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: nodeID, epoch: 1)
         let placementID = try XCTUnwrap(UUID(uuidString: placement.placementID(projectUUID: project)))
         let dependencyPlacement = dependency.map { ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: $0.workerID, epoch: 1) }
@@ -229,8 +240,9 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         let created = "2026-07-26T23:10:00Z"
         let originalLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: created))
         let replacementLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: "2026-07-26T23:10:00.123456Z"))
+        let health: RuntimeInventoryHealth = usesConfiguredName ? .init(availability: .unsupported) : .init(availability: .available, state: .healthy)
         let recorded = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : originalInstance.uuidString.lowercased(),
-            identity: identity, evidence: evidence, timestamps: usesConfiguredName ? originalLifetime : nil)
+            identity: identity, evidence: evidence, timestamps: usesConfiguredName ? originalLifetime : nil, health: health)
         let replacement = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : UUID().uuidString.lowercased(),
             identity: identity, evidence: evidence, timestamps: usesConfiguredName ? replacementLifetime : nil)
         let adapter = ReplicaReadAdapter(snapshot: recorded, replacement: replacement) {
@@ -251,6 +263,8 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         }
         let observed = try XCTUnwrap(samples.first?.observation)
         XCTAssertEqual(observed.lifecycle, .running)
+        XCTAssertEqual(observed.health, health)
+        XCTAssertEqual(observed.readiness, hasReadinessProbe ? nil : usesConfiguredName ? .runningWithoutHealthChecks : .nativeHealth)
         XCTAssertEqual(observed.resourceUUID, resource)
         XCTAssertEqual(observed.runtimeInstanceUUID, usesConfiguredName ? nil : originalInstance)
         func log() async throws -> ClusterReplicaLogRead {
@@ -410,11 +424,12 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
 
     private func inventory(
         identifier: String, runtimeID: String, identity: RuntimeServiceIdentity, evidence: RuntimeInventoryOwnershipEvidence,
-        timestamps: RuntimeContainerTimestamps? = nil, lifecycle: RuntimeInventoryLifecycleState = .running
+        timestamps: RuntimeContainerTimestamps? = nil, lifecycle: RuntimeInventoryLifecycleState = .running,
+        health: RuntimeInventoryHealth = .init(availability: .notConfigured)
     ) throws -> RuntimeInventory {
         let container = RuntimeInventoryContainer(
             runtimeID: runtimeID, name: identifier, imageReference: "local/web:latest", lifecycle: lifecycle,
-            health: .init(availability: .notConfigured),
+            health: health,
             labels: RuntimeManagedResourceIdentity.labels(for: identity).map { .init(key: $0.key, value: $0.value) },
             ownership: evidence, timestamps: timestamps, initConfiguration: .init(executable: "/bin/sh", arguments: [], environment: []),
             ports: [], mounts: [], networks: [], services: []

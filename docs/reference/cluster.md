@@ -215,6 +215,12 @@ that cannot verify the replica replaces the older status with `unavailable`.
 Text status shows the cluster operation UUID and distinguishes unavailable
 observations from the recorded assignment outcome.
 
+The observation reports `readiness` as `native-health` when the provider
+reports healthy, or `running-without-health-checks` when the replica is running
+and has no configured health, startup, or readiness check. Native `health`
+remains unchanged in either case. Passive status does not attest to a
+configured probe's result, and rehearsal evidence requires a fresh observation.
+
 Run `hostwright logs <service> --cluster --project <name-or-uuid> --replica 0
 --tail 100 --json` to read a bounded, redacted tail from the current native
 instance. With Apple `container`, Hostwright compares the runtime's creation time,

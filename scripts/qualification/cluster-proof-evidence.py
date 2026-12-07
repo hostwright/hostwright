@@ -1038,7 +1038,17 @@ def s2_placement_id(project, service, index, node, epoch):
     return str(uuid.UUID(bytes=bytes(value)))
 
 
-def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_health=False, require_native_instance=False):
+def has_replica_readiness(sample):
+    health = sample.get("health")
+    readiness = sample.get("readiness")
+    if readiness == "native-health":
+        return health == {"availability": "available", "state": "healthy"}
+    return readiness == "running-without-health-checks" and health in (
+        {"availability": "not-configured"}, {"availability": "unsupported"},
+    )
+
+
+def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_readiness=False, require_native_instance=False):
     replicas = {(row["service"], row["replicaIndex"]): row for row in plan["replicas"]}
     generations = {entry["nodeUUID"]: entry["assignmentGeneration"] for entry in plan["nodePlans"]}
     require(isinstance(pages, list) and 1 <= len(pages) <= len(replicas), f"{scenario} status pages are missing")
@@ -1066,8 +1076,8 @@ def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_he
                 require(row.get("observationStatus") == "observed" and isinstance(sample, dict) and sample.get("lifecycle") == "running"
                         and reported_uuid(sample.get("resourceUUID")) == placement_id
                         and type(sample.get("observedAtMilliseconds")) is int and 0 < sample["observedAtMilliseconds"] < 2**64
-                        and (not require_health or sample.get("health") == {"availability": "available", "state": "healthy"}),
-                        f"{scenario} requires a {'healthy ' if require_health else ''}running observation for each confirmed replica")
+                        and (not require_readiness or has_replica_readiness(sample)),
+                        f"{scenario} requires a running observation{' with readiness evidence' if require_readiness else ''} for each confirmed replica")
                 instance = reported_uuid(sample.get("runtimeInstanceUUID"))
                 if require_native_instance:
                     require(instance is not None and instance != placement_id,
@@ -1094,7 +1104,7 @@ def validate_s2_observation(report, plan, config):
             "S2 observation does not match the exact deployment")
     replicas = {(row["service"], row["replicaIndex"]): row for row in plan["replicas"]}
     outcomes = dict.fromkeys((node["nodeUUID"] for node in plan["nodePlans"]), "executed")
-    validate_replica_status_pages(report["statusPages"], plan, outcomes, "S2", require_health=True)
+    validate_replica_status_pages(report["statusPages"], plan, outcomes, "S2", require_readiness=True)
     explanations = report["explanations"]
     require(isinstance(explanations, dict) and explanations.keys() == {service for service, _ in replicas},
             "S2 needs one confirmed placement explanation per service")

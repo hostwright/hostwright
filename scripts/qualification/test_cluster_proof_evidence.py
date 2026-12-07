@@ -161,7 +161,8 @@ class DeploymentEvidenceTests(unittest.TestCase):
             status.append({"service": service, "index": index, "nodeUUID": node.upper(), "placementID": placement_id.upper(),
                            "assignmentGeneration": 1, "assignmentOutcome": "executed", "observationStatus": "observed",
                            "observation": {"lifecycle": "running", "resourceUUID": placement_id.upper(), "observedAtMilliseconds": 11,
-                                           "health": {"availability": "available", "state": "healthy"}}})
+                                           "health": {"availability": "unsupported"},
+                                           "readiness": "running-without-health-checks"}})
             page = explanations.setdefault(service, {"kind": "placement.explain", "source": "confirmed", "service": service,
                                                      "projectUUID": identity["projectUUID"].upper(), "replicas": []})
             page["replicas"].append({"serviceName": service, "replicaIndex": index, "nodeUUID": node.upper(), "epoch": epoch})
@@ -189,8 +190,16 @@ class DeploymentEvidenceTests(unittest.TestCase):
                            ("observation", None), ("nodeUUID", CONTROL)):
             changed = copy.deepcopy(observation)
             changed["statusPages"][0]["replicas"][0][key] = value
-            reason = "healthy running observation" if key == "observation" else "exact assignment"
+            reason = "running observation with readiness evidence" if key == "observation" else "exact assignment"
             with self.subTest(key=key), self.assertRaisesRegex(PROOF.Rejected, reason):
+                collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
+        for readiness, health in ((None, {"availability": "unsupported"}),
+                                  ("native-health", {"availability": "unsupported"}),
+                                  ("running-without-health-checks", {"availability": "available", "state": "unhealthy"})):
+            changed = copy.deepcopy(observation)
+            sample = changed["statusPages"][0]["replicas"][0]["observation"]
+            sample.update(readiness=readiness, health=health)
+            with self.subTest(readiness=readiness, health=health), self.assertRaisesRegex(PROOF.Rejected, "readiness evidence"):
                 collect({**members, PROOF.S2_OBSERVATION: PROOF.encoded(changed)})
         changed = copy.deepcopy(observation)
         changed["statusPages"][1]["operationUUID"] = WORKER

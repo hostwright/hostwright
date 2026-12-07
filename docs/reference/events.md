@@ -55,8 +55,10 @@ daemon to read the retained records for one enrolled worker. The controller
 keeps a separate cursor for each worker, so authorized operators can read
 retained events while the worker is offline. The response identifies the worker
 and reports a retention gap if the supplied cursor can no longer be resumed.
-Once the enrolled session verifies an event reply with its link operation UUID,
-subsequent pages on that session must carry the same trace.
+Current peers carry the authenticated link's operation UUID in the event stream
+marker, request body frame, and reply frame. When a worker closes a stream
+without replying, the controller can try an older event format only if the
+link has yet to verify a reply in a newer one. A mismatched trace is refused.
 
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.

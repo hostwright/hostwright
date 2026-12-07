@@ -28,7 +28,7 @@ package enum ClusterEnrolledHeartbeat {
         fileprivate final class Admission: Sendable {
             struct State {
                 var fenced = false
-                var workerEventsTraceVerified = false
+                var workerEventFormat = ClusterWorkerEventsWire.Format.legacy
                 var lastAcceptedHeartbeat: ContinuousClock.Instant?
                 var lastSample: ContinuousClock.Instant?
                 var publishedPayloadBytes: UInt64 = 0
@@ -348,25 +348,30 @@ package enum ClusterEnrolledHeartbeat {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
             return try await withQUICTimeout(timeout) {
-                let reply: ClusterWorkerEventsReply
-                do {
-                    reply = try await collectEvents(query, operation: clusterOperationUUID)
-                    admission.state.withLock { $0.workerEventsTraceVerified = true }
-                } catch let error as ClusterWorkerEventsWire.TraceUnavailable {
-                    try Task.checkCancellation()
-                    guard !admission.state.withLock({ $0.workerEventsTraceVerified }) else { throw error }
-                    reply = try await collectEvents(query, operation: nil)
-                    guard !admission.state.withLock({ $0.workerEventsTraceVerified }) else { throw error }
+                for format in ClusterWorkerEventsWire.Format.allCases.reversed() {
+                    guard admission.state.withLock({ format >= $0.workerEventFormat }) else { break }
+                    do {
+                        let reply = try await collectEvents(query, format: format)
+                        let accepted = admission.state.withLock { state in
+                            guard format >= state.workerEventFormat else { return false }
+                            state.workerEventFormat = format
+                            return true
+                        }
+                        guard accepted else { break }
+                        try requireUnfenced()
+                        return reply
+                    } catch ClusterWorkerEventsWire.TraceUnavailable.noReply where format != .legacy {
+                        try Task.checkCancellation()
+                    }
                 }
-                try requireUnfenced()
-                return reply
+                throw ClusterWorkerEventsWire.TraceUnavailable.noReply
             }
         }
 
-        private func collectEvents(_ query: ClusterWorkerEventsQuery, operation: UUID?) async throws -> ClusterWorkerEventsReply {
+        private func collectEvents(_ query: ClusterWorkerEventsQuery, format: ClusterWorkerEventsWire.Format) async throws -> ClusterWorkerEventsReply {
             let stream = try await openStream(priority: .bulk)
             defer { stream.cancel() }
-            return try await ClusterWorkerEventsWire.send(query, on: stream, operation: operation)
+            return try await ClusterWorkerEventsWire.send(query, on: stream, operation: clusterOperationUUID, format: format)
         }
 
         package func prepareImage(
@@ -708,8 +713,7 @@ package enum ClusterEnrolledHeartbeat {
         case ClusterWorkerReplicaLogsWire.marker where purpose == .heartbeat:
             guard let readReplicaLogs else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerReplicaLogsWire.serve(on: stream, link: link, session: session, handler: readReplicaLogs)
-        case let request? where purpose == .heartbeat &&
-            (request == ClusterWorkerEventsWire.marker || request.first == ClusterWorkerEventsWire.tracedMarker):
+        case let request? where purpose == .heartbeat && ClusterWorkerEventsWire.format(for: request) != nil:
             guard let collectEvents else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerEventsWire.serve(on: stream, marker: request, session: session, handler: collectEvents)
         case ClusterWorkerGenerationWire.marker where purpose == .heartbeat:

@@ -200,14 +200,27 @@ final class ClusterControlSlicePlanningTests: XCTestCase {
                 XCTAssertEqual($0 as? RuntimeInventoryError, .invalidAuthority)
             }
             try hostwrightWaitForAsync { await fixture.adapter.useAuthoritativeInventory() }
+            let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: placementTarget.placementID,
+                placementEpoch: placementTarget.epoch, assignmentGeneration: downBinding.generation)
+            func collectDown() throws -> ClusterDependencyFact? {
+                try hostwrightWaitForAsync {
+                    try await evidence.collectControlDown([target], binding: downBinding, operation: downOperation,
+                        predecessor: binding, previousOperation: operation, schedule: schedule, authority: authority, authorize: {}).first
+                }
+            }
+            XCTAssertThrowsError(try collectDown()) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
+            }
             let complete = try recordDown()
             XCTAssertEqual(complete.nextWave, 1)
             XCTAssertEqual(complete.entry.outcomes[node]?.status, .executed)
             XCTAssertEqual(try journal.loadTeardown(project: project, schedule: schedule, authority: authority), complete)
             let stoppedStatus = try XCTUnwrap(journal.projectStatus(project: project, authority: authority))
-            let stopped = try XCTUnwrap(schedule.waves.first?.first)
-            let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: stopped.placementID,
-                placementEpoch: stopped.epoch, assignmentGeneration: downBinding.generation)
+            let stopped = try XCTUnwrap(collectDown())
+            XCTAssertEqual(stopped.state, .stopped)
+            XCTAssertEqual(stopped.clusterOperationUUID, downOperation)
+            XCTAssertEqual(stopped.resourceUUID, ready.resourceUUID)
+            XCTAssertGreaterThan(stopped.sequence, ready.sequence)
             let observation = try hostwrightWaitForAsync {
                 try await evidence.observeControlReplicas([target], expected: stoppedStatus, authority: authority, authorize: {})
             }

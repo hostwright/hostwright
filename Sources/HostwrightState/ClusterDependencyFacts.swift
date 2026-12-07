@@ -108,6 +108,20 @@ package struct ClusterDependencyFactRepository: Sendable {
         }
     }
 
+    package func recordControlDown(
+        target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?, assignment: ClusterAcceptedAssignment,
+        predecessor: ClusterAssignmentBinding, previousOperation: UUID, schedule: ClusterDownReplicaSchedule,
+        observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority
+    ) throws -> ClusterDependencyFact {
+        guard assignment.nodeUUID == authority.controlNodeUUID, assignment.controlNodeUUID == authority.controlNodeUUID,
+              state == .stopped || state == .unavailable else { throw ClusterDependencyFactError.unauthorizedSource }
+        return try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
+            guard try ClusterInitialUpJournal.requireControlTeardownSource(assignment.binding, operation: assignment.clusterOperationUUID,
+                predecessor: predecessor, previousOperation: previousOperation, placements: [target.placementID], schedule: schedule,
+                authority: authority, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+        }
+    }
+
     private func recordLocal(
         target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?,
         assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date, authorize: (SQLiteConnection) throws -> Void

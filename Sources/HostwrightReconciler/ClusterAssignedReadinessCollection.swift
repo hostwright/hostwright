@@ -139,6 +139,37 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         }
     }
 
+    package func collectControlDown(
+        _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding, operation: UUID,
+        predecessor: ClusterAssignmentBinding, previousOperation: UUID, schedule: ClusterDownReplicaSchedule,
+        authority: ClusterWorkerRemovalAuthority, authorize: () throws -> Void
+    ) async throws -> [ClusterDependencyFact] {
+        guard (1...256).contains(targets.count), Set(targets).count == targets.count else {
+            throw ClusterDependencyFactError.invalidFact
+        }
+        let journal = ClusterInitialUpJournal(store: store)
+        return try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
+            try authorize()
+            let assignment = try journal.requireControlTeardownSource(binding: binding, operation: operation, predecessor: predecessor,
+                previousOperation: previousOperation, placements: Set(targets.map(\.placementID)), schedule: schedule, authority: authority)
+            let (group, plan) = try readinessPlan(assignment)
+            let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
+            guard plan.command == .down, let down = scope.down, down.assignmentUUID == binding.assignmentUUID,
+                  down.previousAssignmentUUID == predecessor.assignmentUUID, down.previousOperationUUID == previousOperation,
+                  try down.scheduleSHA256 == schedule.sha256() else { throw ClusterAssignmentStateError.invalidBinding }
+            let facts = ClusterDependencyFactRepository(store: store)
+            return try await collectNative(targets, assignment: assignment, group: group, currentPlan: plan, retained: nil,
+                allowRecordingInventory: false, controlPredecessorFence: predecessor.fencingToken, promotion: { _ in nil },
+                record: { target, observation, observedAt in
+                    try authorize()
+                    let stopped = observation.state == .stopped
+                    return try facts.recordControlDown(target: target, state: stopped ? .stopped : .unavailable,
+                        resourceUUID: stopped ? observation.resource : nil, assignment: assignment, predecessor: predecessor,
+                        previousOperation: previousOperation, schedule: schedule, observedAt: observedAt, now: Date(), authority: authority)
+                })
+        }
+    }
+
     private func readinessPlan(_ assignment: ClusterAcceptedAssignment) throws -> (OperationGroupRecord, LifecyclePlan) {
         let binding = assignment.binding
         guard let group = try store.operationGroups.latest(groupIdempotencyKey: binding.nodePlanSHA256),
@@ -152,11 +183,12 @@ package struct ClusterAssignedReadinessCollection: Sendable {
 
     private func collectNative(
         _ targets: [ClusterDependencyTarget], assignment: ClusterAcceptedAssignment, group: OperationGroupRecord, currentPlan: LifecyclePlan,
-        retained: RetainedEvidence?, allowRecordingInventory: Bool,
+        retained: RetainedEvidence?, allowRecordingInventory: Bool, controlPredecessorFence: UUID? = nil,
         promotion: (ClusterDependencyTarget) throws -> ClusterWorkerRolloutPreparationRepository.Candidate?,
         record: (ClusterDependencyTarget, Observation, Date) throws -> ClusterDependencyFact
     ) async throws -> [ClusterDependencyFact] {
         let binding = assignment.binding
+        let controlFences = [binding.fencingToken, controlPredecessorFence].compactMap { $0?.uuidString.lowercased() }
         let plan = retained?.plan ?? currentPlan
         let evidenceGroup = retained?.group ?? group
         let placements = try JSONDecoder().decode(
@@ -223,7 +255,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             }
             let matches = owners.filter { owner in
                 owner.clusterPlacement?.placementID == target.placementID && owner.clusterPlacement?.epoch == target.placementEpoch &&
-                    (assignment.nodeUUID != assignment.controlNodeUUID || owner.fencingToken == binding.fencingToken.uuidString.lowercased()) &&
+                    (assignment.nodeUUID != assignment.controlNodeUUID || controlFences.contains(owner.fencingToken)) &&
                     owner.serviceName == service.name && owner.providerGeneration == plan.providerGeneration &&
                     RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID &&
                     (retained?.matches(owner) ?? true) &&

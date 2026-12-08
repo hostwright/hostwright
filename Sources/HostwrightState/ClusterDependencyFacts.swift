@@ -98,13 +98,17 @@ package struct ClusterDependencyFactRepository: Sendable {
 
     package func recordControlUp(
         target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?,
-        assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority
+        assignment: ClusterAcceptedAssignment, observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority,
+        forRolloutBudget: Bool = false
     ) throws -> ClusterDependencyFact {
         guard assignment.nodeUUID == authority.controlNodeUUID, assignment.controlNodeUUID == authority.controlNodeUUID,
               [.unavailable, .started, .ready, .completed].contains(state) else { throw ClusterDependencyFactError.unauthorizedSource }
         return try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
             guard try ClusterInitialUpJournal.requireControlAssignment(assignment.binding, operation: assignment.clusterOperationUUID,
-                authority: authority, manifestPath: nil, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+                authority: authority, manifestPath: nil, forRolloutBudget: forRolloutBudget,
+                observing: target.placementID, on: $0) == assignment else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
         }
     }
 
@@ -290,7 +294,7 @@ package struct ClusterDependencyFactRepository: Sendable {
         }
     }
 
-    private func load(
+    func load(
         target: ClusterDependencyTarget, operation: UUID, on connection: SQLiteConnection
     ) throws -> (fact: ClusterDependencyFact, receivedAt: Int64)? {
         let row = try connection.query(

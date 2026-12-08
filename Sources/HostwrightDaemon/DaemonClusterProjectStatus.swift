@@ -55,7 +55,9 @@ struct DaemonClusterProjectStatus: Sendable {
     init(store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil,
          controlRuntime: (@Sendable (RuntimeProviderID) throws -> any RuntimeAdapter)? = nil) {
         self.auditRecorder = auditRecorder
-        controlReadiness = controlRuntime.map { ClusterAssignedReadinessCollection(store: store, runtime: $0) }
+        let probes = ClusterAssignedLiveReadiness(store: store)
+        controlReadiness = controlRuntime.map { ClusterAssignedReadinessCollection(store: store, runtime: $0,
+            probe: { try await probes.sample($0) }) }
         journal = ClusterInitialUpJournal(store: store)
         cache = ClusterReplicaStatusRepository(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(repository: ClusterWorkerRemovalRepository(store: store), links: links)

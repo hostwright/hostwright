@@ -10,53 +10,6 @@ import HostwrightNetworking
 import HostwrightRuntime
 import vmnet
 
-private struct GuestPolicyLoaderResponse: Decodable {
-    struct Failure: Decodable {
-        let code: String
-        let message: String
-    }
-
-    let schema: Int
-    let operation: ContainerizationGuestNetworkPolicyLoaderOperation
-    let status: String
-    let policyDigest: String?
-    let generation: Int?
-    let ruleCount: Int?
-    let error: Failure?
-}
-
-private final class GuestPolicyBoundedBufferWriter:
-    Writer,
-    @unchecked Sendable
-{
-    private let maximumBytes: Int
-    private let lock = NSLock()
-    private var storage = Data()
-    private var exceededLimit = false
-
-    init(maximumBytes: Int) {
-        self.maximumBytes = maximumBytes
-    }
-
-    func write(_ data: Data) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        let remaining = max(0, maximumBytes - storage.count)
-        if data.count > remaining {
-            exceededLimit = true
-        }
-        storage.append(data.prefix(remaining))
-    }
-
-    func close() throws {}
-
-    func snapshot() -> (data: Data, exceededLimit: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (storage, exceededLimit)
-    }
-}
-
 actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     private let snapshot: RuntimeCapabilitySnapshot
     let store: ContainerizationHelperStateStore
@@ -67,6 +20,7 @@ actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     private var quarantinedResources = Set<String>()
     private var initExitMonitors: [String: Task<Void, Never>] = [:]
     private var observedInitExits: [String: RuntimeExitedInstance] = [:]
+    private var activeProbes = Set<String>()
     private var idleShutdownAccepted = false
     private var idleShutdownCompleted = false
     static func make(
@@ -639,6 +593,40 @@ extension ContainerizationFrameworkBackend {
             throw ContainerizationHelperBackendError.conflict("resource is not running")
         }
         return try await driver.usage(resourceIdentifier: request.resourceIdentifier)
+    }
+
+    func probeExec(_ request: ContainerizationHelperExecProbeRequest) async throws -> ContainerizationHelperExecProbeResult {
+        try Task.checkCancellation()
+        guard request.isValid, !idleShutdownAccepted else {
+            throw ContainerizationHelperBackendError.rejected("The workload probe request is unavailable.")
+        }
+        let target = request.target
+        let identifier = target.resourceIdentifier
+        func exactRecord() throws -> ContainerizationHelperPersistedRecord {
+            guard let record = records[identifier], record.phase == .running, record.initExit == nil,
+                  record.runtimeInstanceID.flatMap(UUID.init(uuidString:)) == target.runtimeInstanceUUID,
+                  !quarantinedResources.contains(identifier), observedInitExits[identifier] == nil,
+                  try RuntimeManagedResourceIdentity.ownershipEvidence(from: labelDictionary(record.labels),
+                      expectedProviderID: .appleContainerization) == target.expectedOwnership else {
+                throw ContainerizationHelperBackendError.conflict("The exact running workload probe target is unavailable.")
+            }
+            return record
+        }
+        try await finishObservedInitExits()
+        let record = try exactRecord()
+        guard activeProbes.count < 32, inFlightMutations.insert(identifier).inserted else {
+            throw ContainerizationHelperBackendError.unavailable("The workload probe budget is in use.")
+        }
+        activeProbes.insert(identifier)
+        defer {
+            activeProbes.remove(identifier)
+            inFlightMutations.remove(identifier)
+        }
+        let code = try await driver.probeExec(record, arguments: request.arguments, timeoutSeconds: Int64(request.timeoutSeconds))
+        try Task.checkCancellation()
+        try await finishObservedInitExits()
+        _ = try exactRecord()
+        return .init(runtimeInstanceUUID: target.runtimeInstanceUUID, exitCode: code)
     }
 
     func logs(_ request: ContainerizationHelperLogsRequest) async throws -> ContainerizationHelperLogs {
@@ -1275,7 +1263,8 @@ extension ContainerizationFrameworkBackend {
     private func retainInitExit(_ code: Int32?, identifier: String, instance: String, operation: String) {
         guard records[identifier]?.runtimeInstanceID == instance, records[identifier]?.startOperationID == operation else { return }
         initExitMonitors.removeValue(forKey: identifier)
-        guard let code, records[identifier]?.phase == .running, !inFlightMutations.contains(identifier),
+        guard let code, records[identifier]?.phase == .running,
+              !inFlightMutations.contains(identifier) || activeProbes.contains(identifier),
               !quarantinedResources.contains(identifier) else { return }
         observedInitExits[identifier] = .init(runtimeInstanceID: instance, initExit: .init(operationID: operation, exitCode: code))
     }
@@ -2203,6 +2192,16 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
             try? releaseNetworkInterfaces(resourceIdentifier: record.resourceIdentifier)
             throw error
         }
+    }
+
+    func probeExec(_ record: ContainerizationHelperPersistedRecord, arguments: [String], timeoutSeconds: Int64) async throws -> Int32 {
+        guard !idleShutdownAccepted, let container = containers[record.resourceIdentifier] else {
+            throw ContainerizationHelperBackendError.conflict("The probe target has no live VM.")
+        }
+        inFlightDriverMutations += 1
+        defer { inFlightDriverMutations -= 1 }
+        return try await runContainerizationWorkloadProbe(container: container, arguments: arguments,
+            workingDirectory: record.workingDirectory, username: record.user, timeoutSeconds: timeoutSeconds)
     }
 
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32? {

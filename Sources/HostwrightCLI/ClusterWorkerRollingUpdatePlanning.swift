@@ -14,7 +14,32 @@ package struct ClusterWorkerRollingUpdatePlanning: Sendable {
     ) async throws -> ClusterWorkerRollingUpdatePlan {
         let journal = ClusterWorkerAssignmentJournal(store: store)
         return try await journal.withCurrent(request.binding, operationUUID: request.observation.clusterOperationUUID, authority: authority) { assignment in
-            try await build(request, assignment: assignment, authority: authority, store: store, runtime: runtime).response
+            try await build(request, assignment: assignment, store: store, runtime: runtime) {
+                try journal.requireCurrent(assignment, authority: authority)
+            }.response
+        }
+    }
+
+    package static func planOnControl(
+        _ request: ClusterWorkerRollingUpdatePlanRequest, authority: ClusterWorkerRemovalAuthority,
+        store: SQLiteStateStore, runtime: @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter,
+        authorize: @Sendable () throws -> Void
+    ) async throws -> (response: ClusterWorkerRollingUpdatePlan, preparation: ClusterControlRolloutPreparation) {
+        let journal = ClusterInitialUpJournal(store: store)
+        return try await StateUpgradeService(store: store).withSerializedLifecycleMutation {
+            try authorize()
+            let assignment = try journal.requireControlRolloutPredecessor(
+                binding: request.binding, observation: request.observation, authority: authority)
+            let built = try await build(request, assignment: assignment, store: store, runtime: runtime) {
+                try authorize()
+                guard try journal.requireControlRolloutPredecessor(
+                    binding: request.binding, observation: request.observation, authority: authority) == assignment else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            let preparation = try ClusterControlRolloutPreparation(canonicalPlan: built.plan.canonicalJSON(),
+                nativePredecessorUUID: built.nativeInstance, retainedUpGroup: built.group, owner: built.owner)
+            return (built.response, preparation)
         }
     }
 
@@ -41,7 +66,9 @@ package struct ClusterWorkerRollingUpdatePlanning: Sendable {
                 guard plan.planSHA256 == authorization.planSHA256 else { throw ClusterAssignmentStateError.conflictingReplay }
                 return saved
             }
-            let built = try await build(request, assignment: assignment, authority: authority, store: store, runtime: runtime)
+            let built = try await build(request, assignment: assignment, store: store, runtime: runtime) {
+                try journal.requireCurrent(assignment, authority: authority)
+            }
             guard built.response.planSHA256 == authorization.planSHA256,
                   built.response.replacementResourceUUID == dispatch.replacementResourceUUID else {
                 throw ClusterAssignmentStateError.staleAssignment
@@ -62,10 +89,9 @@ package struct ClusterWorkerRollingUpdatePlanning: Sendable {
     }
 
     private static func build(
-        _ request: ClusterWorkerRollingUpdatePlanRequest, assignment: ClusterAcceptedAssignment, authority: ClusterWorkerAssignmentAuthority,
-        store: SQLiteStateStore, runtime: @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter
+        _ request: ClusterWorkerRollingUpdatePlanRequest, assignment: ClusterAcceptedAssignment,
+        store: SQLiteStateStore, runtime: @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter, requireCurrent: () throws -> Void
     ) async throws -> BuiltPlan {
-        let journal = ClusterWorkerAssignmentJournal(store: store)
         let fact = request.observation
         let target = fact.target
         let binding = request.binding
@@ -107,6 +133,13 @@ package struct ClusterWorkerRollingUpdatePlanning: Sendable {
         let capability = try await adapter.capabilitySnapshot()
         guard capability.descriptor.providerID == prior.providerID, capability.canonicalSHA256 == prior.capabilitySHA256 else {
             throw ClusterAssignmentStateError.staleAssignment
+        }
+        if !mapped.probes.configuredKinds.isEmpty {
+            guard ContainerizationHelperExecProbeRequest.isSupported(by: capability),
+                  mapped.probes.configuredKinds.allSatisfy({ kind in
+                      guard kind != .liveness, let probe = mapped.probes[kind], case .exec(let action) = probe.action else { return false }
+                      return ContainerizationHelperExecProbeRequest.validCommand(action.command, timeoutSeconds: probe.timeoutSeconds)
+                  }) else { throw ClusterAssignmentStateError.invalidBinding }
         }
         let inventory = try await adapter.inventory()
         let container = try runningContainer(owner: owner, identity: mapped.identity, project: binding.projectUUID,
@@ -155,7 +188,7 @@ package struct ClusterWorkerRollingUpdatePlanning: Sendable {
                 operationUUID: assignment.clusterOperationUUID, remoteGates: []))
         try Task.checkCancellation()
         try requireFresh(fact)
-        try journal.requireCurrent(assignment, authority: authority)
+        try requireCurrent()
         guard try store.operationGroups.load(id: group.id) == group,
               try store.ownership.clusterContainers(projectUUID: binding.projectUUID, nodeUUID: target.nodeUUID) == owners else {
             throw ClusterAssignmentStateError.staleAssignment
@@ -193,7 +226,7 @@ package struct ClusterWorkerRollingUpdatePlanning: Sendable {
         guard !slice.mapping.issues.contains(where: { $0.severity == .blocker }),
               try slice.ownershipPlacements()[previous.identity] == placement,
               let desired = slice.mapping.desiredState.services.first(where: { $0.identity == previous.identity }),
-              service.health == nil, desired.probes.configuredKinds.isEmpty else {
+              service.health == nil else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         return desired

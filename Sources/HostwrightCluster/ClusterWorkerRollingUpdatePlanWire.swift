@@ -4,7 +4,7 @@ import HostwrightCore
 import HostwrightState
 
 package struct ClusterWorkerRollingUpdatePlanRequest: Codable, Equatable, Sendable {
-    package let requestUUID: UUID
+    package private(set) var requestUUID: UUID
     package let binding: ClusterAssignmentBinding
     package let observation: ClusterDependencyFact
     package let canonicalManifest: String
@@ -17,6 +17,12 @@ package struct ClusterWorkerRollingUpdatePlanRequest: Codable, Equatable, Sendab
         self.canonicalManifest = canonicalManifest
         controlRelease = HostwrightIdentity.version
         try validate()
+    }
+
+    func wireAttempt() -> Self {
+        var attempt = self
+        attempt.requestUUID = UUID()
+        return attempt
     }
 
     func validate() throws {
@@ -255,7 +261,7 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            return try await ClusterWorkerRollingUpdatePlanWire.send(request, on: stream, audit: audit) {
+            return try await ClusterWorkerRollingUpdatePlanWire.send(request.wireAttempt(), on: stream, audit: audit) {
                 try requireUnfenced()
                 try authorize()
             }
@@ -277,7 +283,8 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            return try await ClusterWorkerRollingUpdatePlanWire.prepare(request, on: stream, audit: audit) {
+            let attempt = try ClusterWorkerRollingUpdatePrepareRequest(plan: request.plan.wireAttempt(), authorization: request.authorization)
+            return try await ClusterWorkerRollingUpdatePlanWire.prepare(attempt, on: stream, audit: audit) {
                 try requireUnfenced()
                 try authorize()
             }
@@ -299,7 +306,7 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            return try await ClusterWorkerRollingUpdateExecuteWire.send(request, on: stream, audit: audit, authorize: {
+            return try await ClusterWorkerRollingUpdateExecuteWire.send(request.wireAttempt(), on: stream, audit: audit, authorize: {
                 try requireUnfenced()
                 try authorize()
             }, authorizeReply: {

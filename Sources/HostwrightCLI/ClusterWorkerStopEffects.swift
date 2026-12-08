@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCore
+import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
@@ -14,6 +15,7 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     let store: SQLiteStateStore
     let runtime: any RuntimeAdapter
     let assignment: ClusterAcceptedAssignment
+    let source: ClusterAcceptedAssignment
     let requireCurrent: @Sendable () throws -> Void
 
     static func inventory(
@@ -90,10 +92,15 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     }
 
     func verifyStopped(_ plan: LifecyclePlan) async throws {
+        guard let stop = plan.clusterScope?.supersededStop, stop.assignmentUUID == assignment.binding.assignmentUUID,
+              stop.predecessor == source.binding.assignmentUUID else { throw ClusterAssignmentStateError.staleAssignment }
         let inventory = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
-                                                 retainsLocalPlacements: plan.clusterScope?.supersededStop?.retainsLocalPlacements == true)
+                                                 retainsLocalPlacements: stop.retainsLocalPlacements == true)
         try requireCurrent()
         let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
+        if stop.retainsLocalPlacements != true {
+            try requireDeparturesInactive(plan: plan, inventory: inventory, owners: owners)
+        }
         let targets = try plan.nodes.compactMap { node -> Match? in
             let target = try match(node, plan: plan, inventory: inventory, owners: owners)
             if node.action == .verify { return nil }
@@ -110,6 +117,36 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
             ) != nil else { throw ClusterAssignmentStateError.staleAssignment }
         }
         try requireCurrent()
+    }
+
+    private func requireDeparturesInactive(
+        plan: LifecyclePlan, inventory: RuntimeInventory, owners: [OwnershipRecord]
+    ) throws {
+        guard inventory.authority == .appleContainerizationRuntimeList else { throw ClusterAssignmentStateError.staleAssignment }
+        let project = source.binding.projectUUID
+        let manifest = try ManifestValidator.validated(source.inputs.canonicalManifest)
+        let before = try ClusterSupersededStopPlan.placementMap(source.inputs, project: project)
+        let after = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: project)
+        let departing = try before.supersededLocalReplicas(
+            replacedBy: after, manifest: manifest, source: source.nodeUUID, control: source.controlNodeUUID
+        )
+        let placementIDs = Set(departing.map { $0.placementID(projectUUID: project) })
+        let recorded = owners.filter {
+            $0.clusterPlacement.map { placementIDs.contains($0.placementID.uuidString.lowercased()) } ?? false
+        }
+        let resourceIDs = placementIDs.union(recorded.map(\.resourceUUID))
+        let names = Set(recorded.map(\.resourceIdentifier)).union(departing.map { replica in
+            RuntimeManagedResourceIdentity.resourceIdentifier(for: RuntimeServiceIdentity(
+                projectName: plan.projectName, serviceName: replica.serviceName,
+                instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)"
+            ))
+        })
+        let inactive: Set<RuntimeInventoryLifecycleState> = [.created, .exited, .stopped]
+        guard !inventory.containers.contains(where: { container in
+            let isDeparting = names.contains(container.name) || names.contains(container.runtimeID)
+                || container.ownership.map { resourceIDs.contains($0.resourceUUID) } == true
+            return isDeparting && !inactive.contains(container.lifecycle)
+        }) else { throw ClusterAssignmentStateError.staleAssignment }
     }
 
     private func read(_ node: LifecyclePlanNode, plan: LifecyclePlan) async throws -> Match {

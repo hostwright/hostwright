@@ -21,10 +21,10 @@ extension ClusterInitialUpJournal {
         package struct Destination: Codable, Equatable, Sendable {
             package let node: UUID
             package let binding: ClusterAssignmentBinding
-            package let serverSHA256: String
+            package let serverSHA256: String?
             package let pin: ClusterNodeRepository.PlacementPin
 
-            package init(node: UUID, binding: ClusterAssignmentBinding, serverSHA256: String, pin: ClusterNodeRepository.PlacementPin) {
+            package init(node: UUID, binding: ClusterAssignmentBinding, serverSHA256: String?, pin: ClusterNodeRepository.PlacementPin) {
                 self.node = node
                 self.binding = binding
                 self.serverSHA256 = serverSHA256
@@ -53,6 +53,7 @@ extension ClusterInitialUpJournal {
         package let sourceServerSHA256: String
         package let destinationOperation: UUID
         package let destinations: [Destination]
+        package let controlManifestPath: String?
         private let retainedPeers: [RetainedPeer]?
 
         package var retainsSource: Bool { sourceOperation == destinationOperation }
@@ -60,7 +61,8 @@ extension ClusterInitialUpJournal {
 
         package init(
             confirmation: String, destinationPlanSHA256: String, previousOperation: UUID, source: UUID, sourceOperation: UUID, sourceBinding: ClusterAssignmentBinding,
-            sourceServerSHA256: String, destinationOperation: UUID, destinations: [Destination], peers: [RetainedPeer] = []
+            sourceServerSHA256: String, destinationOperation: UUID, destinations: [Destination], peers: [RetainedPeer] = [],
+            controlManifestPath: String? = nil
         ) {
             self.confirmation = confirmation
             self.destinationPlanSHA256 = destinationPlanSHA256
@@ -71,6 +73,7 @@ extension ClusterInitialUpJournal {
             self.sourceServerSHA256 = sourceServerSHA256
             self.destinationOperation = destinationOperation
             self.destinations = destinations.sorted { $0.node.uuidString < $1.node.uuidString }
+            self.controlManifestPath = controlManifestPath
             retainedPeers = peers.isEmpty ? nil : peers.sorted { $0.node.uuidString < $1.node.uuidString }
         }
     }
@@ -95,12 +98,13 @@ extension ClusterInitialUpJournal {
             let images = Dictionary(uniqueKeysWithValues: manifest.services.compactMap { service in
                 service.image.map { (service.name, $0) }
             })
-            guard let delegatedImageTrust,
-                  Set(delegatedImageTrust.keys) == Set(reservation.destinations.map { $0.node.uuidString.lowercased() }) else {
+            let workers = reservation.destinations.filter { $0.node != authority.controlNodeUUID }
+            let delegated = delegatedImageTrust ?? [:]
+            guard Set(delegated.keys) == Set(workers.map { $0.node.uuidString.lowercased() }) else {
                 throw ClusterDelegatedImageTrustError.insufficientEvidence
             }
-            for destination in reservation.destinations {
-                guard let bundle = delegatedImageTrust[destination.node.uuidString.lowercased()],
+            for destination in workers {
+                guard let bundle = delegated[destination.node.uuidString.lowercased()],
                       Set(bundle.records.map(\.verification.serviceName)) == assigned[destination.node] else {
                     throw ClusterDelegatedImageTrustError.insufficientEvidence
                 }
@@ -141,7 +145,10 @@ extension ClusterInitialUpJournal {
               reservation.previousOperation != reservation.sourceOperation, reservation.previousOperation != reservation.destinationOperation,
               !nodes.isEmpty, nodes.count == reservation.destinations.count,
               peerNodes.count == reservation.peers.count, nodes.isDisjoint(with: peerNodes),
-              !assignments.contains(reservation.source), !assignments.contains(authority.controlNodeUUID),
+              !assignments.contains(reservation.source), !peerNodes.contains(authority.controlNodeUUID),
+              nodes.contains(authority.controlNodeUUID) == (reservation.controlManifestPath != nil),
+              reservation.destinations.allSatisfy({ ($0.node == authority.controlNodeUUID) == ($0.serverSHA256 == nil) }),
+              reservation.controlManifestPath.map({ $0 == previous.options.sourceManifestPath }) ?? true,
               placement.projectUUID == previous.projectUUID, Set(placement.replicas.map(\.nodeUUID)) == assignedNodes,
               reservation.confirmation.wholeMatch(of: /[0-9a-f]{64}/) != nil,
               reservation.destinationPlanSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
@@ -152,11 +159,12 @@ extension ClusterInitialUpJournal {
                                   delegatedImageTrust: delegatedImageTrust, sourceStopped: false, destinationsStarted: [], peersVerified: [])
         try proposed.requireDestinationTrust(authority: authority, now: now)
         let options = Options(authority: authority, subject: previous.options.subject, timeoutSeconds: previous.options.timeoutSeconds,
-                              parallelism: previous.options.parallelism, delegatedImageTrust: delegatedImageTrust)
+                              parallelism: previous.options.parallelism, delegatedImageTrust: delegatedImageTrust,
+                              controlManifestPath: reservation.controlManifestPath, sourceManifestPath: previous.options.sourceManifestPath)
         for destination in reservation.destinations {
             let prior = previous.assignments[destination.node]
             let generation = prior?.generation ?? 0
-            guard generation < Int64.max, destination.binding.generation == generation + 1,
+            guard destination.binding.generation > generation,
                   destination.binding.projectUUID == previous.projectUUID,
                   destination.binding.fencingToken != prior?.fencingToken else {
                 throw ClusterAssignmentStateError.invalidBinding
@@ -191,11 +199,16 @@ extension ClusterInitialUpJournal {
                 }
                 try Self.requireDrainSource(reservation, authority: authority, timestamp: timestamp, on: connection)
                 try ClusterNodeRepository.requirePlacementPins(
-                    Dictionary(uniqueKeysWithValues: reservation.destinations.map { ($0.node, $0.pin) }), on: connection
+                    Dictionary(uniqueKeysWithValues: reservation.destinations.map { ($0.node, $0.pin) }),
+                    controlNode: authority.controlNodeUUID, on: connection
                 )
                 for destination in reservation.destinations {
-                    try ClusterWorkerRemovalRepository.requireActiveWorker(destination.node, authority: authority,
-                        presentedLeaf: .server(destination.serverSHA256), nowMilliseconds: timestamp, on: connection)
+                    guard try Self.nextAssignmentGeneration(project: previous.projectUUID, node: destination.node, on: connection)
+                            == destination.binding.generation else { throw ClusterAssignmentStateError.staleAssignment }
+                    if let leaf = destination.serverSHA256 {
+                        try ClusterWorkerRemovalRepository.requireActiveWorker(destination.node, authority: authority,
+                            presentedLeaf: .server(leaf), nowMilliseconds: timestamp, on: connection)
+                    }
                 }
                 for peer in reservation.peers {
                     try ClusterWorkerRemovalRepository.requireActiveWorker(peer.node, authority: authority,
@@ -319,21 +332,25 @@ extension ClusterInitialUpJournal {
 
     package func recordDrainDestination(
         _ saved: SavedDrain, node: UUID, operation: UUID, planSHA256: String,
-        serverSHA256: String, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator,
+        serverSHA256: String?, authority: ClusterWorkerRemovalAuthority, operatorIdentity: DrainOperator,
         now: Date = Date(), latencyMilliseconds: UInt64? = nil
     ) throws {
         let reservation = saved.reservation
         guard operation == reservation.destinationOperation, let timestamp = ClusterNodeRepository.milliseconds(now),
               let target = reservation.destinations.first(where: { $0.node == node }),
-              target.binding.nodePlanSHA256 == planSHA256, target.serverSHA256 == serverSHA256 else {
+              target.binding.nodePlanSHA256 == planSHA256, target.serverSHA256 == serverSHA256,
+              (node == authority.controlNodeUUID) == (serverSHA256 == nil) else {
             throw ClusterAssignmentStateError.invalidBinding
         }
         let project = reservation.sourceBinding.projectUUID
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 try operatorIdentity.requireCurrent(on: connection)
-                try ClusterWorkerRemovalRepository.requireActiveWorker(node, authority: authority,
-                    presentedLeaf: .server(serverSHA256), nowMilliseconds: timestamp, on: connection)
+                try Self.requireAuthority(authority, on: connection)
+                if let serverSHA256 {
+                    try ClusterWorkerRemovalRepository.requireActiveWorker(node, authority: authority,
+                        presentedLeaf: .server(serverSHA256), nowMilliseconds: timestamp, on: connection)
+                }
                 guard let current = try Self.drain(confirmation: saved.confirmation, project: project, authority: authority, on: connection),
                       current.reservation == reservation, current.inputs == saved.inputs, current.sourceStopped,
                       current.peersVerified.count == reservation.peers.count else {
@@ -385,7 +402,7 @@ extension ClusterInitialUpJournal {
         return outcomes
     }
 
-    private static func insertDrainAssignment(
+    static func insertDrainAssignment(
         _ binding: ClusterAssignmentBinding, node: UUID, operation: UUID, status: Outcome.Status, on connection: SQLiteConnection
     ) throws {
         try connection.run("""
@@ -408,7 +425,7 @@ extension ClusterInitialUpJournal {
         }
     }
 
-    private static func drain(
+    static func drain(
         confirmation: String, project: UUID, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
     ) throws -> SavedDrain? {
         let rows = try connection.query("""
@@ -439,6 +456,9 @@ extension ClusterInitialUpJournal {
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest, canonicalPlacementMapJSON: placement)
         try inputs.requireMatching(binding)
         let options = try JSONDecoder().decode(Options.self, from: Data(optionsJSON.utf8))
+        guard options.controlManifestPath == reservation.controlManifestPath else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
         let outcomes = try JSONDecoder().decode([String: Outcome].self, from: Data(outcomesJSON.utf8))
         var nodes = Set(reservation.destinations.map { $0.node.uuidString.lowercased() } + reservation.peers.map { $0.node.uuidString.lowercased() })
         if reservation.retainsSource, phase == "completed" {

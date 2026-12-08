@@ -26,8 +26,12 @@ struct DaemonClusterDrainExecution: Sendable {
     private let journal: ClusterInitialUpJournal
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
     private let roster: ClusterNodeRepository
+    private let store: SQLiteStateStore
+    private let controlEnvironment: (@Sendable (String) -> CLIEnvironment)?
 
-    init(store: SQLiteStateStore, dispatch: DaemonClusterWorkerLifecycleDispatch) {
+    init(store: SQLiteStateStore, dispatch: DaemonClusterWorkerLifecycleDispatch, controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil) {
+        self.store = store
+        self.controlEnvironment = controlEnvironment
         journal = ClusterInitialUpJournal(store: store)
         self.dispatch = dispatch
         roster = ClusterNodeRepository(store: store)
@@ -64,7 +68,7 @@ struct DaemonClusterDrainExecution: Sendable {
                                              nodePlanSHA256: $0.value.nodePlanSHA256)
             },
             expectedClusterSHA256: reservation.destinationPlanSHA256, authority: authority, delegatedImageTrust: saved.delegatedImageTrust,
-            externallyVerified: retained
+            externallyVerified: retained, includesControl: reservation.controlManifestPath != nil
         )
         let requireCurrent: @Sendable () throws -> Void = {
             try Task.checkCancellation()
@@ -74,6 +78,35 @@ struct DaemonClusterDrainExecution: Sendable {
                   current.delegatedImageTrust == saved.delegatedImageTrust else {
                 throw ClusterAssignmentStateError.staleAssignment
             }
+        }
+        let control: DaemonClusterWorkerLifecycleDispatch.ControlCallbacks?
+        if let path = reservation.controlManifestPath {
+            guard let controlEnvironment else { throw ClusterAssignmentStateError.invalidAuthority }
+            let environment = controlEnvironment(previous.options.subject)
+            let local = ClusterWorkerLifecyclePlanning(environment: environment)
+            let readiness = ClusterAssignedLiveReadiness(store: store)
+            let collector = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider,
+                allowRecordingInventory: environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
+                probe: { try await readiness.sample($0) })
+            let requireLocalDestination: @Sendable () throws -> Void = {
+                try requireCurrent()
+                guard try roster.load(nameOrUUID: authority.controlNodeUUID.uuidString)?.cordoned == false else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            control = .init(collect: { targets, binding, operation in
+                try await collector.collectControlUp(targets, binding: binding, operation: operation, authority: authority,
+                    authorize: requireLocalDestination)
+            }, execute: { request, binding, evidence in
+                let options = LifecycleCLIOptions(command: .up, manifestPath: path, confirmationPlanSHA256: binding.nodePlanSHA256,
+                    dryRun: false, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+                let result = try await local.executeControlUp(options: options, binding: binding, operationUUID: request.operationUUID,
+                    assignmentGenerations: request.assignmentGenerations, authority: authority, controlEvidence: evidence,
+                    authorize: requireLocalDestination)
+                return try DaemonWorkerLifecycleExecution.sliceResult(result, operation: request.operationUUID, store: store)
+            })
+        } else {
+            control = nil
         }
         if !saved.sourceStopped {
             try requireCurrent()
@@ -167,14 +200,17 @@ struct DaemonClusterDrainExecution: Sendable {
         let requireDestination: @Sendable () throws -> Void = {
             try requireCurrent()
             for destination in reservation.destinations where !ready.destinationsStarted.contains(destination.node) {
-                try dispatch.repository.requireActiveWorker(destination.node, authority: authority, presentedLeaf: .server(destination.serverSHA256))
+                if let leaf = destination.serverSHA256 {
+                    try dispatch.repository.requireActiveWorker(destination.node, authority: authority, presentedLeaf: .server(leaf))
+                }
                 guard try roster.load(nameOrUUID: destination.node.uuidString)?.cordoned == false else {
                     throw ClusterAssignmentStateError.staleAssignment
                 }
             }
         }
         _ = try await dispatch.execute(preview, confirmation: reservation.destinationPlanSHA256,
-            completed: ready.destinationsStarted.union(retained), subject: operatorIdentity.subject, requireAuthorization: requireDestination, record: { outcome in
+            completed: ready.destinationsStarted.union(retained), subject: operatorIdentity.subject,
+            requireAuthorization: requireDestination, control: control, record: { outcome in
             guard let result = outcome.result, result.status == .succeeded || result.status == .alreadySucceeded,
                   let target = reservation.destinations.first(where: { $0.node == outcome.nodeUUID }) else { return }
             try journal.recordDrainDestination(ready, node: target.node, operation: result.operationUUID,
@@ -268,9 +304,12 @@ struct DaemonClusterDrainExecution: Sendable {
         _ reservation: ClusterInitialUpJournal.DrainReservation, authority: ClusterWorkerRemovalAuthority
     ) throws {
         for destination in reservation.destinations {
-            let link = try dispatch.currentLink(node: destination.node, authority: authority)
-            guard link.session.worker.certificateSHA256 == destination.serverSHA256,
-                  let node = try roster.load(nameOrUUID: destination.node.uuidString), let report = node.capacity,
+            if let leaf = destination.serverSHA256 {
+                guard try dispatch.currentLink(node: destination.node, authority: authority).session.worker.certificateSHA256 == leaf else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            guard let node = try roster.load(nameOrUUID: destination.node.uuidString), let report = node.capacity,
                   let metadata = try node.placementMetadataDigest(), ClusterLifecycleSchedulerNodes.exclusionReason(node) == nil,
                   destination.pin.permitsDrainReplay(with: .init(name: node.name, metadataDigest: metadata, report: report)) else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "A saved drain destination is no longer eligible.")

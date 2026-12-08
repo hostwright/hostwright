@@ -15,6 +15,7 @@ public struct LifecycleProbeCheckpointStore: Sendable {
         let schemaVersion: Int
         let snapshotBase64: String
         let snapshotSHA256: String
+        let nativeInstanceUUID: UUID?
     }
 
     private static let schemaVersion = 1
@@ -29,7 +30,8 @@ public struct LifecycleProbeCheckpointStore: Sendable {
         groupID: String,
         fencingToken: String,
         serviceName: String?,
-        updatedAt: String
+        updatedAt: String,
+        nativeInstanceUUID: UUID? = nil
     ) throws {
         guard !snapshot.resourceIdentifier.isEmpty,
               HostwrightResourceUUID.isValid(fencingToken) else {
@@ -41,7 +43,8 @@ public struct LifecycleProbeCheckpointStore: Sendable {
             Envelope(
                 schemaVersion: Self.schemaVersion,
                 snapshotBase64: snapshotData.base64EncodedString(),
-                snapshotSHA256: Self.sha256(snapshotData)
+                snapshotSHA256: Self.sha256(snapshotData),
+                nativeInstanceUUID: nativeInstanceUUID
             )
         )
         let status: OperationGroupStepStatus
@@ -81,7 +84,8 @@ public struct LifecycleProbeCheckpointStore: Sendable {
 
     public func loadLatest(
         groupID: String,
-        resourceIdentifier: String
+        resourceIdentifier: String,
+        nativeInstanceUUID: UUID? = nil
     ) throws -> RuntimeProbeSnapshot? {
         guard !resourceIdentifier.isEmpty else {
             throw LifecycleProbeCheckpointError.invalidSnapshot
@@ -104,7 +108,10 @@ public struct LifecycleProbeCheckpointStore: Sendable {
               snapshot.resourceIdentifier == resourceIdentifier else {
             throw LifecycleProbeCheckpointError.decodingFailed
         }
-        return snapshot
+        if envelope.nativeInstanceUUID != nil, record.stepIdempotencyKey != "probe:\(Self.sha256(record.metadataJSONRedacted))" {
+            throw LifecycleProbeCheckpointError.decodingFailed
+        }
+        return envelope.nativeInstanceUUID == nativeInstanceUUID ? snapshot : nil
     }
 
     private static func sanitized(_ snapshot: RuntimeProbeSnapshot) -> RuntimeProbeSnapshot {

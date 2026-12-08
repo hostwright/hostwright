@@ -5,10 +5,38 @@ import HostwrightCore
 import HostwrightManifest
 
 extension ClusterDisruptionPermitRepository {
+    static func requireControlBudgetPeer(_ operation: ClusterInitialUpJournal.Entry, observing: UUID?, on connection: SQLiteConnection) throws {
+        let map = try JSONDecoder().decode(StoredPlacementMap.self, from: Data(operation.inputs.canonicalPlacementMapJSON.utf8))
+        let placements = Set(map.replicas.map {
+            ClusterOwnershipPlacement.identifier(projectUUID: map.projectUUID, service: $0.serviceName, replicaIndex: $0.replicaIndex,
+                nodeUUID: $0.nodeUUID, epoch: $0.epoch)
+        })
+        let unsettled = try connection.query("""
+            SELECT p.cluster_operation_uuid, p.placement_id, p.mode, p.dispatched_at_ms
+            FROM cluster_disruption_permits p JOIN cluster_operation_groups o USING (cluster_operation_uuid)
+            WHERE o.project_uuid = ? AND p.completed_at_ms IS NULL
+            """, bindings: [ClusterInitialUpJournal.key(operation.projectUUID)])
+        guard unsettled.allSatisfy({ row in
+            row[0] == operation.operationUUID.uuidString.lowercased() && row[1].map(placements.contains) == true
+                && row[1] != observing?.uuidString.lowercased()
+                && row[2] == "rollout" && row[3] != nil
+        }) else { throw ClusterAssignmentStateError.staleAssignment }
+    }
+
     package struct AuthorizedWave: Codable, Equatable, Sendable {
         package struct Target: Codable, Equatable, Sendable {
             package let dispatch: ClusterDisruptionDispatch
             package let observation: ClusterDependencyFact
+            package let controlPreparation: ClusterControlRolloutPreparation?
+
+            package init(
+                dispatch: ClusterDisruptionDispatch, observation: ClusterDependencyFact,
+                controlPreparation: ClusterControlRolloutPreparation? = nil
+            ) {
+                self.dispatch = dispatch
+                self.observation = observation
+                self.controlPreparation = controlPreparation
+            }
         }
 
         package let approval: ClusterRollingUpdateApproval
@@ -71,7 +99,8 @@ extension ClusterDisruptionPermitRepository {
 
     package func authorizeWave(
         approval: ClusterRollingUpdateApproval, confirmation: String, desiredManifest: String, operation: ClusterInitialUpJournal.Entry,
-        authority: ClusterWorkerRemovalAuthority, observations: [ClusterDisruptionObservation], now: Date
+        authority: ClusterWorkerRemovalAuthority, observations: [ClusterDisruptionObservation],
+        controlPreparations: [UUID: ClusterControlRolloutPreparation] = [:], now: Date
     ) throws -> AuthorizedWave {
         try approval.requireScope(operation, authority: authority)
         guard try approval.sha256() == confirmation,
@@ -82,6 +111,8 @@ extension ClusterDisruptionPermitRepository {
         let desired = try ManifestValidator.validated(desiredManifest)
         guard try ManifestCanonicalEncoder.encode(desired) == desiredManifest else { throw ClusterDisruptionPermitError.invalidScope }
         let changed = try Self.imageOnlyChange(from: currentManifest, to: desired)
+        let controlTargets = approval.targets.filter { $0.placement.nodeUUID == authority.controlNodeUUID }
+        let controlIDs = Set(controlTargets.compactMap { UUID(uuidString: $0.placement.identifier(projectUUID: operation.projectUUID)) })
         return try withScope(operation, authority: authority, now: now) { scope, timestamp, connection in
             try ClusterInitialUpJournal.requireCurrentOperator(approval.subjectID, generation: approval.operatorGeneration, on: connection)
             var current = try rows(in: scope, on: connection)
@@ -92,6 +123,7 @@ extension ClusterDisruptionPermitRepository {
             guard try !ClusterControlRunJournal.hasPendingRun(project: operation.projectUUID, on: connection) else {
                 throw ClusterDisruptionPermitError.unresolvedPredecessor
             }
+            guard Set(controlPreparations.keys) == controlIDs else { throw ClusterDisruptionPermitError.invalidScope }
             guard try latestAbandonedApproval(operation.operationUUID, on: connection) == approval.replacesExpiredApprovalSHA256 else {
                 throw ClusterDisruptionPermitError.stalePermit
             }
@@ -111,7 +143,9 @@ extension ClusterDisruptionPermitRepository {
                 }
             }
             let facts = try measureBudget(observations, scope: scope, authority: authority, timestamp: timestamp, on: connection)
-            let leaves = Dictionary(uniqueKeysWithValues: observations.map { ($0.fact.target.placementID, $0.serverSHA256) })
+            let leaves = Dictionary(uniqueKeysWithValues: observations.compactMap { observation in
+                observation.serverSHA256.map { (observation.fact.target.placementID, $0) }
+            })
             let (expiry, overflow) = timestamp.addingReportingOverflow(Int64(min(approval.timeoutSeconds, 120)) * 1_000)
             guard !overflow else { throw ClusterDisruptionPermitError.invalidScope }
             var dispatched: [AuthorizedWave.Target] = []
@@ -125,7 +159,15 @@ extension ClusterDisruptionPermitRepository {
                       !facts.values.contains(where: { $0.resourceUUID == approved.replacementResourceUUID }) else {
                     throw ClusterDisruptionPermitError.invalidObservation
                 }
-                try ClusterNodeRepository.requireRolloutTarget(target.nodeUUID, now: timestamp, on: connection)
+                let local = controlPreparations[placementID]
+                if let local {
+                    guard try ClusterInitialUpJournal.loadReplacement(project: operation.projectUUID, authority: authority,
+                        on: connection) == nil else { throw ClusterDisruptionPermitError.invalidScope }
+                    try local.requireMatches(approved, manifest: approval.desiredManifestSHA256)
+                    try local.requireCurrent(approved, operation: operation, placementID: placementID, on: connection)
+                }
+                try ClusterNodeRepository.requireRolloutTarget(target.nodeUUID, role: local == nil ? .worker : .control,
+                                                               now: timestamp, on: connection)
                 let observed = try requireBudget(target, scope: scope, rows: current, facts: facts)
                 let permit = try scope.permit(id: permitID, target: target)
                 let dispatch = ClusterDisruptionDispatch(permit: permit, authorizedAtMilliseconds: timestamp,
@@ -139,7 +181,7 @@ extension ClusterDisruptionPermitRepository {
                     """, bindings: [key(permit.id), key(operation.operationUUID), key(placementID), .int64(timestamp), .int64(timestamp),
                         .int64(observed.sequence), key(approved.previousResourceUUID), key(approved.replacementResourceUUID)])
                 current.append(Row(permit: permit, reservedAt: timestamp, dispatch: dispatch, completed: false))
-                dispatched.append(.init(dispatch: dispatch, observation: observed))
+                dispatched.append(.init(dispatch: dispatch, observation: observed, controlPreparation: local))
             }
             let wave = AuthorizedWave(approval: approval, targets: dispatched, expiresAtMilliseconds: expiry)
             let payload = try ControlPlaneCanonicalJSON.encode(wave)
@@ -182,6 +224,14 @@ extension ClusterDisruptionPermitRepository {
             let dispatch = prepared.dispatch
             let permit = dispatch.permit
             try dispatch.requirePredecessorObservation(prepared.observation)
+            if let local = prepared.controlPreparation {
+                guard target.placement.nodeUUID == scope.operation.options.controlNodeUUID else {
+                    throw ClusterDisruptionPermitError.stalePermit
+                }
+                try local.requireMatches(target, manifest: wave.approval.desiredManifestSHA256)
+            } else if target.placement.nodeUUID == scope.operation.options.controlNodeUUID {
+                throw ClusterDisruptionPermitError.stalePermit
+            }
             guard permits[permit.id]?.dispatch == dispatch, dispatch.authorizedAtMilliseconds == activatedAt,
                   permit.id == AuthorizedWave.permitID(digest, placement: permit.target.placementID),
                   permit.assignment == target.assignment, dispatch.previousResourceUUID == target.previousResourceUUID,

@@ -128,7 +128,8 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
         )
         _ = try ManifestSchedulerAdmissionBridge.admit(
             manifest: manifest,
-            subjectID: "owner"
+            subjectID: "owner",
+            clusterDisruptionValidated: assignment != nil
         )
         let store = SQLiteStateStore(
             configuration: try hostwrightStateStoreConfiguration(

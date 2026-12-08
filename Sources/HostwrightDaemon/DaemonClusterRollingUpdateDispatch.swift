@@ -1,11 +1,13 @@
 import CryptoKit
 import Foundation
+import HostwrightCLI
 import HostwrightCluster
 import HostwrightState
 
 struct DaemonClusterRollingUpdateDispatch: Sendable {
     let permits: ClusterDisruptionPermitRepository
     let workers: DaemonClusterWorkerLifecycleDispatch
+    let control: ClusterWorkerRolloutNativeExecution?
 
     struct Result: Equatable, Sendable {
         let completed: Set<UUID>
@@ -45,6 +47,24 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
             try authorize()
             let dispatch = activation.dispatch
             let node = dispatch.permit.target.nodeUUID
+            if node == authority.controlNodeUUID {
+                guard let control, ContinuousClock.now < deadline else { break }
+                let budget = try await measure(deadline)
+                let fence: @Sendable () throws -> Void = {
+                    try authorize()
+                    guard workers.links.areCurrent(budget.links) else { throw ClusterDisruptionPermitError.invalidObservation }
+                }
+                let stopped = try await control.stopOnControl(wave: wave, dispatch: dispatch, operation: entry, authority: authority,
+                                                              budget: budget.observations, authorize: fence)
+                guard stopped == .stopped, ContinuousClock.now < deadline,
+                      case .running = try await control.startCandidateOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                        authority: authority, authorize: authorize),
+                      ContinuousClock.now < deadline,
+                      try await control.retireOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                        authority: authority, authorize: authorize) != nil else { break }
+                completed.insert(dispatch.permit.target.placementID)
+                continue
+            }
             let authorization = try ClusterWorkerRolloutPreparation.Authorization(wave: wave, dispatch: dispatch)
             guard let link = try? workers.currentLink(node: node, authority: authority),
                   link.target.serverSHA256 == authorization.serverSHA256 else { break }
@@ -69,7 +89,9 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
                 let budget = try await measure(deadline)
                 let participantLeaves = Dictionary(grouping: budget.links, by: { $0.target.nodeUUID })
                 guard budget.observations.allSatisfy({ observation in
-                    let sources = participantLeaves[observation.fact.target.nodeUUID, default: []]
+                    let node = observation.fact.target.nodeUUID
+                    if node == authority.controlNodeUUID { return observation.serverSHA256 == nil }
+                    let sources = participantLeaves[node, default: []]
                     return sources.count == 1 && sources.first?.target.serverSHA256 == observation.serverSHA256
                 }) else { break }
                 let requireDisruption: @Sendable () throws -> Void = {
@@ -122,6 +144,12 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
         for dispatch in wave.dispatches {
             let permit = dispatch.permit
             let node = permit.target.nodeUUID
+            if node == authority.controlNodeUUID {
+                try authorize()
+                guard try permits.claimControlStop(wave: wave, dispatch: dispatch, operation: entry, authority: authority,
+                    now: Date()) == .expiredUnopened else { return false }
+                continue
+            }
             let authorization = try ClusterWorkerRolloutPreparation.Authorization(wave: wave, dispatch: dispatch)
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard remaining > .zero, let link = try? workers.currentLink(node: node, authority: authority),
@@ -149,10 +177,14 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
                 return false
             }
         }
-        guard let first = participants.first else { return false }
-        return try workers.links.recordIfCurrent(first, requiring: participants) {
+        let abandon = {
             try authorize()
             try permits.abandonExpiredWave(wave, proofs: proofs, operation: entry, authority: authority, now: Date())
         }
+        if let first = participants.first {
+            return try workers.links.recordIfCurrent(first, requiring: participants, abandon)
+        }
+        try abandon()
+        return true
     }
 }

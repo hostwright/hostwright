@@ -33,6 +33,8 @@ extension HostwrightDaemonControlService {
     environment.runClusterLifecycle = nil
     environment.clusterWorkerEvents = nil
     environment.clusterProjectStatus = nil
+    environment.clusterAutoReplacementPolicy = nil
+    environment.clusterReplacementStatus = nil
     environment.clusterReplicaLogScope = nil
     environment.readClusterReplicaLogs = nil
     environment.clusterReplicaExecScope = nil
@@ -96,7 +98,16 @@ extension HostwrightDaemonControlService {
         let authorize = try authorization.projectStatusFence(options, caller: caller)
         return try await status.run(options, subject: caller.actor.identifier, authorize: authorize)
       }
-      let drain = DaemonClusterDrainAdmission(store: store, links: links, auditRecorder: auditRecorder)
+      let replacement = DaemonClusterAutomaticReplacement(store: store, links: links, auditRecorder: auditRecorder,
+          controlEnvironment: controlEnvironment)
+      environment.clusterReplacementStatus = { project, source, output in
+        try replacement.status(project: project, source: source, output: output)
+      }
+      environment.clusterAutoReplacementPolicy = { options, caller in
+        try authorization.autoReplacementPolicy(options, caller: caller)
+      }
+      let drain = DaemonClusterDrainAdmission(store: store, links: links, auditRecorder: auditRecorder,
+          controlEnvironment: controlEnvironment)
       environment.previewClusterDrain = { project, node, output, caller in
         try await drain.preview(project: project, node: node, output: output, subject: caller?.actor.identifier)
       }
@@ -163,6 +174,10 @@ extension HostwrightDaemonControlService {
             let gateway = DaemonClusterControlGateway(store: store,
                 services: .init(store: store, links: links, auditRecorder: auditRecorder))
             tasks.addTask { await gateway.run(installation: installation, executable: executable) }
+          }
+          tasks.addTask {
+            await DaemonClusterAutomaticReplacement(store: store, links: links, auditRecorder: auditRecorder,
+                controlEnvironment: lifecycle?.controlEnvironment).run()
           }
           tasks.addTask {
             await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation,

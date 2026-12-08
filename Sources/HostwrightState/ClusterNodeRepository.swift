@@ -180,12 +180,14 @@ package struct ClusterNodeRepository: Sendable {
         return report.capacity.capacity
     }
 
-    static func requireRolloutTarget(_ node: UUID, now: Int64, on connection: SQLiteConnection) throws {
+    static func requireRolloutTarget(
+        _ node: UUID, role: ClusterNodeStatusRecord.Role = .worker, now: Int64, on connection: SQLiteConnection
+    ) throws {
         let row = try connection.query(
             rosterWithMetadata + " WHERE node_uuid = ?",
             bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
         ).first
-        guard let row, try eligiblePlacementPin(status(row, now: now)) != nil else {
+        guard let row, try eligiblePlacementPin(status(row, now: now), role: role) != nil else {
             throw ClusterDisruptionPermitError.invalidObservation
         }
     }

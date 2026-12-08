@@ -241,6 +241,7 @@ public enum CLICommand: Equatable, Sendable {
     case clusterSecretPolicy(ClusterSecretPolicyOptions)
     case clusterRecoveryStatus(output: CLIOutputFormat)
     case clusterRecoveryChange(ClusterRecoveryChange)
+    case clusterAutoReplacementPolicy(ClusterAutoReplacementPolicyOptions)
     case clusterWorkerEvents(ClusterWorkerEventsOptions)
     case clusterProjectStatus(ClusterProjectStatusOptions)
     case clusterReplicaLogs(ClusterReplicaLogOptions), clusterReplicaExec(ClusterReplicaExecOptions)
@@ -1828,7 +1829,6 @@ public enum CLICommand: Equatable, Sendable {
             runtimeProvider: runtimeProvider
         )
     }
-
     private static func metricsCommand(arguments: [String]) throws -> CLICommand {
         guard arguments.count >= 2, ["snapshot", "export"].contains(arguments[1]) else {
             throw CLIUsageError("metrics requires exactly one action: snapshot or export.")

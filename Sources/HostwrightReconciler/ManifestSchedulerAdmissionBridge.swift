@@ -116,10 +116,11 @@ public struct ManifestSchedulerAdmission:
 
     public var workloadID: UUID { workload.workloadID }
 
-    public func requireRuntimeAdmission() throws {
-        guard runtimeAdmissionBlockers.isEmpty else {
+    public func requireRuntimeAdmission(clusterDisruptionValidated: Bool = false) throws {
+        let blockers = runtimeAdmissionBlockers.filter { !clusterDisruptionValidated || $0 != .disruptionUnsupported }
+        guard blockers.isEmpty else {
             throw ManifestSchedulerAdmissionError.unsupportedRuntimeClaims(
-                runtimeAdmissionBlockers.map(\.rawValue).sorted()
+                blockers.map(\.rawValue).sorted()
             )
         }
     }
@@ -129,7 +130,8 @@ public enum ManifestSchedulerAdmissionBridge {
     public static func admit(
         manifest: HostwrightManifest,
         subjectID: String,
-        profileResolution: WorkloadProfileResolution? = nil
+        profileResolution: WorkloadProfileResolution? = nil,
+        clusterDisruptionValidated: Bool = false
     ) throws -> [ManifestSchedulerAdmission] {
         let admissions = try map(
             manifest: manifest,
@@ -137,7 +139,7 @@ public enum ManifestSchedulerAdmissionBridge {
             profileResolution: profileResolution
         )
         for admission in admissions {
-            try admission.requireRuntimeAdmission()
+            try admission.requireRuntimeAdmission(clusterDisruptionValidated: clusterDisruptionValidated)
         }
         return admissions
     }

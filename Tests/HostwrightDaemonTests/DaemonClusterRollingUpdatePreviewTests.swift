@@ -71,6 +71,14 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         try await verifyWorkerPreparation(expireBeforeClaim: false)
     }
 
+    func testControlSealsAnExactNativePredecessorFromItsOwnJournal() async throws {
+        try await verifyWorkerPreparation(expireBeforeClaim: false, onControl: true)
+    }
+
+    func testControlCLIConfirmsAndReplaysThePersistedWave() async throws {
+        try await verifyWorkerPreparation(expireBeforeClaim: false, onControl: true, useCLI: true)
+    }
+
     func testAnExpiredUnopenedRolloutCannotBeClaimedAfterClockRegression() async throws {
         try await verifyWorkerPreparation(expireBeforeClaim: true)
     }
@@ -79,34 +87,48 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         try await verifyWorkerPreparation(expireBeforeClaim: true, prepareBeforeExpiry: true)
     }
 
-    private func verifyWorkerPreparation(expireBeforeClaim: Bool, prepareBeforeExpiry: Bool = false) async throws {
+    private func verifyWorkerPreparation(
+        expireBeforeClaim: Bool, prepareBeforeExpiry: Bool = false, onControl: Bool = false, useCLI: Bool = false
+    ) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-worker-rollout-plan-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
         try store.migrate()
-        let project = UUID()
+        let project = onControl ? try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-demo"))) : UUID()
         let operation = UUID()
-        let cluster = UUID()
-        let node = UUID()
-        let control = UUID()
         let fence = UUID()
         let resource = UUID()
         let instance = UUID()
         let authorityDER = Data([1, 2, 3])
+        let localIdentity: ClusterControlIdentity?
+        if onControl {
+            localIdentity = try ClusterControlIdentityRepository(store: store).initialize(
+                productVersion: HostwrightIdentity.version, hasPersistedCredentials: { false }, recover: { _, _ in nil },
+                create: { cluster, node in
+                    try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: authorityDER)
+                })
+        } else {
+            localIdentity = nil
+        }
+        let cluster = localIdentity?.clusterUUID ?? UUID()
+        let control = localIdentity?.controlNodeUUID ?? UUID()
+        let node = localIdentity?.controlNodeUUID ?? UUID()
         let fingerprint = SHA256.hash(data: authorityDER).map { String(format: "%02x", $0) }.joined()
         let serverLeaf = String(repeating: "a", count: 64)
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
-        let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: node, controlNodeUUID: control,
+        let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: onControl ? UUID() : node, controlNodeUUID: control,
             caSHA256: fingerprint, certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
             expiresAt: Date().addingTimeInterval(60))
         let invitation = ClusterEnrollmentInvitation(tokenID: UUID(), clusterUUID: cluster, controlNodeUUID: control,
             workerNodeUUID: node, nodeName: "worker", nodeAddress: "127.0.0.1:4431", authoritySHA256: fingerprint, authorityGeneration: 1,
             issuedAtMilliseconds: now, expiresAtMilliseconds: now + ClusterEnrollmentInvitation.lifetimeMilliseconds)
         let membership = ClusterWorkerMembershipRepository(store: store)
-        try membership.prepare(invitation) { XCTAssertTrue($0) }
-        try membership.install(invitation, membershipEpoch: 1, serverSHA256: serverLeaf, clientSHA256: String(repeating: "c", count: 64),
-            expiresAtMilliseconds: now + 60_000, authorityDER: authorityDER, activateCredentials: {})
+        if !onControl {
+            try membership.prepare(invitation) { XCTAssertTrue($0) }
+            try membership.install(invitation, membershipEpoch: 1, serverSHA256: serverLeaf, clientSHA256: String(repeating: "c", count: 64),
+                expiresAtMilliseconds: now + 60_000, authorityDER: authorityDER, activateCredentials: {})
+        }
         let manifest = try ManifestValidator.validated("""
             version: 3
             project: demo
@@ -159,7 +181,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: fence, inputs: inputs)
         let binding = try offer.confirmed(nodePlanSHA256: prior.planSHA256)
         let journal = ClusterWorkerAssignmentJournal(store: store)
-        _ = try journal.accept(binding, inputs: inputs, operationUUID: operation, authority: authority)
+        if !onControl { _ = try journal.accept(binding, inputs: inputs, operationUUID: operation, authority: authority) }
         let group = try OperationGroupRecord(id: UUID().uuidString.lowercased(), operationID: operation.uuidString.lowercased(), groupKind: "lifecycle-v1",
             projectID: projectID, serviceName: nil, plannedActionType: "up", status: .succeeded, groupIdempotencyKey: prior.planSHA256,
             planHash: prior.planSHA256, checkpoint: "verified", lockOwner: nil, lockExpiresAt: nil, rollbackAvailable: false,
@@ -169,6 +191,193 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: node, placementID: placement.placementID,
                                                  placementEpoch: 1, assignmentGeneration: 1)
         let canonical = try ManifestCanonicalEncoder.encode(desired)
+        let helperRoot = URL(fileURLWithPath: "/tmp/hwr-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: helperRoot) }
+        func makeNativeEnvironment(_ canonicalPlan: String) async throws -> (CLIEnvironment, RolloutNativeStopProbe) {
+            try FileManager.default.createDirectory(at: helperRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let helper = helperRoot.appendingPathComponent("hostwright-containerization-helper")
+            let configurationFile = helperRoot.appendingPathComponent("containerization-helper.json")
+            XCTAssertTrue(FileManager.default.createFile(atPath: helper.path, contents: Data("fixture".utf8), attributes: [.posixPermissions: 0o700]))
+            XCTAssertTrue(FileManager.default.createFile(atPath: configurationFile.path, contents: Data("{}".utf8), attributes: [.posixPermissions: 0o600]))
+            let configuration = try ContainerizationHelperClientConfiguration(executableURL: helper, configurationURL: configurationFile,
+                runtimeDirectoryURL: helperRoot.appendingPathComponent("runtime", isDirectory: true))
+            let decoded = try JSONDecoder().decode(LifecyclePlan.self, from: Data(canonicalPlan.utf8))
+            let candidate = try XCTUnwrap(decoded.nodes.first { $0.action == .create })
+            let revision = try LifecycleRevisionCodec.decodeRedactedDesiredJSON(candidate.desiredSpecificationJSONRedacted)
+            let tagEvidence = useCLI ? try await runtime.localImageEvidence(for: "local/web:v2") : nil
+            let probe = try await RolloutNativeStopProbe(container: native, snapshot: snapshot,
+                evidence: runtime.localImageEvidence(for: revision.image), tagEvidence: tagEvidence)
+            let transport = ContainerizationHelperClientTransport { frame, _, _, _ in
+                try await probe.exchange(frame)
+            }
+            let launcher = ContainerizationHelperProcessLauncher { _ in
+                XCTFail("Native rollout test must use its local framed helper fixture.")
+                throw ClusterAssignmentStateError.invalidAuthority
+            }
+            let runtimeAdapter = AppleContainerizationRuntimeAdapter(client: .init(configuration: configuration, launcher: launcher, transport: transport))
+            var workerEnvironment = CLIEnvironment.live
+            workerEnvironment.runtimeAdapterForProvider = { _ in runtimeAdapter }
+            return (workerEnvironment, probe)
+        }
+        if onControl {
+            let controller = ClusterInitialUpJournal(store: store)
+            let membership = try XCTUnwrap(ClusterWorkerRemovalRepository(store: store).controlAuthority())
+            let code = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "local-rollout-fixture",
+                codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+            try store.controlIdentities.bootstrap(.init(subjectID: "operator", userID: 501, codeIdentity: code,
+                declaredBySubjectID: "operator", declaredAt: stamp, updatedAt: stamp))
+            try ClusterControlCapacitySampler(store: store).sample()
+            let status = try XCTUnwrap(ClusterNodeRepository(store: store).load(nameOrUUID: control.uuidString))
+            let pin = ClusterNodeRepository.PlacementPin(name: status.name, metadataDigest: try XCTUnwrap(status.placementMetadataDigest()),
+                                                            report: try XCTUnwrap(status.capacity))
+            _ = try controller.begin(operation: operation, project: project, planSHA256: fingerprint, inputs: inputs,
+                options: .init(authority: membership, subject: "operator", timeoutSeconds: 20, parallelism: 1,
+                    controlManifestPath: root.appendingPathComponent("hostwright.yaml").path),
+                assignments: [control: binding], placementPins: [control: pin], authority: membership)
+            try controller.record(operation: operation, project: project, node: control, outcome: .init(status: .executed), authority: membership)
+            let assignment = try controller.requireControlAssignment(binding: binding, operation: operation, authority: membership)
+            let repository = ClusterDependencyFactRepository(store: store)
+            let time = Date()
+            let fact = try repository.recordControlUp(target: target, state: .ready, resourceUUID: resource,
+                assignment: assignment, observedAt: time, now: time, authority: membership)
+            let request = try ClusterWorkerRollingUpdatePlanRequest(binding: binding, observation: fact, canonicalManifest: canonical)
+            let first = try await ClusterWorkerRollingUpdatePlanning.planOnControl(request, authority: membership, store: store,
+                runtime: { _ in runtime }, authorize: {})
+            let replay = try await ClusterWorkerRollingUpdatePlanning.planOnControl(request, authority: membership, store: store,
+                runtime: { _ in runtime }, authorize: {})
+            XCTAssertEqual(first.response, replay.response)
+            XCTAssertEqual(first.preparation, replay.preparation)
+            XCTAssertEqual(first.response.previousResourceUUID, resource)
+            XCTAssertNotEqual(first.response.previousResourceUUID, first.response.replacementResourceUUID)
+            if useCLI {
+                try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: "operator", timestamp: stamp)
+                let manifestPath = root.appendingPathComponent("hostwright.yaml")
+                try canonical.write(to: manifestPath, atomically: true, encoding: .utf8)
+                let actor = LocalSubject(identifier: "operator", userID: 501, codeIdentityHash: String(repeating: "a", count: 40))
+                let (environment, probe) = try await makeNativeEnvironment(first.preparation.canonicalPlan)
+                func run(_ phase: [String], store: SQLiteStateStore) async throws -> [String: Any] {
+                    let arguments = ["update", manifestPath.path, "--cluster"] + phase + ["--parallelism", "1", "--json"]
+                    guard case .lifecycle(let options) = try CLICommand.parse(arguments: arguments) else { throw ClosedSession.retired }
+                    let route = try CLIControlRoute.classify(arguments: arguments)
+                        .withAuthorizationScope(.init(projectIdentifier: project.uuidString.lowercased(), resourceIdentifier: nil))
+                    let request = ControlRequestEnvelope(requestID: UUID().uuidString, operation: route.operation,
+                        timeoutMilliseconds: 20_000, body: route.requestBody())
+                    let auth = DaemonClusterInitialUpAuthorization(store: store, rbac: RBACAuthorizationEngine(repository: store.rbac),
+                        admission: AdmissionPolicyEngine(repository: store.admission))
+                    let lifecycle = DaemonClusterLifecycleCommand(store: store, links: DaemonClusterControlLinks(), authorization: auth,
+                                                                   controlEnvironment: { _ in environment })
+                    let result = try await lifecycle.run(options, text: canonical, subject: "operator", caller: .init(request: request, actor: actor))
+                    XCTAssertEqual(result.exitCode, 0, result.standardOutput + result.standardError)
+                    return try XCTUnwrap(JSONSerialization.jsonObject(with: Data(result.standardOutput.utf8)) as? [String: Any])
+                }
+                let preview = try await run(["--dry-run"], store: store)
+                let confirmation = try XCTUnwrap(preview["confirmationPlanSHA256"] as? String)
+                let applied = try await run(["--confirm-plan", confirmation], store: store)
+                XCTAssertEqual(applied["status"] as? String, "completed")
+                let reopened = SQLiteStateStore(configuration: store.configuration)
+                let replay = try await run(["--confirm-plan", confirmation], store: reopened)
+                XCTAssertEqual(replay["status"] as? String, "completed")
+                let final = try await run(["--dry-run"], store: reopened)
+                XCTAssertEqual((final["wave"] as? [String: Any])?["status"] as? String, "unchanged")
+                XCTAssertNil(final["confirmationPlanSHA256"])
+                let deletes = await probe.deletes()
+                let starts = await probe.starts()
+                XCTAssertEqual(deletes, [instance])
+                XCTAssertEqual(starts.count, 1)
+                return
+            }
+            let latest = try repository.recordControlUp(target: target, state: .started, resourceUUID: resource,
+                assignment: assignment, observedAt: time, now: time, authority: membership)
+            do {
+                _ = try await ClusterWorkerRollingUpdatePlanning.planOnControl(request, authority: membership, store: store,
+                    runtime: { _ in runtime }, authorize: {})
+                XCTFail("A superseded observation cannot seal a controller plan.")
+            } catch ClusterDisruptionPermitError.invalidObservation {}
+            XCTAssertEqual(try store.operationGroups.loadAll(), [group])
+            XCTAssertEqual(try store.ownership.clusterContainers(projectUUID: project, nodeUUID: node), [owner])
+            let entry = try XCTUnwrap(controller.load(project: project))
+            let permits = ClusterDisruptionPermitRepository(store: store)
+            let approval = try ClusterRollingUpdateApproval(operation: entry, authority: membership,
+                desiredManifestSHA256: SHA256.hash(data: Data(canonical.utf8)).map { String(format: "%02x", $0) }.joined(),
+                subjectID: "operator", operatorGeneration: 1, timeoutSeconds: 20, parallelism: 1, targets: [
+                    .init(placement: .init(serviceName: "web", replicaIndex: 0, nodeUUID: node, epoch: 1),
+                          assignment: binding, serverSHA256: nil, workerPlanSHA256: first.response.planSHA256,
+                          previousResourceUUID: resource, replacementResourceUUID: first.response.replacementResourceUUID,
+                          controlPreparationSHA256: first.preparation.sha256())
+                ])
+            let confirmation = try approval.sha256()
+            func activate(_ observation: ClusterDependencyFact, preparation: ClusterControlRolloutPreparation) throws
+                -> ClusterDisruptionPermitRepository.AuthorizedWave {
+                try permits.authorizeWave(approval: approval, confirmation: confirmation, desiredManifest: canonical,
+                    operation: entry, authority: membership, observations: [.init(fact: observation, assignment: binding,
+                        serverSHA256: nil, receivedAtMilliseconds: observation.observedAtMilliseconds)],
+                    controlPreparations: [target.placementID: preparation], now: Date())
+            }
+            XCTAssertThrowsError(try activate(fact, preparation: first.preparation)) {
+                XCTAssertEqual($0 as? ClusterDisruptionPermitError, .invalidObservation)
+            }
+            let wrong = ClusterControlRolloutPreparation(canonicalPlan: first.preparation.canonicalPlan, nativePredecessorUUID: UUID(),
+                                                        retainedUpGroup: group, owner: owner)
+            XCTAssertThrowsError(try activate(latest, preparation: wrong)) {
+                XCTAssertEqual($0 as? ClusterDisruptionPermitError, .invalidScope)
+            }
+            XCTAssertEqual(try permits.unsettled(operation: entry, authority: membership, now: Date()), [])
+            let wave = try activate(latest, preparation: first.preparation)
+            let reopened = ClusterDisruptionPermitRepository(store: SQLiteStateStore(configuration: store.configuration))
+            XCTAssertEqual(try reopened.authorizedWave(confirmation, operation: entry, authority: membership, now: Date()), wave)
+            XCTAssertEqual(wave.targets.first?.controlPreparation, first.preparation)
+            XCTAssertThrowsError(try ClusterWorkerRolloutPreparation.Authorization(wave: wave, dispatch: XCTUnwrap(wave.dispatches.first)))
+            let dispatch = try XCTUnwrap(wave.dispatches.first)
+            let (environment, probe) = try await makeNativeEnvironment(first.preparation.canonicalPlan)
+            let stop = ClusterWorkerRolloutNativeExecution(store: store, environment: environment)
+            do {
+                _ = try await stop.startCandidateOnControl(wave: wave, dispatch: dispatch, operation: entry, authority: membership, authorize: {})
+                XCTFail("An unopened stop cannot start a replacement.")
+            } catch ClusterDisruptionPermitError.stalePermit {}
+            let result = try await stop.stopOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                                                      authority: membership, budget: [], authorize: {})
+            XCTAssertEqual(result, .stopped)
+            let replayed = try await ClusterWorkerRolloutNativeExecution(store: SQLiteStateStore(configuration: store.configuration),
+                environment: environment).stopOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                                                        authority: membership, budget: [], authorize: {})
+            XCTAssertEqual(replayed, .stopped)
+            let requests = await probe.stops()
+            XCTAssertEqual(requests.map(\.runtimeInstanceUUID), [instance])
+            let candidate = try await stop.startCandidateOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                                                                   authority: membership, authorize: {})
+            guard case .running(let witness) = candidate else { return XCTFail("The approved local candidate must be running.") }
+            XCTAssertEqual(witness.ownership.resourceUUID, dispatch.replacementResourceUUID.uuidString.lowercased())
+            let reopenedExecutor = ClusterWorkerRolloutNativeExecution(store: SQLiteStateStore(configuration: store.configuration),
+                                                                       environment: environment)
+            let recovered = try await reopenedExecutor.startCandidateOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                                                                              authority: membership, authorize: {})
+            XCTAssertEqual(recovered, candidate)
+            let promoted = try await stop.retireOnControl(wave: wave, dispatch: dispatch, operation: entry, authority: membership, authorize: {})
+            XCTAssertEqual(promoted, witness)
+            let replayedPromotion = try await reopenedExecutor.retireOnControl(wave: wave, dispatch: dispatch, operation: entry,
+                                                                                authority: membership, authorize: {})
+            XCTAssertEqual(replayedPromotion, witness)
+            let deletions = await probe.deletes()
+            XCTAssertEqual(deletions, [instance])
+            XCTAssertEqual(try reopened.unsettled(operation: entry, authority: membership, now: Date()), [])
+            XCTAssertEqual(try reopened.completedReplacements(desiredManifestSHA256: approval.desiredManifestSHA256,
+                operation: entry, authority: membership, now: Date()), [target.placementID: dispatch.replacementResourceUUID])
+            XCTAssertEqual(try store.ownership.clusterContainers(projectUUID: project, nodeUUID: control).map(\.resourceUUID),
+                           [witness.ownership.resourceUUID])
+            XCTAssertEqual(try replacementEvents(store).map(\.rolloutPermitUUID), [dispatch.permit.id])
+            let readiness = ClusterAssignedReadinessCollection(store: store, runtime: environment.runtimeAdapterForProvider)
+            let expected = try XCTUnwrap(controller.projectStatus(project: project, authority: membership))
+            let observed = try await readiness.observeControlReplicas([target], expected: expected, authority: membership, authorize: {})
+            XCTAssertEqual(observed.first?.observation?.runtimeInstanceUUID, witness.instanceUUID)
+            try await probe.replaceCandidateInstance()
+            let foreign = try await readiness.observeControlReplicas([target], expected: expected, authority: membership, authorize: {})
+            XCTAssertNil(foreign.first?.observation)
+            let creates = await probe.creates()
+            let starts = await probe.starts()
+            XCTAssertEqual(creates, [witness.ownership.resourceUUID])
+            XCTAssertEqual(starts, [witness.instanceUUID])
+            return
+        }
         func request(resource: UUID, sequence: Int64) throws -> ClusterWorkerRollingUpdatePlanRequest {
             let fact = ClusterDependencyFact(clusterOperationUUID: operation, target: target, sequence: sequence, state: .ready,
                 observedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1_000), resourceUUID: resource, restartVerified: nil)
@@ -295,29 +504,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
             inventory: nil, now: claimTime, requireSession: {})) {
             XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
         }
-        let helperRoot = URL(fileURLWithPath: "/tmp/hwr-\(UUID().uuidString.prefix(8))", isDirectory: true)
-        try FileManager.default.createDirectory(at: helperRoot, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-        defer { try? FileManager.default.removeItem(at: helperRoot) }
-        let helper = helperRoot.appendingPathComponent("hostwright-containerization-helper")
-        let configurationFile = helperRoot.appendingPathComponent("containerization-helper.json")
-        XCTAssertTrue(FileManager.default.createFile(atPath: helper.path, contents: Data("fixture".utf8), attributes: [.posixPermissions: 0o700]))
-        XCTAssertTrue(FileManager.default.createFile(atPath: configurationFile.path, contents: Data("{}".utf8), attributes: [.posixPermissions: 0o600]))
-        let configuration = try ContainerizationHelperClientConfiguration(executableURL: helper, configurationURL: configurationFile,
-            runtimeDirectoryURL: helperRoot.appendingPathComponent("runtime", isDirectory: true))
-        let decoded = try JSONDecoder().decode(LifecyclePlan.self, from: Data(prepared.canonicalPlan.utf8))
-        let candidate = try XCTUnwrap(decoded.nodes.first { $0.action == .create })
-        let revision = try LifecycleRevisionCodec.decodeRedactedDesiredJSON(candidate.desiredSpecificationJSONRedacted)
-        let probe = try await RolloutNativeStopProbe(container: native, snapshot: snapshot, evidence: runtime.localImageEvidence(for: revision.image))
-        let transport = ContainerizationHelperClientTransport { frame, _, _, _ in
-            try await probe.exchange(frame)
-        }
-        let launcher = ContainerizationHelperProcessLauncher { _ in
-            XCTFail("Native rollout test must use its local framed helper fixture.")
-            throw ClusterAssignmentStateError.invalidAuthority
-        }
-        let runtimeAdapter = AppleContainerizationRuntimeAdapter(client: .init(configuration: configuration, launcher: launcher, transport: transport))
-        var workerEnvironment = CLIEnvironment.live
-        workerEnvironment.runtimeAdapterForProvider = { _ in runtimeAdapter }
+        let (workerEnvironment, probe) = try await makeNativeEnvironment(prepared.canonicalPlan)
         let nativeStop = ClusterWorkerRolloutNativeExecution(store: reopened, environment: workerEnvironment)
         let firstResult = try await nativeStop.stop(authorization, authority: authority, requireLiveSession: {})
         XCTAssertEqual(firstResult, .stopped)
@@ -352,7 +539,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
         XCTAssertEqual(owners.map(\.clusterPlacement), [placement])
         let deletions = await probe.deletes()
         XCTAssertEqual(deletions, [instance])
-        let readiness = ClusterAssignedReadinessCollection(store: reopenedAgain, runtime: { _ in runtimeAdapter })
+        let readiness = ClusterAssignedReadinessCollection(store: reopenedAgain, runtime: workerEnvironment.runtimeAdapterForProvider)
         let ready = try await readiness.collect([target], binding: binding, operationUUID: operation, authority: authority)
         XCTAssertEqual(ready.first?.state, .ready)
         XCTAssertEqual(ready.first?.resourceUUID, dispatch.replacementResourceUUID)
@@ -667,6 +854,12 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                 XCTAssertFalse(callerCurrent.withLock { $0 })
                 let acknowledgment = try await first.prepareRollingUpdate(prepareRequest, timeout: timeout, recorder: audit, subject: owner, authorize: {})
                 XCTAssertEqual(acknowledgment.planSHA256, workerPlan)
+                let preparationRecords = try JSONDecoder().decode(AuditExportBundle.self, from: audit.exportVerified())
+                    .records.map(\.record).filter { $0.reasonCode == "cluster.rollout.prepare.issued" }
+                XCTAssertEqual(preparationRecords.count, 2)
+                let preparationIDs = Set(preparationRecords.compactMap(\.requestID))
+                XCTAssertEqual(preparationIDs.count, 2)
+                XCTAssertFalse(preparationIDs.contains(prepareRequest.plan.requestUUID.uuidString.lowercased()))
                 XCTAssertEqual(preparations.withLock { $0 }, 2)
                 if verifyExpiry {
                     let expiry = try ClusterWorkerRollingUpdateExecuteRequest(prepareRequest.authorization, intent: .verifyUnopenedExpiry)
@@ -806,6 +999,12 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                                 XCTAssertEqual(applied.exitCode, 0, applied.standardError)
                                 let proof = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(applied.standardOutput.utf8)) as? [String: Any])
                                 XCTAssertEqual(proof["status"] as? String, "completed")
+                                XCTAssertEqual((proof["projectUUID"] as? String).flatMap(UUID.init(uuidString:)), project)
+                                XCTAssertEqual((proof["baseOperationUUID"] as? String).flatMap(UUID.init(uuidString:)), operation)
+                                XCTAssertEqual(proof["confirmationPlanSHA256"] as? String, confirmation)
+                                XCTAssertEqual((proof["completedPlacementIDs"] as? [String])?.map { $0.lowercased() },
+                                               [placements.replicas[index].placementID(projectUUID: project)])
+                                XCTAssertEqual(proof["pendingPlacementIDs"] as? [String], [])
                             }
                             XCTAssertTrue(executedNodes.withLock { $0.contains(worker.workerID) })
                             XCTAssertEqual(executedNodes.withLock { $0.count }, index + 1)
@@ -891,16 +1090,18 @@ private struct RolloutPreviewPressure: HostPressureProbe {
     func sample(at observationTime: Date) -> HostPressureSample { HostPressureSample(observedAt: observationTime) }
 }
 
-private struct RolloutPlanningRuntime: RuntimeAdapter {
+struct RolloutPlanningRuntime: RuntimeAdapter {
     let snapshot: RuntimeCapabilitySnapshot
     let inventorySnapshot: RuntimeInventory
     let digest: String
 
-    init(container: RuntimeInventoryContainer, digest: Character = "b") throws {
+    init(container: RuntimeInventoryContainer, digest: Character = "b", supportsNativeProbes: Bool = false) throws {
         self.digest = "sha256:" + String(repeating: String(digest), count: 64)
         snapshot = .init(descriptor: .init(providerID: .appleContainerization, components: [
             .init(identifier: .appleContainerizationHelper, version: "1.1.0", build: "test", fingerprint: String(repeating: "a", count: 64)),
-            .init(identifier: .containerizationHelperProtocolV1, version: "1", build: "test", fingerprint: String(repeating: "b", count: 64)),
+            .init(identifier: .containerizationHelperProtocolV1, version: "1",
+                build: supportsNativeProbes ? ContainerizationHelperExecProbeRequest.protocolBuild : "test",
+                fingerprint: String(repeating: "b", count: 64)),
             .init(identifier: .appleContainerizationFramework, version: "0.35.0", build: "test", fingerprint: String(repeating: "c", count: 64))
         ], minimumMacOSVersion: RuntimeProviderCapabilityContract.minimumMacOSVersion, supportedArchitectures: [.arm64]),
         host: .init(macOSVersion: .init(major: 26), macOSBuild: "25A1", architecture: .arm64),

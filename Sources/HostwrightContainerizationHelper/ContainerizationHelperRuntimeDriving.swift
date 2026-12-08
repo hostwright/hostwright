@@ -89,6 +89,7 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
     func start(_ record: ContainerizationHelperPersistedRecord) async throws
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32?
     func waitForInitExit(_ record: ContainerizationHelperPersistedRecord, timeoutSeconds: Int64) async throws -> Int32
+    func probeExec(_ record: ContainerizationHelperPersistedRecord, arguments: [String], timeoutSeconds: Int64) async throws -> Int32
     func restart(_ record: ContainerizationHelperPersistedRecord) async throws
     func stop(_ record: ContainerizationHelperPersistedRecord) async throws
     func stopTracked(_ record: ContainerizationHelperPersistedRecord) async throws
@@ -100,6 +101,10 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
 }
 
 extension ContainerizationHelperRuntimeDriving {
+    func probeExec(_ record: ContainerizationHelperPersistedRecord, arguments: [String], timeoutSeconds: Int64) async throws -> Int32 {
+        throw ContainerizationHelperBackendError.unavailable("The runtime cannot execute workload probes.")
+    }
+
     func stopTracked(_ record: ContainerizationHelperPersistedRecord) async throws {
         throw ContainerizationHelperBackendError.unavailable("Exact native stop is unavailable.")
     }

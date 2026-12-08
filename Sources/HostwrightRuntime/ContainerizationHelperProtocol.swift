@@ -66,6 +66,7 @@ public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equa
     case localImageEvidence
     case resourceUsage
     case logs
+    case probeExec
     case networkCapabilities
     case networkInspect
     case networkCreate

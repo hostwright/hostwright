@@ -185,6 +185,28 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return try liveFence(caller, route: route, mutating: false, project: nil, resource: options.node, denial: denial).validate
     }
 
+    func autoReplacementPolicy(
+        _ options: ClusterAutoReplacementPolicyOptions, caller: ClusterLifecycleCaller
+    ) throws -> Bool {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Automatic replacement policy requires a current cluster administrator.")
+        guard let route = try CLIControlRoute.validate(request: caller.request),
+              route.operation == ClusterAutoReplacementPolicyOptions.operation,
+              case .clusterAutoReplacementPolicy(let scoped) = try CLICommand.parse(arguments: route.arguments),
+              scoped == options,
+              let authority = try ClusterWorkerRemovalRepository(store: store).controlAuthority() else { throw denial }
+        let fence = try liveFence(caller, route: route, mutating: options.requestedEnabled != nil,
+                                  project: nil, resource: nil, denial: denial)
+        try fence.validate()
+        let policy = ClusterAutoReplacementPolicy(store: store)
+        do {
+            guard let enabled = options.requestedEnabled else { return try policy.enabled(authority: authority) }
+            try policy.setEnabled(enabled, authority: authority, subject: fence.subject, generation: fence.generation)
+            return enabled
+        } catch ClusterAssignmentStateError.invalidAuthority {
+            throw denial
+        }
+    }
+
     private func liveFence(
         _ caller: ClusterLifecycleCaller, route: CLIControlRoute, mutating: Bool, project: UUID?, resource: UUID?,
         denial: HostwrightDiagnostic

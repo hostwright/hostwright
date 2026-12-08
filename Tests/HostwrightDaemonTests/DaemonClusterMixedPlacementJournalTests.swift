@@ -71,6 +71,7 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
                 image: local/web:latest
                 ports: ["8080:8080"]
                 networks: [backend]
+                update: {strategy: rolling, maxSurge: 0, maxUnavailable: 1}
                 resources:
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
@@ -194,6 +195,7 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         XCTAssertThrowsError(try complete(controlNode))
         let groupID = try insertReceipt(fence: local.fencingToken)
         let effects = Mutex<[UUID]>([])
+        let peerLeaf = Mutex<String?>(nil)
         let digest = preview.commitment.clusterPlanSHA256
         let restored = try dispatch.restore(offers: offers, operationUUID: operation, timeoutSeconds: 30, parallelism: 2,
             nodePlans: preview.commitment.nodePlans, expectedClusterSHA256: digest, authority: authority, includesControl: true)
@@ -204,6 +206,7 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
             effects.withLock { $0.append(request.targetNodeUUID) }
             return .init(status: .succeeded, operationUUID: operation, nodePlanSHA256: confirmation)
         }) { session, _ in
+            peerLeaf.withLock { $0 = session.worker.certificateSHA256 }
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
                 serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
             try links.register(link, repository: repository)
@@ -230,6 +233,7 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
         XCTAssertEqual(finished.nodes[controlNode]?.outcome, .executed)
         XCTAssertEqual(finished.nodes[worker.workerID]?.outcome, .executed)
         XCTAssertEqual(try reopenedStore.events.loadAll().filter { $0.type == "cluster.assignment.completed" }.count, 2)
+
         let controlAudit = TamperEvidentAuditTrail(store: reopenedStore, keyStore: InMemoryAuditSigningKeyStore())
         let workerAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
         let gateway = DaemonClusterControlGateway(store: reopenedStore,
@@ -290,6 +294,65 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
                                bindings: [.text(dnsID)])
         }
         XCTAssertThrowsError(try gateway.requireRoute(target))
+
+        let localReplica = try XCTUnwrap(placement.replicas.first(where: { $0.nodeUUID == controlNode }))
+        let placementID = try XCTUnwrap(UUID(uuidString: localReplica.placementID(projectUUID: project)))
+        let localTarget = try ClusterDependencyTarget(projectUUID: project, nodeUUID: controlNode, placementID: placementID,
+                                                 placementEpoch: localReplica.epoch, assignmentGeneration: local.generation)
+        let assignment = try reopened.requireControlAssignment(binding: local, operation: operation, authority: authority)
+        let facts = ClusterDependencyFactRepository(store: reopenedStore)
+        let permits = ClusterDisruptionPermitRepository(store: reopenedStore)
+        let entry = try XCTUnwrap(reopened.load(project: project))
+        let observedAt = Date()
+        let resource = UUID()
+        let live = try facts.recordControlUp(target: localTarget, state: .ready, resourceUUID: resource,
+            assignment: assignment, observedAt: observedAt, now: observedAt, authority: authority)
+        func measured(_ fact: ClusterDependencyFact, leaf: String? = nil) throws -> [UUID: ClusterDependencyFact] {
+            let observation = ClusterDisruptionObservation(fact: fact, assignment: local, serverSHA256: leaf,
+                receivedAtMilliseconds: live.observedAtMilliseconds)
+            return try permits.withScope(entry, authority: authority, now: Date(), readOnly: true) { scope, stamp, connection in
+                try permits.measureBudget([observation], scope: scope, authority: authority, timestamp: stamp, on: connection)
+            }
+        }
+        XCTAssertEqual(try measured(live), [placementID: live])
+        XCTAssertThrowsError(try measured(live, leaf: String(repeating: "f", count: 64))) {
+            XCTAssertEqual($0 as? ClusterDisruptionPermitError, .invalidObservation)
+        }
+        let forged = ClusterDependencyFact(clusterOperationUUID: operation, target: localTarget, sequence: live.sequence, state: .ready,
+                                           observedAtMilliseconds: live.observedAtMilliseconds, resourceUUID: UUID(), restartVerified: nil)
+        XCTAssertThrowsError(try measured(forged)) {
+            XCTAssertEqual($0 as? ClusterDisruptionPermitError, .invalidObservation)
+        }
+        let lost = try facts.recordControlUp(target: localTarget, state: .unavailable, resourceUUID: nil,
+            assignment: assignment, observedAt: observedAt, now: observedAt, authority: authority)
+        XCTAssertEqual(try measured(lost), [placementID: lost])
+        XCTAssertThrowsError(try measured(live)) {
+            XCTAssertEqual($0 as? ClusterDisruptionPermitError, .invalidObservation)
+        }
+
+        let workerReplica = try XCTUnwrap(placement.replicas.first(where: { $0.nodeUUID == worker.workerID }))
+        let workerPlacement = try XCTUnwrap(UUID(uuidString: workerReplica.placementID(projectUUID: project)))
+        let workerTarget = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker.workerID, placementID: workerPlacement,
+                                                       placementEpoch: workerReplica.epoch, assignmentGeneration: remote.generation)
+        let workerFact = ClusterDependencyFact(clusterOperationUUID: operation, target: workerTarget, sequence: 1, state: .ready,
+            observedAtMilliseconds: live.observedAtMilliseconds, resourceUUID: UUID(), restartVerified: nil)
+        let workerObservation = ClusterDisruptionObservation(fact: workerFact, assignment: remote,
+            serverSHA256: try XCTUnwrap(peerLeaf.withLock { $0 }), receivedAtMilliseconds: live.observedAtMilliseconds)
+        let permit = try permits.reserve(id: UUID(), target: workerTarget, operation: entry, authority: authority,
+                                         observations: [workerObservation], now: Date())
+        func readLocal(forBudget: Bool) throws -> ClusterAcceptedAssignment {
+            try reopened.requireControlAssignment(binding: local, operation: operation, authority: authority,
+                                                   forRolloutBudget: forBudget)
+        }
+        XCTAssertThrowsError(try readLocal(forBudget: true))
+        _ = try permits.dispatch(permit, operation: entry, authority: authority, replacing: XCTUnwrap(workerFact.resourceUUID),
+                                 with: UUID(), observations: [workerObservation], now: Date())
+        XCTAssertThrowsError(try readLocal(forBudget: false))
+        XCTAssertEqual(try readLocal(forBudget: true), assignment)
+        let refreshedAt = Date()
+        let refreshed = try facts.recordControlUp(target: localTarget, state: .ready, resourceUUID: resource, assignment: assignment,
+            observedAt: refreshedAt, now: refreshedAt, authority: authority, forRolloutBudget: true)
+        XCTAssertGreaterThan(refreshed.sequence, lost.sequence)
     }
 
     private func forwardThroughGateway(

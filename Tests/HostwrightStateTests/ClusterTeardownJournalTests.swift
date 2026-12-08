@@ -295,6 +295,12 @@ final class ClusterTeardownJournalTests: XCTestCase {
             XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)
         }
         XCTAssertNil(try journal.loadRemoval(project: project, schedule: schedule, authority: authority))
+
+        let status = try XCTUnwrap(journal.projectStatus(project: project, authority: authority))
+        XCTAssertEqual(status.operation, operation)
+        XCTAssertEqual(status.operationKind, "down")
+        XCTAssertEqual(status.nodes.mapValues(\.binding), assignments)
+        XCTAssertTrue(status.nodes.values.allSatisfy { $0.outcome == .pending })
         XCTAssertThrowsError(try journal.record(operation: previous.operationUUID, project: project, node: first,
             outcome: .init(status: .executed), authority: authority)) {
             XCTAssertEqual($0 as? ClusterAssignmentStateError, .staleAssignment)

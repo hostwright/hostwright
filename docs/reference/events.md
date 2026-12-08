@@ -82,7 +82,8 @@ completion event unset. Exact retries keep any previously verified completion.
 Drain audits and receipts carry the operation UUID of the source stop, retained
 peer, or destination start. The audit identifies each retry separately.
 Enrolled rolling updates record planning, preparation, execution, and expiry
-checks on both nodes. An expiry check has its own request ID and outcome.
+checks on both nodes. Each send has its own request UUID, including retries
+that keep the confirmed permit and operation UUID.
 Worker event pages with records, retention gaps, and integrity refusals
 carry matching operation UUIDs, request IDs, and request digests in the
 controller and worker audit trails. The controller records receipt on the

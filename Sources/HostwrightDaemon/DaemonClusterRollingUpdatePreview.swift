@@ -13,6 +13,8 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
     let journal: ClusterInitialUpJournal
     let dispatch: DaemonClusterWorkerLifecycleDispatch
     let roster: ClusterNodeRepository
+    let controlReadiness: ClusterAssignedReadinessCollection?
+    let controlEnvironment: CLIEnvironment?
 
     func run(
         _ options: LifecycleCLIOptions, project: UUID, desired: HostwrightManifest,
@@ -68,17 +70,22 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
         try requireCurrent()
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
         var fresh: [ClusterReplicaPlacement: ClusterRollingUpdatePlanner.Observation] = [:]
-        var planningInputs: [ClusterReplicaPlacement: (fact: ClusterDependencyFact, link: DaemonClusterControlLinks.Link)] = [:]
+        var planningInputs: [ClusterReplicaPlacement: (fact: ClusterDependencyFact, link: DaemonClusterControlLinks.Link?)] = [:]
         var eligible = Set<UUID>()
-        for worker in sampled {
-            guard (try? dispatch.currentLink(node: worker.link.target.nodeUUID, authority: authority).id) == worker.link.id else { continue }
-            if try isEligible(worker.link.target.nodeUUID) { eligible.insert(worker.link.target.nodeUUID) }
-            for (replica, fact) in worker.facts {
+        for sample in sampled {
+            if let link = sample.link {
+                let node = link.target.nodeUUID
+                guard (try? dispatch.currentLink(node: node, authority: authority).id) == link.id else { continue }
+                if try isEligible(node, authority: authority) { eligible.insert(node) }
+            } else if controlEnvironment != nil, try isEligible(authority.controlNodeUUID, authority: authority) {
+                eligible.insert(authority.controlNodeUUID)
+            }
+            for (replica, fact) in sample.facts {
                 guard let resource = fact.resourceUUID, fact.state == .started || fact.state == .ready,
                       fact.observedAtMilliseconds <= now + ClusterDependencyFactRepository.maximumClockLeadMilliseconds,
                       fact.observedAtMilliseconds >= now - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds else { continue }
                 fresh[replica] = .init(resourceUUID: resource, available: fact.state == .ready)
-                planningInputs[replica] = (fact, worker.link)
+                planningInputs[replica] = (fact, sample.link)
             }
         }
         let completed = try permits.completedReplacements(desiredManifestSHA256: manifestHash, operation: entry, authority: authority, now: Date())
@@ -88,6 +95,7 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
         let wave = try planner.nextWave(observations: fresh, eligibleNodes: eligible, parallelism: options.parallelism,
                                         completedReplacements: completedPlacements)
         var plans: [ClusterReplicaPlacement: (sha256: String, replacement: UUID)] = [:]
+        var controlPreparations: [UUID: ClusterControlRolloutPreparation] = [:]
         for replica in wave.workers.flatMap(\.replicas) {
             let placement = replica.placement
             guard let input = planningInputs[placement], let binding = entry.assignments[placement.nodeUUID] else {
@@ -97,16 +105,23 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
             guard remaining > .zero else { break }
             let request = try ClusterWorkerRollingUpdatePlanRequest(binding: binding, observation: input.fact, canonicalManifest: canonical)
             do {
-                let plan = try await input.link.session.planRollingUpdate(
-                    request, timeout: min(remaining, .seconds(7)), recorder: dispatch.auditRecorder, subject: operatorFence.subject
-                ) {
-                    try requireCurrent()
-                    guard try dispatch.currentLink(node: placement.nodeUUID, authority: authority).id == input.link.id else {
-                        throw ClusterAssignmentStateError.staleAssignment
+                if let link = input.link {
+                    let plan = try await link.session.planRollingUpdate(
+                        request, timeout: min(remaining, .seconds(7)), recorder: dispatch.auditRecorder, subject: operatorFence.subject
+                    ) {
+                        try requireCurrent()
+                        guard try dispatch.currentLink(node: placement.nodeUUID, authority: authority).id == link.id else {
+                            throw ClusterAssignmentStateError.staleAssignment
+                        }
                     }
+                    guard try dispatch.currentLink(node: placement.nodeUUID, authority: authority).id == link.id else { continue }
+                    plans[placement] = (plan.planSHA256, plan.replacementResourceUUID)
+                } else if let controlEnvironment, let id = UUID(uuidString: placement.placementID(projectUUID: project)) {
+                    let plan = try await ClusterWorkerRollingUpdatePlanning.planOnControl(request, authority: authority, store: store,
+                        runtime: controlEnvironment.runtimeAdapterForProvider, authorize: requireCurrent)
+                    plans[placement] = (plan.response.planSHA256, plan.response.replacementResourceUUID)
+                    controlPreparations[id] = plan.preparation
                 }
-                guard try dispatch.currentLink(node: placement.nodeUUID, authority: authority).id == input.link.id else { continue }
-                plans[placement] = (plan.planSHA256, plan.replacementResourceUUID)
             } catch {
                 try requireCurrent()
             }
@@ -115,8 +130,8 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
         if !plans.isEmpty {
             let cutoff = Int64(Date().timeIntervalSince1970 * 1_000) - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds
             guard planningInputs.values.allSatisfy({ $0.fact.observedAtMilliseconds >= cutoff }),
-                  dispatch.links.areCurrent(planningInputs.values.map(\.link)),
-                  try plans.keys.allSatisfy({ try isEligible($0.nodeUUID) }) else {
+                  dispatch.links.areCurrent(planningInputs.values.compactMap(\.link)),
+                  try plans.keys.allSatisfy({ try isEligible($0.nodeUUID, authority: authority) }) else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "Worker readiness or admission changed while sealing the rollout wave. Run the preview again.")
             }
         }
@@ -129,8 +144,10 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
             }
             return ClusterRollingUpdateApproval.Target(
                 placement: .init(serviceName: placement.serviceName, replicaIndex: placement.replicaIndex, nodeUUID: placement.nodeUUID, epoch: placement.epoch),
-                assignment: assignment, serverSHA256: input.link.target.serverSHA256, workerPlanSHA256: nodePlan,
-                previousResourceUUID: replica.observedResourceUUID, replacementResourceUUID: replacement
+                assignment: assignment, serverSHA256: input.link?.target.serverSHA256, workerPlanSHA256: nodePlan,
+                previousResourceUUID: replica.observedResourceUUID, replacementResourceUUID: replacement,
+                controlPreparationSHA256: try UUID(uuidString: placement.placementID(projectUUID: project))
+                    .flatMap { controlPreparations[$0] }?.sha256()
             )
         }
         let approval = targets.isEmpty ? nil : try ClusterRollingUpdateApproval(
@@ -139,17 +156,23 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
             replacesExpiredApprovalSHA256: permits.latestAbandonedApproval(operation: entry, authority: authority, now: Date())
         )
         if let confirmation = options.confirmationPlanSHA256 {
-            guard let approval, confirmation == (try approval.sha256()), let initiatingLink = planningInputs.values.first?.link else {
+            guard let approval, confirmation == (try approval.sha256()) else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "The rollout wave changed. Run the cluster update preview again.")
             }
             var activated: ClusterDisruptionPermitRepository.AuthorizedWave?
             let budget = Self.budget(from: sampled, entry: entry)
-            let accepted = try dispatch.links.recordIfCurrent(initiatingLink, requiring: budget.links) {
+            let activate = {
                 try authorize()
                 activated = try permits.authorizeWave(approval: approval, confirmation: confirmation, desiredManifest: canonical,
-                    operation: entry, authority: authority, observations: budget.observations, now: Date())
+                    operation: entry, authority: authority, observations: budget.observations,
+                    controlPreparations: controlPreparations, now: Date())
             }
-            guard accepted, let activated else { throw Self.unsettledAssignment }
+            if let link = budget.links.first {
+                guard try dispatch.links.recordIfCurrent(link, requiring: budget.links, activate) else { throw Self.unsettledAssignment }
+            } else {
+                try activate()
+            }
+            guard let activated else { throw Self.unsettledAssignment }
             return try await execute(activated, entry: entry, authority: authority, canonical: canonical,
                 replicas: placement.replicas, deadline: deadline, authorize: authorize, output: options.output)
         }
@@ -162,15 +185,23 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
         canonical: String, replicas: [ClusterReplicaPlacement], deadline: ContinuousClock.Instant,
         authorize: @escaping @Sendable () throws -> Void, output: CLIOutputFormat
     ) async throws -> CLIRunResult {
-        let execution = DaemonClusterRollingUpdateDispatch(permits: .init(store: store), workers: dispatch)
+        let execution = DaemonClusterRollingUpdateDispatch(permits: .init(store: store), workers: dispatch,
+            control: controlEnvironment.map { ClusterWorkerRolloutNativeExecution(store: store, environment: $0) })
         let result = try await execution.execute(wave, manifest: canonical, entry: entry, authority: authority, deadline: deadline, authorize: authorize) { deadline in
-            let sampled = try await observations(for: replicas, entry: entry, authority: authority, deadline: deadline, authorize: authorize)
+            let pending = try execution.permits.unsettled(operation: entry, authority: authority, now: Date())
+            let excluded = Set(wave.dispatches.filter {
+                $0.permit.target.nodeUUID == authority.controlNodeUUID && pending.contains(.dispatched($0))
+            }.map { $0.permit.target.placementID.uuidString.lowercased() })
+            let surviving = replicas.filter { !excluded.contains($0.placementID(projectUUID: entry.projectUUID)) }
+            let sampled = try await observations(for: surviving, entry: entry, authority: authority, deadline: deadline, authorize: authorize)
             return Self.budget(from: sampled, entry: entry)
         }
         let status = result.abandoned ? "expiredUnopened" : (result.pending.isEmpty ? "completed" : "held")
         let exit = status == "completed" ? CLIExitCode.success.rawValue : CLIExitCode.partialFailure.rawValue
         if output == .json {
-            let payload = WaveResult(status: status, completedPlacementIDs: result.completed.sorted(by: { $0.uuidString < $1.uuidString }),
+            let payload = WaveResult(projectUUID: wave.approval.projectUUID, baseOperationUUID: entry.operationUUID,
+                                     confirmationPlanSHA256: try wave.approval.sha256(), status: status,
+                                     completedPlacementIDs: result.completed.sorted(by: { $0.uuidString < $1.uuidString }),
                                      pendingPlacementIDs: result.pending.sorted(by: { $0.uuidString < $1.uuidString }))
             return .init(standardOutput: String(decoding: try ControlPlaneCanonicalJSON.encode(payload), as: UTF8.self) + "\n", exitCode: exit)
         }
@@ -182,13 +213,16 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
 
     private struct WaveResult: Encodable {
         let kind = "cluster.update.wave-result"
+        let projectUUID: UUID
+        let baseOperationUUID: UUID
+        let confirmationPlanSHA256: String
         let status: String
         let completedPlacementIDs: [UUID]
         let pendingPlacementIDs: [UUID]
     }
 
     private static func budget(
-        from sampled: [WorkerFacts], entry: ClusterInitialUpJournal.Entry
+        from sampled: [NodeFacts], entry: ClusterInitialUpJournal.Entry
     ) -> DaemonClusterRollingUpdateDispatch.Budget {
         let now = Int64(Date().timeIntervalSince1970 * 1_000)
         let observations = sampled.flatMap { worker in
@@ -197,33 +231,35 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
                 guard let assignment = entry.assignments[fact.target.nodeUUID], fact.observedAtMilliseconds <= received,
                       fact.observedAtMilliseconds >= now - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds,
                       fact.restartVerified == nil else { return nil }
-                return .init(fact: fact, assignment: assignment, serverSHA256: worker.link.target.serverSHA256, receivedAtMilliseconds: received)
+                return .init(fact: fact, assignment: assignment, serverSHA256: worker.link?.target.serverSHA256, receivedAtMilliseconds: received)
             }
         }
         let used = Set(observations.map { $0.fact.target.nodeUUID })
-        return .init(observations: observations, links: sampled.map(\.link).filter { used.contains($0.target.nodeUUID) })
+        return .init(observations: observations, links: sampled.compactMap(\.link).filter { used.contains($0.target.nodeUUID) })
     }
 
-    private struct WorkerFacts {
-        let link: DaemonClusterControlLinks.Link
+    private struct NodeFacts {
+        let link: DaemonClusterControlLinks.Link?
         let facts: [(ClusterReplicaPlacement, ClusterDependencyFact)]
         let receivedAtMilliseconds: Int64
     }
 
-    private func isEligible(_ node: UUID) throws -> Bool {
+    private func isEligible(_ node: UUID, authority: ClusterWorkerRemovalAuthority) throws -> Bool {
         guard let record = try roster.load(nameOrUUID: node.uuidString) else { return false }
-        return record.role == .worker && record.condition == "Ready" && record.capacityStatus == .current && !record.cordoned
+        return record.role == (node == authority.controlNodeUUID ? .control : .worker) && record.condition == "Ready" && record.capacityStatus == .current && !record.cordoned
     }
 
     private func observations(
         for replicas: [ClusterReplicaPlacement], entry: ClusterInitialUpJournal.Entry, authority: ClusterWorkerRemovalAuthority,
         deadline: ContinuousClock.Instant, authorize: () throws -> Void
-    ) async throws -> [WorkerFacts] {
+    ) async throws -> [NodeFacts] {
         let grouped = Dictionary(grouping: replicas, by: \.nodeUUID)
-        var observations: [WorkerFacts] = []
+        var observations: [NodeFacts] = []
         for node in grouped.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
-            guard let local = grouped[node], let binding = entry.assignments[node],
-                  let link = try? dispatch.currentLink(node: node, authority: authority) else { continue }
+            guard let local = grouped[node], let binding = entry.assignments[node] else { continue }
+            let onControl = node == authority.controlNodeUUID
+            let link = onControl ? nil : try? dispatch.currentLink(node: node, authority: authority)
+            guard onControl ? controlReadiness != nil : link != nil else { continue }
             let targets = try local.map { replica in
                 guard let id = UUID(uuidString: replica.placementID(projectUUID: entry.projectUUID)) else {
                     throw ClusterAssignmentStateError.invalidBinding
@@ -239,9 +275,18 @@ struct DaemonClusterRollingUpdatePreview: Sendable {
                 guard remaining > .zero else { break }
                 let end = min(offset + 256, targets.count)
                 do {
-                    let facts = try await dispatch.collectReadiness(.init(
-                        targetNodeUUID: node, operationUUID: entry.operationUUID, binding: binding, targets: Array(targets[offset..<end])
-                    ), on: link, timeout: min(remaining, .seconds(5)))
+                    let chunk = Array(targets[offset..<end])
+                    let facts: [ClusterDependencyFact]
+                    if let link {
+                        facts = try await dispatch.collectReadiness(.init(
+                            targetNodeUUID: node, operationUUID: entry.operationUUID, binding: binding, targets: chunk
+                        ), on: link, timeout: min(remaining, .seconds(5)))
+                    } else if let controlReadiness {
+                        facts = try await controlReadiness.collectControlUp(chunk, binding: binding, operation: entry.operationUUID,
+                            authority: authority, forRolloutBudget: true, authorize: authorize)
+                    } else {
+                        break
+                    }
                     collected += zip(local[offset..<end], facts).map { ($0, $1) }
                 } catch {
                     try Task.checkCancellation()

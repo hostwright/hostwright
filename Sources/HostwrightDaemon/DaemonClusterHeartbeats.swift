@@ -644,7 +644,8 @@ enum DaemonClusterHeartbeats {
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                     let collector = ClusterAssignedReadinessCollection(
                         store: store, runtime: execution.environment.runtimeAdapterForProvider,
-                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
+                        probe: { try await execution.readiness.sample($0) }
                     )
                     return try await collector.observeReplicas(
                         request.targets, binding: request.binding, operationUUID: request.operationUUID, authority: authority

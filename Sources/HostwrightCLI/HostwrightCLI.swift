@@ -414,7 +414,7 @@ public enum HostwrightCLI {
             )
         case .help:
             return CLIRunResult(standardOutput: helpText)
-        case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus, .nodeDrainPreview, .clusterSecretPolicy, .clusterWorkerEvents, .clusterProjectStatus, .clusterReplicaLogs, .clusterReplicaExec:
+        case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus, .nodeDrainPreview, .clusterSecretPolicy, .clusterAutoReplacementPolicy, .clusterWorkerEvents, .clusterProjectStatus, .clusterReplicaLogs, .clusterReplicaExec:
             return try ClusterWorkerJoinCommand.run(command, environment: environment)
         case .clusterInit, .clusterRecoveryStatus, .clusterRecoveryChange:
             return try ClusterRecoveryStatusCommand.run(command, environment: environment)

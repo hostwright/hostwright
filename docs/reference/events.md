@@ -106,7 +106,9 @@ controller and worker audit trails. The controller records receipt on the
 current enrolled link before importing the page. When a reply is unavailable,
 the controller records an unconfirmed request using the same operation UUID,
 request UUID, and digest as a page the worker may already have prepared.
-Successful empty polls remain in the background without a signed audit entry.
+A reply refused during import is also recorded as unconfirmed, and its cursor
+does not advance. Successful empty polls remain in the background without a
+signed audit entry.
 Readiness collection and delivery reuse the workload operation UUID and record
 the request digest in both audit trails. A report for a different operation
 cannot satisfy a dependency.

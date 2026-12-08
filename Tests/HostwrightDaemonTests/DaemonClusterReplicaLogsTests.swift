@@ -221,6 +221,7 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
         let authorization = DaemonClusterInitialUpAuthorization(store: control, rbac: rbac,
             admission: AdmissionPolicyEngine(repository: control.admission))
         let retireOperatorOnIssue = Mutex(false)
+        let cancelOnIssue = Mutex(false)
         @Sendable func retireOperator() throws {
             try control.withValidatedConnection { connection in
                 try connection.run("UPDATE peer_identities SET generation = generation + 1 WHERE subject_id = ?",
@@ -228,9 +229,9 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
             }
         }
         let issueAudit = ClusterReadAuditHook(trail: controllerAudit) { event in
-            if event.reasonCode == "cluster.logs.issued", retireOperatorOnIssue.withLock({ $0 }) {
-                try retireOperator()
-            }
+            guard event.reasonCode == "cluster.logs.issued" else { return }
+            if retireOperatorOnIssue.withLock({ $0 }) { try retireOperator() }
+            if cancelOnIssue.withLock({ $0 }) { withUnsafeCurrentTask { $0?.cancel() } }
         }
         let logs = DaemonClusterReplicaLogs(store: control, links: links, authorization: authorization, audit: issueAudit)
         let webID = web.placementID(projectUUID: project)
@@ -386,6 +387,28 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
             XCTAssertEqual(execAudits[1].map(\.outcome), ["accepted", "succeeded"])
             XCTAssertEqual(execAudits[0].map(\.payloadDigest), execAudits[1].map(\.payloadDigest))
             XCTAssertEqual(execAudits[0].map(\.requestID), execAudits[1].map(\.requestID))
+
+            guard case .clusterReplicaLogs(let options) = try CLICommand.parse(arguments: prepared.route.arguments) else {
+                return XCTFail("Expected the scoped replica log command.")
+            }
+            cancelOnIssue.withLock { $0 = true }
+            let cancelledRead = Task {
+                try await StateUpgradeService(store: control).withSerializedLifecycleMutation {
+                    try await logs.read(options, caller: .init(request: prepared.request, actor: subject))
+                }
+            }
+            do {
+                _ = try await cancelledRead.value
+                XCTFail("The cancelled read returned log content.")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            cancelOnIssue.withLock { $0 = false }
+            let cancelledRecords = try auditRecords(controllerAudit).dropFirst(controllerEntries.count)
+            XCTAssertEqual(cancelledRecords.map(\.outcome), ["issued", "failed"])
+            XCTAssertEqual(Set(cancelledRecords.compactMap(\.requestID)).count, 1)
+            XCTAssertEqual(Set(cancelledRecords.compactMap(\.operationRef)), [operation.uuidString.lowercased()])
+            XCTAssertEqual(try auditRecords(workerAudit).map(\.requestID), workerEntries.map(\.requestID))
 
             retireOperatorOnIssue.withLock { $0 = true }
             let notDispatched = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepare("web")))

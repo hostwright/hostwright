@@ -15,6 +15,46 @@ import XCTest
 @testable import HostwrightDaemon
 
 final class DaemonClusterSecretDispatchTests: XCTestCase {
+    func testDisablingWorkerSecretDeliveryPreservesCleanupStorage() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-secret-cleanup-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite").path)
+        let authorization = DaemonClusterInitialUpAuthorization(store: store,
+            rbac: RBACAuthorizationEngine(repository: store.rbac), admission: AdmissionPolicyEngine(repository: store.admission))
+        var environment = CLIEnvironment.live
+        let links = DaemonClusterControlLinks()
+        _ = HostwrightDaemonControlService.configureClusterControl(
+            role: .worker, secretDeliveryEnabled: true, store: store, clusterKeychain: nil,
+            links: links, authorization: authorization, environment: &environment
+        )
+        XCTAssertEqual(environment.clusterSecretDeliveryEnabled, true)
+        XCTAssertNotNil(environment.clusterWorkerSecretStorage)
+
+        _ = HostwrightDaemonControlService.configureClusterControl(
+            role: .worker, secretDeliveryEnabled: false, store: store, clusterKeychain: nil,
+            links: links, authorization: authorization, environment: &environment
+        )
+        XCTAssertEqual(environment.clusterSecretDeliveryEnabled, false)
+        XCTAssertNotNil(environment.clusterWorkerSecretStorage)
+
+        _ = HostwrightDaemonControlService.configureClusterControl(
+            role: .standalone, store: store, clusterKeychain: nil,
+            links: links, authorization: authorization, environment: &environment
+        )
+        XCTAssertNil(environment.clusterWorkerSecretStorage)
+
+        #if HOSTWRIGHT_TEST_RUNTIME
+        environment.clusterWorkerResetRuntimeMode = .isolatedRecording
+        _ = HostwrightDaemonControlService.configureClusterControl(
+            role: .worker, secretDeliveryEnabled: false, store: store, clusterKeychain: nil,
+            links: links, authorization: authorization, environment: &environment
+        )
+        XCTAssertEqual(environment.clusterSecretDeliveryEnabled, false)
+        XCTAssertNil(environment.clusterWorkerSecretStorage)
+        #endif
+    }
+
     func testPolicyGatesPlacementAndValueDeliveryAcrossAnEnrolledLink() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-secret-dispatch-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

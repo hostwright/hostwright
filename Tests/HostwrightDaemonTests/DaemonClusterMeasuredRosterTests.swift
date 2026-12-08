@@ -1214,6 +1214,23 @@ struct MeasuredWorkerLink: Sendable {
         }
     }
 
+    func installMembership(in store: SQLiteStateStore) throws -> ClusterWorkerAssignmentAuthority {
+        let now = Date()
+        let issued = try ClusterEnrollmentToken.milliseconds(now)
+        let invitation = ClusterEnrollmentInvitation(tokenID: UUID(), clusterUUID: authority.clusterUUID,
+            controlNodeUUID: authority.controlNodeUUID, workerNodeUUID: workerID, nodeName: "measured-worker",
+            nodeAddress: "127.0.0.1:4431", authoritySHA256: authority.authoritySHA256, authorityGeneration: authority.authorityGeneration,
+            issuedAtMilliseconds: issued, expiresAtMilliseconds: issued + ClusterEnrollmentInvitation.lifetimeMilliseconds)
+        let membership = ClusterWorkerMembershipRepository(store: store)
+        try membership.prepare(invitation) { XCTAssertTrue($0) }
+        try membership.install(invitation, membershipEpoch: authority.membershipEpoch, serverSHA256: worker.localIdentity.certificateSHA256,
+            clientSHA256: workerClientSHA256, expiresAtMilliseconds: issued + 60_000,
+            authorityDER: XCTUnwrap(trust.authorities.first).certificateDER, activateCredentials: {})
+        return try .init(clusterUUID: authority.clusterUUID, nodeUUID: workerID, controlNodeUUID: authority.controlNodeUUID,
+            caSHA256: authority.authoritySHA256, certificateGeneration: authority.authorityGeneration,
+            membershipEpoch: authority.membershipEpoch, controlRelease: HostwrightIdentity.version, expiresAt: now.addingTimeInterval(60))
+    }
+
     func withSession<Result>(
         workerStore: SQLiteStateStore,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,

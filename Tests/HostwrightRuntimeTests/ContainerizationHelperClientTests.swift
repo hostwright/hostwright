@@ -303,6 +303,34 @@ final class ContainerizationHelperClientTests: XCTestCase {
         XCTAssertTrue(uniqueIDs)
     }
 
+    func testExecProbeChecksInstanceAndRejectsMalformedArguments() async throws {
+        let fixture = try ClientFixture()
+        let capability = snapshot(supportsNativeProbes: true)
+        let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "api")
+        let labels = try RuntimeManagedResourceIdentity.labels(for: identity, context: mutationContext(digest: capability.canonicalSHA256))
+        let owner = try XCTUnwrap(RuntimeManagedResourceIdentity.ownershipEvidence(from: labels, expectedProviderID: .appleContainerization))
+        let target = ContainerizationHelperInstancePayload(resourceIdentifier: identity.managedResourceIdentifier,
+            runtimeInstanceUUID: UUID(), expectedOwnership: owner)
+        let helper = ScriptedHelper(snapshot: capability)
+        let client = directClient(fixture: fixture, helper: helper)
+        func probe(_ arguments: [String]) async throws -> Int32 {
+            try await client.probeExec(.init(target: target, arguments: arguments, timeoutSeconds: 2),
+                                       expectedCapabilitySHA256: capability.canonicalSHA256)
+        }
+        do {
+            _ = try await probe(["/bin/true", "invalid\u{0}"])
+            XCTFail("The malformed request reached the helper.")
+        } catch ContainerizationHelperClientError.invalidResponse {}
+        let code = try await probe(["/bin/true"])
+        XCTAssertEqual(code, 0)
+        let operations = await helper.operations()
+        XCTAssertEqual(operations, [.negotiate, .probeExec])
+        do {
+            _ = try await probe(["/bin/false"])
+            XCTFail("The result identified a different native instance.")
+        } catch ContainerizationHelperClientError.responseMismatch {}
+    }
+
     func testClientRoutesExactTypedReadAndMutationSubset() async throws {
         let fixture = try ClientFixture()
         let helper = ScriptedHelper(snapshot: snapshot())
@@ -1301,7 +1329,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
         )
     }
 
-    private func snapshot() -> RuntimeCapabilitySnapshot {
+    private func snapshot(supportsNativeProbes: Bool = false) -> RuntimeCapabilitySnapshot {
         let implemented: Set<RuntimeProviderFeature> = [
             .observation, .lifecycle, .processControl, .images, .cancellation,
             .timeouts, .errors, .cleanup
@@ -1319,7 +1347,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
                     RuntimeProviderComponent(
                         identifier: .containerizationHelperProtocolV1,
                         version: "1",
-                        build: "test",
+                        build: supportsNativeProbes ? ContainerizationHelperExecProbeRequest.protocolBuild : "test",
                         fingerprint: String(repeating: "b", count: 64)
                     ),
                     RuntimeProviderComponent(
@@ -1736,6 +1764,11 @@ private actor ScriptedHelper {
             let request = try request(ContainerizationHelperObservePayload.self, payload)
             let value = try ContainerizationHelperObservation(inventory: observationInventory ?? emptyInventory())
             return try await respond(request, result: value, peerPID: peerProcessID, responseID: responseRequestID)
+        case .probeExec:
+            let request = try request(ContainerizationHelperExecProbeRequest.self, payload)
+            let id = request.payload.arguments == ["/bin/false"] ? UUID() : request.payload.target.runtimeInstanceUUID
+            return try await respond(request, result: ContainerizationHelperExecProbeResult(runtimeInstanceUUID: id, exitCode: 0),
+                                     peerPID: peerProcessID, responseID: responseRequestID)
         case .observePassive:
             let request = try request(ContainerizationHelperEmptyPayload.self, payload)
             let value = try ContainerizationHelperObservation(inventory: observationInventory ?? emptyInventory())

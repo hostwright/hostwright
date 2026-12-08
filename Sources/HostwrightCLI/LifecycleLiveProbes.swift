@@ -65,7 +65,14 @@ extension LifecycleLiveEffects {
             )
         }
 
-        let executor = LifecycleProbeExecutor(
+        let native: ContainerizationLifecycleProbeExecutor?
+        do {
+            native = try await nativeProbe(binding: binding, desired: desired, capability: capability)
+        } catch {
+            return await terminalProbeFailure(node: node, context: context, outcome: .unavailable,
+                                              diagnostic: "The native probe target could not be bound to its running instance.")
+        }
+        let executor: any RuntimeProbeExecuting = native.map { $0 as any RuntimeProbeExecuting } ?? LifecycleProbeExecutor(
             binding: binding,
             desiredService: desired,
             capabilitySnapshot: capability,
@@ -82,7 +89,8 @@ extension LifecycleLiveEffects {
         do {
             if let persisted = try probeStore.loadLatest(
                 groupID: context.groupID,
-                resourceIdentifier: binding.resourceIdentifier
+                resourceIdentifier: binding.resourceIdentifier,
+                nativeInstanceUUID: native?.target.runtimeInstanceUUID
             ) {
                 snapshot = try RuntimeProbeStateMachine.resumed(
                     persisted,
@@ -96,7 +104,7 @@ extension LifecycleLiveEffects {
                     startedAtMilliseconds: nowMilliseconds()
                 )
             }
-            try saveProbeSnapshot(snapshot, node: node, context: context)
+            try saveProbeSnapshot(snapshot, node: node, context: context, nativeInstanceUUID: native?.target.runtimeInstanceUUID)
         } catch {
             await state.recordSpecialEvidence(
                 .ambiguous("Persisted probe checkpoint could not be resumed safely."),
@@ -182,7 +190,8 @@ extension LifecycleLiveEffects {
                                 try saveProbeSnapshot(
                                     snapshot,
                                     node: node,
-                                    context: context
+                                    context: context,
+                                    nativeInstanceUUID: native?.target.runtimeInstanceUUID
                                 )
                             } catch {
                                 await state.recordSpecialEvidence(
@@ -282,6 +291,12 @@ extension LifecycleLiveEffects {
                 }
             }
             guard let kind = pendingKind else {
+                do {
+                    try await native?.requireCurrent()
+                } catch {
+                    return await terminalProbeFailure(node: node, context: context, outcome: .unavailable,
+                                                      diagnostic: "The native probe instance changed before readiness.")
+                }
                 if targetKind == .liveness {
                     do {
                         try resetRestartPolicyAfterHealthyProbe(
@@ -344,7 +359,7 @@ extension LifecycleLiveEffects {
                     nowMilliseconds: currentTime
                 )
                 snapshot = started.snapshot
-                try saveProbeSnapshot(snapshot, node: node, context: context)
+                try saveProbeSnapshot(snapshot, node: node, context: context, nativeInstanceUUID: native?.target.runtimeInstanceUUID)
                 let result = await executeProbe(
                     executor,
                     request: started.request,
@@ -356,7 +371,7 @@ extension LifecycleLiveEffects {
                     probes: desired.probes,
                     snapshot: snapshot
                 )
-                try saveProbeSnapshot(snapshot, node: node, context: context)
+                try saveProbeSnapshot(snapshot, node: node, context: context, nativeInstanceUUID: native?.target.runtimeInstanceUUID)
                 if result.outcome == .cancelled {
                     return await terminalProbeFailure(
                         node: node,
@@ -460,15 +475,43 @@ extension LifecycleLiveEffects {
     private func saveProbeSnapshot(
         _ snapshot: RuntimeProbeSnapshot,
         node: LifecyclePlanNode,
-        context: LifecycleSagaContext
+        context: LifecycleSagaContext,
+        nativeInstanceUUID: UUID? = nil
     ) throws {
         try probeStore.save(
             snapshot,
             groupID: context.groupID,
             fencingToken: context.fencingToken,
             serviceName: node.serviceName,
-            updatedAt: hostwrightTimestamp()
+            updatedAt: hostwrightTimestamp(),
+            nativeInstanceUUID: nativeInstanceUUID
         )
+    }
+
+    func nativeProbe(
+        binding: LifecycleResourceBinding, desired: DesiredRuntimeService, capability: RuntimeCapabilitySnapshot
+    ) async throws -> ContainerizationLifecycleProbeExecutor? {
+        guard capability.descriptor.providerID == .appleContainerization else { return nil }
+        guard let helper = adapter as? AppleContainerizationRuntimeAdapter,
+              ContainerizationHelperExecProbeRequest.isSupported(by: capability) else {
+            throw LifecycleSpecialExecutionError.invalidProbe
+        }
+        return try await ContainerizationLifecycleProbeExecutor.bind(adapter: helper, capability: capability, binding: binding,
+                                                                      desired: desired, nowMilliseconds: nowMilliseconds)
+    }
+
+    func nativeProbeInstance(
+        node: LifecyclePlanNode, context: LifecycleSagaContext, desired: DesiredRuntimeService
+    ) async throws -> UUID? {
+        guard context.plan.providerID == .appleContainerization else { return nil }
+        guard let binding = await state.binding(resourceUUID: node.resourceUUID, resourceIdentifier: node.resourceIdentifier) else {
+            throw LifecycleSpecialExecutionError.invalidExactBinding
+        }
+        let capability = try await adapter.capabilitySnapshot()
+        guard capability.canonicalSHA256 == context.plan.capabilitySHA256 else {
+            throw LifecycleSpecialExecutionError.staleCapability
+        }
+        return try await nativeProbe(binding: binding, desired: desired, capability: capability)?.target.runtimeInstanceUUID
     }
 
     func hookCommand(

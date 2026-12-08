@@ -247,7 +247,8 @@ func lifecyclePreflightDesiredExecution(
             try ManifestSchedulerAdmissionBridge.admit(
                 manifest: manifest,
                 subjectID: "owner",
-                profileResolution: resolution
+                profileResolution: resolution,
+                clusterDisruptionValidated: compiled.plan.clusterScope != nil
             )
         } catch let error as ManifestSchedulerAdmissionError {
             throw RuntimeAdapterError.mutationUnavailableByPolicy(
@@ -273,8 +274,7 @@ func lifecyclePreflightDesiredExecution(
     } else {
         do {
             try ManifestSchedulerAdmissionBridge.admit(
-                manifest: manifest,
-                subjectID: "owner"
+                manifest: manifest, subjectID: "owner", clusterDisruptionValidated: compiled.plan.clusterScope != nil
             )
         } catch let error as ManifestSchedulerAdmissionError {
             throw RuntimeAdapterError.mutationUnavailableByPolicy(
@@ -439,7 +439,8 @@ func lifecyclePreflightDesiredExecution(
                 in: service,
                 with: sanitizedEnvironment
             ),
-            providerID: preparation.providerID
+            providerID: preparation.providerID,
+            allowsNativeExecProbes: ContainerizationHelperExecProbeRequest.isSupported(by: capability)
         )
     }
 }
@@ -523,6 +524,9 @@ func lifecycleRestartPolicyKey(
 private func lifecycleProbeCapabilities(
     for snapshot: RuntimeCapabilitySnapshot
 ) -> RuntimeProbeCapabilities {
+    if ContainerizationHelperExecProbeRequest.isSupported(by: snapshot) {
+        return .qualified(for: snapshot.descriptor.providerID, [.exec])
+    }
     guard snapshot.descriptor.providerID == .appleContainerCLI else {
         return .allUnavailable(
             for: snapshot.descriptor.providerID,

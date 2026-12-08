@@ -20,6 +20,7 @@ package struct ClusterWorkerRolloutPreparation: Codable, Equatable, Sendable {
                       $0.placement.identifier(projectUUID: dispatch.permit.assignment.projectUUID) ==
                           dispatch.permit.target.placementID.uuidString.lowercased()
                   }),
+                  let serverSHA256 = approved.serverSHA256, approved.controlPreparationSHA256 == nil,
                   approved.assignment == dispatch.permit.assignment,
                   approved.previousResourceUUID == dispatch.previousResourceUUID,
                   approved.replacementResourceUUID == dispatch.replacementResourceUUID else {
@@ -30,7 +31,7 @@ package struct ClusterWorkerRolloutPreparation: Codable, Equatable, Sendable {
             confirmationSHA256 = try wave.approval.sha256()
             planSHA256 = approved.workerPlanSHA256
             manifestSHA256 = wave.approval.desiredManifestSHA256
-            serverSHA256 = approved.serverSHA256
+            self.serverSHA256 = serverSHA256
             expiresAtMilliseconds = wave.expiresAtMilliseconds
             try validate()
         }

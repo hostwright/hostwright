@@ -300,7 +300,8 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
                 throw SchedulerAdmissionError.staleInput(field: "recovery-local-workload")
             }
             if origin.manifestSHA256 != plan.manifestSHA256 {
-                let currentAdmission = try ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: context.subjectID)
+                let currentAdmission = try ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: context.subjectID,
+                    clusterDisruptionValidated: plan.clusterScope != nil)
                     .first { $0.serviceName == ownership.serviceName &&
                         ($0.replicaIndex == 0 ? nil : "replica-\($0.replicaIndex)") == ownership.instanceName }
                 let sameConstraints = try currentAdmission.map {
@@ -323,7 +324,8 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
             guard origin.manifestSHA256 == plan.manifestSHA256 else {
                 throw SchedulerAdmissionError.staleInput(field: "recovery-local-constraints-unavailable")
             }
-            let admissions = try ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: context.subjectID)
+            let admissions = try ManifestSchedulerAdmissionBridge.admit(manifest: manifest, subjectID: context.subjectID,
+                clusterDisruptionValidated: plan.clusterScope != nil)
             guard let admission = admissions.first(where: {
                 $0.serviceName == ownership.serviceName &&
                     ($0.replicaIndex == 0 ? nil : "replica-\($0.replicaIndex)") == ownership.instanceName

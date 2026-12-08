@@ -25,18 +25,20 @@ package struct ClusterRollingUpdateApproval: Codable, Equatable, Sendable {
 
         package let placement: Placement
         package let assignment: ClusterAssignmentBinding
-        package let serverSHA256: String
+        package let serverSHA256: String?
+        package let controlPreparationSHA256: String?
         package let workerPlanSHA256: String
         package let previousResourceUUID: UUID
         package let replacementResourceUUID: UUID
 
         package init(
-            placement: Placement, assignment: ClusterAssignmentBinding, serverSHA256: String, workerPlanSHA256: String,
-            previousResourceUUID: UUID, replacementResourceUUID: UUID
+            placement: Placement, assignment: ClusterAssignmentBinding, serverSHA256: String?, workerPlanSHA256: String,
+            previousResourceUUID: UUID, replacementResourceUUID: UUID, controlPreparationSHA256: String? = nil
         ) {
             self.placement = placement
             self.assignment = assignment
             self.serverSHA256 = serverSHA256
+            self.controlPreparationSHA256 = controlPreparationSHA256
             self.workerPlanSHA256 = workerPlanSHA256
             self.previousResourceUUID = previousResourceUUID
             self.replacementResourceUUID = replacementResourceUUID
@@ -119,8 +121,9 @@ package struct ClusterRollingUpdateApproval: Codable, Equatable, Sendable {
                       && target.placement.replicaIndex >= 0
                       && target.placement.serviceName.wholeMatch(of: /[a-z0-9][a-z0-9-]{0,62}/) != nil
                       && operation.assignments[target.placement.nodeUUID] == target.assignment
-                      && target.placement.nodeUUID != authority.controlNodeUUID
-                      && Self.isDigest(target.serverSHA256)
+                      && (target.placement.nodeUUID == authority.controlNodeUUID
+                          ? target.serverSHA256 == nil && target.controlPreparationSHA256.map(Self.isDigest) == true
+                          : target.controlPreparationSHA256 == nil && target.serverSHA256.map(Self.isDigest) == true)
                       && Self.isDigest(target.workerPlanSHA256)
               }) else { throw ClusterDisruptionPermitError.invalidScope }
     }

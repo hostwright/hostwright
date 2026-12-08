@@ -22,16 +22,21 @@ package struct ClusterAssignedReadinessProbeContext: Sendable {
     package let desired: DesiredRuntimeService
     package let native: RuntimeInventoryContainer
     package let capability: RuntimeCapabilitySnapshot
+    package let runtime: (any RuntimeAdapter)?
+    package let promoted: Bool
 
     package init(
         groupID: String, owner: OwnershipRecord, desired: DesiredRuntimeService,
-        native: RuntimeInventoryContainer, capability: RuntimeCapabilitySnapshot
+        native: RuntimeInventoryContainer, capability: RuntimeCapabilitySnapshot, runtime: (any RuntimeAdapter)? = nil,
+        promoted: Bool = false
     ) {
         self.groupID = groupID
         self.owner = owner
         self.desired = desired
         self.native = native
         self.capability = capability
+        self.runtime = runtime
+        self.promoted = promoted
     }
 }
 
@@ -83,7 +88,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
 
     package func collectControlUp(
         _ targets: [ClusterDependencyTarget], binding: ClusterAssignmentBinding, operation: UUID,
-        authority: ClusterWorkerRemovalAuthority, authorize: () throws -> Void
+        authority: ClusterWorkerRemovalAuthority, forRolloutBudget: Bool = false, authorize: () throws -> Void
     ) async throws -> [ClusterDependencyFact] {
         guard (1...256).contains(targets.count), Set(targets).count == targets.count else {
             throw ClusterDependencyFactError.invalidFact
@@ -91,18 +96,23 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         let journal = ClusterInitialUpJournal(store: store)
         return try await StateUpgradeService(store: store).withSerializedLifecycleMutation(lockWaitMilliseconds: 30_000) {
             try authorize()
-            let assignment = try journal.requireControlAssignment(binding: binding, operation: operation, authority: authority)
+            let assignment = try journal.requireControlAssignment(binding: binding, operation: operation, authority: authority,
+                                                                   forRolloutBudget: forRolloutBudget)
             let (group, plan) = try readinessPlan(assignment)
             let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
             guard plan.command == .up, scope.down == nil, scope.supersededStop == nil else {
                 throw ClusterAssignmentStateError.invalidBinding
             }
             let facts = ClusterDependencyFactRepository(store: store)
+            let rollouts = ClusterDisruptionPermitRepository(store: store)
             return try await collectNative(targets, assignment: assignment, group: group, currentPlan: plan, retained: nil,
-                allowRecordingInventory: false, promotion: { _ in nil }, record: { target, observation, observedAt in
+                allowRecordingInventory: allowRecordingInventory, promotion: { target in
+                    try rollouts.promotedControlCandidate(for: target, operation: operation, authority: authority, now: Date())
+                }, record: { target, observation, observedAt in
                     try authorize()
                     return try facts.recordControlUp(target: target, state: observation.state, resourceUUID: observation.resource,
-                        assignment: assignment, observedAt: observedAt, now: Date(), authority: authority)
+                        assignment: assignment, observedAt: observedAt, now: Date(), authority: authority,
+                        forRolloutBudget: forRolloutBudget)
                 })
         }
     }
@@ -362,10 +372,11 @@ package struct ClusterAssignedReadinessCollection: Sendable {
                 return Observation(state: .started, resource: resource)
             }
             let ready = try await probe(.init(
-                groupID: groupID, owner: owner, desired: desired, native: container, capability: capability
+                groupID: groupID, owner: owner, desired: desired, native: container, capability: capability, runtime: adapter,
+                promoted: promoted?.instanceUUID == UUID(uuidString: container.runtimeID) && promoted != nil
             ))
             let recheckedAt = Date()
-            let latest = try await adapter.inventory()
+            let latest = try await passiveInventory(adapter, provider: provider)
             guard let current = ownedContainer(in: latest), current.lifecycle == .running,
                   ClusterNativeReplicaInstance(current) == instance, current.ports == container.ports else {
                 return Observation(state: .unavailable, resource: nil, recheckedAt: recheckedAt)
@@ -430,14 +441,16 @@ extension ClusterAssignedReadinessCollection {
 
     func sampleWorkerReplicas(
         _ targets: [ClusterDependencyTarget], assignment: ClusterAcceptedAssignment, journal: ClusterWorkerAssignmentJournal,
-        authority: ClusterWorkerAssignmentAuthority
+        authority: ClusterWorkerAssignmentAuthority, runsReadinessProbes: Bool = true
     ) async throws -> [ReplicaSample] {
         let (group, plan) = try verifiedReplicaPlan(assignment)
         let accepted = try ClusterAssignedLifecycleAuthority(assignment: assignment, session: authority, store: store, plan: plan)
         let retained = try retainedReadinessEvidence(currentPlan: plan, group: group, assignment: assignment,
                                                      journal: journal, authority: authority)
         let rollouts = ClusterWorkerRolloutPreparationRepository(store: store)
-        let observations = try await observeNativeReplicas(targets, assignment: assignment, plan: retained?.plan ?? plan, retained: retained) { target in
+        let observations = try await observeNativeReplicas(targets, assignment: assignment, plan: retained?.plan ?? plan,
+                                                           groupID: retained?.group.id ?? group.id, retained: retained,
+                                                           runsReadinessProbes: runsReadinessProbes) { target in
             try retained == nil ? rollouts.promotedCandidate(for: target, assignment: assignment, authority: authority) : nil
         }
         try accepted.requireCurrent()
@@ -453,7 +466,7 @@ extension ClusterAssignedReadinessCollection {
 
     func sampleControlReplicas(
         _ targets: [ClusterDependencyTarget], expected: ClusterInitialUpJournal.ProjectStatus,
-        authority: ClusterWorkerRemovalAuthority, authorize: @Sendable () throws -> Void
+        authority: ClusterWorkerRemovalAuthority, authorize: @Sendable () throws -> Void, runsReadinessProbes: Bool = true
     ) async throws -> [ReplicaSample] {
         guard (1...4).contains(targets.count), Set(targets).count == targets.count,
               let selected = expected.nodes[authority.controlNodeUUID], selected.outcome == .executed else {
@@ -467,7 +480,7 @@ extension ClusterAssignedReadinessCollection {
         }
         let assignment = ClusterAcceptedAssignment(binding: binding, inputs: expected.inputs, nodeUUID: authority.controlNodeUUID,
             controlNodeUUID: authority.controlNodeUUID, clusterOperationUUID: selected.operation)
-        let (_, plan) = try verifiedReplicaPlan(assignment)
+        let (group, plan) = try verifiedReplicaPlan(assignment)
         let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
         guard scope.supersededStop == nil else { throw ClusterAssignmentStateError.invalidBinding }
         let predecessorFence: UUID?
@@ -486,8 +499,11 @@ extension ClusterAssignedReadinessCollection {
             predecessorFence = prior.fencingToken
         default: throw ClusterAssignmentStateError.invalidBinding
         }
-        let observations = try await observeNativeReplicas(targets, assignment: assignment, plan: plan, retained: nil,
-                                                            predecessorFence: predecessorFence) { _ in nil }
+        let rollouts = ClusterDisruptionPermitRepository(store: store)
+        let observations = try await observeNativeReplicas(targets, assignment: assignment, plan: plan, groupID: group.id, retained: nil,
+                                                            predecessorFence: predecessorFence, runsReadinessProbes: runsReadinessProbes) { target in
+            try rollouts.promotedControlCandidate(for: target, operation: selected.operation, authority: authority, now: Date())
+        }
         try authorize()
         guard try journal.projectStatus(project: binding.projectUUID, authority: authority) == expected else {
             throw ClusterAssignmentStateError.staleAssignment
@@ -507,8 +523,8 @@ extension ClusterAssignedReadinessCollection {
     }
 
     private func observeNativeReplicas(
-        _ targets: [ClusterDependencyTarget], assignment: ClusterAcceptedAssignment, plan: LifecyclePlan,
-        retained: RetainedEvidence?, predecessorFence: UUID? = nil,
+        _ targets: [ClusterDependencyTarget], assignment: ClusterAcceptedAssignment, plan: LifecyclePlan, groupID: String,
+        retained: RetainedEvidence?, predecessorFence: UUID? = nil, runsReadinessProbes: Bool,
         promotion: (ClusterDependencyTarget) throws -> ClusterWorkerRolloutPreparationRepository.Candidate?
     ) async throws -> [ReplicaSample] {
         let binding = assignment.binding
@@ -538,7 +554,8 @@ extension ClusterAssignedReadinessCollection {
         let nodeFence = binding.fencingToken.uuidString.lowercased()
         let retainedStart = plan.clusterScope?.start?.assignmentUUID == binding.assignmentUUID
         let retainedTeardown = plan.clusterScope?.down?.assignmentUUID == binding.assignmentUUID
-        return try zip(targets, expected).map { target, replica in
+        var samples: [ReplicaSample] = []
+        for (target, replica) in zip(targets, expected) {
             try Task.checkCancellation()
             let unavailable = ReplicaSample(observation: .init(target: target, observation: nil, unavailableAtMilliseconds: timestamp),
                                             instance: nil, ownership: nil)
@@ -565,30 +582,53 @@ extension ClusterAssignedReadinessCollection {
                     }
             }
             guard matching.count == 1, let owner = matching.first, let resource = UUID(uuidString: owner.resourceUUID) else {
-                return unavailable
+                samples.append(unavailable)
+                continue
             }
             let allowsOperationFence = retainedStart || retainedTeardown || predecessorFence != nil
             let activeFence = allowsOperationFence ? nodeFence : nil
             guard let native = Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID, promoted: promoted) ??
                 activeFence.flatMap({ Self.ownedContainer(in: snapshot, owner: owner, provider: plan.providerID,
-                    promoted: nil, authorizedFence: $0) }) else { return unavailable }
+                    promoted: nil, authorizedFence: $0) }) else {
+                samples.append(unavailable)
+                continue
+            }
             let identity = RuntimeServiceIdentity(projectName: projectName, serviceName: replica.serviceName,
                 instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)")
             let labels = Dictionary(native.labels.map { ($0.key, $0.value) }, uniquingKeysWith: { first, _ in first })
             guard labels.count == native.labels.count,
                   RuntimeManagedResourceIdentity.labelsMatch(labels, identity: identity, resourceIdentifier: owner.resourceIdentifier) else {
-                return unavailable
+                samples.append(unavailable)
+                continue
             }
-            let readiness = services[replica.serviceName].flatMap { service in
-                service.health == nil && service.probes.startup == nil && service.probes.readiness == nil
-                    ? Self.inventoryReadiness(native) : nil
+            var readiness: ClusterReplicaObservation.Native.Readiness?
+            var observedAt = timestamp
+            if let service = services[replica.serviceName], service.health == nil {
+                if service.probes.startup == nil && service.probes.readiness == nil {
+                    readiness = Self.inventoryReadiness(native)
+                } else if runsReadinessProbes, plan.providerID == .appleContainerization, native.lifecycle == .running,
+                          let create = planned.first(where: { $0.action == .create }) {
+                    let desired = try LifecycleRevisionCodec.decodeRedactedDesiredJSON(create.desiredSpecificationJSONRedacted)
+                    let capability = try await adapter.capabilitySnapshot()
+                    let sampled = try await observe(owner, service: service, desired: desired, groupID: groupID, inventory: snapshot,
+                        adapter: adapter, capability: capability, project: binding.projectUUID, completionStarts: [],
+                        teardown: false, promoted: promoted, authorizedOperationFence: allowsOperationFence ? binding.fencingToken : nil)
+                    if sampled.state == .unavailable {
+                        samples.append(ReplicaSample(observation: .init(target: target, observation: nil,
+                            unavailableAtMilliseconds: sampled.recheckedAt.map { Int64($0.timeIntervalSince1970 * 1_000) } ?? timestamp), instance: nil, ownership: nil))
+                        continue
+                    }
+                    if sampled.state == .ready { readiness = .configuredProbe }
+                    observedAt = sampled.recheckedAt.map { Int64($0.timeIntervalSince1970 * 1_000) } ?? timestamp
+                }
             }
             let observation = ClusterReplicaObservation(target: target, observation: .init(
                 lifecycle: native.lifecycle, resourceUUID: resource, health: native.health,
-                observedAtMilliseconds: timestamp, runtimeInstanceUUID: UUID(uuidString: native.runtimeID), readiness: readiness
+                observedAtMilliseconds: observedAt, runtimeInstanceUUID: UUID(uuidString: native.runtimeID), readiness: readiness
             ))
-            return ReplicaSample(observation: observation, instance: ClusterNativeReplicaInstance(native), ownership: native.ownership)
+            samples.append(ReplicaSample(observation: observation, instance: ClusterNativeReplicaInstance(native), ownership: native.ownership))
         }
+        return samples
     }
 
     package func replicaLogs(
@@ -599,7 +639,8 @@ extension ClusterAssignedReadinessCollection {
         let journal = ClusterWorkerAssignmentJournal(store: store)
         return try await journal.withCurrent(binding, operationUUID: operationUUID, authority: authority) { assignment in
             try await readReplicaLogs(target, assignment: assignment, lineLimit: lineLimit, observe: {
-                try await sampleWorkerReplicas([target], assignment: assignment, journal: journal, authority: authority)
+                try await sampleWorkerReplicas([target], assignment: assignment, journal: journal, authority: authority,
+                                               runsReadinessProbes: false)
             }, requireCurrent: {
                 try authorize()
                 try journal.requireCurrent(assignment, authority: authority)
@@ -620,7 +661,8 @@ extension ClusterAssignedReadinessCollection {
             controlNodeUUID: authority.controlNodeUUID, clusterOperationUUID: node.operation)
         return try await StateUpgradeService(store: store).withSerializedLifecycleMutation {
             try await readReplicaLogs(target, assignment: assignment, lineLimit: lineLimit, observe: {
-                try await sampleControlReplicas([target], expected: expected, authority: authority, authorize: authorize)
+                try await sampleControlReplicas([target], expected: expected, authority: authority, authorize: authorize,
+                                                runsReadinessProbes: false)
             }, requireCurrent: {
                 try authorize()
                 guard try journal.projectStatus(project: target.projectUUID, authority: authority) == expected else {

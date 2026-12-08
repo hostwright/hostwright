@@ -6,7 +6,7 @@ import HostwrightState
 package struct ClusterWorkerRollingUpdateExecuteRequest: Codable, Sendable {
     package enum Intent: String, Codable, Sendable { case verifyUnopenedExpiry, resumeOpened }
 
-    package let requestUUID: UUID
+    package private(set) var requestUUID: UUID
     package let authorization: ClusterWorkerRolloutPreparation.Authorization
     package let controlRelease: String
     package let intent: Intent?
@@ -17,6 +17,12 @@ package struct ClusterWorkerRollingUpdateExecuteRequest: Codable, Sendable {
         controlRelease = HostwrightIdentity.version
         self.intent = intent
         try validate()
+    }
+
+    func wireAttempt() -> Self {
+        var attempt = self
+        attempt.requestUUID = UUID()
+        return attempt
     }
 
     func validate() throws {

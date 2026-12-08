@@ -412,7 +412,10 @@ extension LifecycleLiveEffects {
         desiredService: DesiredRuntimeService?
     ) async throws -> LifecycleSpecialNodeEvidence {
         if let inMemory = await state.specialEvidence(for: node.key) {
-            return inMemory
+            if case .noEffect = inMemory { return inMemory }
+            if context.plan.providerID != .appleContainerization || probeKind(for: node) == nil {
+                return inMemory
+            }
         }
         if node.action == .runHook {
             guard let (status, checkpoint) = try loadHookCheckpoint(
@@ -476,7 +479,8 @@ extension LifecycleLiveEffects {
               let desiredService,
               let snapshot = try probeStore.loadLatest(
                   groupID: context.groupID,
-                  resourceIdentifier: node.resourceIdentifier ?? ""
+                  resourceIdentifier: node.resourceIdentifier ?? "",
+                  nativeInstanceUUID: try await nativeProbeInstance(node: node, context: context, desired: desiredService)
               ),
               let probeState = snapshot.state(for: kind) else {
             return .noEffect("No completed probe checkpoint exists.")

@@ -450,6 +450,8 @@ public struct CLIControlRoute: Equatable, Sendable {
         case "explain": return "explain.placement"
         case "cluster" where arguments.dropFirst().first == "recover": return "cluster.recovery"
         case "cluster" where arguments.dropFirst().first == "init": return "cluster.init"
+        case "cluster" where Array(arguments.prefix(3)) == ["cluster", "policy", "auto-replacement"]:
+            return ClusterAutoReplacementPolicyOptions.operation
         case "cluster" where arguments.dropFirst().first == "policy": return "cluster.policy.secrets"
         case "cluster" where arguments.dropFirst().first == "events": return "events"
         case "node" where Array(arguments.prefix(3)) == ["node", "reset", "--dry-run"]:
@@ -516,6 +518,8 @@ public struct CLIControlRoute: Equatable, Sendable {
         subcommand: String
     ) -> Bool {
         switch command {
+        case .clusterAutoReplacementPolicy(let options):
+            return options.requestedEnabled != nil
         case .nodeReset(let options):
             return options.confirmation != nil
         case .lifecycle(let options) where options.cluster && [.update, .rm, .start, .stop, .restart, .run].contains(options.command):

@@ -17,11 +17,12 @@ package struct ClusterInitialUpJournal: Sendable {
         package let recoveryAuthorization: RecoveryAuthorization?
         package let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
         package let controlManifestPath: String?
+        package let sourceManifestPath: String?
 
         package init(
             authority: ClusterWorkerRemovalAuthority, subject: String, timeoutSeconds: Int, parallelism: Int,
             recoveryAuthorization: RecoveryAuthorization? = nil, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil,
-            controlManifestPath: String? = nil
+            controlManifestPath: String? = nil, sourceManifestPath: String? = nil
         ) {
             initialUpVersion = 1
             clusterUUID = authority.clusterUUID
@@ -35,6 +36,7 @@ package struct ClusterInitialUpJournal: Sendable {
             self.recoveryAuthorization = recoveryAuthorization
             self.delegatedImageTrust = delegatedImageTrust
             self.controlManifestPath = controlManifestPath
+            self.sourceManifestPath = sourceManifestPath
         }
 
         package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
@@ -181,33 +183,6 @@ package struct ClusterInitialUpJournal: Sendable {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction { try Self.load(project: project, on: connection) }
         }
-    }
-
-    package func requireControlAssignment(
-        binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerRemovalAuthority, manifestPath: String? = nil
-    ) throws -> ClusterAcceptedAssignment {
-        try store.withValidatedConnection(readOnly: true) { connection in
-            try connection.transaction {
-                try Self.requireControlAssignment(binding, operation: operation, authority: authority, manifestPath: manifestPath, on: connection)
-            }
-        }
-    }
-
-    static func requireControlAssignment(
-        _ binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerRemovalAuthority,
-        manifestPath: String?, on connection: SQLiteConnection
-    ) throws -> ClusterAcceptedAssignment {
-        try requireAuthority(authority, on: connection)
-        let node = authority.controlNodeUUID
-        guard let saved = try load(project: binding.projectUUID, on: connection),
-              saved.options.matches(authority), saved.operationUUID == operation, saved.assignments[node] == binding,
-              let savedPath = saved.options.controlManifestPath, manifestPath.map({ $0 == savedPath }) ?? true,
-              try !hasTeardown(project: binding.projectUUID, on: connection),
-              try !hasUnsettledReplicaDisruptions(project: binding.projectUUID, on: connection) else {
-            throw ClusterAssignmentStateError.staleAssignment
-        }
-        return ClusterAcceptedAssignment(binding: binding, inputs: saved.inputs, nodeUUID: node,
-                                         controlNodeUUID: node, clusterOperationUUID: operation)
     }
 
     package func stageControlUpIntent(

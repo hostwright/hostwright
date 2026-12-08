@@ -22,7 +22,7 @@ package enum LifecycleSchedulerWorkloads {
         priorWorkloads: [UUID: SchedulerWorkload] = [:]
     ) throws -> [LifecycleSchedulerWorkload] {
         let admissions = try ManifestSchedulerAdmissionBridge.admit(
-            manifest: manifest, subjectID: subjectID
+            manifest: manifest, subjectID: subjectID, clusterDisruptionValidated: compiled.plan.clusterScope != nil
         )
         let executionFence = options.operationIdempotencyKeySHA256.map {
             HostwrightResourceUUID.legacy(kind: "lifecycle-fencing", identifier: $0)

@@ -24,7 +24,7 @@ enum ContainerizationHelperCapabilitySnapshot {
                     RuntimeProviderComponent(
                         identifier: .containerizationHelperProtocolV1,
                         version: RuntimeProviderCapabilityContract.helperProtocolVersion,
-                        build: "canonical-json-v1",
+                        build: ContainerizationHelperExecProbeRequest.protocolBuild,
                         fingerprint: protocolFingerprint
                     ),
                     RuntimeProviderComponent(

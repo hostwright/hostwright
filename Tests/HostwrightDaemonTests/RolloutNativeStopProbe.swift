@@ -9,25 +9,37 @@ actor RolloutNativeStopProbe {
     private let original: RuntimeInventoryContainer
     private let snapshot: RuntimeCapabilitySnapshot
     private let evidence: RuntimeLocalImageEvidence
+    private let tagEvidence: RuntimeLocalImageEvidence?
     private var lifecycle: RuntimeInventoryLifecycleState = .running
     private var stoppedRequests: [ContainerizationHelperInstancePayload] = []
     private var candidate: RuntimeInventoryContainer?
     private var startedInstances: [UUID] = []
     private var createdResources: [String] = []
     private var retiredInstances: [UUID] = []
+    private var probedInstances: [UUID] = []
+    private var beforeCreate: (@Sendable () async throws -> Void)?
 
-    init(container: RuntimeInventoryContainer, snapshot: RuntimeCapabilitySnapshot, evidence: RuntimeLocalImageEvidence) {
+    init(
+        container: RuntimeInventoryContainer, snapshot: RuntimeCapabilitySnapshot, evidence: RuntimeLocalImageEvidence,
+        tagEvidence: RuntimeLocalImageEvidence? = nil
+    ) {
         original = container
         self.snapshot = snapshot
         self.evidence = evidence
+        self.tagEvidence = tagEvidence
     }
 
     func stops() -> [ContainerizationHelperInstancePayload] { stoppedRequests }
     func starts() -> [UUID] { startedInstances }
     func creates() -> [String] { createdResources }
     func deletes() -> [UUID] { retiredInstances }
+    func probes() -> [UUID] { probedInstances }
 
-    func exchange(_ frame: Data) throws -> ContainerizationHelperTransportResponse {
+    func inspectBeforeCreate(_ observe: @escaping @Sendable () async throws -> Void) {
+        beforeCreate = observe
+    }
+
+    func exchange(_ frame: Data) async throws -> ContainerizationHelperTransportResponse {
         let payload = try ContainerizationHelperFraming.decodeSingleFrame(frame)
         switch try JSONDecoder().decode(Route.self, from: payload).operation {
         case .negotiate:
@@ -36,18 +48,40 @@ actor RolloutNativeStopProbe {
         case .observePassive:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: payload)
             return try reply(request, result: ContainerizationHelperObservation(inventory: observedInventory()))
+        case .logs:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperLogsRequest.self, from: payload)
+            XCTAssertEqual(request.payload.resourceIdentifier, original.name)
+            XCTAssertNil(request.mutationContext)
+            return try reply(request, result: ContainerizationHelperLogs(resourceIdentifier: original.name,
+                text: "web started\n", lineLimit: request.payload.lineLimit))
+        case .probeExec:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperExecProbeRequest.self, from: payload)
+            let target = request.payload.target
+            let container = try XCTUnwrap(observedInventory().containers.first {
+                $0.name == target.resourceIdentifier && UUID(uuidString: $0.runtimeID) == target.runtimeInstanceUUID
+            })
+            XCTAssertEqual(container.lifecycle, .running)
+            XCTAssertEqual(container.ownership, target.expectedOwnership)
+            XCTAssertEqual(request.payload.arguments, ["/bin/true"])
+            XCTAssertNil(request.mutationContext)
+            probedInstances.append(target.runtimeInstanceUUID)
+            return try reply(request, result: ContainerizationHelperExecProbeResult(runtimeInstanceUUID: target.runtimeInstanceUUID, exitCode: 0))
         case .observe:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperObservePayload.self, from: payload)
             return try reply(request, result: ContainerizationHelperObservation(inventory: observedInventory()))
         case .localImageEvidence:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperImageRequest.self, from: payload)
-            XCTAssertEqual(request.payload.reference, evidence.reference)
-            return try reply(request, result: ContainerizationHelperImageEvidence(evidence))
+            let image = [evidence, tagEvidence].compactMap { $0 }.first(where: { $0.reference == request.payload.reference })
+            return try reply(request, result: ContainerizationHelperImageEvidence(XCTUnwrap(image)))
         case .create:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperCreatePayload.self, from: payload)
             let action = request.payload
             XCTAssertEqual(lifecycle, .stopped)
             XCTAssertNil(candidate)
+            if let observe = beforeCreate {
+                beforeCreate = nil
+                try await observe()
+            }
             let labels = Dictionary(uniqueKeysWithValues: action.labels.map { ($0.key, $0.value) })
             let ownership = try XCTUnwrap(RuntimeManagedResourceIdentity.ownershipEvidence(from: labels, expectedProviderID: .appleContainerization))
             candidate = RuntimeInventoryContainer(runtimeID: UUID().uuidString.lowercased(), name: action.resourceIdentifier,

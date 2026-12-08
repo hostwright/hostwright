@@ -27,6 +27,7 @@ struct DaemonClusterDrainAdmission: Sendable {
         let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
         let destinationPlans: [DaemonClusterDrainDestinationPlan]
         let placementMapSHA256: String
+        let controlManifestPath: String?
 
         func sha256() throws -> String {
             SHA256.hash(data: try ControlPlaneCanonicalJSON.encode(self)).map { String(format: "%02x", $0) }.joined()
@@ -73,6 +74,8 @@ struct DaemonClusterDrainAdmission: Sendable {
         let sourceStop: DaemonClusterDrainSourcePlan?
         let destinationPlans: [DaemonClusterDrainDestinationPlan]
         let drainPlanSHA256: String?
+        let lostSourceHeartbeatAtMilliseconds: Int64?
+        let retainedOnIsolatedSource: [ClusterReplicaPlacement]?
 
         var blocked: Bool { drainPlanSHA256 == nil }
 
@@ -80,7 +83,8 @@ struct DaemonClusterDrainAdmission: Sendable {
             node: UUID, entry: ClusterInitialUpJournal.Entry, wave: ClusterDisruptionWave? = nil, stateful: [String] = [],
             destinations: [DaemonClusterDrainDestinationPlanner.Move] = [], heldForDestination: [DaemonClusterDrainDestinationPlanner.Held] = [],
             sourceStop: DaemonClusterDrainSourcePlan? = nil, destinationPlans: [DaemonClusterDrainDestinationPlan] = [],
-            drainPlanSHA256: String? = nil, unplannedNodes: [UUID]? = nil
+            drainPlanSHA256: String? = nil, unplannedNodes: [UUID]? = nil,
+            lostSourceHeartbeatAtMilliseconds: Int64? = nil, retainedOnIsolatedSource: [ClusterReplicaPlacement]? = nil
         ) {
             nodeUUID = node
             projectUUID = entry.projectUUID
@@ -96,7 +100,16 @@ struct DaemonClusterDrainAdmission: Sendable {
             self.sourceStop = sourceStop
             self.destinationPlans = destinationPlans
             self.drainPlanSHA256 = drainPlanSHA256
+            self.lostSourceHeartbeatAtMilliseconds = lostSourceHeartbeatAtMilliseconds
+            self.retainedOnIsolatedSource = retainedOnIsolatedSource
         }
+    }
+
+    private struct ReplacementPlan {
+        let reservation: ClusterInitialUpJournal.ReplacementReservation
+        let inputs: ClusterAssignmentRecoveryInputs
+        let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
+        let participants: [DaemonClusterControlLinks.Link]
     }
 
     private struct ReadinessObservation {
@@ -113,8 +126,14 @@ struct DaemonClusterDrainAdmission: Sendable {
     private let execution: DaemonClusterDrainExecution
     private let dispatch: DaemonClusterWorkerLifecycleDispatch
 
-    init(store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil) {
+    private let controlEnvironment: (@Sendable (String) -> CLIEnvironment)?
+
+    init(
+        store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil,
+        controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil
+    ) {
         self.store = store
+        self.controlEnvironment = controlEnvironment
         reservations = store.schedulerAdmissions
         schedulerNodes = ClusterLifecycleSchedulerNodes(store: store)
         roster = ClusterNodeRepository(store: store)
@@ -123,7 +142,7 @@ struct DaemonClusterDrainAdmission: Sendable {
             repository: ClusterWorkerRemovalRepository(store: store), links: links, auditRecorder: auditRecorder
         )
         self.dispatch = dispatch
-        execution = DaemonClusterDrainExecution(store: store, dispatch: dispatch)
+        execution = DaemonClusterDrainExecution(store: store, dispatch: dispatch, controlEnvironment: controlEnvironment)
     }
 
     func preview(project: UUID, node: UUID, output: CLIOutputFormat, subject: String? = nil) async throws -> CLIRunResult {
@@ -174,6 +193,11 @@ struct DaemonClusterDrainAdmission: Sendable {
         guard placement.projectUUID == project else { throw ClusterAssignmentStateError.invalidBinding }
         let candidates = placement.replicas.filter { $0.nodeUUID == node }
         guard !candidates.isEmpty else { throw ClusterAssignmentStateError.invalidBinding }
+        let liveSource = try? liveLink(node, authority: authority)
+        if liveSource == nil, let loss = try journal.replacementLoss(entry, source: node, authority: authority) {
+            let (report, _) = try await planIsolatedSource(entry, loss: loss, manifest: manifest, placement: placement, authority: authority)
+            return (report, nil)
+        }
         let planner = try ClusterDisruptionPlanner(
             manifest: manifest, placements: placement, controlNodeUUID: authority.controlNodeUUID, mode: .drain(nodeUUID: node)
         )
@@ -185,7 +209,7 @@ struct DaemonClusterDrainAdmission: Sendable {
         } catch ClusterDisruptionPlanningError.statefulDrainBlocked(let services) {
             return (Report(node: node, entry: entry, stateful: services), nil)
         }
-        guard let source = try? liveLink(node, authority: authority) else {
+        guard let source = liveSource else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "Drain preview requires the source worker's current enrolled link.")
         }
         let wave: ClusterDisruptionWave
@@ -204,9 +228,13 @@ struct DaemonClusterDrainAdmission: Sendable {
                 orderedCandidates: candidates, freshAvailable: available, disruptionsInFlight: [], promotedReplacements: []
             )
         }
-        let destinations = try planDestinations(for: wave, project: placement, source: node, entry: entry, manifest: manifest, authority: authority)
+        let control = authority.controlNodeUUID
+        let controlPath = controlEnvironment != nil && entry.assignments[control] == nil ? entry.options.sourceManifestPath : nil
+        let destinations = try planDestinations(admitted: wave.admitted, project: placement, source: node, entry: entry,
+            manifest: manifest, authority: authority, allowControl: controlPath != nil)
         let moved = Set(destinations.moves.map(\.source))
         let plannedNodes = Set(destinations.moves.map(\.destination.nodeUUID))
+        let destinationControlPath = plannedNodes.contains(control) ? controlPath : nil
         let retainedNodes = Set(placement.replicas.filter { !moved.contains($0) }.map(\.nodeUUID)).subtracting(plannedNodes).subtracting([node])
         let unplanned = retainedNodes.filter { (try? liveLink($0, authority: authority)) == nil }
         guard !moved.isEmpty, unplanned.isEmpty else {
@@ -232,9 +260,25 @@ struct DaemonClusterDrainAdmission: Sendable {
         let preparedDestinations: [DaemonClusterDrainDestinationPlan.Prepared]
         if let preparedSource {
             do {
+                let planControl: ((ClusterWorkerPlanSliceRequest) throws -> String)?
+                if let controlEnvironment, let destinationControlPath {
+                    let local = ClusterWorkerLifecyclePlanning(environment: controlEnvironment(entry.options.subject))
+                    planControl = { request in
+                        try authorize()
+                        guard let offer = request.offer else { throw ClusterAssignmentStateError.invalidBinding }
+                        let options = LifecycleCLIOptions(command: .up, manifestPath: destinationControlPath, dryRun: true,
+                            timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+                        let plan = try local.previewControlUp(options: options, offer: offer, operationUUID: request.operationUUID,
+                            assignmentGenerations: request.assignmentGenerations, authority: authority)
+                        try authorize()
+                        return plan.planSHA256
+                    }
+                } else {
+                    planControl = nil
+                }
                 preparedDestinations = try await DaemonClusterDrainDestinationPlan.preview(
-                    moves: destinations.moves, source: preparedSource, entry: entry, manifest: manifest, authority: authority, store: store,
-                    link: { try liveLink($0, authority: authority) }, planRemote: planRemote
+                    moves: destinations.moves, source: preparedSource.proposal, entry: entry, manifest: manifest, authority: authority, store: store,
+                    link: { try liveLink($0, authority: authority) }, planRemote: planRemote, planControl: planControl
                 )
             } catch is CancellationError {
                 throw CancellationError()
@@ -243,9 +287,10 @@ struct DaemonClusterDrainAdmission: Sendable {
                     code: .daemonConflict, message: "The destination worker refused the drain plan (\(refusal.reason.rawValue))."
                 )
             } catch {
-                throw HostwrightDiagnostic(code: .daemonConflict, message: "A destination worker could not verify its drain plan.")
+                throw HostwrightDiagnostic(code: .daemonConflict, message: "A destination node could not verify its drain plan.")
             }
-            let refreshed = try planDestinations(for: wave, project: placement, source: node, entry: entry, manifest: manifest, authority: authority)
+            let refreshed = try planDestinations(admitted: wave.admitted, project: placement, source: node, entry: entry,
+                manifest: manifest, authority: authority, allowControl: controlPath != nil)
             guard refreshed == destinations else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "Destination worker admission changed while verifying the drain plans.")
             }
@@ -290,7 +335,7 @@ struct DaemonClusterDrainAdmission: Sendable {
                 sourceNodeUUID: node, sourceStop: prepared.plan, sourceBinding: prepared.binding, sourceServerSHA256: sourceLeaf,
                 destinationBindings: confirmedDestinations, retainedPeers: peers.isEmpty ? nil : peers,
                 delegatedImageTrust: delegatedImageTrust, destinationPlans: destinationPlans,
-                placementMapSHA256: prepared.inputs.placementMapSHA256
+                placementMapSHA256: prepared.inputs.placementMapSHA256, controlManifestPath: destinationControlPath
             ).sha256()
         }
         let report = Report(
@@ -317,17 +362,138 @@ struct DaemonClusterDrainAdmission: Sendable {
         let reservation = ClusterInitialUpJournal.DrainReservation(
             confirmation: digest, destinationPlanSHA256: standard.clusterPlanSHA256, previousOperation: entry.operationUUID,
             source: node, sourceOperation: preparedSource.plan.operationUUID, sourceBinding: preparedSource.binding,
-            sourceServerSHA256: sourceLeaf, destinationOperation: destinationOperation, destinations: confirmedDestinations, peers: peers
+            sourceServerSHA256: sourceLeaf, destinationOperation: destinationOperation, destinations: confirmedDestinations, peers: peers,
+            controlManifestPath: destinationControlPath
         )
         return (report, Approval(reservation: reservation, previous: entry, inputs: preparedSource.inputs,
                                  delegatedImageTrust: delegatedImageTrust, authority: authority))
     }
 
+    func reserveAutomaticReplacement(
+        project: UUID, authority: ClusterWorkerRemovalAuthority
+    ) async throws -> ClusterInitialUpJournal.SavedReplacement? {
+        guard let entry = try journal.load(project: project), entry.options.matches(authority) else { return nil }
+        let manifest = try ManifestValidator.validated(entry.inputs.canonicalManifest)
+        let placement = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(entry.inputs.canonicalPlacementMapJSON.utf8))
+        for node in entry.assignments.keys.sorted(by: { $0.uuidString < $1.uuidString }) {
+            try Task.checkCancellation()
+            guard dispatch.links.link(for: node) == nil,
+                  let loss = try journal.replacementLoss(entry, source: node, authority: authority) else { continue }
+            let (_, plan) = try await planIsolatedSource(entry, loss: loss, manifest: manifest, placement: placement, authority: authority)
+            guard let plan else { continue }
+            return try dispatch.links.recordWhileSourceAbsent(node, requiring: plan.participants) {
+                try journal.reserveReplacement(plan.reservation, inputs: plan.inputs, previous: entry,
+                                               delegatedImageTrust: plan.delegatedImageTrust, authority: authority)
+            }
+        }
+        return nil
+    }
+
+    private func planIsolatedSource(
+        _ entry: ClusterInitialUpJournal.Entry, loss: ClusterInitialUpJournal.ReplacementLoss, manifest: HostwrightManifest,
+        placement: ClusterPlacementMap, authority: ClusterWorkerRemovalAuthority
+    ) async throws -> (Report, ReplacementPlan?) {
+        let source = loss.source
+        let control = authority.controlNodeUUID
+        let controlPath = controlEnvironment != nil && entry.assignments[control] == nil ? entry.options.sourceManifestPath : nil
+        let candidates = try placement.isolatedReplacementCandidates(manifest: manifest, source: source, control: authority.controlNodeUUID)
+        let selection = try planDestinations(admitted: candidates, project: placement, source: source,
+                                             entry: entry, manifest: manifest, authority: authority, allowControl: controlPath != nil)
+        let planned = Set(selection.moves.map(\.source))
+        let closed = try placement.isolatedReplacementCandidates(
+            manifest: manifest, source: source, control: authority.controlNodeUUID, proposed: planned
+        )
+        let movable = Set(closed)
+        let moves = selection.moves.filter { movable.contains($0.source) }
+        let retained = placement.replicas.filter { $0.nodeUUID == source && !movable.contains($0) }
+        var destinations: [DaemonClusterDrainDestinationPlan.Prepared] = []
+        var plan: ReplacementPlan?
+        if !moves.isEmpty {
+            let destinationNodes = Set(moves.map(\.destination.nodeUUID))
+            let metadata = selection.pins.filter { destinationNodes.contains($0.nodeUUID) }.map(\.metadata)
+            let proposed = try DaemonClusterDrainSourcePlan.proposal(
+                moves: moves, placement: placement, destinationMetadata: metadata, manifest: manifest, entry: entry, source: source,
+                authority: authority, operationKind: "cluster-isolated-replacement-stop"
+            )
+            let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: proposed.placement, controlNodeUUID: authority.controlNodeUUID)
+            let edges = graph.dependencies.filter { $0.dependent.nodeUUID != $0.prerequisite.nodeUUID }
+            let peers = Set(proposed.placement.replicas.map(\.nodeUUID)).subtracting(destinationNodes).subtracting([source])
+            let participantNodes = destinationNodes.union(peers)
+            // A destination cannot obtain readiness from a worker that has not adopted the replacement.
+            if edges.allSatisfy({ $0.dependent.nodeUUID != source && $0.prerequisite.nodeUUID != source }),
+               let participants = try? participantNodes.subtracting([control]).map({ try liveLink($0, authority: authority) }) {
+                let requireLoss: @Sendable () throws -> Void = {
+                    try Task.checkCancellation()
+                    guard try journal.replacementLoss(entry, source: source, authority: authority) == loss,
+                          dispatch.links.link(for: source) == nil else { throw ClusterAssignmentStateError.staleAssignment }
+                }
+                let planControl: ((ClusterWorkerPlanSliceRequest) throws -> String)?
+                if let controlEnvironment, let controlPath, destinationNodes.contains(control) {
+                    let local = ClusterWorkerLifecyclePlanning(environment: controlEnvironment(entry.options.subject))
+                    planControl = { request in
+                        try requireLoss()
+                        guard let offer = request.offer else { throw ClusterAssignmentStateError.invalidBinding }
+                        let options = LifecycleCLIOptions(command: .up, manifestPath: controlPath, dryRun: true,
+                            timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+                        let plan = try local.previewControlUp(options: options, offer: offer, operationUUID: request.operationUUID,
+                            assignmentGenerations: request.assignmentGenerations, authority: authority)
+                        try requireLoss()
+                        return plan.planSHA256
+                    }
+                } else {
+                    planControl = nil
+                }
+                let planRemote: (ClusterWorkerPlanSliceRequest, DaemonClusterControlLinks.Link) async throws -> String = { request, link in
+                    try await dispatch.planRemoteSlice(request, on: link, authority: authority, subject: entry.options.subject,
+                        timeout: .seconds(5), authorize: requireLoss)
+                }
+                destinations = try await DaemonClusterDrainDestinationPlan.preview(
+                    moves: moves, source: proposed, entry: entry, manifest: manifest, authority: authority, store: store,
+                    link: { try liveLink($0, authority: authority) }, planRemote: planRemote, planControl: planControl
+                )
+                let refreshed = try planDestinations(admitted: candidates, project: placement, source: source,
+                    entry: entry, manifest: manifest, authority: authority, allowControl: controlPath != nil)
+                guard refreshed == selection, dispatch.links.areCurrent(participants),
+                      let operation = destinations.first?.plan.operationUUID else {
+                    throw HostwrightDiagnostic(code: .daemonConflict, message: "Destination admission changed during replacement preview.")
+                }
+                let preparedPeers = try await DaemonClusterDrainDestinationPlan.previewRetainedPeers(peers, operation: operation,
+                    inputs: proposed.offer.inputs, entry: entry, link: { try liveLink($0, authority: authority) }, planRemote: planRemote)
+                let references = try (destinations.map { ($0.plan.nodeUUID, $0.binding) } + preparedPeers.map { ($0.node, $0.binding) }).map {
+                    try ClusterNodePlanReference(nodeUUID: $0.0, assignmentGeneration: $0.1.generation, nodePlanSHA256: $0.1.nodePlanSHA256)
+                }
+                let commitment = try ClusterPlanCommitment(nodePlans: references, crossNodeDependencyEdges: Array(edges))
+                let targets = try destinations.map { destination in
+                    guard let pin = selection.pins.first(where: { $0.nodeUUID == destination.plan.nodeUUID }) else {
+                        throw ClusterAssignmentStateError.staleAssignment
+                    }
+                    return ClusterInitialUpJournal.ReplacementReservation.Destination(node: destination.plan.nodeUUID,
+                        binding: destination.binding, serverSHA256: destination.serverSHA256, pin: pin.placement)
+                }
+                let trust = Dictionary(uniqueKeysWithValues: destinations.compactMap { target in
+                    target.imageTrust.map { (target.plan.nodeUUID.uuidString.lowercased(), $0) }
+                })
+                plan = ReplacementPlan(reservation: .init(loss: loss, sourceAssignment: proposed.offer.assignmentUUID,
+                    sourceFence: proposed.offer.fencingToken, sourceOperation: proposed.operation, destinationOperation: operation,
+                    destinationPlanSHA256: commitment.clusterPlanSHA256, destinations: targets, peers: preparedPeers,
+                    controlManifestPath: destinationNodes.contains(control) ? controlPath : nil),
+                    inputs: proposed.offer.inputs, delegatedImageTrust: trust.isEmpty ? nil : trust, participants: participants)
+            }
+        }
+        guard try journal.replacementLoss(entry, source: source, authority: authority) == loss,
+              (try? liveLink(source, authority: authority)) == nil else {
+            throw HostwrightDiagnostic(code: .daemonConflict, message: "Worker loss evidence changed during replacement preview.")
+        }
+        return (Report(node: source, entry: entry, destinations: moves, heldForDestination: selection.held,
+                       destinationPlans: destinations.map(\.plan), lostSourceHeartbeatAtMilliseconds: loss.heartbeatAtMilliseconds,
+                       retainedOnIsolatedSource: retained), plan)
+    }
+
     private func planDestinations(
-        for wave: ClusterDisruptionWave, project: ClusterPlacementMap, source: UUID, entry: ClusterInitialUpJournal.Entry,
-        manifest: HostwrightManifest, authority: ClusterWorkerRemovalAuthority
+        admitted: [ClusterReplicaPlacement], project: ClusterPlacementMap, source: UUID, entry: ClusterInitialUpJournal.Entry,
+        manifest: HostwrightManifest, authority: ClusterWorkerRemovalAuthority, allowControl: Bool = false
     ) throws -> DestinationSelection {
-        guard !wave.admitted.isEmpty else { return DestinationSelection(moves: [], held: [], pins: []) }
+        guard !admitted.isEmpty else { return DestinationSelection(moves: [], held: [], pins: []) }
         guard let identity = try roster.localControlIdentity(), identity.nodeUUID == authority.controlNodeUUID else {
             throw ClusterAssignmentStateError.invalidAuthority
         }
@@ -340,11 +506,12 @@ struct DaemonClusterDrainAdmission: Sendable {
                   let link = try? liveLink(node.nodeID, authority: authority) else { return nil }
             return (node.nodeID, link.id)
         })
-        let candidateNodes = Set(live.keys)
+        var candidateNodes = Set(live.keys)
+        if allowControl { candidateNodes.insert(authority.controlNodeUUID) }
         let occupancy = try journal.placementUsage(on: candidateNodes, excluding: project.projectUUID, authority: authority)
         let active = try reservations.activeReservations().filter { candidateNodes.contains($0.nodeID) }
         let chosen = try DaemonClusterDrainDestinationPlanner.plan(
-            manifest: manifest, entry: entry, placement: project, admitted: wave.admitted,
+            manifest: manifest, entry: entry, placement: project, admitted: admitted,
             nodes: snapshot.input.nodes.filter { candidateNodes.contains($0.nodeID) },
             otherProjects: occupancy, reservations: active, runReservations: snapshot.runReservations
         )
@@ -359,7 +526,7 @@ struct DaemonClusterDrainAdmission: Sendable {
         }
         let destinations = Set(chosen.moves.map(\.destination.nodeUUID)).sorted { $0.uuidString < $1.uuidString }
         let pins = try destinations.map { node in
-            guard try liveLink(node, authority: authority).id == live[node],
+            guard try node == authority.controlNodeUUID || liveLink(node, authority: authority).id == live[node],
                   let latest = try roster.load(nameOrUUID: node.uuidString),
                   let capacity = snapshot.reports[node], let metadata = snapshot.metadataDigests[node],
                   ClusterLifecycleSchedulerNodes.exclusionReason(latest) == nil, latest.capacity == capacity,
@@ -457,6 +624,9 @@ struct DaemonClusterDrainAdmission: Sendable {
             }
             lines += report.heldForDestination.map {
                 "Held \($0.replica.serviceName)[\($0.replica.replicaIndex)] because no current enrolled worker can admit it."
+            }
+            if report.lostSourceHeartbeatAtMilliseconds != nil {
+                lines.append("The source worker is isolated. This preview describes possible replacement placements.")
             }
             lines += report.statefulServices.map { "Held \($0) because it uses storage, credentials, or host access tied to its node." }
             if let unplanned = report.unplannedNodes {

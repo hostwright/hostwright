@@ -53,6 +53,15 @@ final class DaemonClusterControlLinks: Sendable {
         }
     }
 
+    func recordWhileSourceAbsent<Result>(
+        _ source: UUID, requiring participants: [Link], _ record: () throws -> Result
+    ) rethrows -> Result? {
+        try links.withLock { current in
+            guard current[source] == nil, Self.areCurrent(participants, in: current) else { return nil }
+            return try record()
+        }
+    }
+
     private static func areCurrent(_ candidates: [Link], in current: [UUID: Link]) -> Bool {
         candidates.allSatisfy { link in
             current[link.target.nodeUUID]?.id == link.id && (try? link.session.requireUnfenced()) != nil

@@ -42,11 +42,11 @@ package struct ClusterDisruptionDispatch: Codable, Equatable, Sendable {
 package struct ClusterDisruptionObservation: Sendable {
     package let fact: ClusterDependencyFact
     package let assignment: ClusterAssignmentBinding
-    package let serverSHA256: String
+    package let serverSHA256: String?
     package let receivedAtMilliseconds: Int64
 
     package init(fact: ClusterDependencyFact, assignment: ClusterAssignmentBinding,
-                 serverSHA256: String, receivedAtMilliseconds: Int64) {
+                 serverSHA256: String?, receivedAtMilliseconds: Int64) {
         self.fact = fact
         self.assignment = assignment
         self.serverSHA256 = serverSHA256
@@ -81,7 +81,8 @@ package struct ClusterDisruptionPermitRepository: Sendable {
         id: UUID, target: ClusterDependencyTarget, operation: ClusterInitialUpJournal.Entry,
         authority: ClusterWorkerRemovalAuthority, observations: [ClusterDisruptionObservation], now: Date
     ) throws -> ClusterDisruptionPermit {
-        try withScope(operation, authority: authority, now: now) { scope, timestamp, connection in
+        guard target.nodeUUID != authority.controlNodeUUID else { throw ClusterDisruptionPermitError.invalidScope }
+        return try withScope(operation, authority: authority, now: now) { scope, timestamp, connection in
             let permit = try scope.permit(id: id, target: target)
             let rows = try rows(in: scope, on: connection)
             if let row = rows.first(where: { $0.permit.id == id || $0.permit.target == target }) {
@@ -109,7 +110,7 @@ package struct ClusterDisruptionPermitRepository: Sendable {
         replacing previousResource: UUID, with replacementResource: UUID,
         observations: [ClusterDisruptionObservation], now: Date
     ) throws -> ClusterDisruptionDispatch {
-        guard previousResource != replacementResource else {
+        guard previousResource != replacementResource, permit.target.nodeUUID != authority.controlNodeUUID else {
             throw ClusterDisruptionPermitError.invalidScope
         }
         return try withScope(operation, authority: authority, now: now) { scope, timestamp, connection in
@@ -152,6 +153,9 @@ package struct ClusterDisruptionPermitRepository: Sendable {
     ) throws {
         let dispatch = receipt.dispatch
         let proof = receipt.replacement
+        guard dispatch.permit.target.nodeUUID != authority.controlNodeUUID else {
+            throw ClusterDisruptionPermitError.invalidScope
+        }
         try withScope(operation, authority: authority, now: now) { scope, timestamp, connection in
             guard let row = try rows(in: scope, on: connection).first(where: { $0.dispatch == dispatch }),
                   proof.assignment == dispatch.permit.assignment, receipt.retiredResourceUUID == dispatch.previousResourceUUID,
@@ -272,7 +276,7 @@ package struct ClusterDisruptionPermitRepository: Sendable {
         return observed
     }
 
-    private func requireAvailability(
+    func requireAvailability(
         _ target: ClusterDependencyTarget, scope: Scope, rows: [Row], facts: [UUID: ClusterDependencyFact]
     ) throws {
         guard let service = scope.placements[target.placementID]?.service, service.update.strategy == .rolling,
@@ -304,6 +308,7 @@ package struct ClusterDisruptionPermitRepository: Sendable {
         var facts: [UUID: ClusterDependencyFact] = [:]
         var resources: Set<UUID> = []
         var leaves: [UUID: String] = [:]
+        let dependencyFacts = ClusterDependencyFactRepository(store: store)
         for observation in observations {
             let fact = observation.fact
             let target = fact.target
@@ -319,30 +324,33 @@ package struct ClusterDisruptionPermitRepository: Sendable {
                   fact.observedAtMilliseconds >= timestamp - ClusterDependencyFactRepository.maximumReadyAgeMilliseconds else {
                 throw ClusterDisruptionPermitError.invalidObservation
             }
+            if target.nodeUUID == authority.controlNodeUUID {
+                let local = try dependencyFacts.load(target: target, operation: scope.operation.operationUUID, on: connection)
+                guard observation.serverSHA256 == nil, local?.fact == fact,
+                      let receivedAt = local?.receivedAt, receivedAt <= observation.receivedAtMilliseconds else {
+                    throw ClusterDisruptionPermitError.invalidObservation
+                }
+                try requireCurrentGeneration(target, on: connection)
+                continue
+            }
+            guard let serverSHA256 = observation.serverSHA256 else { throw ClusterDisruptionPermitError.invalidObservation }
             if let leaf = leaves[target.nodeUUID] {
-                guard observation.serverSHA256 == leaf else { throw ClusterDisruptionPermitError.invalidObservation }
+                guard serverSHA256 == leaf else { throw ClusterDisruptionPermitError.invalidObservation }
                 continue
             }
             try ClusterWorkerRemovalRepository.requireActiveWorker(
-                target.nodeUUID, authority: authority, presentedLeaf: .server(observation.serverSHA256),
+                target.nodeUUID, authority: authority, presentedLeaf: .server(serverSHA256),
                 nowMilliseconds: timestamp, on: connection
             )
             try requireCurrentGeneration(target, on: connection)
-            leaves[target.nodeUUID] = observation.serverSHA256
+            leaves[target.nodeUUID] = serverSHA256
         }
         return facts
     }
 
     func requireCurrentGeneration(_ target: ClusterDependencyTarget, on connection: SQLiteConnection) throws {
-        let keys = [key(target.projectUUID), key(target.nodeUUID)]
-        let row = try connection.query("""
-            SELECT MAX(generation) FROM (
-                SELECT generation FROM cluster_assignments WHERE project_uuid = ? AND node_uuid = ?
-                UNION ALL SELECT generation FROM cluster_recovery_generation_floors WHERE project_uuid = ? AND node_uuid = ?
-                UNION ALL SELECT generation FROM cluster_superseded_stops WHERE project_uuid = ? AND source_node_uuid = ?
-            )
-            """, bindings: keys + keys + keys)
-        guard row == [[String(target.assignmentGeneration)]] else {
+        guard try ClusterInitialUpJournal.latestAssignmentGeneration(project: target.projectUUID, node: target.nodeUUID, on: connection)
+                == target.assignmentGeneration else {
             throw ClusterDisruptionPermitError.invalidObservation
         }
     }
@@ -400,8 +408,7 @@ package struct ClusterDisruptionPermitRepository: Sendable {
         let placements: [UUID: (target: ClusterDependencyTarget, service: HostwrightService)]
 
         init(_ operation: ClusterInitialUpJournal.Entry) throws {
-            guard operation.assignments[operation.options.controlNodeUUID] == nil,
-                  operation.outcomes.values.allSatisfy({ $0.status == .executed }) else {
+            guard operation.outcomes.values.allSatisfy({ $0.status == .executed }) else {
                 throw ClusterDisruptionPermitError.invalidScope
             }
             let manifest = try ManifestValidator.validated(operation.inputs.canonicalManifest)

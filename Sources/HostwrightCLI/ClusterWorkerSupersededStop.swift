@@ -88,8 +88,9 @@ package struct ClusterWorkerSupersededStop: Sendable {
         guard let assignment = try journal.current(project: offer.projectUUID), assignment.binding == binding else {
             throw ClusterAssignmentStateError.staleAssignment
         }
+        let source = try journal.predecessorForSupersededStop(successor: assignment, authority: authority)
         let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
-        let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment) {
+        let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment, source: source) {
             try validate()
             try journal.requireCurrent(assignment, authority: authority)
         }

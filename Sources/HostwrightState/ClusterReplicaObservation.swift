@@ -6,6 +6,7 @@ package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
         package enum Readiness: String, Codable, Sendable {
             case nativeHealth = "native-health"
             case runningWithoutHealthChecks = "running-without-health-checks"
+            case configuredProbe = "configured-probe"
         }
 
         package let lifecycle: RuntimeInventoryLifecycleState
@@ -49,6 +50,10 @@ package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
             return observation.health.availability == .available && observation.health.state == .healthy
         case .runningWithoutHealthChecks:
             return [.notConfigured, .unsupported].contains(observation.health.availability) && observation.health.state == nil
+        case .configuredProbe:
+            return observation.runtimeInstanceUUID != nil && observation.health.state != .unhealthy &&
+                (observation.health.availability == .available && observation.health.state == .healthy ||
+                    [.notConfigured, .unsupported].contains(observation.health.availability) && observation.health.state == nil)
         }
     }
 }

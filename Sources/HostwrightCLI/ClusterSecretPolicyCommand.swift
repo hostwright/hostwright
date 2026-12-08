@@ -8,6 +8,8 @@ extension CLICommand {
         case "init": return try ClusterInitCommand.parse(arguments: arguments)
         case "events": return try eventsCommand(arguments: Array(arguments.dropFirst()), clusterOnly: true)
         case "recover": return try clusterRecoveryStatusCommand(arguments: arguments)
+        case "policy" where arguments.dropFirst(2).first == "auto-replacement":
+            return .clusterAutoReplacementPolicy(try ClusterAutoReplacementPolicyOptions.parse(arguments))
         case "policy": return .clusterSecretPolicy(try ClusterSecretPolicyOptions.parse(arguments))
         default: throw CLIUsageError("Use cluster init, cluster events, cluster recover, or cluster policy.")
         }

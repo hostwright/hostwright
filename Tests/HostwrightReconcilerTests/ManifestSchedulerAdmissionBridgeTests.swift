@@ -35,6 +35,16 @@ final class ManifestSchedulerAdmissionBridgeTests: XCTestCase {
                     .unsupportedRuntimeClaims([field])
                 )
             }
+            if field == "scheduling.disruption" {
+                let admitted = try ManifestSchedulerAdmissionBridge.admit(
+                    manifest: manifest, subjectID: "owner", clusterDisruptionValidated: true
+                )
+                XCTAssertNotNil(admitted.first?.disruptionBudget)
+            } else {
+                XCTAssertThrowsError(try ManifestSchedulerAdmissionBridge.admit(
+                    manifest: manifest, subjectID: "owner", clusterDisruptionValidated: true
+                ))
+            }
         }
     }
 

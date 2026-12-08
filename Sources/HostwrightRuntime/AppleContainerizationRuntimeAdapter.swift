@@ -50,6 +50,10 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         try await translate { try await client.observe() }
     }
 
+    package func probeExec(_ probe: ContainerizationHelperExecProbeRequest, expectedCapabilitySHA256: String) async throws -> Int32 {
+        try await translate { try await client.probeExec(probe, expectedCapabilitySHA256: expectedCapabilitySHA256) }
+    }
+
     package func passiveInventory(expectedCapabilitySHA256: String) async throws -> RuntimeInventory {
         try await translate { try await client.observePassive(expectedCapabilitySHA256: expectedCapabilitySHA256) }
     }
@@ -185,7 +189,10 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                 throw RuntimeAdapterError.commandRejected(classification: .mutating,
                     message: "Containerization requires explicit positive CPU and memory limits within SDK bounds.")
             }
-            try RuntimeCreateSubsetPolicy.validate(service, providerID: .appleContainerization, clusterNodeUUID: context.clusterNodeUUID)
+            let allowsNativeExecProbes = service.probes.configuredKinds.isEmpty ? false
+                : ContainerizationHelperExecProbeRequest.isSupported(by: try await capabilitySnapshot())
+            try RuntimeCreateSubsetPolicy.validate(service, providerID: .appleContainerization, clusterNodeUUID: context.clusterNodeUUID,
+                                                   allowsNativeExecProbes: allowsNativeExecProbes)
             let image = try await localImageEvidence(for: service.image)
             if let lock = service.imageLock {
                 do {

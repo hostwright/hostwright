@@ -25,7 +25,15 @@ package actor ClusterAssignedLiveReadiness {
 
     package init(store: SQLiteStateStore) {
         self.init(store: store, nowMilliseconds: { Int64(Date().timeIntervalSince1970 * 1_000) }) { binding, context, request in
-            await LifecycleProbeExecutor(binding: binding, desiredService: context.desired, capabilitySnapshot: context.capability)
+            if let helper = context.runtime as? AppleContainerizationRuntimeAdapter,
+               ContainerizationHelperExecProbeRequest.isSupported(by: context.capability),
+               let instance = UUID(uuidString: context.native.runtimeID) {
+                return await ContainerizationLifecycleProbeExecutor(adapter: helper, capability: context.capability,
+                    target: .init(resourceIdentifier: binding.resourceIdentifier, runtimeInstanceUUID: instance,
+                                  expectedOwnership: binding.ownershipEvidence), desired: context.desired,
+                    nowMilliseconds: { Int64(Date().timeIntervalSince1970 * 1_000) }).executeProbe(request)
+            }
+            return await LifecycleProbeExecutor(binding: binding, desiredService: context.desired, capabilitySnapshot: context.capability)
                 .executeProbe(request)
         }
     }
@@ -56,10 +64,11 @@ package actor ClusterAssignedLiveReadiness {
         }
         try RuntimeProbeValidator.validate(probe, declaredContainerPorts: Set(context.desired.ports.map(\.containerPort)))
         let started = nowMilliseconds()
-        if probes.startup != nil || probe.startPeriodSeconds > 0 {
-            let saved = try LifecycleProbeCheckpointStore(store: store).loadLatest(
-                groupID: context.groupID, resourceIdentifier: binding.resourceIdentifier
-            )
+        // Exact rollout promotion already requires the startup gate and start period.
+        if !context.promoted && (probes.startup != nil || probe.startPeriodSeconds > 0) {
+            let nativeUUID = context.capability.descriptor.providerID == .appleContainerization ? UUID(uuidString: context.native.runtimeID) : nil
+            let saved = try LifecycleProbeCheckpointStore(store: store).loadLatest(groupID: context.groupID,
+                resourceIdentifier: binding.resourceIdentifier, nativeInstanceUUID: nativeUUID)
             if probes.startup != nil, saved?.state(for: .startup)?.phase != .succeeded { return false }
             if probe.startPeriodSeconds > 0 {
                 guard let launched = saved?.startedAtMilliseconds, launched <= started,
@@ -69,7 +78,8 @@ package actor ClusterAssignedLiveReadiness {
 
         let interval = Int64(probe.intervalSeconds) * 1_000
         let previous = samples[key].flatMap { $0.instance == instance ? $0 : nil }
-        if let previous, started < previous.capturedAt + interval { return false }
+        let needsSpacing = context.capability.descriptor.providerID != .appleContainerization || probe.successThreshold > 1
+        if needsSpacing, let previous, started < previous.capturedAt + interval { return false }
         guard inFlight.insert(key).inserted else { return false }
         defer { inFlight.remove(key) }
         let result = await execute(binding, context, .init(

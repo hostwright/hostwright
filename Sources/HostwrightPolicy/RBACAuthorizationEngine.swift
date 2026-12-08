@@ -358,6 +358,11 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
         throw RBACAuthorizationError.invalidTarget
       }
       (resourceKind, verb) = (.cluster, .admin)
+    case "cluster.policy.auto-replacement":
+      guard commandOperation == request.operation, let subcommand,
+        ["status", "enable", "disable"].contains(subcommand), declaredMutation == (subcommand != "status"),
+        project == nil, resource == nil, profileHash == nil else { throw RBACAuthorizationError.invalidTarget }
+      (resourceKind, verb) = (.cluster, .admin)
     case "cluster.policy.secrets":
       guard commandOperation == request.operation, let subcommand, ["allow", "deny"].contains(subcommand),
         declaredMutation == true, project == nil, resource == nil, profileHash == nil else {
@@ -581,7 +586,8 @@ public final class RBACAuthorizationEngine: @unchecked Sendable {
   ) throws -> RBACDecision {
     let roles = Dictionary(uniqueKeysWithValues: snapshot.roles.map { ($0.roleID, $0) })
     guard roles.count == snapshot.roles.count else { throw RBACAuthorizationError.invalidPolicyState }
-    let requiresGlobalGrant = operation == "cluster.policy.secrets" && target.projectIdentifier == nil
+    let requiresGlobalGrant = operation == "cluster.policy.auto-replacement"
+      || (operation == "cluster.policy.secrets" && target.projectIdentifier == nil)
     func applies(_ rule: RBACRule, outerScope: RBACScope) -> Bool {
       if requiresGlobalGrant && rule.effect == .allow,
         outerScope.kind != .global || rule.scope.kind != .global { return false }

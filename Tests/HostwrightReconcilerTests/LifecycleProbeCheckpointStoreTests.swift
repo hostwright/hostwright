@@ -7,6 +7,24 @@ import XCTest
 @testable import HostwrightState
 
 final class LifecycleProbeCheckpointStoreTests: XCTestCase {
+    func testNativeProbeCheckpointDoesNotTransferToAnotherInstance() throws {
+        let fixture = try ProbeRestartFixture.make()
+        defer { try? fixture.cleanup() }
+        try fixture.writeInFlightCheckpoint()
+        let instance = UUID()
+        let snapshot = RuntimeProbeStateMachine.initialSnapshot(resourceIdentifier: fixture.resourceIdentifier, probes: fixture.probes,
+                                                                startedAtMilliseconds: 1_000)
+        let checkpoints = LifecycleProbeCheckpointStore(store: SQLiteStateStore(path: fixture.databaseURL.path))
+        try checkpoints.save(snapshot, groupID: fixture.groupID, fencingToken: fixture.fence, serviceName: nil,
+                             updatedAt: ISO8601DateFormatter().string(from: Date()), nativeInstanceUUID: instance)
+        let reopened = LifecycleProbeCheckpointStore(store: SQLiteStateStore(path: fixture.databaseURL.path))
+        XCTAssertEqual(try reopened.loadLatest(groupID: fixture.groupID, resourceIdentifier: fixture.resourceIdentifier,
+                                               nativeInstanceUUID: instance), snapshot)
+        XCTAssertNil(try reopened.loadLatest(groupID: fixture.groupID, resourceIdentifier: fixture.resourceIdentifier,
+                                             nativeInstanceUUID: UUID()))
+        XCTAssertNil(try reopened.loadLatest(groupID: fixture.groupID, resourceIdentifier: fixture.resourceIdentifier))
+    }
+
     func testProbeCheckpointResumesAfterIndependentProcessExit() throws {
         let environment = ProcessInfo.processInfo.environment
         if environment[ProbeRestartEnvironment.child] == "1" {

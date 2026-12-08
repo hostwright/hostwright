@@ -65,6 +65,12 @@ final class ClusterDisruptionPermitRepositoryTests: XCTestCase {
             XCTAssertThrowsError(try reopened.complete(wrongReplacement, operation: fixture.operation, authority: fixture.authority, now: later)) {
                 XCTAssertEqual($0 as? ClusterDisruptionPermitError, .completionUnverified)
             }
+            let notReady = try fixture.observation(0, state: .started, resource: fixture.replacement, sequence: 2, offset: 16)
+            let premature = ClusterDisruptionCompletion(dispatch: dispatch, retiredResourceUUID: fixture.resources[0], replacement: notReady)
+            XCTAssertThrowsError(try reopened.complete(premature, operation: fixture.operation, authority: fixture.authority, now: later)) {
+                XCTAssertEqual($0 as? ClusterDisruptionPermitError, .completionUnverified)
+            }
+            XCTAssertEqual(try reopened.unsettled(operation: fixture.operation, authority: fixture.authority, now: later), [.dispatched(dispatch)])
             let completed = ClusterDisruptionCompletion(dispatch: dispatch, retiredResourceUUID: fixture.resources[0], replacement: observed)
             try reopened.complete(completed, operation: fixture.operation, authority: fixture.authority, now: later)
             try reopened.complete(completed, operation: fixture.operation, authority: fixture.authority, now: later.addingTimeInterval(20))
@@ -98,6 +104,13 @@ final class ClusterDisruptionPermitRepositoryTests: XCTestCase {
                 receivedAtMilliseconds: observed[1].receivedAtMilliseconds
             )
             XCTAssertThrowsError(try fixture.reserve(0, observations: [observed[0], wrongLeaf, observed[2]]))
+            let unpinned = ClusterDisruptionObservation(
+                fact: observed[1].fact, assignment: observed[1].assignment, serverSHA256: nil,
+                receivedAtMilliseconds: observed[1].receivedAtMilliseconds
+            )
+            XCTAssertThrowsError(try fixture.reserve(0, observations: [observed[0], unpinned, observed[2]])) {
+                XCTAssertEqual($0 as? ClusterDisruptionPermitError, .invalidObservation)
+            }
             XCTAssertTrue(try fixture.unsettled().isEmpty)
         }
     }
@@ -359,11 +372,11 @@ final class ClusterDisruptionPermitRepositoryTests: XCTestCase {
         func approval(
             for indexes: [Int], desired: String, observations: [ClusterDisruptionObservation], operatorGeneration: Int = 1
         ) throws -> ClusterRollingUpdateApproval {
-            let targets = indexes.map { index in
+            let targets = try indexes.map { index in
                 let observation = observations[index]
                 return ClusterRollingUpdateApproval.Target(
                     placement: .init(serviceName: "web", replicaIndex: index, nodeUUID: nodes[index], epoch: 1),
-                    assignment: observation.assignment, serverSHA256: observation.serverSHA256,
+                    assignment: observation.assignment, serverSHA256: try XCTUnwrap(observation.serverSHA256),
                     workerPlanSHA256: String(repeating: "7", count: 64), previousResourceUUID: resources[index],
                     replacementResourceUUID: index == 0 ? replacement : UUID()
                 )

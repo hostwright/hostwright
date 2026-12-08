@@ -1185,11 +1185,11 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         capabilityDigest: String,
         mutationContext: RuntimeMutationContext?,
         idempotencyKey: String,
-        payload: Payload,
-        minimumTimeoutMilliseconds: Int64 = 0
+        payload: Payload, minimumTimeoutMilliseconds: Int64 = 0, timeoutMilliseconds: Int64? = nil
     ) async throws -> Result {
         let requestID = UUID()
-        let deadline = nowMilliseconds() + max(configuration.requestTimeoutMilliseconds, minimumTimeoutMilliseconds)
+        let timeout = timeoutMilliseconds ?? max(configuration.requestTimeoutMilliseconds, minimumTimeoutMilliseconds)
+        let deadline = nowMilliseconds() + timeout
         let envelope = ContainerizationHelperRequest(
             requestID: requestID,
             operation: operation,

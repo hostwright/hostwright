@@ -156,6 +156,19 @@ extension ClusterInitialUpJournal {
 
     static func projectStatus(project: UUID, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection) throws -> ProjectStatus? {
         try requireAuthority(authority, on: connection)
+        if let saved = try loadReplacement(project: project, authority: authority, on: connection) {
+            let reservation = saved.reservation
+            let bindings = reservation.destinations.map { ($0.node, $0.binding) } + reservation.peers.map { ($0.node, $0.binding) }
+            var nodes = Dictionary(uniqueKeysWithValues: try bindings.map { node, binding in
+                guard let outcome = saved.outcomes[node] else { throw ClusterAssignmentStateError.invalidBinding }
+                return (node, ProjectStatus.Node(binding: binding, operation: reservation.destinationOperation, outcome: outcome.status))
+            })
+            if reservation.retainsSource {
+                let loss = reservation.loss
+                nodes[loss.source] = ProjectStatus.Node(binding: loss.predecessor, operation: loss.previousOperation, outcome: .unreachable)
+            }
+            return ProjectStatus(operation: reservation.destinationOperation, operationKind: "up", inputs: saved.inputs, nodes: nodes)
+        }
         guard let tail = try lifecycleTail(project: project, authority: authority, on: connection) else { return nil }
         let entry = try tail.start?.entry ?? tail.stopped ?? tail.running
         let nodes = Dictionary(uniqueKeysWithValues: try entry.assignments.map { node, binding in

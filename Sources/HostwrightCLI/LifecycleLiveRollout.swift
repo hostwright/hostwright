@@ -139,7 +139,8 @@ extension LifecycleLiveEffects {
         }
         guard let snapshot = try probeStore.loadLatest(
             groupID: context.groupID,
-            resourceIdentifier: node.resourceIdentifier ?? ""
+            resourceIdentifier: node.resourceIdentifier ?? "",
+            nativeInstanceUUID: try await nativeProbeInstance(node: node, context: context, desired: desired)
         ) else {
             throw LifecycleSpecialExecutionError.invalidProbe
         }

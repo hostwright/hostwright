@@ -184,6 +184,14 @@ records `daemon.sleep_wake_resumed`. A fresh heartbeat from the current
 enrolled worker can restore `Ready`. On the control Mac, use
 `hostwright node show build-worker --json` to verify the condition.
 
+For the T3 drill, record the worker's Ready condition and the running replica's
+assignment, placement and resource IDs before sleeping the worker VM. Keep the
+control node running and capture the worker's non-Ready status after the
+configured heartbeat grace period. Wake the guest and record the wake event,
+the fresh heartbeat that restores Ready, and the replica status under the
+same assignment and placement. Use the same signed build on both nodes and
+retain the ordered captures with the tested artifact digest.
+
 If the control Mac is temporarily unreachable, an enrolled worker with current
 credentials can use a verified, persisted assignment to restart a stateless
 replica after the runtime proves its init process exited. Its restart policy
@@ -252,6 +260,28 @@ If a reply is lost, use `retryArguments` to recover the same run.
 Use the Run response's `operationUUID` to find its placement and assignment
 events in `hostwright cluster events --json`. The control records a successful
 completion and its latency when it verifies the cleanup receipt.
+
+## Replace stateless replicas after worker loss
+
+Automatic replacement is off by default. A cluster administrator can enable
+it with `hostwright cluster policy auto-replacement enable` and inspect it with
+`hostwright cluster policy auto-replacement status`.
+
+After the worker passes its heartbeat grace period, the controller can place a
+stateless replica on an enrolled worker with current measured capacity. In a
+two-node cluster, the control node can receive the replica when it has measured
+capacity, the initial Up recorded the manifest path, and the project has no
+existing control assignment. Replicas with storage, secrets, or host access stay
+on their assigned worker. Replicas whose dependencies require the isolated
+worker wait for those dependencies.
+
+Replacement provides at-least-once placement. Two instances can run while the
+source is partitioned. On reconnect, the controller verifies the replacement's
+readiness and fences cleanup of the exact superseded instance. The controller
+resumes saved placement and cleanup after a restart. Disabling replacement
+pauses new starts and allows cleanup with verified destination receipts to
+finish. Run `hostwright node drain <source> --project <uuid> --replacement-plan
+--json` to see destination outcomes and the source stop receipt.
 
 ## Inspect cluster replicas
 

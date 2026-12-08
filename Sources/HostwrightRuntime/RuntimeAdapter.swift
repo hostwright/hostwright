@@ -161,7 +161,8 @@ public enum RuntimeCreateSubsetPolicy {
     public static func validate(
         _ service: DesiredRuntimeService,
         providerID: RuntimeProviderID,
-        clusterNodeUUID: UUID? = nil
+        clusterNodeUUID: UUID? = nil,
+        allowsNativeExecProbes: Bool = false
     ) throws {
         guard clusterNodeUUID == nil || service.imageLock != nil else {
             throw RuntimeAdapterError.commandRejected(
@@ -175,7 +176,7 @@ public enum RuntimeCreateSubsetPolicy {
             return
         }
         if providerID == .appleContainerization {
-            try validateAppleContainerization(service)
+            try validateAppleContainerization(service, allowsNativeExecProbes: allowsNativeExecProbes)
             return
         }
         throw RuntimeAdapterError.mutationUnavailableByPolicy(
@@ -324,16 +325,21 @@ public enum RuntimeCreateSubsetPolicy {
         }
     }
 
-    private static func validateAppleContainerization(_ service: DesiredRuntimeService) throws {
+    private static func validateAppleContainerization(_ service: DesiredRuntimeService, allowsNativeExecProbes: Bool) throws {
         try validateImageLock(
             service,
             providerID: .appleContainerization
         )
+        let probes = service.probes.configuredKinds
+        let qualifiedProbes = allowsNativeExecProbes && probes.allSatisfy { kind in
+            guard kind != .liveness, let probe = service.probes[kind], case .exec(let action) = probe.action else { return false }
+            return ContainerizationHelperExecProbeRequest.validCommand(action.command, timeoutSeconds: probe.timeoutSeconds)
+        }
         guard service.mounts.isEmpty,
               service.ports.isEmpty,
               service.publishedSockets.isEmpty,
               service.healthCheck == nil,
-              service.probes.configuredKinds.isEmpty,
+              probes.isEmpty || qualifiedProbes,
               service.platformOperatingSystem == "linux",
               service.platformArchitecture == "arm64",
               ContainerizationHelperResourceAllocation.isValid(cpuCount: service.cpuCount, memoryBytes: service.memoryBytes),

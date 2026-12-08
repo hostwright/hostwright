@@ -11,6 +11,48 @@ import XCTest
 @testable import HostwrightContainerizationHelper
 
 final class ContainerizationFrameworkBackendTests: XCTestCase {
+    func testWorkloadProbeRequiresTheExactRunningInstanceAndFence() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state", isDirectory: true))
+        let driver = RecordingContainerizationDriver()
+        let backend = try ContainerizationFrameworkBackend(snapshot: snapshot(), store: store, driver: driver)
+        let context = mutationContext()
+        let create = try createRequest(context: context)
+        _ = try await backend.create(create, context: context)
+        let mutation = ContainerizationHelperMutationPayload(resourceIdentifier: create.resourceIdentifier, resourceUUID: create.resourceUUID)
+        _ = try await backend.start(mutation, context: context)
+        let observed = try await backend.observe(.init()).validatedInventory()
+        let running = try XCTUnwrap(observed.containers.first)
+        let owner = try XCTUnwrap(running.ownership)
+        let instance = try XCTUnwrap(UUID(uuidString: running.runtimeID))
+        func probe(_ native: UUID, owner: RuntimeInventoryOwnershipEvidence, timeout: Int = 2) -> ContainerizationHelperExecProbeRequest {
+            .init(target: .init(resourceIdentifier: running.name, runtimeInstanceUUID: native, expectedOwnership: owner),
+                  arguments: ["/bin/true"], timeoutSeconds: timeout)
+        }
+        let wrongFence = RuntimeInventoryOwnershipEvidence(resourceUUID: owner.resourceUUID, projectUUID: owner.projectUUID,
+            resourceGeneration: owner.resourceGeneration, projectGeneration: owner.projectGeneration, providerID: owner.providerID,
+            providerGeneration: owner.providerGeneration, fencingToken: UUID().uuidString.lowercased())
+        await XCTAssertThrowsErrorAsync { _ = try await backend.probeExec(probe(UUID(), owner: owner)) }
+        await XCTAssertThrowsErrorAsync { _ = try await backend.probeExec(probe(instance, owner: wrongFence)) }
+        await XCTAssertThrowsErrorAsync { _ = try await backend.probeExec(probe(instance, owner: owner, timeout: 31)) }
+        await driver.blockNextProbe()
+        let pending = Task { try await backend.probeExec(probe(instance, owner: owner)) }
+        for _ in 0..<1000 { if await driver.hasBlockedProbe() { break }; await Task.yield() }
+        let blocked = await driver.hasBlockedProbe()
+        XCTAssertTrue(blocked)
+        if blocked {
+            await XCTAssertThrowsErrorAsync { _ = try await backend.restart(mutation, context: context) }
+        }
+        await driver.resumeProbe()
+        let result = try await pending.value
+        XCTAssertEqual(result, .init(runtimeInstanceUUID: instance, exitCode: 0))
+        _ = try await backend.stop(mutation, context: context)
+        await XCTAssertThrowsErrorAsync { _ = try await backend.probeExec(probe(instance, owner: owner)) }
+        let operations = await driver.operations()
+        XCTAssertEqual(operations.filter { $0 == "probe" }, ["probe"])
+    }
+
     func testSDKConfigurationUsesExplicitAllocationAndRejectsMissingOrInvalidLimits() throws {
         for (cpus, memory): (Int, UInt64) in [(1, 536_870_912), (2, 805_306_368)] {
             let configuration = try ContainerizationHelperSDKResourceConfiguration.make(cpuCount: cpus, memoryBytes: memory)
@@ -2096,6 +2138,21 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
 }
 
 private actor RecordingContainerizationDriver: ContainerizationHelperRuntimeDriving {
+    private var blockProbe = false
+    private var probeContinuation: CheckedContinuation<Void, Never>?
+
+    func blockNextProbe() { blockProbe = true }
+    func hasBlockedProbe() -> Bool { probeContinuation != nil }
+    func resumeProbe() { blockProbe = false; probeContinuation?.resume(); probeContinuation = nil }
+
+    func probeExec(_ record: ContainerizationHelperPersistedRecord, arguments: [String], timeoutSeconds: Int64) async throws -> Int32 {
+        events.append("probe")
+        if blockProbe {
+            await withCheckedContinuation { probeContinuation = $0 }
+        }
+        return 0
+    }
+
     static let image = ContainerizationHelperImageEvidence(
         reference: "example.local/demo@sha256:" + String(repeating: "c", count: 64),
         descriptorDigest: "sha256:" + String(repeating: "c", count: 64),

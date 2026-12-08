@@ -158,7 +158,9 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         }
     }
 
-    func runRecovery(removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation) async {
+    func runRecovery(
+        removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation, auditRecorder: any ControlSecurityAuditRecording
+    ) async {
         var lastCredential: ClusterWorkerMembershipRepository.Credential?
         let membership = ClusterWorkerMembershipRepository(store: store)
         await DaemonClusterRecoveryLoop.run { cursor in
@@ -170,7 +172,7 @@ struct DaemonWorkerLifecycleExecution: Sendable {
                     guard !removal.isAcknowledging, try !rotation.isAwaitingProof(credential: credential) else {
                         throw ClusterAssignmentStateError.invalidAuthority
                     }
-                }
+                }, auditRecorder: auditRecorder
             ) { confirmation in
                 try planner(target: credential.nodeUUID, confirmation: confirmation)
             }

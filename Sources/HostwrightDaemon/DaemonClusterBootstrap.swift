@@ -199,7 +199,10 @@ extension HostwrightDaemonControlService {
         }
         tasks.addTask { await gateway.run() }
         tasks.addTask { await gateway.runDNSRefresh(environment: environment) }
-        tasks.addTask { await DaemonWorkerLifecycleExecution(store: store, environment: environment).runRecovery(removal: removal, rotation: rotation) }
+        tasks.addTask {
+          await DaemonWorkerLifecycleExecution(store: store, environment: environment)
+            .runRecovery(removal: removal, rotation: rotation, auditRecorder: auditRecorder)
+        }
         await tasks.waitForAll()
       }
     }

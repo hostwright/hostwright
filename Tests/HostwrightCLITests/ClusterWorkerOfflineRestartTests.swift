@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import HostwrightControlPlane
+import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
 import HostwrightObservability
@@ -165,6 +166,25 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testOfflineRestartCanResumeAfterInventoryFailsBeforeHelperDispatch() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture)
+            try fixture.wait { await offline.helper.failInventoryRequest(2) }
+            XCTAssertThrowsError(try fixture.wait { try await offline.reconcile() })
+            XCTAssertTrue(try fixture.wait { await offline.helper.starts().isEmpty })
+            let reopened = ClusterWorkerExitedRestart(
+                store: SQLiteStateStore(configuration: fixture.store.configuration), environment: offline.environment
+            )
+            XCTAssertTrue(try fixture.wait {
+                try await reopened.reconcile(project: offline.project, credential: offline.credential, requireOrdinaryMode: {})
+            })
+            let starts = try fixture.wait { await offline.helper.starts() }
+            XCTAssertEqual(starts.count, 1)
+            XCTAssertEqual(starts.first?.payload.expectedExitedInstance, offline.exactExit)
+            XCTAssertEqual(try fixture.store.restartAttempts.loadProject("project-demo").filter(\.admitted).count, 1)
+        }
+    }
+
     func testClaimedOfflineRestartWithUncertainReplyDoesNotDispatchAgain() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, startReply: .lostBeforeEffect)
@@ -175,6 +195,78 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
             XCTAssertEqual(starts.first?.payload.expectedExitedInstance, offline.exactExit)
             let attempts = try fixture.store.restartAttempts.loadProject("project-demo")
             XCTAssertEqual(attempts.filter(\.admitted).map(\.serviceName), ["api"])
+        }
+    }
+
+    func testOfflineRestartPreservesItsReservationUntilTheSignedAuditIsAvailable() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, startReply: .lostAfterEffect)
+            let audit = RecoveryAuditRecorder(trail: TamperEvidentAuditTrail(
+                store: fixture.store, keyStore: InMemoryAuditSigningKeyStore()
+            ))
+            let runner = ClusterWorkerExitedRestart(store: fixture.store, environment: offline.environment, auditRecorder: audit)
+            let assignment = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: fixture.store).current(project: offline.project))
+            func reconcile() throws -> Bool {
+                try fixture.wait {
+                    try await runner.reconcile(project: offline.project, credential: offline.credential, requireOrdinaryMode: {})
+                }
+            }
+            XCTAssertThrowsError(try reconcile()) { XCTAssertEqual($0 as? RecoveryAuditRecorder.Refusal, .unavailable) }
+            XCTAssertTrue(try fixture.wait { await offline.helper.starts() }.isEmpty)
+            XCTAssertTrue(try reconcile())
+            XCTAssertFalse(try reconcile())
+            let starts = try fixture.wait { await offline.helper.starts() }
+            XCTAssertEqual(starts.count, 1)
+            let start = try XCTUnwrap(starts.first)
+            let attempts = try fixture.store.restartAttempts.loadProject("project-demo").filter(\.admitted)
+            XCTAssertEqual(attempts.count, 1)
+            let exported = try audit.trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(exported).health, .healthy)
+            let records = try JSONDecoder().decode(AuditExportBundle.self, from: exported).records.map(\.record)
+                .filter { $0.reasonCode.hasPrefix("cluster.assignment.offline-restart.") }
+            XCTAssertEqual(records.map(\.outcome), ["accepted", "restarted"])
+            XCTAssertEqual(Set(records.compactMap(\.requestID)), [try XCTUnwrap(start.mutationContext?.operationID)])
+            XCTAssertEqual(Set(records.compactMap(\.operationRef)), [assignment.clusterOperationUUID.uuidString.lowercased()])
+            XCTAssertEqual(Set(records.compactMap(\.planRef)), ["sha256:\(assignment.binding.nodePlanSHA256)"])
+            let digestInput = try JSONSerialization.data(withJSONObject: [
+                "binding": JSONSerialization.jsonObject(with: ControlPlaneCanonicalJSON.encode(assignment.binding)),
+                "resourceUUID": offline.exactOwner.resourceUUID,
+                "resourceGeneration": offline.exactOwner.resourceGeneration,
+                "fencingToken": offline.exactOwner.fencingToken,
+                "expectedExitedInstance": JSONSerialization.jsonObject(with: ControlPlaneCanonicalJSON.encode(offline.exactExit)),
+            ], options: [.sortedKeys, .withoutEscapingSlashes])
+            let digest = SHA256.hash(data: digestInput).map { String(format: "%02x", $0) }.joined()
+            XCTAssertEqual(records.map(\.payloadDigest), ["sha256:\(digest)", "sha256:\(digest)"])
+        }
+    }
+
+    func testOfflineRestartCannotReportSuccessAfterRemovalHoldBegins() throws {
+        for startReply in [OfflineRestartHelper.StartReply.received, .lostAfterEffect] {
+            try withFixture { fixture in
+                let ordinary = Mutex(true)
+                let offline = try OfflineRestartFixture(fixture: fixture, startReply: startReply, afterStart: {
+                    ordinary.withLock { $0 = false }
+                })
+                let audit = TamperEvidentAuditTrail(store: fixture.store, keyStore: InMemoryAuditSigningKeyStore())
+                let runner = ClusterWorkerExitedRestart(store: fixture.store, environment: offline.environment, auditRecorder: audit)
+                func reconcile() throws -> Bool {
+                    try fixture.wait {
+                        try await runner.reconcile(project: offline.project, credential: offline.credential, requireOrdinaryMode: {
+                            guard ordinary.withLock({ $0 }) else { throw ClusterAssignmentStateError.invalidAuthority }
+                        })
+                    }
+                }
+                XCTAssertThrowsError(try reconcile()) {
+                    XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+                }
+                let records = try JSONDecoder().decode(AuditExportBundle.self, from: audit.exportVerified()).records.map(\.record)
+                    .filter { $0.reasonCode.hasPrefix("cluster.assignment.offline-restart.") }
+                XCTAssertEqual(records.map(\.outcome), ["accepted", "unconfirmed"])
+
+                ordinary.withLock { $0 = true }
+                XCTAssertFalse(try reconcile())
+                XCTAssertEqual(try fixture.wait { await offline.helper.starts().count }, 1)
+            }
         }
     }
 
@@ -524,6 +616,25 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
     }
 }
 
+final class RecoveryAuditRecorder: ControlSecurityAuditRecording {
+    enum Refusal: Error { case unavailable }
+
+    let trail: TamperEvidentAuditTrail
+    private let unavailable = Mutex(true)
+
+    init(trail: TamperEvidentAuditTrail) { self.trail = trail }
+
+    func record(_ event: ControlSecurityAuditEvent) throws -> AuditRecord {
+        let refused = unavailable.withLock { unavailable in
+            let refused = unavailable
+            unavailable = false
+            return refused
+        }
+        if refused { throw Refusal.unavailable }
+        return try trail.record(event)
+    }
+}
+
 private struct OfflineRestartFixture: Sendable {
     let project: UUID
     let credential: ClusterWorkerMembershipRepository.Credential
@@ -537,7 +648,7 @@ private struct OfflineRestartFixture: Sendable {
     init(
         fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received,
         withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false, foreignOwnershipMatches: Bool = false,
-        steadyServicePort: Bool = false
+        steadyServicePort: Bool = false, afterStart: @escaping @Sendable () -> Void = {}
     ) throws {
         let store = fixture.store
         let node = UUID()
@@ -676,7 +787,7 @@ private struct OfflineRestartFixture: Sendable {
             )
         }
         let api = try XCTUnwrap(replicas.first { $0.owner.serviceName == "api" })
-        let helper = OfflineRestartHelper(replicas: replicas, startReply: startReply, loseStopReply: loseStopReply)
+        let helper = OfflineRestartHelper(replicas: replicas, startReply: startReply, loseStopReply: loseStopReply, afterStart: afterStart)
         let inertRoot = URL(fileURLWithPath: "/private/tmp/hw-\(UUID().uuidString.prefix(8))", isDirectory: true)
         let client = ContainerizationHelperClient(
             configuration: try ContainerizationHelperClientConfiguration(
@@ -785,16 +896,19 @@ private actor OfflineRestartHelper {
     private let replicas: [Replica]
     private let startReply: StartReply
     private let loseStopReply: Bool
+    private let afterStart: @Sendable () -> Void
     private var requestedStops: [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] = []
     private var stoppedFences: [String: String] = [:]
     private var requestedStarts: [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] = []
     private var replacementInstances: [String: String] = [:]
     private var regularInventoryRequests = 0
+    private var failingInventoryRequest: Int?
 
-    init(replicas: [Replica], startReply: StartReply, loseStopReply: Bool) {
+    init(replicas: [Replica], startReply: StartReply, loseStopReply: Bool, afterStart: @escaping @Sendable () -> Void) {
         self.replicas = replicas
         self.startReply = startReply
         self.loseStopReply = loseStopReply
+        self.afterStart = afterStart
     }
 
     func stops() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStops }
@@ -811,6 +925,7 @@ private actor OfflineRestartHelper {
 
     func starts() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStarts }
     func regularObservations() -> Int { regularInventoryRequests }
+    func failInventoryRequest(_ number: Int) { failingInventoryRequest = number }
 
     func exchange(_ frame: Data) throws -> ContainerizationHelperTransportResponse {
         let bytes = try ContainerizationHelperFraming.decodeSingleFrame(frame)
@@ -820,6 +935,9 @@ private actor OfflineRestartHelper {
             return try response(request, result: Self.capability)
         case .observe:
             regularInventoryRequests += 1
+            if regularInventoryRequests == failingInventoryRequest {
+                throw ContainerizationHelperClientError.invalidResponse
+            }
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperObservePayload.self, from: bytes)
             return try response(request, result: ContainerizationHelperObservation(inventory: inventory()))
         case .observePassive:
@@ -839,6 +957,7 @@ private actor OfflineRestartHelper {
             let operation = try XCTUnwrap(request.mutationContext?.operationID)
             let successor = try XCTUnwrap(exit.restartSuccessorID(resourceUUID: replica.owner.resourceUUID, operationID: operation))
             replacementInstances[replica.owner.resourceUUID] = startReply == .lostWithDifferentInstance ? UUID().canonical : successor
+            afterStart()
             if startReply != .received { throw ContainerizationHelperClientError.truncatedResponse }
             return try response(request, result: ContainerizationHelperMutationResult(
                 resourceIdentifier: replica.owner.resourceIdentifier, lifecycle: .running, verified: true

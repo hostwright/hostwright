@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
 import HostwrightNetworking
@@ -609,36 +610,9 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
         }
     }
 
-    package static func resumePersistedProjects(
-        store: SQLiteStateStore, after cursor: UUID?, credential: ClusterWorkerMembershipRepository.Credential,
-        requireOrdinaryMode: @escaping @Sendable () throws -> Void,
-        planner: (String) throws -> ClusterWorkerLifecyclePlanning
-    ) async throws -> UUID? {
-        try requireOrdinaryMode()
-        let journal = ClusterWorkerAssignmentJournal(store: store)
-        let projects = try journal.currentProjects(after: cursor)
-        for project in projects {
-            try Task.checkCancellation()
-            try requireOrdinaryMode()
-            do {
-                guard let assignment = try journal.current(project: project) else { continue }
-                let lifecycle = try planner(assignment.binding.nodePlanSHA256)
-                if try await lifecycle.resumePersistedUp(
-                    accepted: assignment, credential: credential, requireOrdinaryMode: requireOrdinaryMode
-                ) != nil { return project }
-                if try await ClusterWorkerExitedRestart(store: store, environment: lifecycle.environment).reconcile(
-                    project: project, credential: credential, requireOrdinaryMode: requireOrdinaryMode
-                ) { return project }
-            } catch {
-                try Task.checkCancellation()
-                try requireOrdinaryMode()
-            }
-        }
-        return projects.count == ClusterWorkerAssignmentJournal.maximumProjectPageSize ? projects.last : nil
-    }
-
     package func resumePersistedUp(
         accepted: ClusterAcceptedAssignment, credential: ClusterWorkerMembershipRepository.Credential,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil,
         requireOrdinaryMode: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult? {
         guard let scheduler = environment.lifecycleScheduler else {
@@ -690,11 +664,19 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             let (compiled, preparation) = try restoreAssigned(
                 plan, options: previewOptions(options), input: ClusterAssignmentPlanningInput(accepted: assignment), slice: slice
             )
-            try requireCurrent()
-            return try execute(
-                compiled: compiled, preparation: preparation, options: options, scheduler: scheduler,
-                assignment: assignment, authority: authority, requireCurrent: requireCurrent, recovering: true
-            )
+            let audit = auditRecorder.map {
+                ClusterExecutionWireAudit(recorder: $0, subject: assignment.nodeUUID.uuidString.lowercased(), side: .worker)
+            }
+            let auditRequest = ClusterExecutionWireAudit.Request(scope: .assignment, operation: assignment.clusterOperationUUID,
+                request: UUID(), worker: assignment.nodeUUID, planSHA256: binding.nodePlanSHA256,
+                command: "resume-up", payload: try ControlPlaneCanonicalJSON.encode(binding))
+            return try await ClusterExecutionWireAudit.run(audit, request: auditRequest, beginning: "accepted") {
+                try requireCurrent()
+                return try execute(
+                    compiled: compiled, preparation: preparation, options: options, scheduler: scheduler,
+                    assignment: assignment, authority: authority, requireCurrent: requireCurrent, recovering: true
+                )
+            } outcome: { $0.status.rawValue }
         }
     }
 

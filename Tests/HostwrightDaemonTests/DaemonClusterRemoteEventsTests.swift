@@ -39,6 +39,7 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         let operation = ClusterOperationContext()
         let rolloutPermit = UUID()
         let singleEventPages = Mutex(false)
+        let dropPreparedReply = Mutex(true)
         try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
 
         @Sendable func collect(_ query: ClusterWorkerEventsQuery, _ handoff: ClusterSessionHandoff, _ operationUUID: UUID) throws -> ClusterWorkerEventsReply {
@@ -50,6 +51,13 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             let reply = try DaemonClusterRemoteEvents.workerPage(query, store: spool, operationUUID: operationUUID)
             try DaemonClusterRemoteEvents.recordPageExchange(reply, query: query, operation: operationUUID,
                 control: authority.controlNodeUUID, side: .worker, recorder: workerAudit)
+            if dropPreparedReply.withLock({ pending in
+                let drop = pending
+                pending = false
+                return drop
+            }) {
+                throw ClusterQUICLinkError.closed
+            }
             return reply
         }
         func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws -> DaemonClusterControlLinks.Link {
@@ -60,6 +68,26 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
         }
         try await worker.withSession(workerStore: spool, collectEvents: collect) { first, _ in
             let retired = try register(first)
+            do {
+                try await collector.collect(retired)
+                XCTFail("The worker prepared a page but its reply was lost.")
+            } catch {
+                XCTAssertTrue(try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4).events.isEmpty)
+            }
+            let lostWorkerExport = try workerAudit.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(lostWorkerExport).health, .healthy)
+            let prepared = try XCTUnwrap(JSONDecoder().decode(AuditExportBundle.self, from: lostWorkerExport)
+                .records.map(\.record).first { $0.reasonCode == "cluster.link.event-page.prepared" })
+            let lostControlExport = try controlAudit.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(lostControlExport).health, .healthy)
+            let lost = try JSONDecoder().decode(AuditExportBundle.self, from: lostControlExport)
+                .records.map(\.record).filter { $0.reasonCode.hasPrefix("cluster.link.event-read.") }
+            XCTAssertEqual(lost.map(\.outcome), ["unconfirmed"])
+            let attempt = try XCTUnwrap(lost.first)
+            XCTAssertEqual(attempt.operationRef, prepared.operationRef)
+            XCTAssertEqual(attempt.requestID, prepared.requestID)
+            XCTAssertEqual(attempt.target, prepared.target)
+            XCTAssertEqual(attempt.payloadDigest, prepared.payloadDigest)
             try await collector.collect(retired)
             let firstPage = try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4)
             XCTAssertEqual(firstPage.events.map(\.event.type), [ClusterEventKind.assignmentAccepted.rawValue])
@@ -109,7 +137,9 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 }
                 XCTAssertEqual(try persisted.retainedPage(node: worker.workerID, after: nil, pageSize: 4), firstPage)
                 try await resumed.collect(current)
+                let beforeEmptyPoll = try verifiedControlRecords()
                 try await resumed.collect(current)
+                XCTAssertEqual(try verifiedControlRecords(), beforeEmptyPoll)
                 let page = try ClusterRemoteEventRepository(store: reopened).retainedPage(node: worker.workerID, after: cursor, pageSize: 4)
                 let expectedTypes = [ClusterEventKind.assignmentCompleted.rawValue, ClusterEventKind.assignmentReplicaReplaced.rawValue]
                 XCTAssertEqual(page.events.map(\.event.type), expectedTypes)
@@ -128,16 +158,16 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                     return try JSONDecoder().decode(AuditExportBundle.self, from: bytes).records.map(\.record)
                         .filter { $0.reasonCode.hasPrefix("cluster.link.event-") }
                 }
-                let publishedReads = try eventReads(controlAudit)
+                let publishedReads = try eventReads(controlAudit).filter { $0.outcome == "received" }
                 let preparedReads = try eventReads(workerAudit)
                 XCTAssertEqual(publishedReads.map(\.reasonCode), [
                     "cluster.link.event-page.received", "cluster.link.event-retention-gap.received",
                 ])
                 XCTAssertEqual(preparedReads.map(\.reasonCode), [
-                    "cluster.link.event-page.prepared", "cluster.link.event-retention-gap.prepared",
-                    "cluster.link.event-retention-gap.prepared",
+                    "cluster.link.event-page.prepared", "cluster.link.event-page.prepared",
+                    "cluster.link.event-retention-gap.prepared", "cluster.link.event-retention-gap.prepared",
                 ])
-                let firstPrepared = try XCTUnwrap(preparedReads.first)
+                let firstPrepared = try XCTUnwrap(preparedReads.dropFirst().first)
                 let resumedPrepared = try XCTUnwrap(preparedReads.last)
                 for (received, prepared) in zip(publishedReads, [firstPrepared, resumedPrepared]) {
                     XCTAssertEqual(received.operationRef, prepared.operationRef)
@@ -146,7 +176,7 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                     XCTAssertEqual(received.payloadDigest, prepared.payloadDigest)
                 }
                 XCTAssertEqual(publishedReads.last?.operationRef, current.session.clusterOperationUUID.uuidString.lowercased())
-                let discarded = try XCTUnwrap(preparedReads.dropFirst().first)
+                let discarded = try XCTUnwrap(preparedReads.dropFirst(2).first)
                 XCTAssertFalse(publishedReads.contains { $0.requestID == discarded.requestID })
 
                 let stamp = ISO8601DateFormatter().string(from: Date())

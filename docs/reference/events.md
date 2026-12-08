@@ -103,8 +103,10 @@ status, logs, and exec use the operation bound to the request target.
 Worker event pages with records, retention gaps, and integrity refusals
 carry matching operation UUIDs, request IDs, and request digests in the
 controller and worker audit trails. The controller records receipt on the
-current enrolled link before importing the page. Empty background polls
-leave the audit trail unchanged.
+current enrolled link before importing the page. When a reply is unavailable,
+the controller records an unconfirmed request using the same operation UUID,
+request UUID, and digest as a page the worker may already have prepared.
+Successful empty polls remain in the background without a signed audit entry.
 Readiness collection and delivery reuse the workload operation UUID and record
 the request digest in both audit trails. A report for a different operation
 cannot satisfy a dependency.
@@ -198,6 +200,17 @@ Run the same development build on both endpoints for these assignment exchanges.
 `cluster.assignment.replica-replaced` records a verified rolling replacement.
 The controller and worker events carry the same `clusterOperationUUID` and
 `rolloutPermitUUID`, which identifies the particular replacement within the operation.
+A worker resuming a persisted `up` records signed acceptance before applying
+local changes. Each recovery attempt records its outcome under the original
+assignment operation UUID, with a separate request UUID for the attempt.
+An offline worker restart records signed acceptance under the assignment
+operation UUID before it claims the local restart reservation. The request
+digest binds the assignment, resource UUID and generation, instance fence,
+and observed init exit. The worker claims the reservation after the helper
+inventory preflight. A preflight failure leaves the reservation available
+for the next reconciliation. After a lost helper reply, current inventory
+must verify the expected running successor. The worker checks that the
+restart claim and its authority are still current before recording success.
 Credential rotations use the rotation UUID as the `clusterOperationUUID`.
 The controller records its roster update, and the worker records promotion
 of its new credentials. Both events use `cluster.node.certificate-rotated`.

@@ -194,7 +194,8 @@ retain the ordered captures with the tested artifact digest.
 
 If the control Mac is temporarily unreachable, an enrolled worker with current
 credentials can use a verified, persisted assignment to restart a stateless
-replica after the runtime proves its init process exited. Its restart policy
+replica on the Containerization provider after the helper proves its init
+process exited. Its restart policy
 and budget still apply. The worker holds replicas that require a remote
 dependency, mounted data, or secrets until the control path can reconcile
 them. It also skips replicas with an opened disruption permit for that

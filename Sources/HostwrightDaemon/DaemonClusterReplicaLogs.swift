@@ -94,7 +94,7 @@ struct DaemonClusterReplicaLogs: Sendable {
         let target = selected.target
         let authorize = try authorization.replicaLogsFence(options, project: target.projectUUID, placement: target.placementID, caller: caller)
         try authorize()
-        guard selected.status.operationKind == "up", selected.assignment.outcome == .executed else {
+        guard ["up", "start"].contains(selected.status.operationKind), selected.assignment.outcome == .executed else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "This replica has no verified current assignment.")
         }
         let query = ClusterWorkerReplicaLogsQuery(target: .init(targetNodeUUID: target.nodeUUID,

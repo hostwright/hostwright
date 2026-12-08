@@ -346,11 +346,14 @@ struct DaemonClusterDrainAdmission: Sendable {
         let chosen = try DaemonClusterDrainDestinationPlanner.plan(
             manifest: manifest, entry: entry, placement: project, admitted: wave.admitted,
             nodes: snapshot.input.nodes.filter { candidateNodes.contains($0.nodeID) },
-            otherProjects: occupancy, reservations: active
+            otherProjects: occupancy, reservations: active, runReservations: snapshot.runReservations
         )
         if !chosen.moves.isEmpty {
             guard try journal.placementUsage(on: candidateNodes, excluding: project.projectUUID, authority: authority) == occupancy,
-                  try reservations.activeReservations().filter({ candidateNodes.contains($0.nodeID) }) == active else {
+                  try reservations.activeReservations().filter({ candidateNodes.contains($0.nodeID) }) == active,
+                  try candidateNodes.allSatisfy({
+                      try ClusterControlRunJournal(store: store).allocation(node: $0).runs == snapshot.runReservations[$0, default: .zero]
+                  }) else {
                 throw HostwrightDiagnostic(code: .daemonConflict, message: "Destination worker capacity changed during drain preview.")
             }
         }

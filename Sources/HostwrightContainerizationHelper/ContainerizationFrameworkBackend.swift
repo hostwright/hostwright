@@ -59,16 +59,16 @@ private final class GuestPolicyBoundedBufferWriter:
 
 actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     private let snapshot: RuntimeCapabilitySnapshot
-    private let store: ContainerizationHelperStateStore
+    let store: ContainerizationHelperStateStore
+    let runClockMilliseconds: @Sendable () -> Int64
     private let driver: any ContainerizationHelperRuntimeDriving
-    private var records: [String: ContainerizationHelperPersistedRecord]
-    private var inFlightMutations = Set<String>()
+    private(set) var records: [String: ContainerizationHelperPersistedRecord]
+    private(set) var inFlightMutations = Set<String>()
     private var quarantinedResources = Set<String>()
     private var initExitMonitors: [String: Task<Void, Never>] = [:]
     private var observedInitExits: [String: RuntimeExitedInstance] = [:]
     private var idleShutdownAccepted = false
     private var idleShutdownCompleted = false
-
     static func make(
         configuration: ContainerizationHelperConfiguration
     ) async throws -> ContainerizationFrameworkBackend {
@@ -90,11 +90,13 @@ actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
     init(
         snapshot: RuntimeCapabilitySnapshot,
         store: ContainerizationHelperStateStore,
-        driver: any ContainerizationHelperRuntimeDriving
+        driver: any ContainerizationHelperRuntimeDriving,
+        runClockMilliseconds: @escaping @Sendable () -> Int64 = { Int64(Date().timeIntervalSince1970 * 1_000) }
     ) throws {
         self.snapshot = snapshot
         self.store = store
         self.driver = driver
+        self.runClockMilliseconds = runClockMilliseconds
         let loadedRecords = Dictionary(
             uniqueKeysWithValues: try store.loadRecords().map { ($0.resourceIdentifier, $0) }
         )
@@ -877,6 +879,11 @@ extension ContainerizationFrameworkBackend {
               records[request.resourceIdentifier] == nil else {
             throw ContainerizationHelperBackendError.conflict("resource already exists or is reserved")
         }
+        if let deadline = request.runDispatchDeadlineMilliseconds {
+            guard runClockMilliseconds() < deadline, try store.runCreateDeadline() < deadline else {
+                throw ContainerizationHelperBackendError.conflict("Run create dispatch expired before admission.")
+            }
+        }
         inFlightMutations.insert(request.resourceIdentifier)
         defer { inFlightMutations.remove(request.resourceIdentifier) }
         guard ContainerizationHelperResourceAllocation.isValid(
@@ -960,22 +967,9 @@ extension ContainerizationFrameworkBackend {
         return try await startRecord(record, context: context, expectedExit: request.expectedExitedInstance)
     }
 
-    func startExact(
-        _ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationResult {
-        let current = try requireExactInstance(request, context: context)
-        guard current.mutationContext == context else { throw ContainerizationHelperBackendError.conflict("The candidate belongs to another operation.") }
-        if current.phase == .running {
-            return result(for: current.resourceIdentifier, lifecycle: .running)
-        }
-        guard current.hasStartedInstance == false else {
-            throw ContainerizationHelperBackendError.conflict("The approved candidate already used its first start.")
-        }
-        return try await startRecord(current, context: context)
-    }
-
-    private func startRecord(
-        _ initial: ContainerizationHelperPersistedRecord, context: RuntimeMutationContext, expectedExit: RuntimeExitedInstance? = nil
+    func startRecord(
+        _ initial: ContainerizationHelperPersistedRecord, context: RuntimeMutationContext,
+        expectedExit: RuntimeExitedInstance? = nil, runTimeoutSeconds: Int64? = nil
     ) async throws -> ContainerizationHelperMutationResult {
         var record = initial
         inFlightMutations.insert(record.resourceIdentifier)
@@ -985,7 +979,7 @@ extension ContainerizationFrameworkBackend {
         ) else {
             throw ContainerizationHelperBackendError.rejected("stored CPU and memory allocation is unverified; recreate the resource")
         }
-        guard [.created, .stopped].contains(record.phase) else {
+        guard [.created, .stopped].contains(record.phase), record.runTimeoutSeconds == nil else {
             throw ContainerizationHelperBackendError.conflict("resource cannot be started")
         }
         record.runtimeInstanceID = try record.startRuntimeInstanceID(expectedExit: expectedExit, context: context)
@@ -995,6 +989,7 @@ extension ContainerizationFrameworkBackend {
         record.hasStartedInstance = true
         record.startOperationID = context.operationID
         record.initExit = nil
+        record.runTimeoutSeconds = runTimeoutSeconds
         try persistRecord(record)
         records[record.resourceIdentifier] = record
         do {
@@ -1010,11 +1005,29 @@ extension ContainerizationFrameworkBackend {
             record.allocationVerified = true
             record.phase = .running
             try persistRecord(record)
+            if let runTimeoutSeconds {
+                let code = try await driver.waitForInitExit(record, timeoutSeconds: runTimeoutSeconds)
+                try await driver.stopTracked(record)
+                record.phase = .stopped
+                record.initExit = RuntimeInventoryInitExit(operationID: context.operationID, exitCode: code)
+                try persistRecord(record)
+                try await reconcileDriverNetworkPolicies()
+                return result(for: record.resourceIdentifier, lifecycle: .stopped)
+            }
             monitorInitExit(record)
             return result(for: record.resourceIdentifier, lifecycle: .running)
         } catch {
-            guard !quarantinedResources.contains(record.resourceIdentifier) else { throw error }
-            if !quarantinedResources.contains(record.resourceIdentifier) {
+            guard !quarantinedResources.contains(record.resourceIdentifier), record.initExit == nil else { throw error }
+            if runTimeoutSeconds != nil {
+                do {
+                    try await driver.stop(record)
+                } catch {
+                    record.failureCategory = "one-off-cleanup-failed"
+                    record.allocationVerified = false
+                    try persistRecord(record)
+                    throw error
+                }
+            } else {
                 try? await driver.stop(record)
             }
             record.phase = .stopped
@@ -1035,32 +1048,7 @@ extension ContainerizationFrameworkBackend {
         return try await stopRecord(record, tracked: request.stopWitness != nil)
     }
 
-    func stopExact(
-        _ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationResult {
-        let current = try requireExactInstance(request, context: context)
-        if current.phase == .stopped {
-            return result(for: current.resourceIdentifier, lifecycle: .stopped)
-        }
-        return try await stopRecord(current, tracked: true)
-    }
-
-    private func requireExactInstance(
-        _ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext, resumingDelete: Bool = false
-    ) throws -> ContainerizationHelperPersistedRecord {
-        try request.requireMatching(context)
-        guard let stored = records[request.resourceIdentifier],
-              stored.mutationContext.capabilitySHA256 == context.capabilitySHA256,
-              stored.mutationContext.fencingToken == context.fencingToken,
-              stored.runtimeInstanceID.flatMap(UUID.init(uuidString:)) == request.runtimeInstanceUUID else {
-            throw ContainerizationHelperBackendError.conflict("The approved native instance changed before mutation.")
-        }
-        let proof = ContainerizationHelperMutationPayload(resourceIdentifier: request.resourceIdentifier,
-            resourceUUID: request.expectedOwnership.resourceUUID, expectedOwnership: request.expectedOwnership)
-        return try requireRecord(proof, context: stored.mutationContext, resumingDelete: resumingDelete)
-    }
-
-    private func stopRecord(
+    func stopRecord(
         _ initial: ContainerizationHelperPersistedRecord, tracked: Bool
     ) async throws -> ContainerizationHelperMutationResult {
         var record = initial
@@ -1072,8 +1060,8 @@ extension ContainerizationFrameworkBackend {
             try persistRecord(record)
             return result(for: record.resourceIdentifier, lifecycle: .stopped)
         }
-        guard record.phase == .running else {
-            throw ContainerizationHelperBackendError.conflict("resource is not running")
+        guard record.phase == .running, record.runTimeoutSeconds == nil else {
+            throw ContainerizationHelperBackendError.conflict("resource cannot be restarted")
         }
         if record.startOperationID != nil {
             record.startOperationID = nil
@@ -1161,24 +1149,7 @@ extension ContainerizationFrameworkBackend {
         }
     }
 
-    func delete(
-        _ request: ContainerizationHelperMutationPayload,
-        context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationResult {
-        try await deleteRecord(requireRecord(request, context: context))
-    }
-
-    func deleteExact(
-        _ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationResult {
-        let current = try requireExactInstance(request, context: context, resumingDelete: true)
-        guard current.phase == .stopped || current.phase == .preparedDelete else {
-            throw ContainerizationHelperBackendError.conflict("The approved instance must be stopped before retirement.")
-        }
-        return try await deleteRecord(current)
-    }
-
-    private func deleteRecord(_ initial: ContainerizationHelperPersistedRecord) async throws -> ContainerizationHelperMutationResult {
+    func deleteRecord(_ initial: ContainerizationHelperPersistedRecord) async throws -> ContainerizationHelperMutationResult {
         var record = initial
         inFlightMutations.insert(record.resourceIdentifier)
         defer { inFlightMutations.remove(record.resourceIdentifier) }
@@ -1353,7 +1324,7 @@ extension ContainerizationFrameworkBackend {
         quarantinedResources.remove(record.resourceIdentifier)
     }
 
-    private func requireRecord(
+    func requireRecord(
         _ request: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext,
         allowsExitRestart: Bool = false, allowsFencedStop: Bool = false, resumingDelete: Bool = false
@@ -1370,7 +1341,7 @@ extension ContainerizationFrameworkBackend {
               record.mutationContext.resourceGeneration == context.resourceGeneration,
               record.mutationContext.projectGeneration == context.projectGeneration,
               record.mutationContext.providerGeneration == context.providerGeneration,
-              [.created, .running, .stopped].contains(record.phase) || (resumingDelete && record.phase == .preparedDelete) else {
+              [.created, .running, .stopped].contains(record.phase) || (resumingDelete && record.isExactlyDeletable) else {
             throw ContainerizationHelperBackendError.conflict("resource ownership or fence changed")
         }
         let labels = try labelDictionary(record.labels)
@@ -1723,7 +1694,7 @@ extension ContainerizationFrameworkBackend {
         )
     }
 
-    private func result(
+    func result(
         for resourceIdentifier: String,
         lifecycle: RuntimeInventoryLifecycleState
     ) -> ContainerizationHelperMutationResult {
@@ -2238,6 +2209,17 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         guard let container = containers[record.resourceIdentifier] else { return nil }
         let status = try await container.wait()
         guard containers[record.resourceIdentifier] === container else { return nil }
+        return status.exitCode
+    }
+
+    func waitForInitExit(_ record: ContainerizationHelperPersistedRecord, timeoutSeconds: Int64) async throws -> Int32 {
+        guard let container = containers[record.resourceIdentifier] else {
+            throw ContainerizationHelperBackendError.conflict("The one-off instance has no tracked VM.")
+        }
+        let status = try await container.wait(timeoutInSeconds: timeoutSeconds)
+        guard containers[record.resourceIdentifier] === container else {
+            throw ContainerizationHelperBackendError.conflict("The tracked one-off instance changed during exit observation.")
+        }
         return status.exitCode
     }
 

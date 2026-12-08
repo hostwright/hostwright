@@ -211,6 +211,42 @@ control-side replicas. Each teardown wave waits for verified stop evidence
 from the dependent replicas before stopping their prerequisites. Down stops
 replicas and preserves their containers and project data.
 
+After a confirmed cluster Stop or Down finishes, preview the retained replicas
+with `hostwright start <path> --cluster --dry-run --json`. Confirm with
+`hostwright start <path> --cluster --confirm-plan <hash> --json`, using the
+same timeout and parallelism as the preview. Start uses the saved placements
+and existing resources. If a worker disconnects during confirmation, retry the
+same command to resume the saved operation. `status --cluster` reports Start
+and shows which assignments have verified completion.
+
+Once Start finishes, preview the next Stop or Down against the new assignment
+generation. Confirm the new digest for each transition.
+
+Use `hostwright restart <path> --cluster --dry-run --json` for a single
+confirmation covering Stop and Start of the current replicas. The command
+reports `stopping`, `starting`, or `completed`. If interrupted, rerun the
+reported confirmation and options to resume the same Restart.
+
+## Run a one-off container in the cluster
+
+From the control Mac, use a fresh project manifest or the manifest from a
+completed cluster Up or Start. For a fresh project, Run selects an eligible
+enrolled node without creating a deployed project. The selected service must be
+self-contained, with no service dependencies, explicit networks, host access,
+published endpoints, mounts, or delegated image trust.
+Preview one service with `hostwright run <path> --cluster --service <name>
+--dry-run --json`. The preview reports the selected node and confirmation hash.
+Confirm that hash with the same manifest, service, and timeout.
+
+Run requires the native Containerization provider. Services with
+`secretEnv` are currently ineligible for one-off cluster runs. The daemon
+reserves capacity for the single container and releases it after verifying
+cleanup. The JSON response reports the container's exit code when available.
+If a reply is lost, use `retryArguments` to recover the same run.
+Use the Run response's `operationUUID` to find its placement and assignment
+events in `hostwright cluster events --json`. The control records a successful
+completion and its latency when it verifies the cleanup receipt.
+
 ## Inspect cluster replicas
 
 Run `hostwright status --cluster --project <uuid> --json` from the control
@@ -235,7 +271,8 @@ instance. With Apple `container`, Hostwright pins the runtime's creation time
 and any reported start time from the initial observation through the end of the
 read. It also verifies replica ownership before and after the read. A confirmed
 cluster Down makes the prior workload's logs unavailable. The daemon refuses the
-read when it cannot redact a declared secret exactly.
+read when it cannot redact a declared secret exactly. Standalone `hostwright cleanup`
+does not accept cluster-owned replicas, including stopped replicas on the control Mac.
 
 For a live read, each daemon's audit identifies the assignment operation and
 the exact request UUID and digest. The controller checks the operator's access

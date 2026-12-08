@@ -30,7 +30,7 @@ final class DaemonClusterImagePullTests: XCTestCase {
             platform: "linux/arm64", provider: .automatic
         )
         do {
-            _ = try await DaemonClusterWorkerImagePull.prepare(request, control: UUID(), audit: audit, authorize: {
+            _ = try await DaemonClusterWorkerImagePull.prepare(request, control: UUID(), events: store.events, audit: audit, authorize: {
                 guard authorized.withLock({ $0 }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
             }) {
                 XCTFail("Image preparation ran after worker authorization changed")
@@ -40,6 +40,7 @@ final class DaemonClusterImagePullTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
         }
+        XCTAssertFalse(try store.events.loadAll().contains { $0.type == ClusterEventKind.imagePrepared.rawValue })
     }
 
     func testNodeImagePullBindsTheWorkerAndWithholdsAReceiptAfterOperatorChange() async throws {
@@ -84,7 +85,7 @@ final class DaemonClusterImagePullTests: XCTestCase {
         }
         try await worker.withSession(workerStore: workerStore, workerExchangeTimeout: .seconds(1), prepareImage: { request, handoff, requireLiveSession in
             try await DaemonClusterWorkerImagePull.prepare(request, control: worker.authority.controlNodeUUID,
-                                                         audit: workerAudit, authorize: requireLiveSession) {
+                                                         events: workerStore.events, audit: workerAudit, authorize: requireLiveSession) {
                 try requireLiveSession()
                 try await Task.sleep(for: .milliseconds(1_250))
                 try requireLiveSession()
@@ -161,6 +162,13 @@ final class DaemonClusterImagePullTests: XCTestCase {
                 try JSONDecoder().decode(ClusterOperationContext.self, from: Data($0.payloadJSONRedacted.utf8)).clusterOperationUUID
             }
             XCTAssertEqual(eventIDs, [receipt.operationUUID, try XCTUnwrap(imageRequests.last).requestUUID])
+            let reopenedWorker = SQLiteStateStore(path: workerStore.path)
+            let workerEvents = try reopenedWorker.events.loadAll().filter { $0.type == ClusterEventKind.imagePrepared.rawValue }
+            let workerOperations = try workerEvents.map {
+                try JSONDecoder().decode(ClusterOperationContext.self, from: Data($0.payloadJSONRedacted.utf8)).clusterOperationUUID
+            }
+            XCTAssertEqual(workerOperations, imageRequests.map(\.requestUUID))
+            XCTAssertTrue(workerEvents.allSatisfy { !$0.payloadJSONRedacted.contains(reference) })
             let controlExport = try controlTrail.exportVerified()
             let workerExport = try workerAudit.exportVerified()
             let controllerRecords = try JSONDecoder().decode(AuditExportBundle.self, from: controlExport).records.map(\.record)

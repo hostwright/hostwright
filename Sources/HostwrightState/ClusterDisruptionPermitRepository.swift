@@ -88,6 +88,9 @@ package struct ClusterDisruptionPermitRepository: Sendable {
                 guard row.permit == permit else { throw ClusterDisruptionPermitError.stalePermit }
                 return permit
             }
+            guard try !ClusterControlRunJournal.hasPendingRun(project: operation.projectUUID, on: connection) else {
+                throw ClusterDisruptionPermitError.unresolvedPredecessor
+            }
             let facts = try measureBudget(observations, scope: scope, authority: authority, timestamp: timestamp, on: connection)
             try requireBudget(target, scope: scope, rows: rows, facts: facts)
             try connection.run(

@@ -54,6 +54,12 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         try await translate { try await client.observePassive(expectedCapabilitySHA256: expectedCapabilitySHA256) }
     }
 
+    package func observeAfterRunCreateDeadline(
+        _ payload: ContainerizationHelperRunCreateObservation, expectedCapabilitySHA256: String
+    ) async throws -> RuntimeInventory {
+        try await translate { try await client.observeAfterRunCreateDeadline(payload, expectedCapabilitySHA256: expectedCapabilitySHA256) }
+    }
+
     public func observe(desiredState: DesiredRuntimeState) async throws -> ObservedRuntimeState {
         let snapshot = try await capabilitySnapshot()
         let inventory = try await self.inventory()
@@ -131,6 +137,21 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         _ action: PlannedRuntimeAction,
         confirmation: RuntimeMutationConfirmation?
     ) async throws -> RuntimeEvent {
+        try await execute(action, confirmation: confirmation, runDispatchDeadlineMilliseconds: nil)
+    }
+
+    package func executeRunCreate(
+        _ action: PlannedRuntimeAction, confirmation: RuntimeMutationConfirmation, dispatchDeadlineMilliseconds: Int64
+    ) async throws -> RuntimeEvent {
+        guard action.kind == .create, confirmation.context?.clusterNodeUUID != nil, dispatchDeadlineMilliseconds > 0 else {
+            throw RuntimeAdapterError.commandRejected(classification: .mutating, message: "Run create requires a bounded cluster confirmation.")
+        }
+        return try await execute(action, confirmation: confirmation, runDispatchDeadlineMilliseconds: dispatchDeadlineMilliseconds)
+    }
+
+    private func execute(
+        _ action: PlannedRuntimeAction, confirmation: RuntimeMutationConfirmation?, runDispatchDeadlineMilliseconds: Int64?
+    ) async throws -> RuntimeEvent {
         guard confirmation?.confirmed == true,
               confirmation?.planHash?.isEmpty == false,
               let context = confirmation?.context,
@@ -205,7 +226,8 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                         networks: service.networks,
                         cpuCount: service.cpuCount,
                         memoryBytes: service.memoryBytes,
-                        networkPolicy: service.networkPolicy
+                        networkPolicy: service.networkPolicy,
+                        runDispatchDeadlineMilliseconds: runDispatchDeadlineMilliseconds
                     ),
                     context: context
                 )
@@ -273,6 +295,13 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         try await mutateExactInstance(.startExact, request: request, identity: identity, confirmation: confirmation, lifecycle: .running)
     }
 
+    package func startExactInstanceToExit(
+        _ request: ContainerizationHelperRunPayload, identity: RuntimeServiceIdentity, confirmation: RuntimeMutationConfirmation
+    ) async throws -> RuntimeExitedInstance {
+        let context = try confirmedExactMutation(request.instance, identity: identity, confirmation: confirmation)
+        return try await translate { try await client.startToExit(request, context: context) }
+    }
+
     package func deleteExactInactiveInstance(
         _ request: ContainerizationHelperInstancePayload, identity: RuntimeServiceIdentity, confirmation: RuntimeMutationConfirmation
     ) async throws -> RuntimeEvent {
@@ -283,14 +312,21 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         _ operation: ContainerizationHelperOperation, request: ContainerizationHelperInstancePayload, identity: RuntimeServiceIdentity,
         confirmation: RuntimeMutationConfirmation, lifecycle: RuntimeInventoryLifecycleState
     ) async throws -> RuntimeEvent {
+        let context = try confirmedExactMutation(request, identity: identity, confirmation: confirmation)
+        let result = try await translate { try await client.mutateExactInstance(operation, payload: request, context: context, expectedLifecycle: lifecycle) }
+        return RuntimeEvent(identity: identity, message: "Verified native instance is \(lifecycle.rawValue).", resourceIdentifier: result.resourceIdentifier)
+    }
+
+    private func confirmedExactMutation(
+        _ request: ContainerizationHelperInstancePayload, identity: RuntimeServiceIdentity, confirmation: RuntimeMutationConfirmation
+    ) throws -> RuntimeMutationContext {
         guard confirmation.confirmed, confirmation.planHash?.isEmpty == false, let context = confirmation.context,
               context.clusterNodeUUID != nil,
               RuntimeManagedResourceIdentity.isScopedCurrentIdentifier(request.resourceIdentifier, for: identity) else {
             throw RuntimeAdapterError.commandRejected(classification: .mutating,
                 message: "Exact native instance mutation requires a confirmed plan for the owning cluster worker.")
         }
-        let result = try await translate { try await client.mutateExactInstance(operation, payload: request, context: context, expectedLifecycle: lifecycle) }
-        return RuntimeEvent(identity: identity, message: "Verified native instance is \(lifecycle.rawValue).", resourceIdentifier: result.resourceIdentifier)
+        return context
     }
 
     private func observedServices(

@@ -325,6 +325,70 @@ extension HostwrightCLITests {
         }
     }
 
+    func testCleanupRefusesStoppedClusterOwnershipAndAnEarlierStandaloneToken() throws {
+        try withCLITestDatabase(prefix: "hostwright-cli-cleanup-placement") { databasePath in
+            let files = FileBox(files: [HostwrightIdentity.manifestFileName: singleServiceManifest])
+            let store = SQLiteStateStore(path: databasePath)
+            try store.migrate()
+            try saveDesiredManifest(store: store, manifestText: singleServiceManifest)
+            try saveOwnership(store: store)
+            let local = try XCTUnwrap(store.ownership.loadAll().first)
+            let observed = ObservedRuntimeState(
+                projectName: "demo",
+                services: [ObservedRuntimeService(
+                    identity: RuntimeServiceIdentity(projectName: "demo", serviceName: "api"),
+                    resourceIdentifier: local.resourceIdentifier,
+                    lifecycleState: .stopped
+                )],
+                adapterMetadata: fakeAdapterMetadata
+            )
+            let adapter = ScriptedApplyRuntimeAdapter(observedState: observed)
+            let cli = environment(files: files, runtimeAdapter: adapter)
+            func preview() -> CLIRunResult {
+                HostwrightCLI.run(arguments: ["cleanup", "--state-db", databasePath, "--dry-run"], environment: cli)
+            }
+            func token(_ result: CLIRunResult) throws -> String {
+                let line = try XCTUnwrap(result.standardOutput.split(separator: "\n").first { $0.hasPrefix("Confirmation token: ") })
+                return String(line.dropFirst("Confirmation token: ".count))
+            }
+
+            let before = preview()
+            XCTAssertEqual(before.exitCode, 0, before.standardError)
+            XCTAssertTrue(before.standardOutput.contains("[eligible] \(local.resourceIdentifier)"))
+            let standaloneToken = try token(before)
+            try store.withValidatedConnection {
+                try $0.run("""
+                    UPDATE ownership_records SET node_uuid = ?, placement_id = ?, placement_epoch = 1
+                    WHERE resource_identifier = ? AND runtime_adapter = ?
+                    """, bindings: [.text(UUID().uuidString.lowercased()), .text(UUID().uuidString.lowercased()),
+                                    .text(local.resourceIdentifier), .text(local.runtimeAdapter)])
+            }
+            let assigned = try XCTUnwrap(store.ownership.loadAll().first)
+            XCTAssertNotNil(assigned.clusterPlacement)
+            XCTAssertEqual(assigned.fencingToken, local.fencingToken)
+
+            let blocked = preview()
+            XCTAssertEqual(blocked.exitCode, 0, blocked.standardError)
+            XCTAssertTrue(blocked.standardOutput.contains("[blocked] \(assigned.resourceIdentifier)"))
+            XCTAssertTrue(blocked.standardOutput.contains("Cluster-assigned replicas require an authorized cluster removal."))
+            let currentToken = try token(blocked)
+            XCTAssertNotEqual(standaloneToken, currentToken)
+            for (confirmation, expected) in [(standaloneToken, CLIExitCode.confirmationMismatch), (currentToken, .commandUsage)] {
+                let result = HostwrightCLI.run(
+                    arguments: ["cleanup", "--state-db", databasePath, "--confirm-cleanup", confirmation], environment: cli
+                )
+                XCTAssertEqual(result.exitCode, expected.rawValue, result.standardError)
+            }
+            XCTAssertNil(try store.ownership.advanceFencingToken(
+                resourceIdentifier: local.resourceIdentifier, runtimeAdapter: local.runtimeAdapter, expectedResourceUUID: local.resourceUUID,
+                expectedFencingToken: local.fencingToken, newFencingToken: UUID().uuidString.lowercased(),
+                observedAt: local.observedAt, requiresStandaloneOwnership: true
+            ))
+            XCTAssertTrue(adapter.executedActions.isEmpty)
+            XCTAssertEqual(try store.ownership.loadAll(), [assigned])
+        }
+    }
+
     func testCleanupMigratesLegacyOwnershipRuntimeAdapterBeforeClassification() throws {
         try withCLITestDatabase(prefix: "hostwright-cli-xctest") { databasePath in
             let files = FileBox(files: [HostwrightIdentity.manifestFileName: singleServiceManifest])

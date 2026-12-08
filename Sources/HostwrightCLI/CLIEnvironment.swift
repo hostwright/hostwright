@@ -49,6 +49,7 @@ public struct CLIEnvironment: @unchecked Sendable {
     package var readClusterReplicaLogs: (@Sendable (ClusterReplicaLogOptions, ClusterLifecycleCaller) async throws -> CLIRunResult)?
     package var clusterProjectStatus: (@Sendable (ClusterProjectStatusOptions, ClusterLifecycleCaller) async throws -> CLIRunResult)?
     package var clusterWorkerEvents: (@Sendable (ClusterWorkerEventsOptions, ClusterLifecycleCaller) throws -> HostwrightEventStreamPage)?
+    package var runClusterCleanup: (@Sendable (ClusterCleanupRequest, ClusterLifecycleCaller) async throws -> CLIRunResult?)?
     package var runClusterLifecycle: (@Sendable (LifecycleCLIOptions, String, String, ClusterLifecycleCaller?) async throws -> CLIRunResult)?
     package var authorizedClusterImageWorker: UUID?
     package var pullClusterImage: (@Sendable (ImageCLIOptions, UUID, ClusterLifecycleCaller) async throws -> CLIRunResult)?

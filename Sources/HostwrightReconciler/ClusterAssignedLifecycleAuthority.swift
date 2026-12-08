@@ -45,7 +45,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
                 throw ClusterAssignmentStateError.invalidBinding
             }
             let previous = try journal.predecessorForDown(downWave.predecessor, operationUUID: down.previousOperationUUID,
-                                                          successor: assignment, authority: session)
+                                                          successor: assignment, authority: session, kind: plan.command == .stop ? .stop : .down)
             let manifest = try ManifestValidator.validated(previous.inputs.canonicalManifest)
             let map = try JSONDecoder().decode(ClusterPlacementMap.self, from: Data(previous.inputs.canonicalPlacementMapJSON.utf8))
             let schedule = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: previous.controlNodeUUID)
@@ -67,7 +67,7 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
     init(
         controlAssignment: ClusterAcceptedAssignment, store: SQLiteStateStore, plan: LifecyclePlan,
         downWave: (schedule: ClusterDownReplicaSchedule, wave: ClusterAssignedDownWave)? = nil,
-        controlEvidence: ClusterControlDependencyEvidence? = nil,
+        controlEvidence: ClusterControlDependencyEvidence? = nil, wholeSliceCommand: LifecycleCommand = .up,
         validateCurrent: @escaping @Sendable () throws -> Void
     ) throws {
         let scope = try Self.requireScope(plan, assignment: controlAssignment)
@@ -77,14 +77,14 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         }
         try controlEvidence?.requireScope(scope)
         if let downWave {
-            guard plan.command == .down, let down = scope.down,
+            guard plan.command == .down || plan.command == .stop, let down = scope.down,
                   down.assignmentUUID == controlAssignment.binding.assignmentUUID,
                   down.previousAssignmentUUID == downWave.wave.predecessor.assignmentUUID,
                   try down.scheduleSHA256 == downWave.schedule.sha256() else { throw ClusterAssignmentStateError.invalidBinding }
             (wavePlacements, earlierPlacements) = try Self.placements(in: downWave.schedule, wave: downWave.wave.index,
                                                                      node: controlAssignment.nodeUUID)
         } else {
-            guard plan.command == .up, scope.down == nil else { throw ClusterAssignmentStateError.invalidBinding }
+            guard plan.command == wholeSliceCommand, scope.down == nil else { throw ClusterAssignmentStateError.invalidBinding }
             wavePlacements = nil
             earlierPlacements = [:]
         }

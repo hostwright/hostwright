@@ -149,6 +149,99 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(resetEvent.nodeUUID, removalEvent.nodeUUID)
     }
 
+    func testRunRemovalProofReplaysAfterLostAcknowledgementOnCleanupOnlyReconnect() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-removal-proof-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let fixture = try WorkerRemovalLoopbackFixture(root: root)
+        let removals = ClusterWorkerRemovalRepository(store: fixture.controlStore)
+        let authority = try XCTUnwrap(removals.controlAuthority())
+        let intent = try removals.revokeWorker(fixture.workerUUID, authority: authority, operationUUID: UUID())
+        let reference = ClusterRunRemovalProof.Reference(projectUUID: UUID(), operationUUID: UUID(),
+            confirmationSHA256: String(repeating: "d", count: 64))
+
+        let controlAudit = TamperEvidentAuditTrail(store: fixture.controlStore, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: fixture.workerStore, keyStore: InMemoryAuditSigningKeyStore())
+
+        func transfer(
+            store: SQLiteStateStore, cleanupOnly: Bool, commit: @escaping @Sendable (ClusterRunRemovalProof, String) throws -> Void
+        ) async throws {
+            let removal = ClusterWorkerRemovalHandler(reset: ClusterWorkerReset(store: store)) { _ in
+                throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest
+            }
+            try await fixture.withPeers(server: fixture.originalServer) { control, worker in
+                async let serving: Void = ClusterEnrolledHeartbeat.serve(
+                    on: worker, timeout: fixture.timeout, authorityForEpoch: { try fixture.authority(for: worker, epoch: $0) },
+                    sample: { throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest }, removal: removal,
+                    removalOnly: cleanupOnly, executionAuditRecorder: workerAudit
+                )
+                try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: control,
+                    controlIdentity: fixture.client.localIdentity, timeout: fixture.timeout, runReferences: [reference],
+                    commitRunProof: commit, recorder: controlAudit)
+                try await serving
+            }
+        }
+
+        do {
+            try await transfer(store: fixture.workerStore, cleanupOnly: false) { proof, leaf in
+                try ClusterControlRunJournal(store: fixture.controlStore).finishRemovedRuns(proof, removal: intent, authenticatedServerSHA256: leaf)
+                throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest
+            }
+            XCTFail("The worker must wait for a durable controller acknowledgement.")
+        } catch WorkerRemovalLoopbackFixture.Failure.unexpectedRequest {}
+
+        let restarted = SQLiteStateStore(configuration: fixture.workerStore.configuration)
+        let repository = ClusterWorkerResetRepository(store: restarted)
+        let membership = ClusterWorkerMembershipRepository(store: restarted)
+        let staged = try XCTUnwrap(repository.status())
+        XCTAssertTrue(try repository.awaitingRunProofAck())
+        XCTAssertThrowsError(try membership.workerCredential())
+        XCTAssertEqual(try membership.workerRemovalCredential().nodeUUID, intent.workerUUID)
+        XCTAssertThrowsError(try repository.credentialOwners(for: staged))
+        let retained = try XCTUnwrap(repository.runRemovalProof(for: intent))
+        XCTAssertTrue(retained.runs.isEmpty)
+
+        try await fixture.withPeers(server: fixture.originalServer) { control, worker in
+            async let serving: Void? = try? ClusterEnrolledHeartbeat.serve(
+                on: worker, timeout: fixture.timeout, authorityForEpoch: { try fixture.authority(for: worker, epoch: $0) },
+                sample: { throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest }, removalOnly: true
+            )
+            do {
+                _ = try await fixture.heartbeat(on: control)
+                XCTFail("A cleanup-only listener must refuse ordinary enrollment sessions.")
+            } catch {}
+            _ = await serving
+        }
+
+        try await transfer(store: restarted, cleanupOnly: true) { proof, leaf in
+            XCTAssertEqual(proof, retained)
+            XCTAssertTrue(try repository.awaitingRunProofAck())
+            try ClusterControlRunJournal(store: fixture.controlStore).finishRemovedRuns(proof, removal: intent, authenticatedServerSHA256: leaf)
+        }
+        XCTAssertFalse(try repository.awaitingRunProofAck())
+        XCTAssertThrowsError(try membership.workerRemovalCredential())
+        XCTAssertThrowsError(try membership.workerCredential())
+        XCTAssertFalse(try repository.credentialOwners(for: staged).isEmpty)
+
+        func records(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+            let bytes = try trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(bytes).health, .healthy)
+            return try JSONDecoder().decode(AuditExportBundle.self, from: bytes).records.map(\.record)
+                .filter { $0.reasonCode.hasPrefix("cluster.link.worker-removal-run-proof.") }
+        }
+        let controlRecords = try records(controlAudit)
+        let workerRecords = try records(workerAudit)
+        XCTAssertEqual(controlRecords.map(\.outcome), ["issued", "unconfirmed", "issued", "acknowledged"])
+        let issued = controlRecords.filter { $0.outcome == "issued" }
+        let accepted = workerRecords.filter { $0.outcome == "accepted" }
+        XCTAssertEqual(issued.count, 2)
+        XCTAssertEqual(Set(issued.compactMap(\.requestID)).count, 2)
+        XCTAssertEqual(issued.map(\.requestID), accepted.map(\.requestID))
+        XCTAssertEqual(issued.map(\.payloadDigest), accepted.map(\.payloadDigest))
+        XCTAssertEqual(Set((issued + accepted).compactMap(\.operationRef)), [intent.id.uuidString.lowercased()])
+        XCTAssertEqual(workerRecords.filter { $0.outcome == "proof-acknowledged" }.first?.requestID, issued.last?.requestID)
+    }
+
     func testRevokedWorkerLosesLiveStreamsAndOnlyCleanupCanReconnect() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-quic-removal-\(UUID().uuidString)", isDirectory: true

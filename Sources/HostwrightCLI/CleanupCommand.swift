@@ -59,6 +59,7 @@ struct CleanupCommandRunner {
                 teamProfilePath: teamProfilePath,
                 environment: environment
             )
+            if let result = try clusterCleanup(validatedManifest.manifest) { return result }
             let mapping = ManifestRuntimeMapper.map(validatedManifest.manifest)
             let store = SQLiteStateStore(configuration: stateStoreConfiguration)
             try store.migrate()
@@ -208,13 +209,20 @@ struct CleanupCommandRunner {
                 observedServices: observedServices
             )
         )
-        let classification = CleanupClassification(policyDecision.classification)
+        var classification = CleanupClassification(policyDecision.classification)
+        var reason = policyDecision.reason
+        if ownership.projectID == projectID, ownership.clusterPlacement != nil {
+            classification = .blocked
+            reason = "Cluster-assigned replicas require an authorized cluster removal."
+        } else if classification == .eligible, ownership.projectResourceUUID == nil {
+            classification = .blocked
+            reason = "Cleanup requires a project UUID binding in the ownership record."
+        }
         let observedService = observedServices.count == 1 ? observedServices.first : nil
 
         if classification == .eligible,
            let expectedServiceName = ownership.serviceName,
-           let observedService,
-           ownership.projectResourceUUID != nil {
+           let observedService {
             let candidate = CleanupCandidate(
                 identity: observedService.identity,
                 resourceIdentifier: ownership.resourceIdentifier,
@@ -232,23 +240,12 @@ struct CleanupCommandRunner {
             )
         }
 
-        if classification == .eligible, ownership.projectResourceUUID == nil {
-            return CleanupAssessment(
-                classification: .blocked,
-                resourceIdentifier: ownership.resourceIdentifier,
-                serviceName: serviceName,
-                lifecycleState: observedService?.lifecycleState,
-                reason: "Cleanup requires a project UUID binding in the ownership record.",
-                candidate: nil
-            )
-        }
-
         return CleanupAssessment(
             classification: classification,
             resourceIdentifier: ownership.resourceIdentifier,
             serviceName: serviceName,
             lifecycleState: observedService?.lifecycleState,
-            reason: policyDecision.reason,
+            reason: reason,
             candidate: nil
         )
     }
@@ -437,7 +434,8 @@ struct CleanupCommandRunner {
                     expectedResourceUUID: candidate.ownership.resourceUUID,
                     expectedFencingToken: candidate.ownership.fencingToken,
                     newFencingToken: operationFencingToken,
-                    observedAt: timestamp
+                    observedAt: timestamp,
+                    requiresStandaloneOwnership: true
                 ) else {
                     throw StateStoreError.invalidRecord(
                         "Ownership fencing changed before cleanup execution; refusing stale deletion."

@@ -13,6 +13,88 @@ import XCTest
 @testable import HostwrightState
 
 final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
+    func testOneOffRunPlacementChargesOneInstanceAndRejectsStaleConfirmation() throws {
+        try withFixture { fixture in
+            let now = fixture.now
+            let pressure = SchedulerPressureAuthorityCoordinator(
+                probe: NominalPressureProbe(), repository: fixture.store.schedulerAdmissions, clock: { now }
+            )
+            let control = try ClusterControlCapacitySampler(store: fixture.store).measure(
+                nodeID: fixture.identity.nodeUUID, now: now, pressure: pressure
+            )
+            try ClusterNodeRepository(store: fixture.store).recordLocalControlReport(control, identity: fixture.identity, now: now)
+            let cpus = control.capacity.capacity["cpu"]
+            try fixture.record(fixture.report(cores: cpus + 2))
+            let resources = HostwrightResourceSet(cpus: Int(cpus), memory: "256MiB")
+            let manifest = HostwrightManifest(version: 3, project: "demo", services: [
+                HostwrightService(name: "api", image: "example.invalid/demo:latest", replicas: 2,
+                    resources: HostwrightResources(requests: resources, limits: resources)),
+            ])
+            let selector = DaemonClusterRunPlacement(store: fixture.store)
+            let project = try XCTUnwrap(UUID(uuidString: fixture.project))
+            let eligible = Set([fixture.identity.nodeUUID, fixture.worker])
+            let selection = try selector.select(manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: eligible, now: now)
+            XCTAssertEqual(selection.nodeUUID, fixture.worker)
+            XCTAssertEqual(selection.charge["cpu"], cpus + 1)
+            XCTAssertNoThrow(try selector.requireCurrent(selection, manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: eligible, now: now))
+            XCTAssertThrowsError(try selector.requireCurrent(selection, manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: [fixture.identity.nodeUUID], now: now))
+            try fixture.record(fixture.report(generation: 2, cores: cpus + 2))
+            XCTAssertThrowsError(try selector.requireCurrent(selection, manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: eligible, now: now)) {
+                XCTAssertEqual($0 as? SchedulerAdmissionError, .staleInput(field: "cluster-run-placement"))
+            }
+        }
+    }
+
+    func testOneOffRunRechecksCapacityWhenAClusterAssignmentIsConfirmed() throws {
+        try withStore { store, _ in
+            let fixture = try Fixture(store: store, enrolled: true, now: Date())
+            let now = fixture.now
+            let worker = fixture.worker
+            let report = try fixture.report(cores: 3)
+            try fixture.record(report)
+            let selector = DaemonClusterRunPlacement(store: store)
+            let resources = HostwrightResourceSet(cpus: 1, memory: "256MiB")
+            func definition(_ name: String) -> HostwrightManifest {
+                HostwrightManifest(version: 3, project: name, services: [
+                    HostwrightService(name: "api", image: "example.invalid/demo:latest",
+                        resources: HostwrightResources(requests: resources, limits: resources)),
+                ])
+            }
+            let manifest = definition("one-off")
+            let project = try XCTUnwrap(UUID(uuidString: fixture.project))
+            let before = try selector.select(manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: [worker], now: now)
+            XCTAssertEqual(before.charge["cpu"], 2)
+            let occupiedProject = UUID()
+            let map = ClusterPlacementMap(projectUUID: occupiedProject, replicas: [
+                .init(serviceName: "api", replicaIndex: 0, nodeUUID: worker, epoch: 1),
+            ])
+            let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(definition("active")),
+                canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(map), as: UTF8.self))
+            let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: occupiedProject, generation: 1,
+                fencingToken: UUID(), manifestSHA256: inputs.manifestSHA256, placementMapSHA256: inputs.placementMapSHA256,
+                nodePlanSHA256: String(repeating: "f", count: 64))
+            let node = try XCTUnwrap(ClusterNodeRepository(store: store).load(nameOrUUID: worker.uuidString, now: now))
+            let pin = ClusterNodeRepository.PlacementPin(name: node.name, metadataDigest: try XCTUnwrap(node.placementMetadataDigest()), report: report)
+            let journal = ClusterInitialUpJournal(store: store)
+            _ = try journal.begin(operation: UUID(), project: occupiedProject, planSHA256: binding.nodePlanSHA256, inputs: inputs,
+                options: .init(authority: fixture.authority, subject: "owner", timeoutSeconds: 20, parallelism: 1),
+                assignments: [worker: binding], placementPins: [worker: pin], authority: fixture.authority)
+            XCTAssertThrowsError(try selector.requireCurrent(before, manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: [worker], now: now)) {
+                XCTAssertEqual($0 as? SchedulerAdmissionError, .staleInput(field: "cluster-run-placement"))
+            }
+            XCTAssertThrowsError(try selector.select(manifest: manifest, service: "api", subject: "owner",
+                project: project, eligibleNodes: [worker], now: now)) {
+                XCTAssertEqual(($0 as? HostwrightDiagnostic)?.code, .daemonUnavailable)
+            }
+        }
+    }
+
     func testPlacementExplanationUsesReportsWithoutWritingADecisionOrRefreshingCapacity() throws {
         try withFixture { fixture in
             let store = fixture.store

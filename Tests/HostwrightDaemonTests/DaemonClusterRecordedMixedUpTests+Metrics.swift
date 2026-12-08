@@ -2,9 +2,22 @@
 import Foundation
 import HostwrightObservability
 import XCTest
+@testable import HostwrightDaemon
 @testable import HostwrightState
 
 extension DaemonClusterRecordedMixedUpTests {
+    func collectAssignmentEvents(
+        store: SQLiteStateStore, links: DaemonClusterControlLinks, link: DaemonClusterControlLinks.Link,
+        operation: UUID, after cursor: String? = nil
+    ) async throws -> HostwrightEventStreamPage {
+        try await DaemonClusterRemoteEvents(store: store, links: links).collect(link)
+        let page = try ClusterRemoteEventRepository(store: store).retainedPage(node: link.target.nodeUUID, after: cursor, pageSize: 32)
+        XCTAssertNil(page.retentionGap)
+        let assignments = page.events.filter { $0.clusterOperationUUID == operation }
+        XCTAssertEqual(assignments.map(\.event.type), [ClusterEventKind.assignmentAccepted.rawValue, ClusterEventKind.assignmentCompleted.rawValue])
+        return page
+    }
+
     func requireClusterMetrics(
         control: SQLiteStateStore, worker: SQLiteStateStore, node: UUID, linkOperation: UUID, assignments: Set<UUID>
     ) throws {

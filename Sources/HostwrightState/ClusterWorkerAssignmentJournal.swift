@@ -23,7 +23,7 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
     package func acceptDown(
         _ binding: ClusterAssignmentBinding, replacing previous: ClusterAssignmentBinding, previousOperation: UUID,
         inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
-        intent: OperationGroupRecord, requireLiveSession: () throws -> Void
+        intent: OperationGroupRecord, kind: ClusterInitialUpJournal.TeardownKind = .down, requireLiveSession: () throws -> Void
     ) throws -> Admission {
         guard previous.projectUUID == binding.projectUUID, previous.generation < Int64.max,
               binding.generation == previous.generation + 1,
@@ -31,7 +31,77 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
               previousOperation != operationUUID else { throw ClusterAssignmentStateError.invalidBinding }
         try inputs.requireMatching(previous)
         return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
-                          predecessor: (previous, previousOperation), imageTrust: nil, requireLiveSession: requireLiveSession)
+                          predecessor: (previous, previousOperation), imageTrust: nil, teardownKind: kind, requireLiveSession: requireLiveSession)
+    }
+
+    package func acceptRemoval(
+        _ binding: ClusterAssignmentBinding, replacing down: ClusterAssignmentBinding, downOperation: UUID,
+        inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        intent: OperationGroupRecord, requireLiveSession: () throws -> Void
+    ) throws -> Admission {
+        guard down.projectUUID == binding.projectUUID, down.generation < Int64.max,
+              binding.generation == down.generation + 1, binding.assignmentUUID != down.assignmentUUID,
+              binding.fencingToken != down.fencingToken, operationUUID != downOperation else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        try inputs.requireMatching(down)
+        return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+                          predecessor: (down, downOperation), imageTrust: nil, completedTeardown: .down,
+                          requireLiveSession: requireLiveSession)
+    }
+
+    package func acceptStart(
+        _ binding: ClusterAssignmentBinding, replacing stopped: ClusterAssignmentBinding, stoppedOperation: UUID,
+        inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
+        intent: OperationGroupRecord, kind: ClusterInitialUpJournal.TeardownKind,
+        imageTrust: ClusterDelegatedImageTrustBundle? = nil, requireLiveSession: () throws -> Void
+    ) throws -> Admission {
+        guard stopped.projectUUID == binding.projectUUID, stopped.generation < Int64.max,
+              binding.generation == stopped.generation + 1, stopped.assignmentUUID != binding.assignmentUUID,
+              stopped.fencingToken != binding.fencingToken, stoppedOperation != operationUUID else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        try inputs.requireMatching(stopped)
+        return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
+                          predecessor: (stopped, stoppedOperation), imageTrust: imageTrust, completedTeardown: kind,
+                          startsRetainedReplicas: true, requireLiveSession: requireLiveSession)
+    }
+
+    package func requireCompletedDown(
+        _ binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerAssignmentAuthority
+    ) throws {
+        try requireCompletedTeardown(binding, operation: operation, authority: authority, kind: .down)
+    }
+
+    package func requireCompletedTeardown(
+        _ binding: ClusterAssignmentBinding, operation: UUID, authority: ClusterWorkerAssignmentAuthority,
+        kind: ClusterInitialUpJournal.TeardownKind
+    ) throws {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                guard let assignment = try load(binding, on: connection), assignment.clusterOperationUUID == operation else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+                try assignment.requireCurrent(on: connection)
+                try Self.requireTeardownReceipt(binding, operation: operation, kind: kind, on: connection)
+            }
+        }
+    }
+
+    private static func requireTeardownReceipt(
+        _ binding: ClusterAssignmentBinding, operation: UUID, kind: ClusterInitialUpJournal.TeardownKind, on connection: SQLiteConnection
+    ) throws {
+        guard try Self.stopMarker(for: binding, on: connection) == nil, try connection.query("""
+            SELECT 1 FROM operation_groups
+            WHERE operation_id = ? AND group_kind = 'lifecycle-v1' AND planned_action_type = ?
+                  AND group_idempotency_key = ? AND plan_hash = ? AND fencing_token = ?
+                  AND status = 'succeeded' AND checkpoint = 'verified' AND lock_owner IS NULL AND lock_expires_at IS NULL
+            LIMIT 2
+            """, bindings: [.text(operation.uuidString.lowercased()), .text(kind.rawValue), .text(binding.nodePlanSHA256), .text(binding.nodePlanSHA256),
+                           .text(binding.fencingToken.uuidString.lowercased())]) == [["1"]] else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
     }
 
     package func acceptSupersededStop(
@@ -64,8 +134,8 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         _ binding: ClusterAssignmentBinding, inputs: ClusterAssignmentRecoveryInputs,
         operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority, intent: OperationGroupRecord?,
         predecessor: (binding: ClusterAssignmentBinding, operation: UUID)?, imageTrust: ClusterDelegatedImageTrustBundle?,
-        stop: SupersededStop? = nil,
-        requireLiveSession: () throws -> Void
+        stop: SupersededStop? = nil, completedTeardown: ClusterInitialUpJournal.TeardownKind? = nil, startsRetainedReplicas: Bool = false,
+        teardownKind: ClusterInitialUpJournal.TeardownKind = .down, requireLiveSession: () throws -> Void
     ) throws -> Admission {
         try inputs.requireMatching(binding)
         try imageTrust?.validate()
@@ -76,7 +146,10 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             ), expectedPolicySHA256: bundle.policySHA256)
         }
         if let intent {
-            let command = stop != nil ? "stop" : (predecessor != nil ? "down" : "up")
+            let command: String
+            if completedTeardown != nil { command = startsRetainedReplicas ? "start" : "rm" }
+            else if stop != nil { command = "stop" }
+            else { command = predecessor != nil ? teardownKind.rawValue : "up" }
             guard intent.operationID == operationUUID.uuidString.lowercased(), intent.groupKind == "lifecycle-v1",
                   intent.plannedActionType == command, intent.checkpoint == "intent-persisted", intent.status == .interrupted,
                   intent.lockOwner == nil, intent.lockExpiresAt == nil, intent.planHash == binding.nodePlanSHA256,
@@ -98,6 +171,9 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                             throw ClusterAssignmentStateError.staleAssignment
                         }
                         try prior.requireStored(latest: current == predecessor.binding, on: connection)
+                        if let completedTeardown {
+                            try Self.requireTeardownReceipt(predecessor.binding, operation: predecessor.operation, kind: completedTeardown, on: connection)
+                        }
                     }
                     if let previous = current {
                         guard previous.generation <= binding.generation else { throw ClusterAssignmentStateError.staleAssignment }
@@ -317,7 +393,7 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
 
     package func predecessorForDown(
         _ previous: ClusterAssignmentBinding, operationUUID: UUID, successor: ClusterAcceptedAssignment,
-        authority: ClusterWorkerAssignmentAuthority
+        authority: ClusterWorkerAssignmentAuthority, kind: ClusterInitialUpJournal.TeardownKind = .down
     ) throws -> ClusterAcceptedAssignment {
         guard previous.projectUUID == successor.binding.projectUUID, previous.generation < Int64.max,
               successor.binding.generation == previous.generation + 1 else { throw ClusterAssignmentStateError.invalidBinding }
@@ -328,7 +404,8 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                 guard let prior = try load(previous, on: connection), prior.clusterOperationUUID == operationUUID,
                       prior.inputs == successor.inputs else { throw ClusterAssignmentStateError.staleAssignment }
                 try prior.requireStored(latest: false, on: connection)
-                guard try Self.predecessorIntents(for: successor, command: "down", on: connection).count == 1 else { throw ClusterAssignmentStateError.staleAssignment }
+                guard try Self.predecessorIntents(for: successor, command: kind.rawValue, on: connection).count == 1,
+                      try Self.stopMarker(for: successor.binding, on: connection) == nil else { throw ClusterAssignmentStateError.staleAssignment }
                 return prior
             }
         }

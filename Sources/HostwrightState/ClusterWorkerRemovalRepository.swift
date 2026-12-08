@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import HostwrightControlPlane
 
@@ -41,6 +42,10 @@ package struct ClusterWorkerRemovalIntent: Codable, Equatable, Sendable {
     package let revokedAtMilliseconds: Int64
     package let activeLeaves: LeafPair?
     package let rotation: Rotation?
+
+    package func proofSHA256() throws -> String {
+        SHA256.hash(data: try ControlPlaneCanonicalJSON.encode(self)).map { String(format: "%02x", $0) }.joined()
+    }
 
     private var isValid: Bool {
         controlNodeUUID != workerUUID && authorityGeneration > 0
@@ -92,6 +97,88 @@ package struct ClusterWorkerRemovalRepository: Sendable {
 
     package func removal(for nodeUUID: UUID) throws -> ClusterWorkerRemovalIntent? {
         try store.withValidatedConnection(readOnly: true) { try Self.removal(for: nodeUUID, on: $0) }
+    }
+
+    package func undeliveredRemovals(after cursor: UUID?, limit: Int, now: Date = Date()) throws -> [ClusterWorkerRemovalIntent] {
+        guard (1...32).contains(limit) else { throw ClusterWorkerRemovalError.invalidRecord }
+        let stamp = try Self.milliseconds(now)
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                guard let authority = try Self.controlAuthority(connection) else { return [] }
+                return try connection.query("""
+                    SELECT n.node_uuid FROM cluster_control_worker_removals r
+                    JOIN cluster_nodes n USING (node_uuid)
+                    WHERE n.node_uuid > ? AND n.role = 'worker' AND n.revoked_at_ms IS NOT NULL AND n.address IS NOT NULL
+                        AND json_type(r.intent_json, '$.activeLeaves') = 'object'
+                        AND json_extract(r.intent_json, '$.authorityGeneration') = ?
+                        AND json_extract(r.intent_json, '$.authoritySHA256') = ?
+                        AND (n.leaf_expires_at_ms > ? OR EXISTS (
+                            SELECT 1 FROM operation_ledger rotation
+                            WHERE rotation.id = 'cluster-control-removal-rotation:' || lower(json_extract(r.intent_json, '$.id'))
+                                AND rotation.planned_action_type = 'cluster.control.removal-rotation'
+                                AND json_extract(rotation.payload_json_redacted, '$.expiresAtMilliseconds') > ?
+                        ))
+                        AND (EXISTS (
+                            SELECT 1 FROM operation_ledger pending
+                            WHERE pending.id = 'cluster-control-removal-delivery:' || lower(json_extract(r.intent_json, '$.id'))
+                                AND pending.planned_action_type = 'cluster.control.removal-delivery' AND pending.status = 'pending'
+                        ) OR EXISTS (
+                            SELECT 1 FROM operation_ledger runs
+                            WHERE runs.id = 'cluster-control-run-removal:' || lower(json_extract(r.intent_json, '$.id'))
+                                AND runs.planned_action_type = 'cluster.control.run-removal'
+                        ))
+                        AND NOT EXISTS (
+                            SELECT 1 FROM operation_ledger l
+                            WHERE l.id = 'cluster-control-removal-delivery:' || lower(json_extract(r.intent_json, '$.id'))
+                                AND l.planned_action_type = 'cluster.control.removal-delivery' AND l.status = 'recorded'
+                        )
+                    ORDER BY n.node_uuid LIMIT ?
+                    """, bindings: [.text(cursor?.uuidString.lowercased() ?? ""), .int64(authority.authorityGeneration),
+                        .text(authority.authoritySHA256), .int64(stamp), .int64(stamp), .int(limit)]).map { row in
+                    guard let node = row[0].flatMap(UUID.init(uuidString:)),
+                          let intent = try Self.removal(for: node, on: connection) else { throw ClusterWorkerRemovalError.invalidRecord }
+                    return intent
+                }
+            }
+        }
+    }
+
+    package func deliveryRecorded(_ intent: ClusterWorkerRemovalIntent) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { try Self.deliveryRecorded(intent, on: $0) }
+    }
+
+    private static func deliveryRecorded(_ intent: ClusterWorkerRemovalIntent, on connection: SQLiteConnection) throws -> Bool {
+        guard let row = try connection.query("""
+            SELECT planned_action_type, plan_hash, idempotency_key, status FROM operation_ledger WHERE id = ?
+            """, bindings: [.text(deliveryID(intent))]).first else { return false }
+        guard row[0] == "cluster.control.removal-delivery", row[1] == (try intent.proofSHA256()),
+              row[2] == intent.id.uuidString.lowercased(), row[3] == "recorded" || row[3] == "pending" else {
+            throw ClusterWorkerRemovalError.invalidRecord
+        }
+        return row[3] == "recorded"
+    }
+
+    package func recordDelivery(_ intent: ClusterWorkerRemovalIntent, now: Date = Date()) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                guard try Self.removal(for: intent.workerUUID, on: connection) == intent,
+                      let authority = try Self.controlAuthority(connection), authority.clusterUUID == intent.clusterUUID,
+                      authority.controlNodeUUID == intent.controlNodeUUID, authority.authorityGeneration == intent.authorityGeneration,
+                      authority.authoritySHA256 == intent.authoritySHA256 else { throw ClusterWorkerRemovalError.staleAuthority }
+                if try Self.deliveryRecorded(intent, on: connection) { return }
+                let stamp = ISO8601DateFormatter().string(from: now)
+                try connection.run("""
+                    INSERT INTO operation_ledger (id, created_at, updated_at, planned_action_type, status, idempotency_key, plan_hash, payload_json_redacted)
+                    VALUES (?, ?, ?, 'cluster.control.removal-delivery', 'recorded', ?, ?, '{}')
+                    ON CONFLICT(id) DO UPDATE SET status = 'recorded', updated_at = excluded.updated_at
+                    """, bindings: [.text(Self.deliveryID(intent)), .text(stamp), .text(stamp),
+                        .text(intent.id.uuidString.lowercased()), .text(try intent.proofSHA256())])
+            }
+        }
+    }
+
+    private static func deliveryID(_ intent: ClusterWorkerRemovalIntent) -> String {
+        "cluster-control-removal-delivery:\(intent.id.uuidString.lowercased())"
     }
 
     package func requireActiveWorker(
@@ -173,7 +260,7 @@ package struct ClusterWorkerRemovalRepository: Sendable {
                     workerUUID: nodeUUID, authorityGeneration: current.authorityGeneration,
                     authoritySHA256: current.authoritySHA256, previousEpoch: current.membershipEpoch,
                     revokedEpoch: current.membershipEpoch + 1, revokedAtMilliseconds: timestamp,
-                    activeLeaves: leaves, rotation: rotation
+                    activeLeaves: leaves, rotation: rotation?.scope
                 )
                 try intent.validate()
                 try connection.run("""
@@ -188,6 +275,21 @@ package struct ClusterWorkerRemovalRepository: Sendable {
                 try connection.run("INSERT INTO cluster_control_worker_removals (node_uuid, intent_json) VALUES (?, ?)",
                                    bindings: [.text(key), .text(json)])
                 try Self.clearAuthorityAndProjections(node: key, timestamp: timestamp, on: connection)
+                if leaves != nil {
+                    let stamp = ISO8601DateFormatter().string(from: now)
+                    try connection.run("""
+                        INSERT INTO operation_ledger (id, created_at, updated_at, planned_action_type, status, idempotency_key, plan_hash, payload_json_redacted)
+                        VALUES (?, ?, ?, 'cluster.control.removal-delivery', 'pending', ?, ?, '{}')
+                        """, bindings: [.text(Self.deliveryID(intent)), .text(stamp), .text(stamp), .text(operation), .text(try intent.proofSHA256())])
+                }
+                if let rotation {
+                    let stamp = ISO8601DateFormatter().string(from: now)
+                    try connection.run("""
+                        INSERT INTO operation_ledger (id, created_at, updated_at, planned_action_type, status, idempotency_key, plan_hash, payload_json_redacted)
+                        VALUES (?, ?, ?, 'cluster.control.removal-rotation', 'recorded', ?, ?, ?)
+                        """, bindings: [.text("cluster-control-removal-rotation:\(operation)"), .text(stamp), .text(stamp),
+                            .text(operation), .text(try intent.proofSHA256()), .text(try StateJSON.encode(["expiresAtMilliseconds": rotation.expiry]))])
+                }
                 let eventType = "cluster.node.removed"
                 let event = EventRecord(
                     id: UUID().uuidString.lowercased(), timestamp: ISO8601DateFormatter().string(from: now),
@@ -244,9 +346,9 @@ package struct ClusterWorkerRemovalRepository: Sendable {
     private static func rotation(
         _ nodeUUID: UUID, generation: Int64, leaves: ClusterWorkerRemovalIntent.LeafPair,
         now: Int64, on connection: SQLiteConnection
-    ) throws -> ClusterWorkerRemovalIntent.Rotation? {
+    ) throws -> (scope: ClusterWorkerRemovalIntent.Rotation, expiry: Int64)? {
         guard let row = try connection.query("""
-            SELECT rotation_uuid, server_sha256, client_sha256 FROM cluster_control_certificate_rotations
+            SELECT rotation_uuid, server_sha256, client_sha256, expires_at_ms FROM cluster_control_certificate_rotations
             WHERE node_uuid = ? AND authority_generation = ? AND expires_at_ms > ?
                 AND ((committed = 0 AND previous_server_sha256 = ? AND previous_client_sha256 = ?)
                 OR (committed = 1 AND server_sha256 = ? AND client_sha256 = ?))
@@ -254,14 +356,14 @@ package struct ClusterWorkerRemovalRepository: Sendable {
                 .text(nodeUUID.uuidString.lowercased()), .int64(generation), .int64(now),
                 .text(leaves.serverSHA256), .text(leaves.clientSHA256), .text(leaves.serverSHA256), .text(leaves.clientSHA256)
             ]).first else { return nil }
-        guard let id = row[0].flatMap(UUID.init(uuidString:)), let server = row[1], let client = row[2] else {
+        guard let id = row[0].flatMap(UUID.init(uuidString:)), let server = row[1], let client = row[2], let expiresAt = row[3].flatMap(Int64.init) else {
             throw ClusterWorkerRemovalError.invalidRecord
         }
         let pair = ClusterWorkerRemovalIntent.LeafPair(serverSHA256: server, clientSHA256: client)
-        return pair.isValid ? .init(id: id, leaves: pair) : nil
+        return pair.isValid ? (.init(id: id, leaves: pair), expiresAt) : nil
     }
 
-    private static func removal(for nodeUUID: UUID, on connection: SQLiteConnection) throws -> ClusterWorkerRemovalIntent? {
+    static func removal(for nodeUUID: UUID, on connection: SQLiteConnection) throws -> ClusterWorkerRemovalIntent? {
         guard let row = try connection.query("""
             SELECT r.intent_json, n.revoked_at_ms, c.cluster_uuid, c.control_node_uuid, c.membership_epoch
             FROM cluster_control_worker_removals r JOIN cluster_nodes n ON n.node_uuid = r.node_uuid

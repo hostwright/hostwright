@@ -776,27 +776,6 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         return try inventory(result)
     }
 
-    package func observePassive(expectedCapabilitySHA256: String) async throws -> RuntimeInventory {
-        let current = try await requireSnapshot()
-        guard current.canonicalSHA256 == expectedCapabilitySHA256 else { throw ContainerizationHelperClientError.invalidResponse }
-        let result: ContainerizationHelperObservation = try await request(
-            operation: .observePassive, capabilityDigest: current.canonicalSHA256, mutationContext: nil,
-            idempotencyKey: "observe-passive/\(UUID().uuidString.lowercased())", payload: ContainerizationHelperEmptyPayload()
-        )
-        return try inventory(result)
-    }
-
-    private func inventory(_ result: ContainerizationHelperObservation) throws -> RuntimeInventory {
-        do {
-            let inventory = try result.validatedInventory()
-            return try RuntimeInventoryBuilder.markRuntimeListAuthoritative(
-                inventory,
-                source: .appleContainerizationRuntimeList
-            )
-        }
-        catch { throw ContainerizationHelperClientError.invalidResponse }
-    }
-
     public func localImageEvidence(_ reference: String) async throws -> RuntimeLocalImageEvidence {
         let snapshot = try await requireSnapshot()
         let result: ContainerizationHelperImageEvidence = try await request(
@@ -1037,18 +1016,6 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         return result
     }
 
-    func mutateExactInstance(
-        _ operation: ContainerizationHelperOperation, payload: ContainerizationHelperInstancePayload, context: RuntimeMutationContext,
-        expectedLifecycle: RuntimeInventoryLifecycleState
-    ) async throws -> ContainerizationHelperMutationResult {
-        try payload.requireMatching(context)
-        let result = try await mutation(operation, payload: payload, context: context)
-        guard result.resourceIdentifier == payload.resourceIdentifier, result.lifecycle == expectedLifecycle else {
-            throw ContainerizationHelperClientError.responseMismatch
-        }
-        return result
-    }
-
     public func delete(
         _ payload: ContainerizationHelperMutationPayload,
         context: RuntimeMutationContext
@@ -1098,7 +1065,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         self.snapshot = nil
     }
 
-    private func mutation<Payload: Codable & Sendable>(
+    func mutation<Payload: Codable & Sendable>(
         _ operation: ContainerizationHelperOperation,
         payload: Payload,
         context: RuntimeMutationContext
@@ -1208,20 +1175,21 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         return result
     }
 
-    private func requireSnapshot() async throws -> RuntimeCapabilitySnapshot {
+    func requireSnapshot() async throws -> RuntimeCapabilitySnapshot {
         if let snapshot { return snapshot }
         return try await negotiate()
     }
 
-    private func request<Payload: Codable & Sendable, Result: Codable & Sendable>(
+    func request<Payload: Codable & Sendable, Result: Codable & Sendable>(
         operation: ContainerizationHelperOperation,
         capabilityDigest: String,
         mutationContext: RuntimeMutationContext?,
         idempotencyKey: String,
-        payload: Payload
+        payload: Payload,
+        minimumTimeoutMilliseconds: Int64 = 0
     ) async throws -> Result {
         let requestID = UUID()
-        let deadline = nowMilliseconds() + configuration.requestTimeoutMilliseconds
+        let deadline = nowMilliseconds() + max(configuration.requestTimeoutMilliseconds, minimumTimeoutMilliseconds)
         let envelope = ContainerizationHelperRequest(
             requestID: requestID,
             operation: operation,
@@ -1243,7 +1211,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         return try await withTaskCancellationHandler {
             let response = try await exchangeLaunchingIfNeeded(
                 frame: frame, deadline: deadline,
-                requiresActivationAuthority: [.create, .start, .restart, .stopExact, .startExact, .deleteExact].contains(operation) ||
+                requiresActivationAuthority: [.create, .start, .restart, .stopExact, .startExact, .startToExit, .deleteExact].contains(operation) ||
                     (payload as? ContainerizationHelperMutationPayload)?.stopWitness != nil
             )
             return try decode(
@@ -1460,7 +1428,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         )
     }
 
-    private func staleCapabilityFailure(
+    func staleCapabilityFailure(
         _ context: RuntimeMutationContext
     ) -> ContainerizationHelperClientError {
         .remote(

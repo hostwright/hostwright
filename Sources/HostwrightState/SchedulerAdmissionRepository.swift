@@ -3673,9 +3673,9 @@ public struct SchedulerAdmissionRepository: Sendable {
         return id
     }
 
-    private func activeCapacity(
+    func activeCapacity(
         _ nodeID: UUID,
-        on connection: SQLiteConnection
+        on connection: SQLiteConnection, includingRuns: Bool = true
     ) throws -> ResourceVector {
         let rows = try connection.query(
             """
@@ -3687,7 +3687,7 @@ public struct SchedulerAdmissionRepository: Sendable {
             """,
             bindings: [.text(uuidText(nodeID))]
         )
-        var total = ResourceVector.zero
+        var total = try includingRuns ? ClusterControlRunJournal.activeCapacity(nodeID, on: connection) : .zero
         for row in rows {
             guard let vectorJSON = row.first ?? nil else {
                 throw SchedulerAdmissionError.stateInvariant("active-capacity-row-shape")

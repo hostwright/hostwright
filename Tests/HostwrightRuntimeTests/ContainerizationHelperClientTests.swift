@@ -1043,6 +1043,41 @@ final class ContainerizationHelperClientTests: XCTestCase {
         XCTAssertEqual(operations, [.negotiate, .observePassive, .stopExact])
     }
 
+    func testExactHelperRunChecksAuthorityAndRefusesAnUnrelatedExit() async throws {
+        let fixture = try ClientFixture()
+        let helper = ScriptedHelper(snapshot: snapshot())
+        let adapter = AppleContainerizationRuntimeAdapter(client: directClient(fixture: fixture, helper: helper))
+        let negotiated = try await adapter.capabilitySnapshot()
+        let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "api")
+        let context = mutationContext(digest: negotiated.canonicalSHA256, clusterNodeUUID: UUID())
+        let ownership = RuntimeInventoryOwnershipEvidence(resourceUUID: context.resourceUUID, projectUUID: context.projectResourceUUID,
+            resourceGeneration: context.resourceGeneration, projectGeneration: context.projectGeneration, providerID: context.providerID,
+            providerGeneration: context.providerGeneration, fencingToken: context.fencingToken)
+        let instance = ContainerizationHelperInstancePayload(resourceIdentifier: identity.managedResourceIdentifier,
+            runtimeInstanceUUID: UUID(), expectedOwnership: ownership)
+        let request = ContainerizationHelperRunPayload(instance: instance, timeoutSeconds: 45)
+        let confirmation = RuntimeMutationConfirmation(confirmed: true, reason: "test", planHash: String(repeating: "9", count: 64), context: context)
+        enum Revoked: Error { case withdrawn }
+        do {
+            _ = try await RuntimeActivationAuthority.$validator.withValue({ throw Revoked.withdrawn }) {
+                try await adapter.startExactInstanceToExit(request, identity: identity, confirmation: confirmation)
+            }
+            XCTFail("A revoked operation reached the helper.")
+        } catch {}
+        let before = await helper.operations()
+        XCTAssertEqual(before, [.negotiate])
+        let result = try await adapter.startExactInstanceToExit(request, identity: identity, confirmation: confirmation)
+        XCTAssertEqual(result.runtimeInstanceID, instance.runtimeInstanceUUID.uuidString.lowercased())
+        XCTAssertEqual(result.initExit, .init(operationID: context.operationID, exitCode: 0))
+        await helper.returnWrongRunExit()
+        do {
+            _ = try await adapter.startExactInstanceToExit(request, identity: identity, confirmation: confirmation)
+            XCTFail("An unrelated exit was accepted.")
+        } catch {}
+        let operations = await helper.operations()
+        XCTAssertEqual(operations, [.negotiate, .startToExit, .startToExit])
+    }
+
     private func assertHelperCreateImageLock(
         lockNode: UUID?,
         mutationNode: UUID?,
@@ -1646,6 +1681,9 @@ private actor ScriptedHelper {
     private var failures: [ContainerizationHelperOperation: ContainerizationHelperErrorPayload] = [:]
     private var blocked: Set<ContainerizationHelperOperation> = []
     private var cancellationTargets: [UUID] = []
+    private var wrongRunExit = false
+
+    func returnWrongRunExit() { wrongRunExit = true }
 
     init(snapshot: RuntimeCapabilitySnapshot, observationInventory: RuntimeInventory? = nil) {
         self.snapshot = snapshot
@@ -1700,6 +1738,10 @@ private actor ScriptedHelper {
             return try await respond(request, result: value, peerPID: peerProcessID, responseID: responseRequestID)
         case .observePassive:
             let request = try request(ContainerizationHelperEmptyPayload.self, payload)
+            let value = try ContainerizationHelperObservation(inventory: observationInventory ?? emptyInventory())
+            return try await respond(request, result: value, peerPID: peerProcessID, responseID: responseRequestID)
+        case .observeAfterRunCreateDeadline:
+            let request = try request(ContainerizationHelperRunCreateObservation.self, payload)
             let value = try ContainerizationHelperObservation(inventory: observationInventory ?? emptyInventory())
             return try await respond(request, result: value, peerPID: peerProcessID, responseID: responseRequestID)
         case .localImageEvidence:
@@ -1822,6 +1864,13 @@ private actor ScriptedHelper {
                 peerPID: peerProcessID,
                 responseID: responseRequestID
             )
+        case .startToExit:
+            let request = try request(ContainerizationHelperRunPayload.self, payload)
+            let context = try XCTUnwrap(request.mutationContext)
+            try request.payload.requireMatching(context)
+            let result = RuntimeExitedInstance(runtimeInstanceID: request.payload.instance.runtimeInstanceUUID.uuidString.lowercased(),
+                initExit: .init(operationID: wrongRunExit ? "another-operation" : context.operationID, exitCode: 0))
+            return try await respond(request, result: result, peerPID: peerProcessID, responseID: responseRequestID)
         case .stopExact, .startExact, .deleteExact:
             let request = try request(ContainerizationHelperInstancePayload.self, payload)
             let context = try XCTUnwrap(request.mutationContext)

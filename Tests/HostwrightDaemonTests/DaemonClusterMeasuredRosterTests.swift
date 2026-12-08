@@ -1263,6 +1263,12 @@ struct MeasuredWorkerLink: Sendable {
         executeSlice: (@Sendable (
             ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        executeRun: (@Sendable (
+            ClusterWorkerRunRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerRunJournal.Receipt?)? = nil,
+        previewRun: (@Sendable (
+            ClusterWorkerRunPreviewRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> String)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
@@ -1324,7 +1330,8 @@ struct MeasuredWorkerLink: Sendable {
                         }
                         return try sampler.measure(nodeID: workerID, now: now, pressure: pressure)
                     }, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
-                    prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
+                    prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate,
+                    executeSlice: executeSlice, executeRun: executeRun, previewRun: previewRun,
                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
                     readReplicaLogs: readReplicaLogs, collectEvents: collectEvents,
                     acceptedGeneration: acceptedGeneration, prepareImage: prepareImage,

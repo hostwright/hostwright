@@ -62,6 +62,7 @@ public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equa
     case negotiate
     case observe
     case observePassive
+    case observeAfterRunCreateDeadline
     case localImageEvidence
     case resourceUsage
     case logs
@@ -74,6 +75,7 @@ public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equa
     case create
     case start
     case startExact
+    case startToExit
     case stop
     case stopExact
     case restart

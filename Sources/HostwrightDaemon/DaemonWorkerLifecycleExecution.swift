@@ -114,7 +114,17 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult {
         let lifecycle = try planner(target: request.targetNodeUUID, confirmation: confirmation)
-        return if let down = request.down, let wave = down.wave, let offer = request.offer {
+        return if let start = request.start, let offer = request.offer {
+            try await lifecycle.executeStart(options: options, offer: offer, operationUUID: request.operationUUID,
+                assignmentGenerations: request.assignmentGenerations, start: start, authority: authority,
+                imageTrust: request.imageTrust, requireLiveSession: requireLiveSession)
+        } else if let removal = request.removal, let offer = request.offer {
+            try await lifecycle.executeRemoval(
+                options: options, offer: offer, operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
+                down: removal.predecessor, downOperation: removal.previousOperationUUID, authority: authority, cleanup: removal.cleanup == true,
+                requireLiveSession: requireLiveSession
+            )
+        } else if let down = request.down, let wave = down.wave, let offer = request.offer {
             try await lifecycle.executeDownOffer(
                 options: options, offer: offer, operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
                 previousOperation: down.previousOperationUUID, scheduleSHA256: down.scheduleSHA256,

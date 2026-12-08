@@ -193,27 +193,6 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
 
-        package func acceptedGeneration(
-            _ request: ClusterWorkerGenerationRequest, timeout: Duration,
-            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
-            authorize: @escaping @Sendable () throws -> Void = {}
-        ) async throws -> ClusterWorkerAcceptedGeneration? {
-            guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
-                throw ClusterEnrolledLinkError.unauthorizedPeer
-            }
-            return try await withQUICTimeout(timeout) {
-                let stream = try await openStream()
-                defer { stream.cancel() }
-                let audit = recorder.flatMap { recorder in
-                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
-                }
-                return try await ClusterWorkerGenerationWire.send(request, on: stream, audit: audit) {
-                    try requireUnfenced()
-                    try authorize()
-                }
-            }
-        }
-
         package func deliverReadiness(
             _ request: ClusterWorkerReadinessDelivery, timeout: Duration,
             recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
@@ -371,7 +350,9 @@ package enum ClusterEnrolledHeartbeat {
         }
 
         package func removeWorker(
-            _ intent: ClusterWorkerRemovalIntent, timeout: Duration, recorder: (any ControlSecurityAuditRecording)? = nil
+            _ intent: ClusterWorkerRemovalIntent, timeout: Duration, runReferences: [ClusterRunRemovalProof.Reference] = [],
+            commitRunProof: (@Sendable (ClusterRunRemovalProof, String) throws -> Void)? = nil,
+            recorder: (any ControlSecurityAuditRecording)? = nil
         ) async throws {
             fence()
             defer { cancel() }
@@ -389,7 +370,14 @@ package enum ClusterEnrolledHeartbeat {
             try await withQUICTimeout(timeout) {
                 let stream = try await openRemovalStream()
                 defer { stream.cancel() }
-                try await ClusterWorkerRemovalWire.deliver(intent, linkOperationUUID: clusterOperationUUID, on: stream, recorder: recorder)
+                if let commitRunProof {
+                    try await ClusterWorkerRemovalWire.deliverRunProof(intent, references: runReferences,
+                        linkOperationUUID: clusterOperationUUID, on: stream, recorder: recorder) {
+                        try commitRunProof($0, worker.certificateSHA256)
+                    }
+                } else {
+                    try await ClusterWorkerRemovalWire.deliver(intent, linkOperationUUID: clusterOperationUUID, on: stream, recorder: recorder)
+                }
             }
         }
 
@@ -458,7 +446,9 @@ package enum ClusterEnrolledHeartbeat {
 
     package static func deliverRevokedRemoval(
         _ intent: ClusterWorkerRemovalIntent, on link: ClusterQUICLink,
-        controlIdentity: ClusterNodeAgentTransportIdentity, timeout: Duration, recorder: (any ControlSecurityAuditRecording)? = nil
+        controlIdentity: ClusterNodeAgentTransportIdentity, timeout: Duration, runReferences: [ClusterRunRemovalProof.Reference] = [],
+        commitRunProof: (@Sendable (ClusterRunRemovalProof, String) throws -> Void)? = nil,
+        recorder: (any ControlSecurityAuditRecording)? = nil
     ) async throws {
         defer { link.cancel() }
         try intent.validate()
@@ -472,7 +462,8 @@ package enum ClusterEnrolledHeartbeat {
             )
             let session = ControlSession(worker: worker, clusterOperationUUID: operationUUID,
                                          controlNodeID: controlIdentity.certificateIdentity.nodeID, membershipEpoch: membershipEpoch, link: link)
-            try await session.removeWorker(intent, timeout: timeout, recorder: recorder)
+            try await session.removeWorker(intent, timeout: timeout, runReferences: runReferences,
+                                           commitRunProof: commitRunProof, recorder: recorder)
         }
     }
 
@@ -523,7 +514,7 @@ package enum ClusterEnrolledHeartbeat {
         on link: ClusterQUICLink, timeout: Duration,
         authorityForEpoch: @escaping @Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority,
         sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
-        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil,
+        removal: ClusterWorkerRemovalHandler? = nil, rotation: WorkerRotation? = nil, removalOnly: Bool = false,
         restoreInventoryAuthority: (@Sendable (ClusterMembershipEpoch) throws -> ClusterSessionAuthority)? = nil,
         restoreInventory: (@Sendable (Data, ClusterLinkWorkerSession) async throws -> Data)? = nil,
         planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)? = nil,
@@ -537,6 +528,12 @@ package enum ClusterEnrolledHeartbeat {
         executeSlice: (@Sendable (
             ClusterWorkerPlanSliceRequest, String, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
         ) async throws -> ClusterWorkerExecuteSliceResult)? = nil,
+        executeRun: (@Sendable (
+            ClusterWorkerRunRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> ClusterWorkerRunJournal.Receipt?)? = nil,
+        previewRun: (@Sendable (
+            ClusterWorkerRunPreviewRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+        ) async throws -> String)? = nil,
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
@@ -553,6 +550,7 @@ package enum ClusterEnrolledHeartbeat {
                 on: link, timeout: timeout, authorityForEpoch: authorityForEpoch,
                 restoreInventoryAuthority: restoreInventoryAuthority,
                 authorizePurpose: { purpose in
+                    if removalOnly, purpose != .removal { throw ClusterEnrolledLinkError.unauthorizedPeer }
                     switch purpose {
                     case .heartbeat where rotation?.proofOnly == true, .rotation where rotation == nil:
                         throw ClusterEnrolledLinkError.unauthorizedPeer
@@ -576,6 +574,8 @@ package enum ClusterEnrolledHeartbeat {
                             }
                             let deadline: Duration = switch marker {
                             case ClusterWorkerExecuteSliceWire.marker, ClusterWorkerRollingUpdateExecuteWire.marker: .seconds(300)
+                            case ClusterWorkerRunWire.marker: ClusterWorkerRunWire.timeout
+                            case ClusterWorkerRemovalWire.runProofRequest: ClusterWorkerRemovalWire.runProofTimeout
                             case ClusterWorkerReadinessCollectionWire.marker: .seconds(40)
                             case ClusterWorkerImagePullWire.marker: ClusterWorkerImagePullRequest.timeout
                             case ClusterWorkerReplicaLogsWire.marker: .seconds(15)
@@ -585,7 +585,8 @@ package enum ClusterEnrolledHeartbeat {
                                 try await serveRequest(
                                     on: stream, marker: marker, link: link, session: session, purpose: purpose, sample: sample,
                                     removal: removal, rotation: rotation, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
-                                    prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
+                                    prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate,
+                                    executeSlice: executeSlice, executeRun: executeRun, previewRun: previewRun,
                                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
                                     observeReplicas: observeReplicas, readReplicaLogs: readReplicaLogs,
                                     collectEvents: collectEvents, acceptedGeneration: acceptedGeneration,
@@ -613,7 +614,9 @@ package enum ClusterEnrolledHeartbeat {
         planRollingUpdate: ClusterWorkerRollingUpdatePlanWire.Handler?,
         prepareRollingUpdate: ClusterWorkerRollingUpdatePlanWire.PrepareHandler?,
         executeRollingUpdate: ClusterWorkerRollingUpdateExecuteWire.Handler?,
-        executeSlice: ClusterWorkerExecuteSliceWire.Handler?, deliverReadiness: ClusterWorkerReadinessWire.Handler?,
+        executeSlice: ClusterWorkerExecuteSliceWire.Handler?, executeRun: ClusterWorkerRunWire.Handler?,
+        previewRun: ClusterWorkerRunPreviewWire.Handler?,
+        deliverReadiness: ClusterWorkerReadinessWire.Handler?,
         collectReadiness: ClusterWorkerReadinessCollectionWire.Handler?, observeReplicas: ClusterWorkerReplicaObservationWire.Handler?,
         readReplicaLogs: ReplicaLogsHandler?, collectEvents: ClusterWorkerEventsWire.Handler?,
         acceptedGeneration: ClusterWorkerGenerationWire.Handler?,
@@ -662,6 +665,14 @@ package enum ClusterEnrolledHeartbeat {
             try await ClusterWorkerExecuteSliceWire.serve(
                 on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: executeSlice
             )
+        case ClusterWorkerRunWire.marker where purpose == .heartbeat:
+            guard let executeRun else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try await ClusterWorkerRunWire.serve(
+                on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: executeRun
+            )
+        case ClusterWorkerRunPreviewWire.marker where purpose == .heartbeat:
+            guard let previewRun else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try await ClusterWorkerRunPreviewWire.serve(on: stream, link: link, session: session, recorder: executionAuditRecorder, handler: previewRun)
         case ClusterWorkerReadinessWire.marker where purpose == .heartbeat:
             guard let deliverReadiness else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerReadinessWire.serve(
@@ -698,6 +709,10 @@ package enum ClusterEnrolledHeartbeat {
                 localWorker: rotation.localWorker, localMembershipEpoch: rotation.localMembershipEpoch,
                 localServerSHA256: rotation.localServerSHA256, recorder: executionAuditRecorder
             )
+        case ClusterWorkerRemovalWire.runProofRequest where purpose == .removal:
+            guard let removal else { throw ClusterEnrolledLinkError.invalidHandshake }
+            try await ClusterWorkerRemovalWire.receive(on: stream, link: link, session: session,
+                                                        recorder: executionAuditRecorder, handler: removal, transferRunProof: true)
         case ClusterWorkerRemovalWire.request where purpose != .rotation:
             guard let removal else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRemovalWire.receive(on: stream, link: link, session: session,

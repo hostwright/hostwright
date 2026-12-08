@@ -66,7 +66,7 @@ struct DaemonClusterWorkerImagePull: Sendable {
     }
 
     static func prepare(
-        _ request: ClusterWorkerImagePullRequest, control: UUID, audit: any ControlSecurityAuditRecording,
+        _ request: ClusterWorkerImagePullRequest, control: UUID, events: EventLedger, audit: any ControlSecurityAuditRecording,
         authorize: () throws -> Void, pull: () async throws -> RuntimeImageDigestLock
     ) async throws -> RuntimeImageDigestLock {
         let subject = control.uuidString.lowercased()
@@ -75,9 +75,11 @@ struct DaemonClusterWorkerImagePull: Sendable {
         do {
             try authorize()
             let lock = try await pull()
+            try request.requireMatching(lock)
             try authorize()
             try record(request, subject: subject, side: .worker, outcome: .prepared, audit: audit)
             try authorize()
+            try events.recordClusterImagePrepared(operation: request.requestUUID, worker: request.nodeUUID, recordedBy: request.nodeUUID)
             return lock
         } catch {
             try record(request, subject: subject, side: .worker, outcome: .unconfirmed, audit: audit)

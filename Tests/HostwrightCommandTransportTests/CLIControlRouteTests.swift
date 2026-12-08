@@ -8,6 +8,24 @@ import HostwrightCore
 import HostwrightState
 
 final class CLIControlRouteTests: XCTestCase {
+    func testClusterRunPreviewAndConfirmationUseDifferentMutationIntent() throws {
+        let arguments = ["run", "--service", "api", "--cluster"]
+        let preview = try CLIControlRoute.classify(arguments: arguments + ["--dry-run"])
+        let confirmation = try CLIControlRoute.classify(arguments: arguments + ["--confirm-plan", String(repeating: "a", count: 64)])
+        XCTAssertEqual(preview.operation, "run")
+        XCTAssertEqual(preview.execution, .unary)
+        XCTAssertEqual(confirmation.operation, preview.operation)
+        XCTAssertFalse(preview.mutating)
+        XCTAssertTrue(confirmation.mutating)
+        guard case .lifecycle(let options) = try CLICommand.parse(arguments: preview.arguments) else {
+            return XCTFail("Expected a lifecycle Run command.")
+        }
+        XCTAssertEqual(options.parallelism, 1)
+        XCTAssertThrowsError(try CLIControlRoute.classify(arguments: arguments + ["--parallelism", "2", "--dry-run"]))
+        XCTAssertEqual(try CLIControlRoute.validate(request: request(route: preview)), preview)
+        XCTAssertEqual(try CLIControlRoute.validate(request: request(route: confirmation)), confirmation)
+    }
+
     func testBoundedSDKLogsPreservesAuthenticatedControlStreamRouteAndProviderFlag() throws {
         let arguments = ["logs", "api", "--runtime-provider", "containerization", "--state-db", "/tmp/sdk-state.sqlite"]
         let route = try CLIControlRoute.classify(arguments: arguments)

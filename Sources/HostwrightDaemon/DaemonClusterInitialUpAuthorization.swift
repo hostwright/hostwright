@@ -34,13 +34,13 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return saved
     }
 
-    func requireDown(
+    func requireTeardown(
         _ saved: ClusterInitialUpJournal.RecoveryAuthorization, subject: String, project: UUID, digest: String,
-        timeoutSeconds: Int, parallelism: Int
+        timeoutSeconds: Int, parallelism: Int, command: LifecycleCommandKind
     ) throws {
         let now = Date()
         _ = try require(saved, identity: activeIdentity(subject, now: now), project: project, digest: digest,
-                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now, command: .down)
+                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now, command: command)
     }
 
     func require(_ entry: ClusterInitialUpJournal.Entry) throws -> LifecycleCLIOptions {
@@ -95,6 +95,52 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
               scoped.confirmationPlanSHA256 == options.confirmationPlanSHA256,
               scoped.timeoutSeconds == options.timeoutSeconds, scoped.parallelism == options.parallelism else { throw denial }
         return try liveFence(caller, route: route, mutating: !options.dryRun, project: project, resource: nil, denial: denial)
+    }
+
+    func stopFence(
+        _ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?
+    ) throws -> OperatorFence {
+        try retainedLifecycleFence(options, command: .stop, project: project, caller: caller)
+    }
+
+    func startFence(_ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?) throws -> OperatorFence {
+        try retainedLifecycleFence(options, command: .start, project: project, caller: caller)
+    }
+
+    func restartFence(_ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?) throws -> OperatorFence {
+        try retainedLifecycleFence(options, command: .restart, project: project, caller: caller)
+    }
+
+    func runFence(_ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?) throws -> OperatorFence {
+        try retainedLifecycleFence(options, command: .run, project: project, caller: caller)
+    }
+
+    private func retainedLifecycleFence(
+        _ options: LifecycleCLIOptions, command: LifecycleCommandKind, project: UUID, caller: ClusterLifecycleCaller?
+    ) throws -> OperatorFence {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster \(command.rawValue) requires access to the exact project.")
+        guard let caller, let route = try CLIControlRoute.validate(request: caller.request), route.operation == command.rawValue,
+              case .lifecycle(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        return try liveFence(caller, route: route, mutating: !options.dryRun, project: project, resource: nil, denial: denial)
+    }
+
+    func removalFence(
+        _ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?
+    ) throws -> OperatorFence {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster rm requires access to the exact project.")
+        guard let caller, let route = try CLIControlRoute.validate(request: caller.request), route.operation == "rm",
+              case .lifecycle(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        return try liveFence(caller, route: route, mutating: !options.dryRun, project: project, resource: nil, denial: denial)
+    }
+
+    func cleanupFence(_ input: ClusterCleanupRequest, project: UUID, caller: ClusterLifecycleCaller) throws -> OperatorFence {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster cleanup requires access to the exact project.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == "cleanup",
+              case .cleanup(let path, let state, let confirmation, let profile, let approval) = try CLICommand.parse(arguments: route.arguments),
+              path == input.manifestPath, state == nil, confirmation == input.confirmation, profile == nil, approval == nil else {
+            throw denial
+        }
+        return try liveFence(caller, route: route, mutating: true, project: project, resource: nil, denial: denial)
     }
 
     func drainFence(

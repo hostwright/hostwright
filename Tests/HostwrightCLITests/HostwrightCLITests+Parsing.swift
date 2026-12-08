@@ -288,6 +288,7 @@ extension HostwrightCLITests {
                 "Every lifecycle command supports --json or --output json."
             )
         )
+        XCTAssertTrue(result.standardOutput.contains("hostwright run [path] [--cluster] --service <name>"))
         XCTAssertTrue(result.standardOutput.contains("hostwright recovery [--state-db <path>] [--project <name>] [--output text|json]"))
         XCTAssertTrue(result.standardOutput.contains("hostwright recovery resume --group <uuid> --confirm-plan <hash>"))
         XCTAssertTrue(result.standardOutput.contains("hostwright recovery rollback --group <uuid> --confirm-plan <hash>"))

@@ -4,6 +4,28 @@ import Synchronization
 import XCTest
 
 final class ClusterWorkerRemovalRepositoryTests: XCTestCase {
+    func testUndeliveredRevocationSurvivesReopenUntilAcknowledgedOrExpired() throws {
+        try withStore { store, fixture in
+            let repository = ClusterWorkerRemovalRepository(store: store)
+            let authority = try XCTUnwrap(repository.controlAuthority())
+            try store.withValidatedConnection {
+                try $0.run("UPDATE cluster_nodes SET leaf_expires_at_ms = ? WHERE node_uuid = ?",
+                    bindings: [.int64(fixture.stamp + 1_000), Fixture.key(fixture.worker)])
+            }
+            let intent = try repository.revokeWorker(fixture.worker, authority: authority, operationUUID: UUID(), now: fixture.now)
+            let reopened = ClusterWorkerRemovalRepository(store: SQLiteStateStore(configuration: store.configuration))
+            XCTAssertEqual(try reopened.undeliveredRemovals(after: nil, limit: 1, now: fixture.now), [intent])
+            XCTAssertEqual(try reopened.undeliveredRemovals(after: nil, limit: 1, now: fixture.now.addingTimeInterval(5)), [intent])
+            XCTAssertTrue(try reopened.undeliveredRemovals(after: fixture.worker, limit: 1, now: fixture.now).isEmpty)
+            XCTAssertTrue(try reopened.undeliveredRemovals(after: nil, limit: 1, now: fixture.now.addingTimeInterval(3_600)).isEmpty)
+            XCTAssertFalse(try reopened.deliveryRecorded(intent))
+            try reopened.recordDelivery(intent, now: fixture.now)
+            try repository.recordDelivery(intent, now: fixture.now)
+            XCTAssertTrue(try repository.deliveryRecorded(intent))
+            XCTAssertTrue(try repository.undeliveredRemovals(after: nil, limit: 1, now: fixture.now).isEmpty)
+        }
+    }
+
     func testExactRevocationFencesWorkerAndInvalidatesOnlyItsDerivedAuthority() throws {
         try withStore { store, fixture in
             let repository = ClusterWorkerRemovalRepository(store: store)

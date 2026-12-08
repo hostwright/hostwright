@@ -88,6 +88,7 @@ protocol ContainerizationHelperRuntimeDriving: Sendable {
     ) async throws
     func start(_ record: ContainerizationHelperPersistedRecord) async throws
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32?
+    func waitForInitExit(_ record: ContainerizationHelperPersistedRecord, timeoutSeconds: Int64) async throws -> Int32
     func restart(_ record: ContainerizationHelperPersistedRecord) async throws
     func stop(_ record: ContainerizationHelperPersistedRecord) async throws
     func stopTracked(_ record: ContainerizationHelperPersistedRecord) async throws
@@ -105,6 +106,9 @@ extension ContainerizationHelperRuntimeDriving {
 
     func shutdownIfIdle() async -> Bool { false }
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32? { nil }
+    func waitForInitExit(_ record: ContainerizationHelperPersistedRecord, timeoutSeconds: Int64) async throws -> Int32 {
+        throw ContainerizationHelperBackendError.unavailable("Bounded native exit observation is unavailable.")
+    }
 
     func networkPolicyCapabilities()
         async -> RuntimeNetworkPolicyProviderCapabilities {

@@ -513,7 +513,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         switch command {
         case .nodeReset(let options):
             return options.confirmation != nil
-        case .lifecycle(let options) where options.cluster && options.command == .update:
+        case .lifecycle(let options) where options.cluster && [.update, .rm, .start, .stop, .restart, .run].contains(options.command):
             return !options.dryRun
         case .nodeDrainPreview(let options):
             return options.confirmation != nil

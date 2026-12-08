@@ -83,6 +83,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
     package static func placement(
         for input: ClusterAssignmentPlanningInput, assignmentGenerations: [UUID: Int64], mode: MultiServiceReconciliationMode,
         down: ClusterLifecyclePlanScope.Down? = nil, imageTrustPolicySHA256: String? = nil,
+        start: ClusterLifecyclePlanScope.Start? = nil,
         bindMountBaseDirectory: String? = nil,
         namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] }
     ) throws -> ClusterAssignedPlacement {
@@ -117,6 +118,11 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
                 throw ClusterPlanCommitmentError.confirmationMismatch
             }
         }
+        if let start {
+            guard mode == .up, down == nil, start.assignmentUUID == input.assignmentUUID else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+        }
         let gates = try graph.lifecycleGates(
             for: input.nodeUUID, projectUUID: input.projectUUID, generations: assignmentGenerations,
             direction: mode == .up ? .start : .teardown, requireRemoteRemoval: mode == .remove
@@ -124,7 +130,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         let scope = ClusterLifecyclePlanScope(
             nodeUUID: input.nodeUUID, assignmentGeneration: input.generation,
             placementMapSHA256: input.inputs.placementMapSHA256, fencingToken: input.fencingToken,
-            operationUUID: input.operationUUID, remoteGates: gates, down: down, imageTrustPolicySHA256: imageTrustPolicySHA256
+            operationUUID: input.operationUUID, remoteGates: gates, down: down, imageTrustPolicySHA256: imageTrustPolicySHA256, start: start
         )
         return ClusterAssignedPlacement(slice: slice, scope: scope)
     }

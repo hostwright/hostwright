@@ -250,6 +250,7 @@ public protocol ContainerizationHelperBackend: Sendable {
     func negotiate() async throws -> RuntimeCapabilitySnapshot
     func observe(_ request: ContainerizationHelperObservePayload) async throws -> ContainerizationHelperObservation
     func observePassive() async throws -> ContainerizationHelperObservation
+    func observeAfterRunCreateDeadline(_ request: ContainerizationHelperRunCreateObservation) async throws -> ContainerizationHelperObservation
     func localImageEvidence(_ request: ContainerizationHelperImageRequest) async throws -> ContainerizationHelperImageEvidence
     func resourceUsage(_ request: ContainerizationHelperResourceRequest) async throws -> ContainerizationHelperResourceUsage
     func logs(_ request: ContainerizationHelperLogsRequest) async throws -> ContainerizationHelperLogs
@@ -293,6 +294,9 @@ public protocol ContainerizationHelperBackend: Sendable {
         _ request: ContainerizationHelperInstancePayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult
+    func startToExit(
+        _ request: ContainerizationHelperRunPayload, context: RuntimeMutationContext
+    ) async throws -> RuntimeExitedInstance
     func deleteExact(
         _ request: ContainerizationHelperInstancePayload,
         context: RuntimeMutationContext
@@ -315,18 +319,6 @@ public protocol ContainerizationHelperBackend: Sendable {
 public extension ContainerizationHelperBackend {
     func observePassive() async throws -> ContainerizationHelperObservation {
         throw ContainerizationHelperBackendError.unavailable("Passive native inventory is unavailable.")
-    }
-
-    func deleteExact(
-        _ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationResult {
-        throw ContainerizationHelperBackendError.unavailable("Exact native retirement is unavailable.")
-    }
-
-    func startExact(
-        _ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext
-    ) async throws -> ContainerizationHelperMutationResult {
-        throw ContainerizationHelperBackendError.unavailable("Exact native start is unavailable.")
     }
 
     func stopExact(
@@ -413,7 +405,7 @@ public actor ContainerizationHelperDispatcher {
         let operation: ContainerizationHelperOperation
     }
 
-    private let backend: any ContainerizationHelperBackend
+    let backend: any ContainerizationHelperBackend
     private var requestValidator: ContainerizationHelperRequestValidator
     private var negotiationValidator = ContainerizationHelperRequestValidator()
     private var acceptedRequestIDs: Set<UUID> = []
@@ -675,6 +667,11 @@ public actor ContainerizationHelperDispatcher {
                         throw ContainerizationHelperServiceError.mutationIdentityMismatch
                     }
                     try Self.validateCreate(request.payload)
+                    if let deadline = request.payload.runDispatchDeadlineMilliseconds {
+                        guard deadline > nowUnixMilliseconds else {
+                            throw ContainerizationHelperServiceError.invalidPayload
+                        }
+                    }
                 },
                 action: { [backend] request in
                     let context = try Self.requireMutation(request, resourceUUID: request.payload.resourceUUID)
@@ -718,35 +715,8 @@ public actor ContainerizationHelperDispatcher {
                     )
                 }
             )
-        case .stopExact, .startExact, .deleteExact:
-            return try await execute(
-                payload: payload, operation: operation, nowUnixMilliseconds: nowUnixMilliseconds,
-                payloadType: ContainerizationHelperInstancePayload.self,
-                validate: { request in
-                    let context = try Self.requireMutation(request, resourceUUID: request.payload.expectedOwnership.resourceUUID)
-                    try Self.requireText(request.payload.resourceIdentifier)
-                    try request.payload.requireMatching(context)
-                },
-                action: { [backend] request in
-                    let context = try Self.requireMutation(request, resourceUUID: request.payload.expectedOwnership.resourceUUID)
-                    let result: ContainerizationHelperMutationResult
-                    let lifecycle: RuntimeInventoryLifecycleState
-                    switch operation {
-                    case .startExact:
-                        result = try await backend.startExact(request.payload, context: context)
-                        lifecycle = .running
-                    case .stopExact:
-                        result = try await backend.stopExact(request.payload, context: context)
-                        lifecycle = .stopped
-                    case .deleteExact:
-                        result = try await backend.deleteExact(request.payload, context: context)
-                        lifecycle = .missing
-                    default:
-                        throw ContainerizationHelperServiceError.invalidPayload
-                    }
-                    return try Self.requireVerifiedResult(result, resourceIdentifier: request.payload.resourceIdentifier, lifecycle: lifecycle)
-                }
-            )
+        case .observeAfterRunCreateDeadline, .startToExit, .stopExact, .startExact, .deleteExact:
+            return try await exactLifecycle(payload: payload, operation: operation, nowUnixMilliseconds: nowUnixMilliseconds)
         case .restart:
             return try await mutation(
                 payload: payload,
@@ -877,7 +847,7 @@ public actor ContainerizationHelperDispatcher {
         }
     }
 
-    private func execute<Payload: Codable & Sendable, Result: Codable & Sendable>(
+    func execute<Payload: Codable & Sendable, Result: Codable & Sendable>(
         payload: Data,
         operation: ContainerizationHelperOperation,
         nowUnixMilliseconds: Int64,
@@ -936,7 +906,7 @@ public actor ContainerizationHelperDispatcher {
         }
     }
 
-    private static func requireMutation<Payload>(
+    static func requireMutation<Payload>(
         _ request: ContainerizationHelperRequest<Payload>,
         resourceUUID: String
     ) throws -> RuntimeMutationContext {
@@ -989,7 +959,7 @@ public actor ContainerizationHelperDispatcher {
         }
     }
 
-    private static func requireVerifiedResult(
+    static func requireVerifiedResult(
         _ result: ContainerizationHelperMutationResult,
         resourceIdentifier: String,
         lifecycle: RuntimeInventoryLifecycleState
@@ -1035,7 +1005,7 @@ public actor ContainerizationHelperDispatcher {
         return result
     }
 
-    private static func requireText(_ value: String) throws {
+    static func requireText(_ value: String) throws {
         guard !value.isEmpty,
               value.utf8.count <= RuntimeInventoryLimits.maximumStringBytes,
               value.rangeOfCharacter(from: .controlCharacters) == nil else {

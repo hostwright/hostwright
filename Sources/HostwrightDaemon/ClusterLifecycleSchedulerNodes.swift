@@ -28,7 +28,9 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
         var reports: [UUID: ClusterNodeCapacityReport] = [:]
         var metadataDigests: [UUID: String] = [:]
         var exclusions: [UUID: String] = [:]
+        var runReservations: [UUID: ResourceVector] = [:]
         var nodes: [SchedulerNode] = []
+        let runJournal = ClusterControlRunJournal(store: store)
         var cursor: String?
         repeat {
             let page = try roster.list(after: cursor, now: now, includeMetadata: true)
@@ -44,9 +46,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                 guard let metadataDigest = try entry.placementMetadataDigest() else {
                     throw SchedulerAdmissionError.staleInput(field: "node-placement-metadata")
                 }
-                let admissions = store.schedulerAdmissions
-                let allocation = try admissions.nodeCapacity(nodeID: entry.nodeUUID) == nil
-                    ? .zero : admissions.activeCapacity(nodeID: entry.nodeUUID)
+                let (allocation, runs) = try runJournal.allocation(node: entry.nodeUUID)
                 guard allocation.fits(in: report.capacity.capacity) else {
                     exclusions[entry.nodeUUID] = "allocation-exceeds-capacity"
                     continue
@@ -61,6 +61,7 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
                 nodes.append(try SchedulerNode(snapshot: placement, topologyDomains: placement.labels, posture: report.pressure.posture))
                 reports[entry.nodeUUID] = report
                 metadataDigests[entry.nodeUUID] = metadataDigest
+                if !runs.isEmpty { runReservations[entry.nodeUUID] = runs }
             }
         } while cursor != nil
         guard try roster.localControlIdentity() == identity else {
@@ -73,7 +74,8 @@ struct ClusterLifecycleSchedulerNodes: Sendable {
             controlNodeID: identity.nodeUUID,
             reports: reports,
             exclusions: exclusions,
-            metadataDigests: metadataDigests
+            metadataDigests: metadataDigests,
+            runReservations: runReservations
         )
     }
 
@@ -114,6 +116,7 @@ struct SchedulerPlanningSnapshot: Sendable {
     var reports: [UUID: ClusterNodeCapacityReport] = [:]
     var exclusions: [UUID: String] = [:]
     var metadataDigests: [UUID: String] = [:]
+    var runReservations: [UUID: ResourceVector] = [:]
 
     func encodeDecision(_ decision: SchedulerDecision) throws -> Data {
         let data = try ControlPlaneCanonicalJSON.encode(decision)

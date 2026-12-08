@@ -18,6 +18,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         let service: String
         let instance: String?
         let image: String
+        let mounts: [RuntimeInventoryMount]?
         var lifecycle: RuntimeInventoryLifecycleState
         var ownership: RuntimeInventoryOwnershipEvidence?
         var runtimeInstanceUUID: UUID?
@@ -128,7 +129,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 ownership: resource.ownership,
                 initConfiguration: RuntimeInventoryInitConfiguration(executable: "rehearsal", arguments: [], environment: []),
                 ports: [],
-                mounts: [],
+                mounts: resource.mounts ?? [],
                 networks: [],
                 services: []
             )
@@ -154,6 +155,11 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 image: resource.image,
                 lifecycleState: RuntimeLifecycleState(rawValue: resource.lifecycle.rawValue) ?? .unknown,
                 healthState: .notConfigured,
+                mounts: (resource.mounts ?? []).map {
+                    RuntimeMountReference(source: $0.source, target: $0.target,
+                        kind: RuntimeMountKind(rawValue: $0.kind.rawValue) ?? .bind,
+                        access: $0.access == .readOnly ? .readOnly : .readWrite)
+                },
                 ownership: resource.ownership
             )
         }
@@ -303,11 +309,19 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         guard let desired = action.desiredService, desired.identity == action.identity else {
             throw RuntimeAdapterError.outputParseFailed("The recording action lacks the exact desired service.")
         }
+        let mounts = try desired.mounts.map { mount in
+            guard let kind = RuntimeInventoryMountKind(rawValue: mount.kind.rawValue) else {
+                throw RuntimeAdapterError.outputParseFailed("The recording action contains an unknown mount kind.")
+            }
+            return RuntimeInventoryMount(source: mount.source, target: mount.target, kind: kind,
+                access: mount.access == .readOnly ? .readOnly : .readWrite)
+        }
         return Resource(
             project: action.identity.projectName,
             service: action.identity.serviceName,
             instance: action.identity.instanceName,
             image: desired.image,
+            mounts: mounts,
             lifecycle: lifecycle,
             ownership: ownership,
             runtimeInstanceUUID: instance

@@ -248,6 +248,8 @@ enum DaemonClusterHeartbeats {
     static func deliverRevokedRemoval(
         _ intent: ClusterWorkerRemovalIntent, enrollment: ClusterEnrollmentAuthority,
         repository: ClusterWorkerRemovalRepository, endpoints: ClusterWorkerEndpointRepository,
+        runReferences: [ClusterRunRemovalProof.Reference] = [],
+        commitRunProof: (@Sendable (ClusterRunRemovalProof, String) throws -> Void)? = nil,
         auditRecorder: (any ControlSecurityAuditRecording)? = nil
     ) async throws {
         guard try repository.removal(for: intent.workerUUID) == intent,
@@ -275,7 +277,8 @@ enum DaemonClusterHeartbeats {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
                     try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: link, controlIdentity: identity,
-                                                                           timeout: .seconds(4), recorder: auditRecorder)
+                        timeout: commitRunProof == nil ? .seconds(4) : .seconds(90), runReferences: runReferences, commitRunProof: commitRunProof,
+                        recorder: auditRecorder)
                     return
                 } catch {
                     failure = error
@@ -333,10 +336,11 @@ enum DaemonClusterHeartbeats {
         while !Task.isCancelled {
             do {
                 try await removal.resumePending()
-                let credential = try membership.workerCredential()
-                try? rotation.cleanupRetiredCredentials()
+                let cleanup = try? membership.workerRemovalCredential()
+                let credential = try cleanup ?? membership.workerCredential()
+                if cleanup == nil { try? rotation.cleanupRetiredCredentials() }
                 try await enrollment.withServingListener { reservation in
-                    let transport = try WorkerTransport(credential, installation: enrollment.installation, rotation: rotation)
+                    let transport = try WorkerTransport(credential, installation: enrollment.installation, rotation: rotation, removalOnly: cleanup != nil)
                     let listener = try await ClusterQUICListener.listen(policy: enrollment.policy, adapter: transport.adapter)
                     if transport.proofRotation != nil { await reservation.cancelWhenRejoinStarts { listener.cancel() } }
                     await supervise(listener, membership: membership, transport: transport,
@@ -353,15 +357,17 @@ enum DaemonClusterHeartbeats {
         let credential: ClusterWorkerMembershipRepository.Credential
         let adapter: ClusterNodeAgentTransportSecurityAdapter
         let proofRotation: UUID?
+        let removalOnly: Bool
         let expiresAtMilliseconds: Int64
 
         init(
             _ credential: ClusterWorkerMembershipRepository.Credential,
-            installation: ClusterWorkerEnrollmentInstallation, rotation: ClusterWorkerCertificateRotation
+            installation: ClusterWorkerEnrollmentInstallation, rotation: ClusterWorkerCertificateRotation, removalOnly: Bool = false
         ) throws {
             self.credential = credential
+            self.removalOnly = removalOnly
             let now = Date()
-            if let proof = try rotation.pendingProofIdentity(role: .nodeAgentServer, now: now) {
+            if !removalOnly, let proof = try rotation.pendingProofIdentity(role: .nodeAgentServer, now: now) {
                 guard try rotation.isAwaitingProof(credential: credential, rotationUUID: proof.rotationUUID),
                       let generationValue = UInt64(exactly: credential.generation) else {
                     throw ClusterEnrolledLinkError.unauthorizedPeer
@@ -384,13 +390,14 @@ enum DaemonClusterHeartbeats {
                 proofRotation = proof.rotationUUID
                 expiresAtMilliseconds = proof.expiresAtMilliseconds
             } else {
-                adapter = try installation.serverTransport(for: credential, now: now)
+                adapter = try installation.serverTransport(for: credential, now: now, removalOnly: removalOnly)
                 proofRotation = nil
                 expiresAtMilliseconds = credential.expiresAtMilliseconds
             }
         }
 
         func isCurrent(membership: ClusterWorkerMembershipRepository, rotation: ClusterWorkerCertificateRotation) throws -> Bool {
+            if removalOnly { return try membership.workerRemovalCredential() == credential }
             guard try membership.workerCredential() == credential else { return false }
             let awaiting = try rotation.isAwaitingProof(credential: credential, rotationUUID: proofRotation)
             return awaiting == (proofRotation != nil)
@@ -428,7 +435,7 @@ enum DaemonClusterHeartbeats {
                     catch { return }
                 }
             }
-            if transport.proofRotation == nil {
+            if transport.proofRotation == nil, !transport.removalOnly {
                 tasks.addTask {
                     while !Task.isCancelled {
                         do { try await Task.sleep(for: .seconds(30)) }
@@ -487,6 +494,7 @@ enum DaemonClusterHeartbeats {
             let command: LifecycleCommandKind = switch request.command {
             case .up: .up
             case .down: .down
+            case .start: .start
             case .remove: .rm
             case .stop: .stop
             case .update: .update
@@ -508,7 +516,7 @@ enum DaemonClusterHeartbeats {
                 rotation: .init(
                     service: rotation, localWorker: credential.nodeUUID, localMembershipEpoch: credential.membershipEpoch,
                     localServerSHA256: transport.adapter.localIdentity.certificateSHA256, proofOnly: transport.proofRotation != nil
-                ), restoreInventoryAuthority: { epoch in
+                ), removalOnly: transport.removalOnly, restoreInventoryAuthority: { epoch in
                     guard transport.proofRotation == nil, !removal.isAcknowledging,
                           Int64(exactly: epoch.value) != nil else { throw ClusterEnrolledLinkError.unauthorizedPeer }
                     return try authorize(epoch)
@@ -519,6 +527,18 @@ enum DaemonClusterHeartbeats {
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                     let options = sliceOptions(request)
                     if let offer = request.offer {
+                        if let start = request.start {
+                            return try planning.previewStart(options: options, offer: offer, operationUUID: request.operationUUID,
+                                assignmentGenerations: request.assignmentGenerations, start: start, authority: authority,
+                                imageTrust: request.imageTrust).planSHA256
+                        }
+                        if let removal = request.removal {
+                            return try planning.previewRemoval(
+                                options: options, offer: offer, operationUUID: request.operationUUID,
+                                assignmentGenerations: request.assignmentGenerations, down: removal.predecessor,
+                                downOperation: removal.previousOperationUUID, authority: authority, cleanup: removal.cleanup == true
+                            ).planSHA256
+                        }
                         if let stop = request.supersededStop {
                             return try await ClusterWorkerSupersededStop(store: store, environment: execution.environment).preview(
                                 offer, operation: request.operationUUID, predecessor: stop.predecessor,
@@ -598,6 +618,24 @@ enum DaemonClusterHeartbeats {
                         authority: authority, requireLiveSession: requireLiveSession
                     )
                 },
+                executeRun: { request, handoff, requireLiveSession in
+                    let node = request.intent.nodeUUID
+                    let authority = try authorizeSlice(node, request.controlRelease, handoff)
+                    return try await DaemonWorkerRunExecution.execute(request, store: store,
+                        environment: execution.environment, authority: authority) {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(node, request.controlRelease, handoff)
+                    }
+                },
+                previewRun: { request, handoff, requireLiveSession in
+                    let node = request.nodeUUID
+                    let authority = try authorizeSlice(node, request.controlRelease, handoff)
+                    return try await DaemonWorkerRunExecution.preview(request, store: store,
+                        environment: execution.environment, authority: authority) {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(node, request.controlRelease, handoff)
+                    }
+                },
                 deliverReadiness: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                     try ClusterAssignedReadinessDelivery(store: store).receive(
@@ -665,7 +703,7 @@ enum DaemonClusterHeartbeats {
                         _ = try authorizeSlice(request.nodeUUID, request.controlRelease, handoff)
                     }
                     return try await DaemonClusterWorkerImagePull.prepare(
-                        request, control: authority.controlNodeUUID, audit: auditRecorder, authorize: authorize
+                        request, control: authority.controlNodeUUID, events: store.events, audit: auditRecorder, authorize: authorize
                     ) {
                         try await ClusterWorkerImagePreparation.pull(request, authority: authority, store: store,
                             environment: execution.environment, requireLiveSession: authorize)

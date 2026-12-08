@@ -23,6 +23,13 @@ final class ClusterWorkerSecretValueReceiptTests: XCTestCase {
         let scope = try ClusterSecretBindingScope(assignmentUUID: binding.assignmentUUID, projectUUID: binding.projectUUID,
             nodeUUID: UUID(), workloadUUID: UUID(), generation: 1, serviceName: "web", name: "TOKEN")
         let request = ClusterWorkerSecretInstallRequest(operationUUID: UUID(), binding: binding, scope: scope)
+        let encoded = try ControlPlaneCanonicalJSON.encode(request)
+        let selector = ClusterOperationSelector.secretInstall
+        XCTAssertEqual(try ClusterWorkerSecretValueWire.decodeRequest(encoded, selectorHeader: selector.traced(for: request.operationUUID))
+            .operationUUID, request.operationUUID)
+        XCTAssertThrowsError(try ClusterWorkerSecretValueWire.decodeRequest(encoded, selectorHeader: selector.traced(for: request.requestUUID))) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
         for phase in [ClusterWorkerSecretValueWire.Receipt.Phase.ready, .installed] {
             let receipt = ClusterWorkerSecretValueWire.Receipt(request, phase: phase)
             let wire = try ControlPlaneCanonicalJSON.encode(receipt)

@@ -23,6 +23,7 @@ public actor ClusterLinkWorkerSession {
     private let client: ClusterNodeAgentAuthenticatedClient
     private let authority: ClusterSessionAuthority
     private var state = State.ready
+    private var operationUUID: UUID?
 
     public init(
         authenticatedPeer: ClusterLinkTLSPeer,
@@ -40,11 +41,16 @@ public actor ClusterLinkWorkerSession {
     }
 
     public func issueChallenge(nowMilliseconds: UInt64) throws -> Data {
+        try issueChallenge(nowMilliseconds: nowMilliseconds, operationUUID: nil)
+    }
+
+    func issueChallenge(nowMilliseconds: UInt64, operationUUID: UUID?) throws -> Data {
         guard case .ready = state else { throw ClusterLinkWorkerSessionError.invalidState }
         state = .closed
         let challenge = try authority.issueChallenge(
             credentialID: client.sessionCredential.credentialID,
-            nowMilliseconds: nowMilliseconds
+            nowMilliseconds: nowMilliseconds,
+            operationUUID: operationUUID
         )
         let encoded = try challenge.canonicalData()
         state = .pending(challenge)
@@ -77,6 +83,7 @@ public actor ClusterLinkWorkerSession {
                 subjectID: client.sessionCredential.subjectID,
                 nowMilliseconds: nowMilliseconds
             )
+            operationUUID = challenge.operationUUID
             state = .authenticated(session, handoff)
             return handoff
         } catch {
@@ -85,9 +92,9 @@ public actor ClusterLinkWorkerSession {
         }
     }
 
-    var authenticatedChallengeUUID: UUID? {
+    var authenticatedOperationUUID: UUID? {
         guard case .authenticated(let session, _) = state else { return nil }
-        return UUID(uuidString: session.challengeID)
+        return operationUUID ?? UUID(uuidString: session.challengeID)
     }
 
     /// Recheck the authority before handing the authenticated identity to a local consumer.

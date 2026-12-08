@@ -38,7 +38,7 @@ package struct ClusterGatewayReadinessUpdate: Codable, Sendable {
 }
 
 enum ClusterGatewayReadinessWire {
-    static let marker = Data([55])
+    static let selector = ClusterOperationSelector.gatewayReadiness
     private static let maximumBytes = 24_576
     private static let maximumReceiptBytes = 128
 
@@ -58,15 +58,17 @@ enum ClusterGatewayReadinessWire {
     }
 
     static func send(
-        _ update: ClusterGatewayReadinessUpdate, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        authorize: @Sendable () throws -> Void
+        _ update: ClusterGatewayReadinessUpdate, audit: ClusterExecutionWireAudit?, authorize: @Sendable () throws -> Void,
+        open: () async throws -> ClusterOperationSelector.Opened
     ) async throws {
         try update.validate()
         let payload = try ControlPlaneCanonicalJSON.encode(update)
         try authorize()
         try await ClusterExecutionWireAudit.run(audit, request: auditRequest(update, payload: payload), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: maximumBytes)
             try await stream.finishSending()
             guard let receipt = try await stream.receiveFrame(maximumPayloadBytes: maximumReceiptBytes),
@@ -74,7 +76,7 @@ enum ClusterGatewayReadinessWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try authorize()
+            try opened.authorize()
         } outcome: { _ in "acknowledged" }
         try authorize()
     }
@@ -90,14 +92,17 @@ enum ClusterGatewayReadinessWire {
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: ClusterEnrolledHeartbeat.GatewayReadinessHandler
     ) async throws {
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let update = try decodeUpdate(bytes)
+        try selector.requireOperation(update.operationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
@@ -129,14 +134,16 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         try await withQUICTimeout(timeout) {
-            let stream = try await openStream()
-            defer { stream.cancel() }
+            let requireCurrent: @Sendable () throws -> Void = {
+                try requireUnfenced()
+                try authorize()
+            }
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            try await ClusterGatewayReadinessWire.send(update, on: stream, audit: audit) {
-                try requireUnfenced()
-                try authorize()
+            try await ClusterGatewayReadinessWire.send(update, audit: audit, authorize: requireCurrent) {
+                try await openOperationStream(.gatewayReadiness, operation: update.operationUUID,
+                                              priority: .control, authorize: requireCurrent)
             }
         }
     }

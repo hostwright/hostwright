@@ -1308,7 +1308,8 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
           if scenario == .liveStream {
             let openStream = try hostwrightWaitForAsync {
               let stream = try await link.session.openStream()
-              try await stream.sendFrame(Data([2]), maximumPayloadBytes: 1)
+              try await stream.sendFrame(ClusterEnrolledHeartbeat.capacityHeader(link.session.clusterOperationUUID),
+                                             maximumPayloadBytes: ClusterEnrolledHeartbeat.capacityHeaderBytes)
               return stream
             }
             defer { openStream.cancel() }

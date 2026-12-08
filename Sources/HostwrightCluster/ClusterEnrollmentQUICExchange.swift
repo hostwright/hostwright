@@ -104,14 +104,21 @@ package enum ClusterEnrollmentQUICExchange {
         }
     }
 
+    static func enrollmentOperation(for invitation: ClusterEnrollmentInvitation) throws -> UUID {
+        let inviteScope = [invitation.clusterUUID, invitation.workerNodeUUID, invitation.tokenID]
+            .map { $0.uuidString.lowercased() }.joined(separator: "/")
+        guard let operation = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-enrollment-audit", identifier: inviteScope)) else {
+            throw ClusterEnrollmentWireError.invalidMessage
+        }
+        return operation
+    }
+
     static func enrollmentAuditRequest(
         invitation: ClusterEnrollmentInvitation, offer: Offer, challenge: Challenge
     ) throws -> ClusterExecutionWireAudit.Request {
-        let inviteScope = [invitation.clusterUUID, invitation.workerNodeUUID, invitation.tokenID]
-            .map { $0.uuidString.lowercased() }.joined(separator: "/")
+        let operation = try enrollmentOperation(for: invitation)
         let attemptDigest = ClusterEnrollmentToken.digest(challenge.nonce)
-        guard let operation = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-enrollment-audit", identifier: inviteScope)),
-              let attempt = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-enrollment-attempt", identifier: attemptDigest)) else {
+        guard let attempt = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-enrollment-attempt", identifier: attemptDigest)) else {
             throw ClusterEnrollmentWireError.invalidMessage
         }
         let operationName = invitation.isRejoin ? "rejoin" : "join"
@@ -140,9 +147,10 @@ package enum ClusterEnrollmentQUICExchange {
         guard case .worker(let worker) = link.peer, worker.workerNodeUUID == invitation.workerNodeUUID else {
             throw ClusterEnrollmentWireError.wrongInvitation
         }
+        let operation = try link.wireOperation()
         let stream = try await link.acceptWorkerStream()
         defer { stream.cancel() }
-        let offer = try await Offer.receive(from: stream)
+        let offer = try await Offer.receive(from: stream, operation: operation)
         try offer.requireInvitation(invitation)
         _ = try offer.requests.validatedPublicKeys(for: invitation)
         let nonce = try authority.makeChallenge()
@@ -165,8 +173,8 @@ package enum ClusterEnrollmentQUICExchange {
         }
         let request = try enrollmentAuditRequest(invitation: invitation, offer: offer, challenge: challenge)
         try await ClusterExecutionWireAudit.run(audit, request: request, beginning: "issued") {
-            try await challenge.send(to: stream)
-            let proof = try await Proof.receive(from: stream)
+            try await challenge.send(to: stream, operation: operation)
+            let proof = try await Proof.receive(from: stream, operation: operation)
             try proof.requireChallenge(challenge)
             try Task.checkCancellation()
             let receipt: ClusterWorkerEnrollmentReceipt
@@ -181,8 +189,8 @@ package enum ClusterEnrollmentQUICExchange {
                 guard let keyProof = proof.keyProof else { throw ClusterEnrollmentWireError.invalidMessage }
                 receipt = try authority.recoverReceipt(for: invitation, requests: offer.requests, context: context, proof: keyProof)
             }
-            try await Receipt(tokenID: invitation.tokenID, value: receipt).send(to: stream)
-            guard try await stream.receiveFrame(maximumPayloadBytes: 1) == acknowledgement,
+            try await Receipt(tokenID: invitation.tokenID, value: receipt).send(to: stream, operation: operation)
+            guard try await ClusterHandshakeFrame.receive(from: stream, operation: operation, limit: 1) == acknowledgement,
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrollmentWireError.invalidMessage
             }
@@ -200,11 +208,12 @@ package enum ClusterEnrollmentQUICExchange {
         guard link.invitation == invitation, case .control(let control) = link.peer else {
             throw ClusterEnrollmentWireError.wrongInvitation
         }
+        let operation = try link.wireOperation()
         let stream = try await link.openWorkerStream()
         defer { stream.cancel() }
         let offer = Offer(invitation: invitation, requests: requests)
-        try await offer.send(to: stream)
-        let challenge = try await Challenge.receive(from: stream)
+        try await offer.send(to: stream, operation: operation)
+        let challenge = try await Challenge.receive(from: stream, operation: operation)
         try challenge.requireInvitation(invitation)
         let context = try requests.proofContext(channelBinding: link.channelBinding, challenge: challenge.nonce)
         let proof: Proof
@@ -225,8 +234,8 @@ package enum ClusterEnrollmentQUICExchange {
         }
         let request = try enrollmentAuditRequest(invitation: invitation, offer: offer, challenge: challenge)
         let receipt = try await ClusterExecutionWireAudit.run(audit, request: request, beginning: "accepted") {
-            try await proof.send(to: stream)
-            let receipt = try await Receipt.receive(from: stream)
+            try await proof.send(to: stream, operation: operation)
+            let receipt = try await Receipt.receive(from: stream, operation: operation)
             guard receipt.tokenID == invitation.tokenID else { throw ClusterEnrollmentWireError.wrongInvitation }
             try Task.checkCancellation()
             try installation.install(
@@ -235,7 +244,7 @@ package enum ClusterEnrollmentQUICExchange {
             try recordMembershipReceipt(receipt.value, invitation: invitation, attempt: request, audit: audit)
             return receipt
         } outcome: { _ in "installed" }
-        try await stream.sendFrame(acknowledgement, maximumPayloadBytes: 1)
+        try await ClusterHandshakeFrame.send(acknowledgement, operation: operation, to: stream, limit: 1)
         try await stream.finishSending()
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrollmentWireError.invalidMessage
@@ -346,12 +355,12 @@ protocol EnrollmentWireMessage: Codable, Sendable {
 }
 
 extension EnrollmentWireMessage {
-    func send(to stream: ClusterQUICStream) async throws {
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(self), maximumPayloadBytes: Self.maximumBytes)
+    func send(to stream: ClusterQUICStream, operation: UUID?) async throws {
+        try await ClusterHandshakeFrame.send(ControlPlaneCanonicalJSON.encode(self), operation: operation, to: stream, limit: Self.maximumBytes)
     }
 
-    static func receive(from stream: ClusterQUICStream) async throws -> Self {
-        guard let data = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes) else {
+    static func receive(from stream: ClusterQUICStream, operation: UUID?) async throws -> Self {
+        guard let data = try await ClusterHandshakeFrame.receive(from: stream, operation: operation, limit: maximumBytes) else {
             throw ClusterQUICLinkError.closed
         }
         return try decode(data)

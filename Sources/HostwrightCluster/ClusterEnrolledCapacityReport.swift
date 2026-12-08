@@ -21,7 +21,7 @@ extension ClusterEnrolledHeartbeat {
         let bytes = try ControlPlaneCanonicalJSON.encode(report)
         try await stream.sendFrame(header + bytes, maximumPayloadBytes: maximumReportBytes)
         try await stream.finishSending()
-        if let recordLinkState, let operationUUID = await session.authenticatedChallengeUUID {
+        if let recordLinkState, let operationUUID = await session.authenticatedOperationUUID {
             recordLinkState(.heartbeatServed, operationUUID)
         }
     }

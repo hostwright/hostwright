@@ -22,7 +22,7 @@ package struct ClusterWorkerExecuteSliceResult: Codable, Equatable, Sendable {
 }
 
 enum ClusterWorkerExecuteSliceWire {
-    static let marker = Data([47])
+    static let selector = ClusterOperationSelector.executeSlice
     private static let maximumResponseBytes = 1_024
 
     struct Request: Codable {
@@ -55,16 +55,18 @@ enum ClusterWorkerExecuteSliceWire {
     ) async throws -> ClusterWorkerExecuteSliceResult
 
     static func send(
-        _ slice: ClusterWorkerPlanSliceRequest, confirmation: String, on stream: ClusterQUICStream,
-        audit: ClusterExecutionWireAudit?, authorize: () throws -> Void
+        _ slice: ClusterWorkerPlanSliceRequest, confirmation: String, audit: ClusterExecutionWireAudit?,
+        authorize: () throws -> Void, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws -> ClusterWorkerExecuteSliceResult {
         let request = Request(slice: audit == nil ? slice : slice.executionAttempt(), confirmation: confirmation)
         try request.validate()
         let encoded = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
         return try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: encoded), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(encoded, maximumPayloadBytes: ClusterLinkFrame.maximumPayloadBytes)
             try await stream.finishSending()
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
@@ -77,7 +79,7 @@ enum ClusterWorkerExecuteSliceWire {
                   reply.result.waitingPlacementID == nil || reply.result.status == .interrupted else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try authorize()
+            try opened.authorize()
             return reply.result
         } outcome: { $0.status.rawValue }
     }
@@ -93,14 +95,16 @@ enum ClusterWorkerExecuteSliceWire {
         return request
     }
 
-    static func serve(on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+    static func serve(on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
                       recorder: (any ControlSecurityAuditRecording)?, handler: Handler) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: ClusterLinkFrame.maximumPayloadBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.slice.operationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)

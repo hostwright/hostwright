@@ -118,7 +118,7 @@ enum ClusterWorkerEventsWire {
 
     static func serve(on stream: ClusterQUICStream, marker: Data, session: ClusterLinkWorkerSession, handler: Handler) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        guard let operation = await session.authenticatedChallengeUUID, let format = format(for: marker) else {
+        guard let operation = await session.authenticatedOperationUUID, let format = format(for: marker) else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         guard marker == format.marker(operation: operation) else { throw ClusterEnrolledLinkError.unauthorizedPeer }

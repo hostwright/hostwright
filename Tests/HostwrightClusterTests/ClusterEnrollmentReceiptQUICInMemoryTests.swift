@@ -74,6 +74,12 @@ final class ClusterEnrollmentReceiptQUICInMemoryTests: XCTestCase {
         let committedReceipt: ClusterWorkerEnrollmentReceipt
         do {
             do {
+                _ = try await fixture.recover(on: listener, substituteClientKey: false, auditRecorder: trail, foreignTrace: true)
+                XCTFail("A foreign operation must be refused before enrollment is offered.")
+            } catch {
+                XCTAssertEqual(error as? ClusterEnrolledLinkError, .invalidHandshake)
+            }
+            do {
                 _ = try await fixture.recover(on: listener, substituteClientKey: true, auditRecorder: trail)
                 XCTFail("The receipt was returned without both committed private keys")
             } catch {
@@ -85,6 +91,8 @@ final class ClusterEnrollmentReceiptQUICInMemoryTests: XCTestCase {
             }
             let receipt = try XCTUnwrap(recovered)
             committedReceipt = receipt
+            let legacyReceipt = try await fixture.recover(on: listener, substituteClientKey: false, traceHandshake: false)
+            XCTAssertEqual(legacyReceipt, receipt)
             XCTAssertEqual(receipt.membershipEpoch, fixture.epoch)
             XCTAssertEqual(receipt.certificates.nodeAgentServerDER, fixture.server.handle.credential.certificateDER)
             XCTAssertEqual(receipt.certificates.nodeAgentClientDER, fixture.client.handle.credential.certificateDER)
@@ -225,12 +233,13 @@ private struct ReceiptQUICFixture: Sendable {
     func recover(
         on listener: ClusterEnrollmentQUICListener, substituteClientKey: Bool,
         auditRecorder: (any ControlSecurityAuditRecording)? = nil, workerAudit: (any ControlSecurityAuditRecording)? = nil,
-        installReceipt: (@Sendable (ClusterWorkerEnrollmentReceipt) throws -> Void)? = nil
+        foreignTrace: Bool = false, traceHandshake: Bool = true, installReceipt: (@Sendable (ClusterWorkerEnrollmentReceipt) throws -> Void)? = nil
     ) async throws -> ClusterWorkerEnrollmentReceipt? {
         let authority = ClusterEnrollmentAuthority(store: SQLiteStateStore(configuration: store.configuration))
         XCTAssertTrue(try authority.receiptOnlyDial(invitation))
         let controlLink = try await ClusterEnrollmentQUICLink.connect(
-            invitation: invitation, controlIdentity: control.handle, handshakeTimeout: timeout, receiptOnly: true
+            invitation: invitation, controlIdentity: control.handle, handshakeTimeout: timeout, receiptOnly: true,
+            traceHandshake: traceHandshake
         )
         defer { controlLink.cancel() }
         async let serving: Void = withQUICTimeout(timeout) {
@@ -243,9 +252,18 @@ private struct ReceiptQUICFixture: Sendable {
             defer { workerLink.cancel() }
             let stream = try await workerLink.openWorkerStream()
             defer { stream.cancel() }
+            let operation = try workerLink.wireOperation()
+            XCTAssertEqual(workerLink.tracesHandshake, traceHandshake)
+            XCTAssertEqual(controlLink.tracesHandshake, traceHandshake)
+            XCTAssertEqual(operation, try controlLink.wireOperation())
             let offer = Wire.Offer(invitation: invitation, requests: requests)
-            try await offer.send(to: stream)
-            let challenge = try await Wire.Challenge.receive(from: stream)
+            try await offer.send(to: stream, operation: foreignTrace ? UUID() : operation)
+            if foreignTrace {
+                let response = try? await stream.receiveFrame(maximumPayloadBytes: Wire.Challenge.maximumBytes)
+                XCTAssertNil(response)
+                return nil as ClusterWorkerEnrollmentReceipt?
+            }
+            let challenge = try await Wire.Challenge.receive(from: stream, operation: operation)
             try challenge.requireInvitation(invitation)
             XCTAssertEqual(challenge.mode, .recover)
             XCTAssertNil(challenge.controlProof)
@@ -256,13 +274,13 @@ private struct ReceiptQUICFixture: Sendable {
                 serverSignature: Data(server.key.sign(bytes: message, signatureAlgorithm: .ecdsaWithSHA256).rawRepresentation),
                 clientSignature: Data(clientKey.sign(bytes: message, signatureAlgorithm: .ecdsaWithSHA256).rawRepresentation)
             )
-            try await Wire.Proof(tokenID: invitation.tokenID, mode: .recover, tokenMAC: nil, keyProof: proof).send(to: stream)
+            try await Wire.Proof(tokenID: invitation.tokenID, mode: .recover, tokenMAC: nil, keyProof: proof).send(to: stream, operation: operation)
             if substituteClientKey {
                 let response = try? await stream.receiveFrame(maximumPayloadBytes: Wire.Receipt.maximumBytes)
                 XCTAssertNil(response)
                 return nil as ClusterWorkerEnrollmentReceipt?
             }
-            let receipt = try await Wire.Receipt.receive(from: stream)
+            let receipt = try await Wire.Receipt.receive(from: stream, operation: operation)
             XCTAssertEqual(receipt.tokenID, invitation.tokenID)
             if let installReceipt, let workerAudit {
                 try installReceipt(receipt.value)
@@ -271,7 +289,7 @@ private struct ReceiptQUICFixture: Sendable {
                 let attempt = try Wire.enrollmentAuditRequest(invitation: invitation, offer: offer, challenge: challenge)
                 try Wire.recordMembershipReceipt(receipt.value, invitation: invitation, attempt: attempt, audit: signedAudit)
             }
-            try await stream.sendFrame(Data([1]), maximumPayloadBytes: 1)
+            try await ClusterHandshakeFrame.send(Data([1]), operation: operation, to: stream, limit: 1)
             try await stream.finishSending()
             let trailing = try await stream.receiveFrame(maximumPayloadBytes: 1)
             XCTAssertNil(trailing)

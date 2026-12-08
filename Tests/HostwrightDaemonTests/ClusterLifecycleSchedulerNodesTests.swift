@@ -631,6 +631,16 @@ final class ClusterLifecycleSchedulerNodesTests: XCTestCase {
         }
     }
 
+    func testControlCapacityReportAtTheEndOfASecondIsCurrent() throws {
+        try withStore { store, _ in
+            let now = Date(timeIntervalSince1970: 1_800_000_000.99975)
+            let fixture = try Fixture(store: store, enrolled: false, now: now)
+            let snapshot = try fixture.snapshot()
+            let report = try XCTUnwrap(snapshot.reports[fixture.identity.nodeUUID])
+            XCTAssertEqual(report.pressure.observedAt, "2027-01-15T08:00:00Z")
+        }
+    }
+
     func testReportFromAnUnauthenticatedRosterNodeIsRejected() throws {
         try withFixture { fixture in
             XCTAssertThrowsError(try fixture.record(fixture.report(), as: UUID())) {

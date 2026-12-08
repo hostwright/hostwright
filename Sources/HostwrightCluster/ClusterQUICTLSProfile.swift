@@ -5,15 +5,15 @@ import Network
 @preconcurrency import Security
 
 struct QUICTLSProfile<Peer: Sendable>: Sendable {
-    let applicationProtocol: String
+    let applicationProtocols: [String]
     let configure: @Sendable (sec_protocol_options_t, DispatchQueue) throws -> Void
-    let authenticate: @Sendable (sec_protocol_metadata_t) throws -> Peer
+    let authenticate: @Sendable (sec_protocol_metadata_t, String) throws -> Peer
 }
 
 func quicParameters<Peer: Sendable>(
     tls: QUICTLSProfile<Peer>, queue: DispatchQueue, idleSeconds: Int
 ) throws -> NWParameters {
-    let options = NWProtocolQUIC.Options(alpn: [tls.applicationProtocol])
+    let options = NWProtocolQUIC.Options(alpn: tls.applicationProtocols)
     options.direction = .bidirectional
     options.idleTimeout = idleSeconds * 1_000
     options.initialMaxData = 1_048_576
@@ -41,12 +41,22 @@ func quicPeerAddress(_ group: NWConnectionGroup) -> String? {
     }
 }
 
-func enrolledTLS(_ adapter: ClusterNodeAgentTransportSecurityAdapter) -> QUICTLSProfile<ClusterLinkTLSPeer> {
-    let tls = ClusterLinkTLSConfiguration(adapter: adapter)
+struct EnrolledTLSObservation: Sendable {
+    let peer: ClusterLinkTLSPeer
+    let tracesHandshake: Bool
+}
+
+func enrolledTLS(
+    _ adapter: ClusterNodeAgentTransportSecurityAdapter, traceHandshake: Bool
+) -> QUICTLSProfile<EnrolledTLSObservation> {
+    let tls = ClusterLinkTLSConfiguration(adapter: adapter, traceHandshake: traceHandshake)
     return QUICTLSProfile(
-        applicationProtocol: ClusterLinkTLSConfiguration.applicationProtocol,
+        applicationProtocols: tls.applicationProtocols,
         configure: { try tls.configure($0, verificationQueue: $1) },
-        authenticate: { try tls.authenticatedPeer(from: $0) }
+        authenticate: { metadata, protocolName in
+            try EnrolledTLSObservation(peer: tls.authenticatedPeer(from: metadata),
+                tracesHandshake: protocolName == ClusterLinkTLSConfiguration.tracedApplicationProtocol)
+        }
     )
 }
 
@@ -54,6 +64,7 @@ struct EnrollmentTLSObservation: Sendable {
     let peer: ClusterEnrollmentQUICLink.Peer
     let channelBinding: Data
     let receiptOnly: Bool
+    let tracesHandshake: Bool
 }
 
 struct QUICEnrollmentTLS: Sendable {
@@ -65,18 +76,27 @@ struct QUICEnrollmentTLS: Sendable {
     private static let exporterLabel = "EXPORTER-Hostwright-Enrollment-v1"
     private static let receiptExporterLabel = "EXPORTER-Hostwright-Enrollment-Receipt-v1"
     private static let receiptApplicationProtocol = "hostwright-cluster-enrollment-receipt/1"
+    private static let tracedApplicationProtocol = "hostwright-cluster-enrollment/2"
+    private static let tracedReceiptApplicationProtocol = "hostwright-cluster-enrollment-receipt/2"
     let invitation: ClusterEnrollmentInvitation
     let identity: LocalIdentity
     let receiptOnly: Bool
+    let traceHandshake: Bool
 
-    init(invitation: ClusterEnrollmentInvitation, identity: LocalIdentity, receiptOnly: Bool = false) {
+    init(invitation: ClusterEnrollmentInvitation, identity: LocalIdentity, receiptOnly: Bool = false, traceHandshake: Bool = true) {
         self.invitation = invitation
         self.identity = identity
         self.receiptOnly = receiptOnly
+        self.traceHandshake = traceHandshake
     }
 
-    private var applicationProtocol: String {
-        receiptOnly ? Self.receiptApplicationProtocol : ClusterEnrollmentTLS.applicationProtocol
+    private var tracedProtocol: String {
+        receiptOnly ? Self.tracedReceiptApplicationProtocol : Self.tracedApplicationProtocol
+    }
+
+    private var applicationProtocols: [String] {
+        let legacy = receiptOnly ? Self.receiptApplicationProtocol : ClusterEnrollmentTLS.applicationProtocol
+        return traceHandshake ? [tracedProtocol, legacy] : [legacy]
     }
 
     func profile(at now: Date = Date()) throws -> QUICTLSProfile<EnrollmentTLSObservation> {
@@ -99,9 +119,9 @@ struct QUICEnrollmentTLS: Sendable {
             }
         }
         return QUICTLSProfile(
-            applicationProtocol: applicationProtocol,
+            applicationProtocols: applicationProtocols,
             configure: { try configure($0, queue: $1) },
-            authenticate: { try authenticate($0) }
+            authenticate: { try authenticate($0, applicationProtocol: $1) }
         )
     }
 
@@ -132,7 +152,7 @@ struct QUICEnrollmentTLS: Sendable {
         }, queue)
     }
 
-    private func authenticate(_ metadata: sec_protocol_metadata_t) throws -> EnrollmentTLSObservation {
+    private func authenticate(_ metadata: sec_protocol_metadata_t, applicationProtocol: String) throws -> EnrollmentTLSObservation {
         guard sec_protocol_metadata_get_negotiated_tls_protocol_version(metadata) == .TLSv13,
               let protocolName = sec_protocol_metadata_copy_negotiated_protocol(metadata) else {
             throw ClusterQUICLinkError.invalidNegotiation
@@ -160,7 +180,8 @@ struct QUICEnrollmentTLS: Sendable {
         }) else { throw ClusterQUICLinkError.invalidNegotiation }
         let channelBinding = Data(exporter as DispatchData)
         guard channelBinding.count == 32 else { throw ClusterQUICLinkError.invalidNegotiation }
-        return EnrollmentTLSObservation(peer: peer, channelBinding: channelBinding, receiptOnly: receiptOnly)
+        return EnrollmentTLSObservation(peer: peer, channelBinding: channelBinding, receiptOnly: receiptOnly,
+                                        tracesHandshake: applicationProtocol == tracedProtocol)
     }
 
     private func verify(_ chain: [Data]) throws -> ClusterEnrollmentQUICLink.Peer {

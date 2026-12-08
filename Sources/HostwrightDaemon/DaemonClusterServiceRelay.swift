@@ -36,29 +36,33 @@ struct DaemonClusterServiceRelay: Sendable {
     ) async throws -> Opened {
         try await withQUICTimeout(.seconds(20)) {
             try authorize()
-            let stream = try await link.openStream(priority: .bulk)
+            var stream: ClusterQUICStream?
             do {
                 let bytes = try ControlPlaneCanonicalJSON.encode(request)
-                let receipt = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes),
-                                                                       beginning: "issued") {
-                    try authorize()
-                    try await stream.sendFrame(ClusterServiceRelayWire.marker, maximumPayloadBytes: 1)
-                    try authorize()
-                    try await stream.sendFrame(bytes, maximumPayloadBytes: ClusterServiceRelayWire.maximumOpenBytes)
-                    guard let reply = try await stream.receiveFrame(maximumPayloadBytes: ClusterServiceRelayWire.maximumReplyBytes) else {
+                let (receipt, opened) = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes),
+                                                                                beginning: "issued") {
+                    let opened = try await ClusterServiceRelayWire.open(request, on: link, authorize: authorize)
+                    stream = opened.stream
+                    try opened.authorize()
+                    try await opened.stream.sendFrame(bytes, maximumPayloadBytes: ClusterServiceRelayWire.maximumOpenBytes)
+                    guard let reply = try await opened.stream.receiveFrame(maximumPayloadBytes: ClusterServiceRelayWire.maximumReplyBytes) else {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
                     let receipt = try ClusterServiceRelayWire.Reply.decode(reply)
                     guard receipt.requestUUID == request.requestUUID, receipt.requestDigest == Data(SHA256.hash(data: bytes)) else {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
-                    try authorize()
-                    return receipt
+                    try opened.authorize()
+                    return (receipt, opened)
                 } outcome: { _ in "opened" }
-                try authorize()
-                return Opened(stream: stream, operationUUID: receipt.operationUUID)
+                try opened.authorize()
+                if opened.traced {
+                    try await opened.stream.traceServicePayload(operation: request.operationUUID)
+                }
+                try opened.authorize()
+                return Opened(stream: opened.stream, operationUUID: receipt.operationUUID)
             } catch {
-                stream.cancel()
+                stream?.cancel()
                 throw error
             }
         }
@@ -70,14 +74,15 @@ struct DaemonClusterServiceRelay: Sendable {
     }
 
     func serve(_ incoming: ClusterQUICStream, from source: DaemonClusterControlLinks.Link) async throws {
-        let (request, bytes) = try await withQUICTimeout(.seconds(5)) {
-            guard try await incoming.receiveFrame(maximumPayloadBytes: 1) == ClusterServiceRelayWire.marker,
-                  let bytes = try await incoming.receiveFrame(maximumPayloadBytes: ClusterServiceRelayWire.maximumOpenBytes) else {
-                throw ClusterEnrolledLinkError.invalidHandshake
+        let (request, bytes, traced) = try await withQUICTimeout(.seconds(5)) {
+            let (request, bytes, traced) = try await ClusterServiceRelayWire.receiveRequest(
+                on: incoming, requiresTrace: source.session.requiresTracedOperations
+            ) {
+                try source.session.requireUnfenced()
+                guard links.areCurrent([source]) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
             }
-            let request = try ClusterServiceRelayWire.Request.decode(bytes)
             try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.release).require(.serviceStream)
-            return (request, bytes)
+            return (request, bytes, traced)
         }
         let node = source.target.nodeUUID
         let authority = source.authority
@@ -140,6 +145,9 @@ struct DaemonClusterServiceRelay: Sendable {
             try await withQUICTimeout(.seconds(5)) {
                 try requireCurrent()
                 try await incoming.sendFrame(ControlPlaneCanonicalJSON.encode(receipt), maximumPayloadBytes: ClusterServiceRelayWire.maximumReplyBytes)
+                if traced {
+                    try await incoming.traceServicePayload(operation: request.operationUUID)
+                }
             }
         }
         if target.nodeUUID == authority.controlNodeUUID {

@@ -19,7 +19,7 @@ package struct ClusterWorkerReplicaExecQuery: Codable, Sendable {
 }
 
 enum ClusterWorkerReplicaExecWire {
-    static let marker = Data([81])
+    static let selector = ClusterOperationSelector.replicaExec
     static let timeout = Duration.seconds(20)
     private static let maximumRequestBytes = 112 * 1_024
     private static let maximumReplyBytes = 200 * 1_024
@@ -49,12 +49,14 @@ enum ClusterWorkerReplicaExecWire {
         return reply
     }
 
-    static func serve(on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+    static func serve(on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
                       handler: ClusterEnrolledHeartbeat.ReplicaExecHandler) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRequestBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.target.operationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
@@ -69,20 +71,21 @@ enum ClusterWorkerReplicaExecWire {
     }
 
     static func send(
-        _ request: ClusterWorkerReplicaExecQuery, on stream: ClusterQUICStream, authorize: () throws -> Void
+        _ request: ClusterWorkerReplicaExecQuery, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws -> RuntimeReplicaExecResult {
         try request.validate()
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
-        try authorize()
-        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-        try authorize()
+        let opened = try await open()
+        let stream = opened.stream
+        defer { stream.cancel() }
+        try opened.authorize()
         try await stream.sendFrame(bytes, maximumPayloadBytes: maximumRequestBytes)
         try await stream.finishSending()
         guard let response = try await stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let reply = try decodeReply(response)
         try reply.validate(for: request)
-        try authorize()
+        try opened.authorize()
         return reply.result
     }
 }
@@ -95,11 +98,8 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         return try await withQUICTimeout(ClusterWorkerReplicaExecWire.timeout) {
-            let stream = try await openStream(priority: .bulk)
-            defer { stream.cancel() }
-            return try await ClusterWorkerReplicaExecWire.send(request, on: stream) {
-                try requireUnfenced()
-                try authorize()
+            try await ClusterWorkerReplicaExecWire.send(request) {
+                try await openOperationStream(.replicaExec, operation: request.target.operationUUID, authorize: authorize)
             }
         }
     }

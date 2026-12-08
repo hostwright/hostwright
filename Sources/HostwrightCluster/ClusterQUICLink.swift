@@ -23,15 +23,18 @@ public enum ClusterQUICLinkError: Error, Equatable, Sendable {
 /// A TLS-authenticated QUIC connection. Application session authorization must happen on this link.
 public final class ClusterQUICLink: Sendable {
     public let authenticatedPeer: ClusterLinkTLSPeer
+    let tracesHandshake: Bool
     public let inboundStreams: AsyncStream<ClusterQUICStream>
 
     fileprivate static let maximumStreamsPerPeer = 4
     static let maximumNativeStreamsPerPeer = maximumStreamsPerPeer + 1
     private let connection: QUICGroup
+    let acknowledgedOperationSelectors = Mutex(Set<ClusterOperationSelector>())
 
-    fileprivate init(connection: QUICGroup, authenticatedPeer: ClusterLinkTLSPeer) {
+    fileprivate init(connection: QUICGroup, observation: EnrolledTLSObservation) {
         self.connection = connection
-        self.authenticatedPeer = authenticatedPeer
+        authenticatedPeer = observation.peer
+        tracesHandshake = observation.tracesHandshake
         self.inboundStreams = connection.streams
     }
 
@@ -41,12 +44,19 @@ public final class ClusterQUICLink: Sendable {
         adapter: ClusterNodeAgentTransportSecurityAdapter,
         handshakeTimeout: Duration = .seconds(10)
     ) async throws -> ClusterQUICLink {
+        try await connect(host: host, port: port, adapter: adapter, handshakeTimeout: handshakeTimeout, traceHandshake: true)
+    }
+
+    static func connect(
+        host: NWEndpoint.Host, port: UInt16, adapter: ClusterNodeAgentTransportSecurityAdapter,
+        handshakeTimeout: Duration = .seconds(10), traceHandshake: Bool
+    ) async throws -> ClusterQUICLink {
         guard adapter.side == .client else { throw ClusterQUICLinkError.invalidRole }
-        let (connection, peer) = try await connectQUIC(
-            host: host, port: port, tls: enrolledTLS(adapter),
+        let (connection, observation) = try await connectQUIC(
+            host: host, port: port, tls: enrolledTLS(adapter, traceHandshake: traceHandshake),
             handshakeTimeout: handshakeTimeout
         )
-        return ClusterQUICLink(connection: connection, authenticatedPeer: peer)
+        return ClusterQUICLink(connection: connection, observation: observation)
     }
 
     public func openStream(priority: ClusterLinkStreamPriority = .control) async throws -> ClusterQUICStream {
@@ -85,24 +95,25 @@ public final class ClusterQUICListener: Sendable {
     }
 
     package static func listenLoopbackForTests(
-        adapter: ClusterNodeAgentTransportSecurityAdapter, allowedPeerCIDRs: [String] = ["127.0.0.1/32"]
+        adapter: ClusterNodeAgentTransportSecurityAdapter, allowedPeerCIDRs: [String] = ["127.0.0.1/32"],
+        traceHandshake: Bool = true
     ) async throws -> (listener: ClusterQUICListener, port: UInt16) {
         let policy = try ClusterNodeListenerPolicy(
             interface: "lo0", address: "127.0.0.1", port: 1, allowedPeerCIDRs: allowedPeerCIDRs
         )
-        return try await start(policy: policy, adapter: adapter, bindPort: .any)
+        return try await start(policy: policy, adapter: adapter, bindPort: .any, traceHandshake: traceHandshake)
     }
 
     private static func start(
         policy: ClusterNodeListenerPolicy,
         adapter: ClusterNodeAgentTransportSecurityAdapter,
-        bindPort: NWEndpoint.Port
+        bindPort: NWEndpoint.Port, traceHandshake: Bool = true
     ) async throws -> (listener: ClusterQUICListener, port: UInt16) {
         guard adapter.side == .server else { throw ClusterQUICLinkError.invalidRole }
         let (listener, port) = try await QUICListener.start(
-            policy: policy, bindPort: bindPort, tls: enrolledTLS(adapter)
-        ) { connection, peer in
-            ClusterQUICLink(connection: connection, authenticatedPeer: peer)
+            policy: policy, bindPort: bindPort, tls: enrolledTLS(adapter, traceHandshake: traceHandshake)
+        ) { connection, observation in
+            ClusterQUICLink(connection: connection, observation: observation)
         }
         return (ClusterQUICListener(listener: listener), port)
     }
@@ -123,6 +134,7 @@ final class ClusterEnrollmentQUICLink: Sendable {
     let peer: Peer
     let channelBinding: Data
     let receiptOnly: Bool
+    let tracesHandshake: Bool
     private let connection: QUICGroup
     private let exchangedStream = Mutex(false)
 
@@ -132,14 +144,20 @@ final class ClusterEnrollmentQUICLink: Sendable {
         receiptOnly = observation.receiptOnly
         peer = observation.peer
         channelBinding = observation.channelBinding
+        tracesHandshake = observation.tracesHandshake
+    }
+
+    func wireOperation() throws -> UUID? {
+        try tracesHandshake ? ClusterEnrollmentQUICExchange.enrollmentOperation(for: invitation) : nil
     }
 
     static func connect(
         invitation: ClusterEnrollmentInvitation, controlIdentity: ClusterCertificateIdentityHandle,
-        handshakeTimeout: Duration, receiptOnly: Bool = false
+        handshakeTimeout: Duration, receiptOnly: Bool = false, traceHandshake: Bool = true
     ) async throws -> ClusterEnrollmentQUICLink {
         let endpoint = try ClusterEnrollmentAddress(invitation.nodeAddress)
-        let tls = QUICEnrollmentTLS(invitation: invitation, identity: .control(controlIdentity), receiptOnly: receiptOnly)
+        let tls = QUICEnrollmentTLS(invitation: invitation, identity: .control(controlIdentity), receiptOnly: receiptOnly,
+                                    traceHandshake: traceHandshake)
         let (connection, observation) = try await connectQUIC(
             host: NWEndpoint.Host(endpoint.host), port: endpoint.port, tls: try tls.profile(), handshakeTimeout: handshakeTimeout
         )
@@ -182,14 +200,16 @@ final class ClusterEnrollmentQUICListener: Sendable {
     }
 
     static func listen(
-        policy: ClusterNodeListenerPolicy, invitation: ClusterEnrollmentInvitation, receiptOnly: Bool = false
+        policy: ClusterNodeListenerPolicy, invitation: ClusterEnrollmentInvitation, receiptOnly: Bool = false,
+        traceHandshake: Bool = true
     ) async throws -> ClusterEnrollmentQUICListener {
         let endpoint = try ClusterEnrollmentAddress(invitation.nodeAddress)
         guard endpoint.port == policy.port, let port = NWEndpoint.Port(rawValue: policy.port) else {
             throw ClusterQUICLinkError.invalidEndpoint
         }
         let identity = try ClusterEnrollmentTLSIdentity.prepare(for: invitation, receiptOnly: receiptOnly)
-        let tls = QUICEnrollmentTLS(invitation: invitation, identity: .worker(identity), receiptOnly: receiptOnly)
+        let tls = QUICEnrollmentTLS(invitation: invitation, identity: .worker(identity), receiptOnly: receiptOnly,
+                                    traceHandshake: traceHandshake)
         let (listener, _) = try await QUICListener.start(policy: policy, bindPort: port, tls: try tls.profile()) { connection, observation in
             ClusterEnrollmentQUICLink(connection: connection, invitation: invitation, observation: observation)
         }
@@ -332,235 +352,6 @@ private final class QUICListener<Link: Sendable>: Sendable {
     deinit { cancel() }
 }
 
-public actor ClusterQUICStream {
-    public static let maximumChunkBytes = 16 * 1_024
-
-    private static let cancellationCode: UInt64 = 0x17
-
-    private struct NativeStream {
-        let connection: NWConnection
-        var gracefullyFinished = false
-    }
-
-    private let native: Mutex<NativeStream?>
-    private let slot: QUICSlot
-    private let peerCredit: QUICPeerStreamCredit?
-    private let activity: @Sendable () async throws -> Void
-    private let registration: QUICActiveStreams.Registration
-    private let pendingWrite = QUICPendingOperation<Void>()
-    private let pendingRead = QUICPendingOperation<(Data?, Bool)>()
-    private let terminal = QUICClosure()
-    private var sending = false
-    private var receiving = false
-    private var sendFinished = false
-    private var readFinished = false
-
-    fileprivate init(
-        connection: NWConnection,
-        slot: QUICSlot,
-        activity: @escaping @Sendable () async throws -> Void,
-        peerCredit: QUICPeerStreamCredit?, registration: QUICActiveStreams.Registration
-    ) {
-        self.native = Mutex(NativeStream(connection: connection))
-        self.slot = slot
-        self.activity = activity
-        self.peerCredit = peerCredit
-        self.registration = registration
-    }
-
-    /// One reader and one writer may operate concurrently. Each write is bounded.
-    public func send(_ bytes: Data, priority: ClusterLinkStreamPriority = .control) async throws {
-        guard (1...Self.maximumChunkBytes).contains(bytes.count) else { throw ClusterQUICLinkError.invalidChunkSize }
-        try await send(bytes, context: contentContext(priority: priority))
-        registration.recordPayload(bytes.count)
-    }
-
-    public func sendFrame(
-        _ payload: Data, maximumPayloadBytes: Int = ClusterQUICStream.maximumChunkBytes,
-        priority: ClusterLinkStreamPriority = .control
-    ) async throws {
-        let header = try ClusterLinkFrame.header(for: payload.count, limit: maximumPayloadBytes)
-        guard !sending else { throw ClusterQUICLinkError.streamBusy }
-        sending = true
-        defer { sending = false }
-        let context = contentContext(priority: priority)
-        do {
-            try await writeChunk(header, context: context)
-            for start in stride(from: payload.startIndex, to: payload.endIndex, by: Self.maximumChunkBytes) {
-                let end = min(start + Self.maximumChunkBytes, payload.endIndex)
-                try await writeChunk(payload[start..<end], context: context)
-            }
-            registration.recordPayload(payload.count)
-        } catch {
-            cancel()
-            throw error
-        }
-    }
-
-    public func finishSending() async throws {
-        try await send(nil, context: .finalMessage)
-    }
-
-    private func send(_ bytes: Data?, context: NWConnection.ContentContext) async throws {
-        guard !sending else { throw ClusterQUICLinkError.streamBusy }
-        sending = true
-        defer { sending = false }
-        try await writeChunk(bytes, context: context)
-    }
-
-    private func contentContext(priority: ClusterLinkStreamPriority) -> NWConnection.ContentContext {
-        NWConnection.ContentContext(identifier: "hostwright-cluster", priority: priority == .control ? 1 : 0)
-    }
-
-    private func writeChunk(_ bytes: Data?, context: NWConnection.ContentContext) async throws {
-        guard !sendFinished, let connection = native.withLock({ $0?.connection }) else { throw ClusterQUICLinkError.closed }
-        try await activity()
-        try await withTaskCancellationHandler {
-            try await pendingWrite.perform { complete in
-                connection.send(content: bytes, contentContext: context, isComplete: true, completion: .contentProcessed { error in
-                    if let error { complete(.failure(error)) } else { complete(.success(())) }
-                })
-            }
-        } onCancel: {
-            cancel()
-        }
-        if bytes == nil {
-            sendFinished = true
-            retireIfFinished()
-        }
-    }
-
-    /// Returns up to the requested number of bytes, or nil after the peer's FIN.
-    public func receive(minimumBytes: Int = 1, maximumBytes: Int = maximumChunkBytes) async throws -> Data? {
-        let bytes = try await read(minimumBytes: minimumBytes, maximumBytes: maximumBytes, reportActivity: true)
-        if let bytes { registration.recordPayload(bytes.count) }
-        return bytes
-    }
-
-    public func receiveFrame(maximumPayloadBytes: Int = ClusterQUICStream.maximumChunkBytes) async throws -> Data? {
-        try ClusterLinkFrame.validate(limit: maximumPayloadBytes)
-        guard !receiving else { throw ClusterQUICLinkError.streamBusy }
-        receiving = true
-        defer { receiving = false }
-        do {
-            let headerBytes = ClusterLinkFrame.headerBytes
-            guard let header = try await readChunk(minimumBytes: headerBytes, maximumBytes: headerBytes, reportActivity: true) else {
-                return nil
-            }
-            let length = try ClusterLinkFrame.payloadLength(header: header, limit: maximumPayloadBytes)
-            var payload = Data()
-            while payload.count < length {
-                let chunk = min(length - payload.count, Self.maximumChunkBytes)
-                guard let bytes = try await readChunk(minimumBytes: chunk, maximumBytes: chunk, reportActivity: true),
-                      bytes.count == chunk else { throw ClusterLinkFrameError.truncated }
-                payload.append(bytes)
-            }
-            registration.recordPayload(payload.count)
-            return payload
-        } catch {
-            cancel()
-            throw error
-        }
-    }
-
-    fileprivate func sendOpenMarker(_ priority: ClusterLinkStreamPriority) async throws {
-        try await send(Data([priority.rawValue]), context: contentContext(priority: .control))
-        guard admit() else { throw ClusterQUICLinkError.closed }
-    }
-
-    fileprivate nonisolated func admit() -> Bool { registration.admit() }
-
-    fileprivate func receiveOpenMarker() async throws -> ClusterLinkStreamPriority {
-        guard let marker = try await read(minimumBytes: 1, maximumBytes: 1, reportActivity: false)?.first,
-              let priority = ClusterLinkStreamPriority(rawValue: marker) else {
-            throw ClusterQUICLinkError.invalidNegotiation
-        }
-        return priority
-    }
-
-    private func read(minimumBytes: Int, maximumBytes: Int, reportActivity: Bool) async throws -> Data? {
-        guard (1...Self.maximumChunkBytes).contains(maximumBytes), (1...maximumBytes).contains(minimumBytes) else {
-            throw ClusterQUICLinkError.invalidChunkSize
-        }
-        guard !receiving else { throw ClusterQUICLinkError.streamBusy }
-        receiving = true
-        defer { receiving = false }
-        return try await readChunk(minimumBytes: minimumBytes, maximumBytes: maximumBytes, reportActivity: reportActivity)
-    }
-
-    private func readChunk(minimumBytes: Int, maximumBytes: Int, reportActivity: Bool) async throws -> Data? {
-        if readFinished { return nil }
-        guard let connection = native.withLock({ $0?.connection }) else { throw ClusterQUICLinkError.closed }
-        let (data, finished) = try await withTaskCancellationHandler {
-            try await pendingRead.perform { result in
-                connection.receive(minimumIncompleteLength: minimumBytes, maximumLength: maximumBytes) { bytes, context, complete, error in
-                    if let error {
-                        result(.failure(error))
-                    } else if let bytes, !bytes.isEmpty {
-                        result(.success((bytes, complete && context?.isFinal == true)))
-                    } else if complete {
-                        result(.success((nil, true)))
-                    } else {
-                        result(.failure(ClusterQUICLinkError.unexpectedRead))
-                    }
-                }
-            }
-        } onCancel: {
-            cancel()
-        }
-        if reportActivity { try await activity() }
-        readFinished = finished
-        if finished { retireIfFinished() }
-        return data
-    }
-
-    private func retireIfFinished() {
-        guard sendFinished && readFinished else { return }
-        native.withLock { $0?.gracefullyFinished = true }
-        registration.retire()
-        slot.release()
-        peerCredit?.retire()
-    }
-
-    func shutdown() async throws {
-        cancel()
-        try await terminal.waitForTerminal()
-    }
-
-    fileprivate nonisolated func nativeDidTerminate() {
-        cancel()
-        terminal.signal()
-    }
-
-    public nonisolated func cancel() {
-        let retired = native.withLock { current in
-            let retired = current
-            current = nil
-            return retired
-        }
-        guard let retired else { return }
-        pendingRead.close()
-        pendingWrite.close()
-        registration.retire()
-        let connection = retired.connection
-        if !retired.gracefullyFinished, connection.state == .ready,
-           let metadata = connection.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata {
-            // A bare Network.framework cancellation may leave the peer waiting for stream data.
-            metadata.streamApplicationErrorCode = Self.cancellationCode
-        }
-        connection.cancel()
-        slot.release()
-    }
-
-    deinit {
-        switch (sendFinished, readFinished) {
-        case (true, true): break
-        default: cancel()
-        }
-        slot.release()
-    }
-}
-
 final class QUICGroup: Sendable {
     let streams: AsyncStream<ClusterQUICStream>
 
@@ -680,12 +471,12 @@ final class QUICGroup: Sendable {
             try await readiness.wait(timeout: timeout)
             guard let group = native.withLock({ $0 }),
                   let metadata = group.metadata(definition: NWProtocolQUIC.definition) as? NWProtocolQUIC.Metadata,
-                  let protocolName = metadata.negotiatedALPN, tls.applicationProtocol == protocolName,
+                  let protocolName = metadata.negotiatedALPN, tls.applicationProtocols.contains(protocolName),
                   metadata.remoteMaxStreamsUnidirectional == 0,
                   metadata.remoteMaxStreamsBidirectional > 0 else {
                 throw ClusterQUICLinkError.invalidNegotiation
             }
-            let peer = try tls.authenticate(metadata.securityProtocolMetadata)
+            let peer = try tls.authenticate(metadata.securityProtocolMetadata, protocolName)
             metadata.keepAlive = .seconds(max(1, min(20, metadata.remoteIdleTimeout / 3_000)))
             return peer
         } catch {

@@ -1,6 +1,7 @@
 import Foundation
 import Network
 @preconcurrency import Security
+import Synchronization
 import XCTest
 import X509
 
@@ -10,6 +11,23 @@ import HostwrightObservability
 @testable import HostwrightState
 
 final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
+    func testTracedRunProofAcknowledgementBindsTheRemovalOperation() throws {
+        let bytes = Data([1, 2, 3])
+        let removal = UUID()
+        let other = UUID()
+        let legacy = ClusterWorkerRemovalWire.runProofAcknowledgement(bytes, removal: removal, traced: false)
+        let traced = ClusterWorkerRemovalWire.runProofAcknowledgement(bytes, removal: removal, traced: true)
+        XCTAssertEqual(legacy.count, 32)
+        XCTAssertEqual(traced.count, 48)
+        XCTAssertEqual(Data(traced.prefix(16)), withUnsafeBytes(of: removal.uuid) { Data($0) })
+        XCTAssertEqual(Data(traced.suffix(32)), legacy)
+        XCTAssertNotEqual(traced, ClusterWorkerRemovalWire.runProofAcknowledgement(bytes, removal: other, traced: true))
+        let selector = ClusterOperationSelector.runRemovalProof
+        XCTAssertThrowsError(try selector.requireOperation(removal, in: selector.traced(for: other))) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+    }
+
     func testOfflineResetReplaysTheSameReceiptAfterCredentialDeletionAndRestart() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-offline-reset-\(UUID().uuidString)", isDirectory: true
@@ -76,9 +94,9 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
                 on: control, identity: fixture.client.localIdentity, membershipEpoch: fixture.epoch,
                 purpose: .removal, timeout: fixture.timeout
             )
-            let stream = try await control.openStream()
+            let opened = try await control.openOperationStream(.workerRemoval, operation: intent.id, priority: .control, authorize: {})
+            let stream = opened.stream
             defer { stream.cancel() }
-            try await stream.sendFrame(ClusterWorkerRemovalWire.request, maximumPayloadBytes: 1)
             try await stream.sendFrame(payload, maximumPayloadBytes: 4_096)
             try await stream.finishSending()
             let staged = try await withQUICTimeout(fixture.timeout) {
@@ -193,7 +211,8 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         let workerAudit = TamperEvidentAuditTrail(store: fixture.workerStore, keyStore: InMemoryAuditSigningKeyStore())
 
         func transfer(
-            store: SQLiteStateStore, cleanupOnly: Bool, commit: @escaping @Sendable (ClusterRunRemovalProof, String) throws -> Void
+            store: SQLiteStateStore, cleanupOnly: Bool, recorder: (any ControlSecurityAuditRecording)? = nil,
+            commit: @escaping @Sendable (ClusterRunRemovalProof, String) throws -> Void
         ) async throws {
             let removal = ClusterWorkerRemovalHandler(reset: ClusterWorkerReset(store: store)) { _ in
                 throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest
@@ -202,7 +221,7 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
                 async let serving: Void = ClusterEnrolledHeartbeat.serve(
                     on: worker, timeout: fixture.timeout, authorityForEpoch: { try fixture.authority(for: worker, epoch: $0) },
                     sample: { throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest }, removal: removal,
-                    removalOnly: cleanupOnly, executionAuditRecorder: workerAudit
+                    removalOnly: cleanupOnly, executionAuditRecorder: recorder ?? workerAudit
                 )
                 try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: control,
                     controlIdentity: fixture.client.localIdentity, timeout: fixture.timeout, runReferences: [reference],
@@ -242,6 +261,21 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
             _ = await serving
         }
 
+        let refusingAudit = RefuseRunProofAcknowledgementAudit(trail: workerAudit)
+        do {
+            try await transfer(store: restarted, cleanupOnly: true, recorder: refusingAudit) { proof, leaf in
+                XCTAssertEqual(proof, retained)
+                try ClusterControlRunJournal(store: fixture.controlStore).finishRemovedRuns(
+                    proof, removal: intent, authenticatedServerSHA256: leaf
+                )
+            }
+            XCTFail("The controller must not receive success before the worker records the proof acknowledgement.")
+        } catch ClusterEnrolledLinkError.invalidHandshake {
+        } catch NWError.posix(.ECONNRESET) {}
+        XCTAssertTrue(refusingAudit.didRefuse.withLock { $0 })
+        XCTAssertTrue(try repository.awaitingRunProofAck())
+        XCTAssertEqual(try membership.workerRemovalCredential().nodeUUID, intent.workerUUID)
+
         try await transfer(store: restarted, cleanupOnly: true) { proof, leaf in
             XCTAssertEqual(proof, retained)
             XCTAssertTrue(try repository.awaitingRunProofAck())
@@ -260,11 +294,13 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         }
         let controlRecords = try records(controlAudit)
         let workerRecords = try records(workerAudit)
-        XCTAssertEqual(controlRecords.map(\.outcome), ["issued", "unconfirmed", "issued", "acknowledged"])
+        XCTAssertEqual(controlRecords.map(\.outcome), [
+            "issued", "unconfirmed", "issued", "unconfirmed", "issued", "acknowledged",
+        ])
         let issued = controlRecords.filter { $0.outcome == "issued" }
         let accepted = workerRecords.filter { $0.outcome == "accepted" }
-        XCTAssertEqual(issued.count, 2)
-        XCTAssertEqual(Set(issued.compactMap(\.requestID)).count, 2)
+        XCTAssertEqual(issued.count, 3)
+        XCTAssertEqual(Set(issued.compactMap(\.requestID)).count, 3)
         XCTAssertEqual(issued.map(\.requestID), accepted.map(\.requestID))
         XCTAssertEqual(issued.map(\.payloadDigest), accepted.map(\.payloadDigest))
         XCTAssertEqual(Set((issued + accepted).compactMap(\.operationRef)), [intent.id.uuidString.lowercased()])
@@ -616,5 +652,22 @@ private struct WorkerRemovalLoopbackCA {
         XCTAssertEqual((actual[kSecAttrIsPermanent] as? NSNumber)?.boolValue, false)
         XCTAssertEqual((actual[kSecAttrIsExtractable] as? NSNumber)?.boolValue, false)
         return key
+    }
+}
+
+private final class RefuseRunProofAcknowledgementAudit: ControlSecurityAuditRecording {
+    let trail: TamperEvidentAuditTrail
+    let didRefuse = Mutex(false)
+
+    init(trail: TamperEvidentAuditTrail) {
+        self.trail = trail
+    }
+
+    func record(_ event: ControlSecurityAuditEvent) throws -> AuditRecord {
+        if event.outcome == "proof-acknowledged" {
+            didRefuse.withLock { $0 = true }
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        return try trail.record(event)
     }
 }

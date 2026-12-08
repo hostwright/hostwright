@@ -74,9 +74,9 @@ final class ClusterEnrollmentReceiptTLSTests: XCTestCase {
             .uniformResourceIdentifier(normalURI + "/receipt-recovery"),
         ])
         XCTAssertEqual(try QUICEnrollmentTLS(invitation: invitation, identity: .worker(normalIdentity))
-            .profile(at: now).applicationProtocol, ClusterEnrollmentTLS.applicationProtocol)
+            .profile(at: now).applicationProtocols, ["hostwright-cluster-enrollment/2", ClusterEnrollmentTLS.applicationProtocol])
         XCTAssertEqual(try QUICEnrollmentTLS(invitation: invitation, identity: .worker(receiptIdentity), receiptOnly: true)
-            .profile(at: now).applicationProtocol, "hostwright-cluster-enrollment-receipt/1")
+            .profile(at: now).applicationProtocols, ["hostwright-cluster-enrollment-receipt/2", "hostwright-cluster-enrollment-receipt/1"])
         XCTAssertThrowsError(try ClusterEnrollmentTLS.verifyWorker(
             chain: normalChain, invitation: invitation, receiptOnly: true, now: now
         )) { XCTAssertEqual($0 as? ClusterEnrollmentTLSError, .workerCredentialRejected) }

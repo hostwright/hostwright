@@ -34,7 +34,7 @@ package struct ClusterWorkerReadinessCollection: Codable, Sendable {
 }
 
 enum ClusterWorkerReadinessCollectionWire {
-    static let marker = Data([49])
+    static let selector = ClusterOperationSelector.readinessCollection
     private static let maximumBytes = 262_144
     typealias Handler = @Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact]
 
@@ -61,15 +61,17 @@ enum ClusterWorkerReadinessCollectionWire {
     }
 
     static func send(
-        _ request: ClusterWorkerReadinessCollection, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        requireLive: () throws -> Void
+        _ request: ClusterWorkerReadinessCollection, audit: ClusterExecutionWireAudit?,
+        requireLive: () throws -> Void, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws -> [ClusterDependencyFact] {
         try request.validate()
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
         try requireLive()
         let facts = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try requireLive()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(bytes, maximumPayloadBytes: maximumBytes)
             try await stream.finishSending()
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
@@ -78,7 +80,7 @@ enum ClusterWorkerReadinessCollectionWire {
             }
             let reply = try decodeReply(bytes)
             try reply.validate(for: request)
-            try requireLive()
+            try opened.authorize()
             return reply.facts
         } outcome: { _ in "collected" }
         try requireLive()
@@ -96,15 +98,17 @@ enum ClusterWorkerReadinessCollectionWire {
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: Handler
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.operationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)

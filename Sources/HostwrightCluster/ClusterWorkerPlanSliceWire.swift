@@ -184,8 +184,6 @@ package struct ClusterWorkerPlanRefusal: Error, Encodable, Equatable, Sendable {
 }
 
 enum ClusterWorkerPlanSliceWire {
-    static let marker = Data([45])
-    static let offerMarker = Data([46])
     private static let maximumRequestBytes = 65_536
     private static let maximumResponseBytes = 512
 
@@ -208,8 +206,8 @@ enum ClusterWorkerPlanSliceWire {
     }
 
     static func send(
-        _ request: ClusterWorkerPlanSliceRequest, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        authorize: @Sendable () throws -> Void
+        _ request: ClusterWorkerPlanSliceRequest, audit: ClusterExecutionWireAudit?, authorize: @Sendable () throws -> Void,
+        open: (ClusterOperationSelector) async throws -> ClusterOperationSelector.Opened
     ) async throws -> String {
         try request.validate()
         guard request.down?.wave == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
@@ -217,8 +215,10 @@ enum ClusterWorkerPlanSliceWire {
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
         let reply = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
-            try await stream.sendFrame(offer ? offerMarker : marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open(offer ? .planOffer : .planSlice)
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(bytes, maximumPayloadBytes: offer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes)
             try await stream.finishSending()
             guard let response = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
@@ -232,7 +232,7 @@ enum ClusterWorkerPlanSliceWire {
             case (nil, let refusal?) where allowsRefusal(refusal, for: request): break
             default: throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try authorize()
+            try opened.authorize()
             return reply
         } outcome: { $0.refusal == nil ? "planned" : "refused" }
         if let refusal = reply.refusal {
@@ -255,11 +255,14 @@ enum ClusterWorkerPlanSliceWire {
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, isOffer: Bool,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?,
         planner: @Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let isOffer = ClusterOperationSelector.planOffer.matches(header)
+        let selector: ClusterOperationSelector = isOffer ? .planOffer : .planSlice
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(
                   maximumPayloadBytes: isOffer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
               ),
@@ -267,6 +270,7 @@ enum ClusterWorkerPlanSliceWire {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let request = try decodeRequest(bytes, isOffer: isOffer)
+        try selector.requireOperation(request.operationUUID, in: header)
         try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.controlRelease).require(.assignment)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)

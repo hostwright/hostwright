@@ -65,20 +65,25 @@ package enum ClusterEnrolledLinkHandshake {
                 var streams = link.inboundStreams.makeAsyncIterator()
                 guard let handshake = await streams.next() else { throw ClusterEnrolledLinkError.invalidHandshake }
                 defer { handshake.cancel() }
-                guard let opening = try await handshake.receiveFrame(maximumPayloadBytes: openingLimit) else {
+                let traced = link.tracesHandshake
+                let openingFrameLimit = ClusterHandshakeFrame.frameLimit(openingLimit, traced: traced)
+                guard let frame = try await handshake.receiveFrame(maximumPayloadBytes: openingFrameLimit) else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
-                let (authorized, context) = try authority(opening)
+                let tracedOpening = try traced ? ClusterHandshakeFrame.decodeTraced(frame) : nil
+                let operation = tracedOpening?.operation
+                let (authorized, context) = try authority(tracedOpening?.payload ?? frame)
                 let session = try ClusterLinkWorkerSession(authenticatedPeer: link.authenticatedPeer, authority: authorized)
                 do {
-                    let challenge = try await session.issueChallenge(nowMilliseconds: milliseconds())
-                    try await handshake.sendFrame(challenge, maximumPayloadBytes: challengeLimit)
-                    guard let proof = try await handshake.receiveFrame(maximumPayloadBytes: ClusterLinkWorkerSession.maximumProofBytes),
+                    let challenge = try await session.issueChallenge(nowMilliseconds: milliseconds(), operationUUID: operation)
+                    try await ClusterHandshakeFrame.send(challenge, operation: operation, to: handshake, limit: challengeLimit)
+                    guard let proof = try await ClusterHandshakeFrame.receive(from: handshake, operation: operation,
+                                  limit: ClusterLinkWorkerSession.maximumProofBytes),
                           try await handshake.receiveFrame(maximumPayloadBytes: 1) == nil else {
                         throw ClusterEnrolledLinkError.invalidHandshake
                     }
                     _ = try await session.acceptProof(proof, nowMilliseconds: milliseconds())
-                    try await handshake.sendFrame(enrolled, maximumPayloadBytes: 1)
+                    try await ClusterHandshakeFrame.send(enrolled, operation: operation, to: handshake, limit: 1)
                     try await handshake.finishSending()
                     return (session, context)
                 } catch {
@@ -126,14 +131,15 @@ package enum ClusterEnrolledLinkHandshake {
                 }
                 let handshake = try await link.openStream()
                 defer { handshake.cancel() }
-                try await handshake.sendFrame(opening, maximumPayloadBytes: opening.count)
-                guard let challenge = try await handshake.receiveFrame(maximumPayloadBytes: challengeLimit) else {
+                let operation = link.tracesHandshake ? UUID() : nil
+                try await ClusterHandshakeFrame.send(opening, operation: operation, to: handshake, limit: opening.count)
+                guard let challenge = try await ClusterHandshakeFrame.receive(from: handshake, operation: operation, limit: challengeLimit) else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
-                let (proof, operationUUID) = try makeProof(challenge, identity: identity, membershipEpoch: membershipEpoch)
-                try await handshake.sendFrame(proof, maximumPayloadBytes: ClusterLinkWorkerSession.maximumProofBytes)
+                let (proof, operationUUID) = try makeProof(challenge, identity: identity, membershipEpoch: membershipEpoch, operation: operation)
+                try await ClusterHandshakeFrame.send(proof, operation: operation, to: handshake, limit: ClusterLinkWorkerSession.maximumProofBytes)
                 try await handshake.finishSending()
-                guard try await handshake.receiveFrame(maximumPayloadBytes: 1) == enrolled,
+                guard try await ClusterHandshakeFrame.receive(from: handshake, operation: operation, limit: 1) == enrolled,
                       try await handshake.receiveFrame(maximumPayloadBytes: 1) == nil else {
                     throw ClusterEnrolledLinkError.invalidHandshake
                 }
@@ -146,9 +152,9 @@ package enum ClusterEnrolledLinkHandshake {
     }
 
     private static func makeProof(
-        _ bytes: Data, identity: ClusterNodeAgentTransportIdentity, membershipEpoch: ClusterMembershipEpoch
+        _ bytes: Data, identity: ClusterNodeAgentTransportIdentity, membershipEpoch: ClusterMembershipEpoch, operation: UUID?
     ) throws -> (Data, UUID) {
-        let challenge = try ClusterSessionWireContract.decodeChallenge(bytes)
+        let challenge = try ClusterSessionWireContract.decodeChallenge(bytes, operation: operation)
         let certificate = identity.certificateIdentity
         let credential = ClusterSessionCredential.x509CredentialID(leafCertificateSHA256: identity.certificateSHA256)
         let now = try milliseconds()
@@ -166,7 +172,7 @@ package enum ClusterEnrolledLinkHandshake {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         let proof = try ClusterSessionProof(credentialID: credential, signatureDERBase64: (signature as Data).base64EncodedString())
-        return (try ControlPlaneCanonicalJSON.encode(proof), operationUUID)
+        return (try ControlPlaneCanonicalJSON.encode(proof), operation ?? operationUUID)
     }
 
     package static func milliseconds() throws -> UInt64 {

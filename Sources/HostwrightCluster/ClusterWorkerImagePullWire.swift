@@ -48,8 +48,9 @@ package struct ClusterWorkerImagePullRequest: Codable, Equatable, Sendable {
 }
 
 enum ClusterWorkerImagePullWire {
-    static let marker = Data([52])
+    static let selector = ClusterOperationSelector.imagePreparation
     private static let maximumBytes = 8_192
+
     typealias Handler = @Sendable (
         ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
     ) async throws -> RuntimeImageDigestLock
@@ -64,8 +65,6 @@ enum ClusterWorkerImagePullWire {
     ) async throws -> RuntimeImageDigestLock {
         try request.validate()
         let requestBytes = try ControlPlaneCanonicalJSON.encode(request)
-        try authorize()
-        try await stream.sendFrame(marker, maximumPayloadBytes: 1)
         try authorize()
         try await stream.sendFrame(requestBytes, maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
@@ -92,15 +91,22 @@ enum ClusterWorkerImagePullWire {
         return request
     }
 
+    static func decodeRequest(_ bytes: Data, selector: Data) throws -> ClusterWorkerImagePullRequest {
+        let request = try decodeRequest(bytes)
+        try Self.selector.requireOperation(request.requestUUID, in: selector)
+        return request
+    }
+
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, handler: Handler
+        on stream: ClusterQUICStream, selector: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession, handler: Handler
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await Self.selector.acknowledge(selector, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try decodeRequest(bytes)
+        let request = try decodeRequest(bytes, selector: selector)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)
@@ -111,5 +117,20 @@ enum ClusterWorkerImagePullWire {
         try requireLiveSession()
         try await stream.sendFrame(response, maximumPayloadBytes: maximumBytes)
         try await stream.finishSending()
+    }
+}
+
+extension ClusterEnrolledHeartbeat.ControlSession {
+    package func prepareImage(
+        _ request: ClusterWorkerImagePullRequest, timeout: Duration, authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> RuntimeImageDigestLock {
+        guard worker.identity.nodeID == ClusterNodeID(uuid: request.nodeUUID) else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        return try await withQUICTimeout(timeout) {
+            let opened = try await openOperationStream(.imagePreparation, operation: request.requestUUID, authorize: authorize)
+            defer { opened.stream.cancel() }
+            return try await ClusterWorkerImagePullWire.send(request, on: opened.stream, authorize: opened.authorize)
+        }
     }
 }

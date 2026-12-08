@@ -149,7 +149,8 @@ enum ProjectDNSLifecycleCoordinator {
         planSHA256: String,
         store: SQLiteStateStore,
         helper: any ProjectDNSHelperDriving,
-        runtime: any ProjectDNSRuntimeDriving
+        runtime: any ProjectDNSRuntimeDriving,
+        ingressTargets: ControlIngressTargets? = nil, authorize: @Sendable () throws -> Void = {}
     ) async throws -> ProjectDNSLifecycleReconciliationResult {
         guard !preparation.desiredState.networks.isEmpty ||
                 !preparation.ingress.isEmpty ||
@@ -170,16 +171,8 @@ enum ProjectDNSLifecycleCoordinator {
             runtime: runtime
         )
 
-        let plan = try ProjectDNSPlanBuilder.build(
-            projectUUID: preparation.projectResourceUUID,
-            desiredState: preparation.desiredState,
-            observedState: preparation.observedState,
-            runtimeInventory: try await runtime.inventory(),
-            certificates: preparation.certificates,
-            ingress: preparation.ingress,
-            projectID: preparation.projectID,
-            resourceBindings: preparation.resourceBindings
-        )
+        let plan = try await buildPlan(preparation: preparation, observedState: preparation.observedState,
+            inventory: runtime.inventory(), ingressTargets: ingressTargets)
         let desiredSHA256 = try digest(
             ProjectDNSDesiredEvidence(
                 plan: plan,
@@ -191,6 +184,7 @@ enum ProjectDNSLifecycleCoordinator {
             projectUUID: preparation.projectResourceUUID
         )
 
+        try authorize()
         if let existing = try store.projectDNS.load(id: dnsUUID) {
             try validate(
                 existing: existing,
@@ -206,7 +200,7 @@ enum ProjectDNSLifecycleCoordinator {
                         planSHA256: planSHA256,
                         store: store,
                         helper: helper,
-                        runtime: runtime
+                        runtime: runtime, ingressTargets: ingressTargets, authorize: authorize
                     )
                 } else {
                     guard let exact = try await exactObservation(
@@ -256,7 +250,7 @@ enum ProjectDNSLifecycleCoordinator {
                 planSHA256: planSHA256,
                 helper: helper,
                 runtime: runtime,
-                store: store
+                store: store, authorize: authorize
             )
             return ProjectDNSLifecycleReconciliationResult(
                 newlyCreatedDNSUUIDs: created ? [dnsUUID] : []
@@ -296,6 +290,7 @@ enum ProjectDNSLifecycleCoordinator {
             lastReadyRecordSHA256: nil,
             operationGroupID: group.id
         )
+        try authorize()
         try store.projectDNS.save(
             creating,
             authority: authority
@@ -309,7 +304,7 @@ enum ProjectDNSLifecycleCoordinator {
             planSHA256: planSHA256,
             helper: helper,
             runtime: runtime,
-            store: store
+            store: store, authorize: authorize
         )
         return ProjectDNSLifecycleReconciliationResult(
             newlyCreatedDNSUUIDs: created ? [dnsUUID] : []
@@ -322,17 +317,14 @@ enum ProjectDNSLifecycleCoordinator {
         planSHA256: String,
         store: SQLiteStateStore,
         helper: any ProjectDNSHelperDriving,
-        runtime: any ProjectDNSRuntimeDriving
+        runtime: any ProjectDNSRuntimeDriving,
+        gatewayBindings: [ProjectDNSHostAccessBinding] = [], ingressTargets: ControlIngressTargets? = nil,
+        authorize: @Sendable () throws -> Void = {}
     ) async throws {
+        try authorize()
         try validateProvider(preparation)
-        try validateProjectNetworks(
-            preparation: preparation,
-            store: store
-        )
-        try await validatePreMutation(
-            preparation: preparation,
-            runtime: runtime
-        )
+        try validateProjectNetworks(preparation: preparation, store: store)
+        try await validatePreMutation(preparation: preparation, runtime: runtime)
         let id = dnsUUID(
             projectUUID: preparation.projectResourceUUID
         )
@@ -357,16 +349,8 @@ enum ProjectDNSLifecycleCoordinator {
             )
         }
 
-        let plan = try ProjectDNSPlanBuilder.build(
-            projectUUID: preparation.projectResourceUUID,
-            desiredState: preparation.desiredState,
-            observedState: observedState,
-            runtimeInventory: try await runtime.inventory(),
-            certificates: preparation.certificates,
-            ingress: preparation.ingress,
-            projectID: preparation.projectID,
-            resourceBindings: preparation.resourceBindings
-        )
+        let plan = try await buildPlan(preparation: preparation, observedState: observedState, inventory: runtime.inventory(),
+            gatewayBindings: gatewayBindings, ingressTargets: ingressTargets)
         let desiredSHA256 = try digest(
             ProjectDNSDesiredEvidence(
                 plan: plan,
@@ -379,6 +363,7 @@ enum ProjectDNSLifecycleCoordinator {
             return
         }
 
+        try authorize()
         let group = try acquireOperation(
             action: "refresh",
             desiredSHA256: desiredSHA256,
@@ -408,6 +393,7 @@ enum ProjectDNSLifecycleCoordinator {
                 store: store
             )
         do {
+            try authorize()
             let applied = try await helper.apply(
                 identity: helperIdentity,
                 corefile: plan.corefile,
@@ -444,6 +430,7 @@ enum ProjectDNSLifecycleCoordinator {
                     "Project DNS runtime evidence changed during ready-record refresh."
                 )
             }
+            try authorize()
             try ProjectDNSHostAccessReservations.commit(
                 reservations,
                 helperSHA256: applied.hostAccessSHA256,
@@ -478,6 +465,7 @@ enum ProjectDNSLifecycleCoordinator {
                 lastReadyRecordSHA256: readySHA256,
                 operationGroupID: group.id
             )
+            try authorize()
             try store.projectDNS.save(
                 refreshed,
                 replacing: version(existing),
@@ -829,7 +817,7 @@ enum ProjectDNSLifecycleCoordinator {
         planSHA256: String,
         helper: any ProjectDNSHelperDriving,
         runtime: any ProjectDNSRuntimeDriving,
-        store: SQLiteStateStore
+        store: SQLiteStateStore, authorize: @Sendable () throws -> Void
     ) async throws -> Bool {
         let (nextStateGeneration, generationOverflow) =
             creating.generation.addingReportingOverflow(1)
@@ -852,6 +840,7 @@ enum ProjectDNSLifecycleCoordinator {
             generation: helperIdentity.generation
         )
         let expectedCorefileSHA256 = try digest(plan.corefile)
+        try authorize()
         let reservations =
             try ProjectDNSHostAccessReservations.prepare(
                 bindings: plan.hostAccessBindings,
@@ -893,6 +882,7 @@ enum ProjectDNSLifecycleCoordinator {
                 )
                 helperObservation = initialHelper
             case .absent:
+                try authorize()
                 helperObservation = try await helper.apply(
                     identity: helperIdentity,
                     corefile: plan.corefile,
@@ -963,6 +953,7 @@ enum ProjectDNSLifecycleCoordinator {
                     )
                 }
                 if current.lifecycle != .running {
+                    try authorize()
                     try await runtime.mutate(
                         .start(
                             identity: infrastructureIdentity(
@@ -992,6 +983,7 @@ enum ProjectDNSLifecycleCoordinator {
                 )
                 let resourceIdentifier =
                     service.identity.managedResourceIdentifier
+                try authorize()
                 try await runtime.mutate(
                     .create(
                         service: service,
@@ -1006,6 +998,7 @@ enum ProjectDNSLifecycleCoordinator {
                     )
                 )
                 runtimeCreatedByExecution = true
+                try authorize()
                 try await runtime.mutate(
                     .start(
                         identity: service.identity,
@@ -1031,6 +1024,7 @@ enum ProjectDNSLifecycleCoordinator {
                     "Project DNS creation was not verified through exact structured runtime and helper observation."
                 )
             }
+            try authorize()
             try ProjectDNSHostAccessReservations.commit(
                 reservations,
                 helperSHA256:

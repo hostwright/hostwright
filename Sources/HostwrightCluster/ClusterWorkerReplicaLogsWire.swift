@@ -49,11 +49,20 @@ enum ClusterWorkerReplicaLogsWire {
         try await stream.finishSending()
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumReply),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let envelope = try JSONDecoder().decode(Envelope.self, from: bytes)
-        guard try ControlPlaneCanonicalJSON.encode(envelope) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let envelope = try decodeReply(bytes)
         try envelope.validate(for: query)
         try authorize()
         return envelope.read
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerReplicaLogsQuery {
+        let query = try ClusterCanonicalWireJSON.decode(ClusterWorkerReplicaLogsQuery.self, from: bytes, limit: maximumRequest)
+        try query.validate()
+        return query
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Envelope {
+        try ClusterCanonicalWireJSON.decode(Envelope.self, from: bytes, limit: maximumReply)
     }
 
     static func serve(
@@ -62,9 +71,7 @@ enum ClusterWorkerReplicaLogsWire {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRequest),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let query = try JSONDecoder().decode(ClusterWorkerReplicaLogsQuery.self, from: bytes)
-        try query.validate()
-        guard try ControlPlaneCanonicalJSON.encode(query) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let query = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)

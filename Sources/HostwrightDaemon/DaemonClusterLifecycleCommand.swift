@@ -8,6 +8,7 @@ import HostwrightHealth
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightScheduler
+import HostwrightSecrets
 import HostwrightState
 import Synchronization
 
@@ -168,7 +169,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
         authorization: DaemonClusterInitialUpAuthorization? = nil,
         controlEnvironment: (@Sendable (String) -> CLIEnvironment)? = nil,
         placementPressureProbe: (any HostPressureProbe)? = nil,
-        auditRecorder: (any ControlSecurityAuditRecording)? = nil
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil,
+        secretResolver: (@Sendable () -> any HostwrightSecretResolving)? = nil
     ) {
         self.store = store
         journal = ClusterInitialUpJournal(store: store)
@@ -177,7 +179,8 @@ final class DaemonClusterLifecycleCommand: Sendable {
         self.placementPressureProbe = placementPressureProbe
         controlReadiness = ClusterAssignedLiveReadiness(store: store)
         dispatch = DaemonClusterWorkerLifecycleDispatch(
-            repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store, auditRecorder: auditRecorder
+            repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store, auditRecorder: auditRecorder,
+            secretDelivery: secretResolver.map { .init(store: store, resolver: $0) }
         )
         let teardownCommand = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization,
             controlEnvironment: controlEnvironment)
@@ -295,10 +298,24 @@ final class DaemonClusterLifecycleCommand: Sendable {
             let constrained = try DaemonClusterVolumePlacement.constrain(
                 manifest: manifest, projectUUID: project, projectID: projectID, store: store, admissions: admissions, candidates: nodes
             )
-            let proposed = try Self.makePlacement(project: project, admissions: admissions, workloads: constrained.workloads,
-                                                  candidates: constrained.nodes)
+            let secretServices = Set(manifest.services.filter { !$0.secretEnv.isEmpty }.map(\.name))
+            let protectedWorkloads = Set(admissions.filter { secretServices.contains($0.serviceName) }.map(\.workloadID))
+            let policy = ClusterSecretPolicyRepository(store: store)
+            let permitted = try Set(constrained.nodes.compactMap { node -> UUID? in
+                guard !protectedWorkloads.isEmpty, dispatch.secretDelivery != nil, authorization != nil,
+                      try policy.allowsInitialPlacement(node.nodeID, projectUUID: project, projectName: name, now: now) else { return nil }
+                return node.nodeID
+            })
+            if !protectedWorkloads.isEmpty, permitted.isEmpty {
+                throw HostwrightDiagnostic(code: .secretDenied, message: "No eligible enrolled worker is authorized to receive this project's secrets.")
+            }
+            let input = try DaemonClusterSecretPlacement.restrict(
+                workloads: constrained.workloads, nodes: constrained.nodes, protectedWorkloads: protectedWorkloads, allowed: permitted.contains
+            )
+            let proposed = try Self.makePlacement(project: project, admissions: admissions, workloads: input.workloads,
+                                                  candidates: input.nodes)
             let placed = Set(proposed.replicas.map(\.nodeUUID))
-            let placement = ClusterPlacementMap(projectUUID: project, replicas: proposed.replicas, nodeMetadata: constrained.nodes
+            let placement = ClusterPlacementMap(projectUUID: project, replicas: proposed.replicas, nodeMetadata: input.nodes
                 .filter { placed.contains($0.nodeID) }.map { .init($0.snapshot) })
             do {
                 _ = try placement.volumeBindings(for: manifest)
@@ -500,6 +517,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
                 caller, subject: subject, project: project, digest: digest,
                 timeoutSeconds: options.timeoutSeconds, parallelism: options.parallelism
             )
+            try dispatch.requireSecretPolicies(preview, permitsSecretDelivery: recovery != nil)
             let volumes = try confirmation.placement.volumeBindings(for: manifest)
             let entry: ClusterInitialUpJournal.Entry
             do {
@@ -583,6 +601,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
                               nodes: previous.map { NodeOutcome(nodeUUID: $0.nodeUUID, status: "alreadySucceeded") }, options: options, projectUUID: entry.projectUUID)
         }
         let requireAuthorization: @Sendable () throws -> Void = { [authorization] in
+            try self.requireCurrentUp(project: entry.projectUUID)
             _ = try authorization?.require(entry)
         }
         let control: DaemonClusterWorkerLifecycleDispatch.ControlCallbacks?
@@ -606,6 +625,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             control = nil
         }
         let outcomes = try await execute(preview, digest: entry.planSHA256, previous: previous, subject: entry.options.subject,
+                                         permitsSecretDelivery: entry.options.recoveryAuthorization != nil && authorization != nil,
                                          requireAuthorization: requireAuthorization, control: control) { reported, _, latencyMilliseconds in
             try journal.record(operation: entry.operationUUID, project: entry.projectUUID, node: reported.nodeUUID,
                                outcome: reported.journalOutcome, authority: authority, latencyMilliseconds: latencyMilliseconds)
@@ -627,7 +647,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     private func execute(
         _ preview: DaemonClusterWorkerLifecycleDispatch.Preview, digest: String, previous: [NodeOutcome], subject: String,
-        requireAuthorization: @escaping @Sendable () throws -> Void = {},
+        permitsSecretDelivery: Bool = false, requireAuthorization: @escaping @Sendable () throws -> Void = {},
         control: DaemonClusterWorkerLifecycleDispatch.ControlCallbacks? = nil,
         record: (NodeOutcome, [NodeOutcome], UInt64?) throws -> Void
     ) async throws -> [NodeOutcome] {
@@ -638,7 +658,7 @@ final class DaemonClusterLifecycleCommand: Sendable {
             outcome.waitingPlacementID.map { (outcome.nodeUUID, $0) }
         })
         _ = try await dispatch.execute(preview, confirmation: digest, completed: completed, waiting: waiting,
-                                       subject: subject, requireAuthorization: requireAuthorization, control: control) { outcome in
+                                       subject: subject, permitsSecretDelivery: permitsSecretDelivery, requireAuthorization: requireAuthorization, control: control) { outcome in
             let reported = NodeOutcome(nodeUUID: outcome.nodeUUID, status: outcome.result?.status.rawValue ?? "unconfirmed",
                                        waitingPlacementID: outcome.result?.waitingPlacementID)
             outcomes[outcome.nodeUUID] = reported
@@ -649,6 +669,11 @@ final class DaemonClusterLifecycleCommand: Sendable {
 
     func runRecovery() async {
         await DaemonClusterRecoveryLoop.run { try await recover(after: $0) }
+    }
+
+    func runGatewayDNS() async {
+        guard let authorization, let controlEnvironment else { return }
+        await DaemonClusterControlDNS(store: store, dispatch: dispatch, authorization: authorization, environment: controlEnvironment).run()
     }
 
     func recover(after cursor: UUID?) async throws -> UUID? {
@@ -678,46 +703,6 @@ final class DaemonClusterLifecycleCommand: Sendable {
             _ = try store.desiredStates.loadProject(id: projectID)
             throw HostwrightDiagnostic(code: .daemonConflict, message: "This project has standalone ownership. Cluster up requires an explicit placement migration.")
         } catch StateStoreError.notFound {}
-    }
-
-    static func makePlacement(
-        project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode]
-    ) throws -> ClusterPlacementMap {
-        let candidateNodes = Set(candidates.map(\.nodeID))
-        if let admission = admissions.first(where: {
-            $0.workload.requirements.controlHostNodeID.map { !candidateNodes.contains($0) } ?? false
-        }) {
-            let requirements = admission.workload.requirements
-            let reasons = SchedulerControlHostFeature.allCases
-                .filter { requirements.requiredCapabilities.contains($0.rawValue) }
-                .map(\.description)
-            let message = (["Service '\(admission.serviceName)' requires placement on the control node."] + reasons)
-                .joined(separator: " ")
-            throw HostwrightDiagnostic(code: .daemonUnavailable, message: message)
-        }
-        guard !workloads.isEmpty, !candidates.isEmpty else {
-            throw HostwrightDiagnostic(code: .daemonUnavailable, message: "No enrolled worker is available for this project.")
-        }
-        for candidate in candidates {
-            let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: workloads, nodes: [candidate]))
-            if plan.workloadDecisions.allSatisfy({ $0.chosenNodeID == candidate.nodeID }) {
-                return ClusterPlacementMap(projectUUID: project, replicas: admissions.map {
-                    ClusterReplicaPlacement(serviceName: $0.serviceName, replicaIndex: $0.replicaIndex, nodeUUID: candidate.nodeID, epoch: 1)
-                })
-            }
-        }
-
-        let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: workloads, nodes: candidates))
-        let byWorkload = Dictionary(uniqueKeysWithValues: plan.workloadDecisions.compactMap { decision in
-            decision.chosenNodeID.map { (decision.workloadID, $0) }
-        })
-        let replicas = try admissions.map { admission in
-            guard let node = byWorkload[admission.workloadID] else {
-                throw HostwrightDiagnostic(code: .daemonUnavailable, message: "Enrolled workers cannot admit every replica in this project.")
-            }
-            return ClusterReplicaPlacement(serviceName: admission.serviceName, replicaIndex: admission.replicaIndex, nodeUUID: node, epoch: 1)
-        }
-        return ClusterPlacementMap(projectUUID: project, replicas: replicas)
     }
 
     private static func makeOffers(

@@ -65,14 +65,21 @@ public struct ClusterWorkerCertificateRequests: Codable, Equatable, Sendable {
     private static func validate(
         _ der: Data, clusterID: ClusterID, nodeID: ClusterNodeID, role: ClusterCertificateRole
     ) throws -> Certificate.PublicKey {
-        guard let request = try? CertificateSigningRequest(derEncoded: Array(der)),
-              request.version == .v1, request.signatureAlgorithm == .ecdsaWithSHA256,
+        let request = try decodeRequest(der)
+        guard request.version == .v1, request.signatureAlgorithm == .ecdsaWithSHA256,
               request.attributes.isEmpty, request.subject == (try subject(clusterID: clusterID, nodeID: nodeID, role: role)),
               P256.Signing.PublicKey(request.publicKey) != nil,
               request.publicKey.isValidSignature(request.signature, for: request) else {
             throw ClusterEnrollmentError.invalidCertificateRequest
         }
         return request.publicKey
+    }
+
+    static func decodeRequest(_ der: Data) throws -> CertificateSigningRequest {
+        guard (1...maximumRequestBytes).contains(der.count), let request = try? CertificateSigningRequest(derEncoded: Array(der)) else {
+            throw ClusterEnrollmentError.invalidCertificateRequest
+        }
+        return request
     }
 
     private static func subject(

@@ -245,43 +245,6 @@ public enum SecretStoreError: Error, Equatable, Sendable, CustomStringConvertibl
     }
 }
 
-public struct HostwrightSecretValue: Sendable {
-    public static let maximumByteCount = 64 * 1_024
-
-    let data: Data
-
-    public init(_ value: String) throws {
-        try self.init(utf8Data: Data(value.utf8))
-    }
-
-    public init(utf8Data: Data) throws {
-        guard utf8Data.count <= Self.maximumByteCount else {
-            throw SecretStoreError.invalidValue(
-                "Secret values must not exceed 64 KiB."
-            )
-        }
-        guard String(data: utf8Data, encoding: .utf8) != nil else {
-            throw SecretStoreError.invalidValue(
-                "Secret values must contain valid UTF-8."
-            )
-        }
-        guard !utf8Data.contains(0) else {
-            throw SecretStoreError.invalidValue(
-                "Secret values must not contain null bytes."
-            )
-        }
-        self.data = utf8Data
-    }
-
-    public var byteCount: Int {
-        data.count
-    }
-
-    public func dataString() -> String {
-        String(decoding: data, as: UTF8.self)
-    }
-}
-
 public enum SecretAccessibility: String, Equatable, Sendable {
     case whenUnlockedThisDeviceOnly
 }
@@ -454,6 +417,18 @@ public struct MacOSKeychainSecretStore: SecretManager, @unchecked Sendable {
             )
         }
         return value
+    }
+
+    package func readManagedValue(reference: HostwrightSecretReference, expectedItemID: UUID) throws -> HostwrightSecretValue {
+        try HostwrightSecretReference.requireKeychain(reference)
+        let item = try managedItem(reference: reference, returnData: true)
+        guard item.metadata.itemID == expectedItemID else {
+            throw SecretStoreError.concurrentMutation("The managed secret item no longer matches the assignment binding.")
+        }
+        guard let data = item.data else {
+            throw SecretStoreError.backendUnavailable("macOS Keychain returned an unsupported managed secret value.")
+        }
+        return try HostwrightSecretValue(utf8Data: data)
     }
 
     public func create(
@@ -1008,64 +983,5 @@ public enum SecretNamePolicy {
             return false
         }
         return parts.contains { ["API", "ACCESS", "PRIVATE", "CLIENT", "SESSION"].contains($0) }
-    }
-}
-
-public struct UnavailableKeychainSecretStore: SecretStore {
-    public init() {}
-
-    public func readString(reference: HostwrightSecretReference) throws -> String {
-        throw SecretStoreError.backendUnavailable(
-            "Live macOS Keychain access is not enabled for noninteractive Hostwright commands. Configure a separately approved secret backend before resolving \(reference.redactedDescription)."
-        )
-    }
-}
-
-public struct UnavailableKeychainSecretManager: SecretManager {
-    public init() {}
-
-    public func readString(reference: HostwrightSecretReference) throws -> String {
-        throw unavailable(reference)
-    }
-
-    public func create(
-        reference: HostwrightSecretReference,
-        value: HostwrightSecretValue,
-        itemID: UUID
-    ) throws -> SecretMetadata {
-        throw unavailable(reference)
-    }
-
-    public func update(
-        reference: HostwrightSecretReference,
-        value: HostwrightSecretValue,
-        expectedItemID: UUID
-    ) throws -> SecretMetadata {
-        throw unavailable(reference)
-    }
-
-    public func listMetadata() throws -> [SecretMetadata] {
-        throw SecretStoreError.backendUnavailable(
-            "Live macOS Keychain management is not enabled."
-        )
-    }
-
-    public func check(reference: HostwrightSecretReference) throws -> SecretMetadata {
-        throw unavailable(reference)
-    }
-
-    public func delete(
-        reference: HostwrightSecretReference,
-        expectedItemID: UUID
-    ) throws {
-        throw unavailable(reference)
-    }
-
-    private func unavailable(
-        _ reference: HostwrightSecretReference
-    ) -> SecretStoreError {
-        .backendUnavailable(
-            "Live macOS Keychain management is not enabled for \(reference.redactedDescription)."
-        )
     }
 }

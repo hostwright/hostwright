@@ -399,6 +399,11 @@ extension LifecycleLiveEffects {
             )
         }
         if node.action == .delete || node.action == .retire {
+            if context.direction == .forward, let scope = context.plan.clusterScope, let placement = node.clusterPlacement {
+                try revokeClusterSecrets(
+                    node: node, plan: context.plan, scope: scope, placedOn: placement.nodeUUID, service: identity.serviceName
+                )
+            }
             await state.removeBinding(resourceUUID: node.resourceUUID)
         }
         try store.observedStates.saveSnapshot(
@@ -411,6 +416,26 @@ extension LifecycleLiveEffects {
             redactedSummary: "Lifecycle node \(node.key) verified.",
             observedAt: now
         )
+    }
+
+    private func revokeClusterSecrets(
+        node: LifecyclePlanNode, plan: LifecyclePlan, scope: ClusterLifecyclePlanScope, placedOn nodeUUID: UUID, service: String
+    ) throws {
+        if try ClusterWorkerRemovalRepository(store: store).controlAuthority()?.controlNodeUUID == nodeUUID { return }
+        guard let project = UUID(uuidString: plan.projectResourceUUID), let workload = UUID(uuidString: node.resourceUUID),
+              let assignment = try ClusterWorkerAssignmentJournal(store: store).current(project: project),
+              assignment.nodeUUID == nodeUUID, nodeUUID == scope.nodeUUID,
+              assignment.clusterOperationUUID == scope.operationUUID, assignment.binding.nodePlanSHA256 == plan.planSHA256,
+              assignment.binding.fencingToken == scope.fencingToken, assignment.binding.generation == scope.assignmentGeneration else {
+            throw ClusterSecretBindingError.bindingMismatch
+        }
+        try ClusterSecretBindingRepository(store: store).revokeEndedGeneration(
+            workload: workload, generation: node.resourceGeneration, service: service, for: assignment,
+            requireAuthority: { try RuntimeActivationAuthority.validate() }
+        ) { binding in
+            guard let storage = environment.clusterWorkerSecretStorage else { throw ClusterSecretBindingError.missing }
+            try storage.remove(binding)
+        }
     }
 
     func markHealthyRevision(

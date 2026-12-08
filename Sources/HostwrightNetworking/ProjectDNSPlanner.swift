@@ -67,64 +67,6 @@ public struct ProjectDNSService: Codable, Equatable, Sendable {
     }
 }
 
-public struct ProjectDNSHostAccessBinding:
-    Codable,
-    Equatable,
-    Hashable,
-    Sendable
-{
-    public let hostname: String
-    public let protocolName: HostwrightHostAccessProtocol
-    public let addressClass: HostwrightHostAccessAddressClass
-    public let listenAddress: String
-    public let clientCIDR: String
-    public let targetAddress: String
-    public let port: Int
-
-    public init(
-        hostname: String,
-        protocolName: HostwrightHostAccessProtocol,
-        addressClass: HostwrightHostAccessAddressClass,
-        listenAddress: String,
-        clientCIDR: String,
-        targetAddress: String,
-        port: Int
-    ) {
-        self.hostname = hostname
-        self.protocolName = protocolName
-        self.addressClass = addressClass
-        self.listenAddress = listenAddress
-        self.clientCIDR = clientCIDR
-        self.targetAddress = targetAddress
-        self.port = port
-    }
-
-    public static func canonicalPrecedes(
-        _ lhs: Self,
-        _ rhs: Self
-    ) -> Bool {
-        let lhsFields = [
-            lhs.hostname,
-            lhs.protocolName.rawValue,
-            String(format: "%05d", lhs.port),
-            lhs.addressClass.rawValue,
-            lhs.listenAddress,
-            lhs.clientCIDR,
-            lhs.targetAddress
-        ]
-        let rhsFields = [
-            rhs.hostname,
-            rhs.protocolName.rawValue,
-            String(format: "%05d", rhs.port),
-            rhs.addressClass.rawValue,
-            rhs.listenAddress,
-            rhs.clientCIDR,
-            rhs.targetAddress
-        ]
-        return lhsFields.lexicographicallyPrecedes(rhsFields)
-    }
-}
-
 public struct ProjectIngressBackend:
     Codable,
     Equatable,
@@ -167,6 +109,7 @@ public struct ProjectIngressRouteBinding:
     public let targetServiceUUIDs: [String]
     public let targetPort: Int
     public let backends: [ProjectIngressBackend]
+    public let clusterTarget: ProjectClusterServiceTarget?
 
     public init(
         hostname: String,
@@ -176,7 +119,8 @@ public struct ProjectIngressRouteBinding:
         targetServiceName: String,
         targetServiceUUIDs: [String],
         targetPort: Int,
-        backends: [ProjectIngressBackend]
+        backends: [ProjectIngressBackend],
+        clusterTarget: ProjectClusterServiceTarget? = nil
     ) {
         self.hostname = hostname
         self.pathPrefix = pathPrefix
@@ -185,6 +129,7 @@ public struct ProjectIngressRouteBinding:
         self.targetServiceName = targetServiceName
         self.targetServiceUUIDs = targetServiceUUIDs.sorted()
         self.targetPort = targetPort
+        self.clusterTarget = clusterTarget
         self.backends = backends.sorted(
             by: ProjectIngressBackend.canonicalPrecedes
         )
@@ -194,25 +139,14 @@ public struct ProjectIngressRouteBinding:
         _ lhs: Self,
         _ rhs: Self
     ) -> Bool {
-        let lhsFields = [
-            lhs.hostname,
-            lhs.pathPrefix,
-            lhs.protocolName.rawValue,
-            lhs.methods.joined(separator: ","),
-            lhs.targetServiceName,
-            lhs.targetServiceUUIDs.joined(separator: ","),
-            String(format: "%05d", lhs.targetPort)
+        lhs.canonicalFields.lexicographicallyPrecedes(rhs.canonicalFields)
+    }
+
+    private var canonicalFields: [String] {
+        [
+            hostname, pathPrefix, protocolName.rawValue, methods.joined(separator: ","), targetServiceName,
+            targetServiceUUIDs.joined(separator: ","), String(format: "%05d", targetPort)
         ]
-        let rhsFields = [
-            rhs.hostname,
-            rhs.pathPrefix,
-            rhs.protocolName.rawValue,
-            rhs.methods.joined(separator: ","),
-            rhs.targetServiceName,
-            rhs.targetServiceUUIDs.joined(separator: ","),
-            String(format: "%05d", rhs.targetPort)
-        ]
-        return lhsFields.lexicographicallyPrecedes(rhsFields)
     }
 }
 
@@ -561,6 +495,18 @@ public enum ProjectDNSPlanner {
                 range: negativeTTLRange
             )
         }
+        let canonicalHostAccess = try canonicalHostAccessBindings(hostAccessBindings, projectUUID: canonicalProjectUUID)
+        let clusterGateways = canonicalHostAccess.compactMap { binding in
+            binding.clusterTarget.map { (service: $0.serviceName, address: binding.listenAddress) }
+        }
+        guard Set(clusterGateways.map(\.address)).count <= 1 else {
+            throw ProjectDNSPlanningError.invalidHostAccess("cluster services must share one project gateway")
+        }
+        let gatewayAddresses = Dictionary(grouping: clusterGateways, by: \.service).compactMapValues { $0.first?.address }
+        let localNames = Set(services.map(\.name))
+        let services = services + gatewayAddresses.keys.filter { !localNames.contains($0) }.map {
+            ProjectDNSService(name: $0, replicas: [])
+        }
         guard services.count <= maximumServices else {
             throw ProjectDNSPlanningError.limitExceeded(
                 kind: "service count",
@@ -577,10 +523,8 @@ public enum ProjectDNSPlanner {
         let records = try records(
             zone: zone,
             services: services,
+            gatewayAddresses: gatewayAddresses,
             ttlSeconds: options.ttlSeconds
-        )
-        let canonicalHostAccess = try canonicalHostAccessBindings(
-            hostAccessBindings
         )
         let canonicalIngress = ingressBindings.sorted(
             by: ProjectIngressListenerBinding.canonicalPrecedes
@@ -629,6 +573,7 @@ public enum ProjectDNSPlanner {
     private static func records(
         zone: String,
         services: [ProjectDNSService],
+        gatewayAddresses: [String: String],
         ttlSeconds: Int
     ) throws -> [ProjectDNSRecord] {
         var serviceNames = Set<String>()
@@ -665,6 +610,15 @@ public enum ProjectDNSPlanner {
                     )
                 }
                 aliasOwners[alias] = service.name
+            }
+
+            if let gateway = gatewayAddresses[service.name] {
+                for name in [service.name] + service.aliases {
+                    result.insert(.init(name: "\(name).\(zone).", type: .a, address: gateway, ttlSeconds: ttlSeconds))
+                }
+                guard result.count <= maximumRecords else {
+                    throw ProjectDNSPlanningError.limitExceeded(kind: "record count", limit: maximumRecords)
+                }
             }
 
             replicaCount += service.replicas.count
@@ -794,77 +748,6 @@ public enum ProjectDNSPlanner {
         return result.sorted()
     }
 
-    private static func canonicalHostAccessBindings(
-        _ values: [ProjectDNSHostAccessBinding]
-    ) throws -> [ProjectDNSHostAccessBinding] {
-        guard values.count <= maximumRecords else {
-            throw ProjectDNSPlanningError.limitExceeded(
-                kind: "host-access binding count",
-                limit: maximumRecords
-            )
-        }
-        var identities = Set<String>()
-        var hostnameOwners: [String: ProjectDNSHostAccessBinding] = [:]
-        var socketOwners: [String: ProjectDNSHostAccessBinding] = [:]
-        for value in values {
-            guard HostwrightHostAccessPolicy.isValidHostname(
-                value.hostname
-            ),
-            let listen = canonicalIPv4(value.listenAddress),
-            listen == value.listenAddress,
-            canonicalIPv4CIDR(value.clientCIDR) ==
-                value.clientCIDR,
-            let target = canonicalIPv4(value.targetAddress),
-            target == value.targetAddress,
-            (1...65_535).contains(value.port) else {
-                throw ProjectDNSPlanningError.invalidHostAccess(
-                    "hostname, IPv4 address, or port is invalid"
-                )
-            }
-            let identity = [
-                value.hostname,
-                value.protocolName.rawValue,
-                String(value.port),
-                value.addressClass.rawValue,
-                value.listenAddress,
-                value.clientCIDR,
-                value.targetAddress
-            ].joined(separator: "\u{1f}")
-            guard identities.insert(identity).inserted else {
-                throw ProjectDNSPlanningError.invalidHostAccess(
-                    "duplicate endpoint '\(value.hostname)'"
-                )
-            }
-            if let prior = hostnameOwners[value.hostname],
-               (
-                   prior.listenAddress != value.listenAddress ||
-                       prior.clientCIDR != value.clientCIDR
-               ) {
-                throw ProjectDNSPlanningError.invalidHostAccess(
-                    "hostname '\(value.hostname)' has conflicting broker addresses"
-                )
-            }
-            hostnameOwners[value.hostname] = value
-            let socket = [
-                value.listenAddress,
-                String(value.port),
-                value.protocolName.rawValue
-            ].joined(separator: "\u{1f}")
-            if let prior = socketOwners[socket],
-               prior.targetAddress != value.targetAddress ||
-                prior.clientCIDR != value.clientCIDR ||
-                prior.addressClass != value.addressClass {
-                throw ProjectDNSPlanningError.invalidHostAccess(
-                    "listener \(value.listenAddress):\(value.port)/\(value.protocolName.rawValue) has conflicting targets"
-                )
-            }
-            socketOwners[socket] = value
-        }
-        return values.sorted(
-            by: ProjectDNSHostAccessBinding.canonicalPrecedes
-        )
-    }
-
     private static func canonicalSearchDomains(
         projectZone: String,
         additional: [String]
@@ -903,7 +786,7 @@ public enum ProjectDNSPlanner {
             }
     }
 
-    private static func canonicalIPv4(_ value: String) -> String? {
+    static func canonicalIPv4(_ value: String) -> String? {
         guard value == value.trimmingCharacters(in: .whitespacesAndNewlines),
               !value.isEmpty else {
             return nil
@@ -920,33 +803,6 @@ public enum ProjectDNSPlanner {
         }
         let canonical = string(from: buffer)
         return canonical == value ? canonical : nil
-    }
-
-    private static func canonicalIPv4CIDR(
-        _ value: String
-    ) -> String? {
-        let components = value.split(
-            separator: "/",
-            omittingEmptySubsequences: false
-        )
-        guard components.count == 2,
-              let address = canonicalIPv4(String(components[0])),
-              let prefix = Int(components[1]),
-              (0...32).contains(prefix) else {
-            return nil
-        }
-        var raw = in_addr()
-        guard address.withCString({
-            inet_pton(AF_INET, $0, &raw)
-        }) == 1 else {
-            return nil
-        }
-        let hostOrder = UInt32(bigEndian: raw.s_addr)
-        let mask = prefix == 0
-            ? UInt32(0)
-            : UInt32.max << UInt32(32 - prefix)
-        guard hostOrder & mask == hostOrder else { return nil }
-        return "\(address)/\(prefix)"
     }
 
     private static func canonicalIPv6(_ value: String) -> String? {
@@ -1010,10 +866,11 @@ public enum ProjectDNSPlanner {
             ? "/etc/resolv.conf"
             : upstreams.joined(separator: " ")
         lines.append(contentsOf: [".:53 {", "    errors"])
-        if !hostAccessBindings.isEmpty {
+        let hostAliases = hostAccessBindings.filter { $0.clusterTarget == nil }
+        if !hostAliases.isEmpty {
             lines.append("    hosts /dev/null {")
             var renderedHosts = Set<String>()
-            for binding in hostAccessBindings {
+            for binding in hostAliases {
                 let record =
                     "\(binding.listenAddress)\u{0}\(binding.hostname)"
                 if renderedHosts.insert(record).inserted {

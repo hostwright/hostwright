@@ -26,8 +26,8 @@ public enum NetworkHelperExecutable {
                     isDirectory: true
                 )
             )
-        let hostAccessBroker = NetworkHelperHostAccessBroker()
-        let ingressBroker = NetworkHelperIngressBroker()
+        let hostAccessBroker = NetworkHelperHostAccessBroker(runtimeDirectoryURL: runtimeDirectoryURL)
+        let ingressBroker = NetworkHelperIngressBroker(runtimeDirectoryURL: runtimeDirectoryURL)
         let certificateCoordinator =
             NetworkHelperCertificateCoordinator()
         let tunnelManager = tunnelStore.map {

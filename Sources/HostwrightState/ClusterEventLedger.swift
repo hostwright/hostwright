@@ -3,6 +3,13 @@ import HostwrightCore
 import HostwrightObservability
 
 extension EventLedger {
+    static func insertServiceStreamDenial(
+        operation: ClusterOperationContext, node: UUID, on connection: SQLiteConnection
+    ) throws {
+        let event = try clusterRecord(.serviceStreamDenied, operation: operation, nodeUUID: node, severity: .warning)
+        try insert(event.redacted(), on: connection)
+    }
+
     static let clusterLinkObservationStart = "daemon.cluster.link-observation-started"
     static let clusterLinkObservationSource = "hostwrightd"
 
@@ -30,6 +37,15 @@ extension EventLedger {
         let event = try Self.clusterRecord(
             .assignmentRefused, operation: .init(clusterOperationUUID: operation), nodeUUID: worker,
             severity: .warning, assignmentRefusal: reason, eventID: id
+        ).redacted()
+        try recordUniqueClusterEvent(event)
+    }
+
+    package func recordClusterSecretDelivered(operation: UUID, binding: ClusterSecretBindingScope) throws {
+        let key = [operation, binding.nodeUUID, binding.bindingUUID].map { $0.uuidString.lowercased() }.joined(separator: "/")
+        let event = try Self.clusterRecord(
+            .secretDelivered, operation: .init(clusterOperationUUID: operation), nodeUUID: binding.nodeUUID,
+            name: binding.name, eventID: HostwrightResourceUUID.legacy(kind: "cluster-secret-delivery-control", identifier: key)
         ).redacted()
         try recordUniqueClusterEvent(event)
     }

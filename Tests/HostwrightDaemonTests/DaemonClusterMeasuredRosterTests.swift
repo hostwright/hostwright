@@ -1234,6 +1234,9 @@ struct MeasuredWorkerLink: Sendable {
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
+        serviceStream: ClusterEnrolledHeartbeat.ServiceHandler? = nil,
+        stageSecrets: ClusterEnrolledHeartbeat.SecretStageHandler? = nil,
+        authorizeSecretInstall: ClusterEnrolledHeartbeat.SecretInstallAuthorizer? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
         workerExecutionAudit: (any ControlSecurityAuditRecording)? = nil,
@@ -1245,7 +1248,8 @@ struct MeasuredWorkerLink: Sendable {
             deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
             readReplicaLogs: readReplicaLogs, executeReplica: executeReplica, collectEvents: collectEvents,
             acceptedGeneration: acceptedGeneration, pressureProbe: pressureProbe,
-            workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage, workerExecutionAudit: workerExecutionAudit
+            workerExchangeTimeout: workerExchangeTimeout, serviceStream: serviceStream, stageSecrets: stageSecrets,
+            authorizeSecretInstall: authorizeSecretInstall, prepareImage: prepareImage, workerExecutionAudit: workerExecutionAudit
         ) { session, timeout, _, _ in
             try await body(session, timeout)
         }
@@ -1278,8 +1282,13 @@ struct MeasuredWorkerLink: Sendable {
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
         capacityReport: (@Sendable () throws -> ClusterNodeCapacityReport)? = nil,
+        serviceStream: ClusterEnrolledHeartbeat.ServiceHandler? = nil,
+        stageSecrets: ClusterEnrolledHeartbeat.SecretStageHandler? = nil,
+        authorizeSecretInstall: ClusterEnrolledHeartbeat.SecretInstallAuthorizer? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
+        gatewayReadiness: ClusterEnrolledHeartbeat.GatewayReadinessHandler? = nil,
+        registerWorkerRelay: ClusterEnrolledHeartbeat.WorkerRelayRegistration? = nil,
         workerExecutionAudit: (any ControlSecurityAuditRecording)? = nil,
         workerCredentialIsCurrent: @escaping @Sendable () -> Bool = { true },
         _ body: (ClusterEnrolledHeartbeat.ControlSession, Duration, ClusterQUICLink, Task<Void, Error>) async throws -> Result
@@ -1338,6 +1347,8 @@ struct MeasuredWorkerLink: Sendable {
                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
                     readReplicaLogs: readReplicaLogs, executeReplica: executeReplica, collectEvents: collectEvents,
                     acceptedGeneration: acceptedGeneration, prepareImage: prepareImage,
+                    stageSecrets: stageSecrets, authorizeSecretInstall: authorizeSecretInstall,
+                    serviceStream: serviceStream, gatewayReadiness: gatewayReadiness, registerWorkerRelay: registerWorkerRelay,
                     executionAuditRecorder: workerExecutionAudit, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {
                             DaemonClusterHeartbeats.recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: workerID, events: workerStore.events)

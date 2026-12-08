@@ -641,7 +641,6 @@ struct InteractiveLiveDriver: InteractiveCommandDriving {
         guard service.replicas == 1 else {
             throw InteractiveCommandRunnerError.replicatedServiceRequiresInstance(serviceName)
         }
-
         let store = SQLiteStateStore(
             configuration: try hostwrightStateStoreConfiguration(
                 explicitPath: options.stateDatabasePath,
@@ -656,6 +655,7 @@ struct InteractiveLiveDriver: InteractiveCommandDriving {
             throw InteractiveCommandRunnerError.invalidProjectBinding
         }
         let projectID = "project-\(projectName)"
+        try requireClusterRuntimeLogsReadable(store: store, projectID: projectID, service: serviceName, enabled: options.command == .logsFollow)
         let project: StateProjectRecord
         do {
             project = try store.desiredStates.loadProject(id: projectID)

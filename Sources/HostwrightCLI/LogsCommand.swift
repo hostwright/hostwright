@@ -4,6 +4,12 @@ import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
 
+func requireClusterRuntimeLogsReadable(store: SQLiteStateStore, projectID: String, service: String, enabled: Bool = true) throws {
+    guard try !enabled || !ClusterSecretBindingRepository(store: store).protectsRuntimeLogs(projectID: projectID, service: service) else {
+        throw HostwrightDiagnostic(code: .secretDenied, message: "Logs are unavailable for a workload with delivered cluster secrets.")
+    }
+}
+
 struct LogsCommandRunner {
     let serviceName: String
     let manifestPath: String
@@ -23,6 +29,7 @@ struct LogsCommandRunner {
 
             let store = SQLiteStateStore(configuration: stateStoreConfiguration)
             try store.migrate()
+            try requireClusterRuntimeLogsReadable(store: store, projectID: "project-\(mapping.desiredState.projectName)", service: serviceName)
             let selectedProvider = try hostwrightSelectRuntimeProvider(
                 requested: runtimeProvider,
                 store: store,

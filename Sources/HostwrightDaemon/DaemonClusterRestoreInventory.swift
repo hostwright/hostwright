@@ -10,34 +10,10 @@ struct DaemonClusterRestoreInventory: Sendable {
         identity: ClusterCertificateIdentityHandle, trust: ClusterCertificateTrustBundle
     )
 
-    struct Request: Codable {
-        let nonce: UUID
-        let release: String
-        let scope: ClusterRestoreInventoryRequest
-
-        static func decode(_ bytes: Data) throws -> Self {
-            try DaemonClusterRestoreInventory.decode(Self.self, bytes: bytes, limit: maximumRequestBytes)
-        }
-
-        func audit(payload: Data) -> ClusterExecutionWireAudit.Request {
-            .init(scope: .link, operation: scope.recoveryUUID, request: nonce, worker: scope.workerNodeUUID,
-                  planSHA256: nil, command: "restore-inventory", payload: payload)
-        }
-    }
-
-    struct Reply: Codable {
-        let nonce: UUID
-        let release: String
-        let page: ClusterRestoreInventoryPage
-
-        static func decode(_ bytes: Data) throws -> Self {
-            try DaemonClusterRestoreInventory.decode(Self.self, bytes: bytes, limit: maximumReplyBytes)
-        }
-    }
+    typealias Request = ClusterRestoreInventoryWire.Request
+    typealias Reply = ClusterRestoreInventoryWire.Reply
 
     private static let batchSize = 8
-    private static let maximumRequestBytes = 1_024
-    private static let maximumReplyBytes = ClusterEnrolledHeartbeat.maximumRestoreReplyBytes
     private let state: ClusterRestoreInventoryRepository
     private let workerState: ClusterWorkerRestoreInventoryRepository
     private let auditRecorder: any ControlSecurityAuditRecording
@@ -116,7 +92,7 @@ struct DaemonClusterRestoreInventory: Sendable {
             try Task.checkCancellation()
             try await requireControl(session, credential: credential)
             let reply = try ControlPlaneCanonicalJSON.encode(Reply(nonce: request.nonce, release: HostwrightIdentity.version, page: page))
-            guard reply.count <= Self.maximumReplyBytes else { throw ClusterRestoreInventoryError.invalidPage }
+            guard reply.count <= ClusterRestoreInventoryWire.maximumReplyBytes else { throw ClusterRestoreInventoryError.invalidPage }
             return reply
         } outcome: { _ in "observed" }
         try Task.checkCancellation()
@@ -138,11 +114,11 @@ struct DaemonClusterRestoreInventory: Sendable {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
     }
+}
 
-    private static func decode<Value: Codable>(_ type: Value.Type, bytes: Data, limit: Int) throws -> Value {
-        guard (1...limit).contains(bytes.count) else { throw ClusterRestoreInventoryError.invalidPage }
-        let value = try JSONDecoder().decode(type, from: bytes)
-        guard try ControlPlaneCanonicalJSON.encode(value) == bytes else { throw ClusterRestoreInventoryError.invalidPage }
-        return value
+private extension ClusterRestoreInventoryWire.Request {
+    func audit(payload: Data) -> ClusterExecutionWireAudit.Request {
+        .init(scope: .link, operation: scope.recoveryUUID, request: nonce, worker: scope.workerNodeUUID,
+              planSHA256: nil, command: "restore-inventory", payload: payload)
     }
 }

@@ -1,6 +1,23 @@
 import Foundation
 
 extension ClusterInitialUpJournal {
+    package func controlDNSProjects(after cursor: UUID?) throws -> (projects: [UUID], hasMore: Bool) {
+        let pageSize = 4
+        let projects = try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.query("""
+                SELECT DISTINCT dns.project_uuid FROM network_dns_instances AS dns
+                JOIN cluster_operation_groups AS up ON dns.project_uuid = up.project_uuid
+                WHERE dns.lifecycle_state = 'available' AND dns.finalizer_state = 'active'
+                    AND up.direction = 'start' AND up.lifecycle_command = 'up' AND dns.project_uuid > ?
+                ORDER BY dns.project_uuid LIMIT ?
+                """, bindings: [.text(cursor?.uuidString.lowercased() ?? ""), .int(pageSize + 1)]).map { row in
+                    guard let project = row[0].flatMap(UUID.init(uuidString:)) else { throw ClusterAssignmentStateError.invalidBinding }
+                    return project
+                }
+        }
+        return (Array(projects.prefix(pageSize)), projects.count > pageSize)
+    }
+
     package struct ProjectStatus: Equatable, Sendable {
         package struct Node: Equatable, Sendable {
             package let binding: ClusterAssignmentBinding
@@ -35,6 +52,41 @@ extension ClusterInitialUpJournal {
                 guard let base = try Self.lifecycleTail(project: project, authority: authority, on: connection)?.teardownBase,
                       base.options.matches(authority) else { return nil }
                 return base
+
+            }
+        }
+    }
+
+    package func deployedProjects(after cursor: UUID?, authority: ClusterWorkerRemovalAuthority) throws -> [UUID] {
+        let start = cursor.map { Self.key($0) } ?? .text("")
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try Self.requireAuthority(authority, on: connection)
+                return try connection.query("""
+                    SELECT project_uuid FROM cluster_operation_groups AS operation
+                    WHERE direction = 'start' AND lifecycle_command = 'up' AND project_uuid > ?
+                        AND json_extract(execution_options_json, '$.initialUpVersion') = 1
+                        AND lower(json_extract(execution_options_json, '$.clusterUUID')) = ?
+                        AND json_extract(execution_options_json, '$.authoritySHA256') = ?
+                        AND json_extract(execution_options_json, '$.certificateGeneration') = ?
+                        AND json_extract(execution_options_json, '$.membershipEpoch') BETWEEN 1 AND ?
+                        AND EXISTS (
+                            SELECT 1 FROM cluster_assignments AS assignment
+                            WHERE assignment.cluster_operation_uuid = operation.cluster_operation_uuid AND assignment.state = 'executed'
+                        )
+                        AND NOT EXISTS (
+                            SELECT 1 FROM cluster_operation_groups AS teardown
+                            WHERE teardown.project_uuid = operation.project_uuid AND teardown.direction = 'teardown'
+                                AND teardown.lifecycle_command = 'down'
+                        )
+                    ORDER BY project_uuid LIMIT 8
+                    """, bindings: [
+                        start, Self.key(authority.clusterUUID), .text(authority.authoritySHA256),
+                        .int64(authority.authorityGeneration), .int64(authority.membershipEpoch)
+                    ]).map { row in
+                        guard let project = row[0].flatMap(UUID.init(uuidString:)) else { throw ClusterAssignmentStateError.invalidBinding }
+                        return project
+                    }
             }
         }
     }

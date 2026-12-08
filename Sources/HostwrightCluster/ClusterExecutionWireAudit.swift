@@ -16,7 +16,7 @@ package struct ClusterExecutionWireAudit: Sendable {
     }
 
     package struct Request {
-        package enum Scope: String { case assignment, link, planning, readiness, rollout, rotation, status }
+        package enum Scope: String { case assignment, link, planning, readiness, relay, rollout, rotation, secret, status }
 
         let scope: Scope
         let operation: UUID

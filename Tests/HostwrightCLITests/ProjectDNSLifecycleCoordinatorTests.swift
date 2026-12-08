@@ -1,8 +1,10 @@
 import CryptoKit
 import Foundation
+import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
 import HostwrightNetworking
+import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
 import XCTest
@@ -348,6 +350,128 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
         )
         let refreshAudit = await fixture.runtime.audit()
         XCTAssertEqual(refreshAudit.kinds, [.create, .start])
+    }
+
+    func testControlIngressBootstrapsRemoteOnlyRouteAndRefreshesExactReadyTargets() async throws {
+        let fixture = try makeDNSFixture(ingress: true, ingressService: "remote")
+        defer { fixture.cleanup() }
+        let project = try XCTUnwrap(UUID(uuidString: fixture.preparation.projectResourceUUID))
+        let control = UUID(), worker = UUID(), unavailable = UUID()
+        let readyReplica = ClusterReplicaPlacement(serviceName: "remote", replicaIndex: 0, nodeUUID: worker, epoch: 1)
+        let placement = ClusterPlacementMap(projectUUID: project, replicas: [
+            .init(serviceName: "api", replicaIndex: 0, nodeUUID: control, epoch: 1),
+            readyReplica, .init(serviceName: "remote", replicaIndex: 1, nodeUUID: unavailable, epoch: 1),
+        ])
+        let requested = HostwrightResourceSet(cpus: 1, memory: "256MiB")
+        let resources = HostwrightResources(requests: requested, limits: requested)
+        var remote = HostwrightService(name: "remote", image: "local/remote:latest", replicas: 2, resources: resources,
+            publishedPorts: [.init(target: .init(start: 8080, end: 8080))])
+        remote.networks = [.init(network: "application")]
+        let manifest = HostwrightManifest(
+            version: 3, project: "dns-coordinator", imagePolicy: nil, imageTrust: nil, imageSBOM: nil,
+            networks: ["application": .init(name: "application")], certificates: [:], ingress: fixture.preparation.ingress,
+            services: [.init(name: "api", image: "local/api:latest", resources: resources), remote]
+        )
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+            canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(placement), as: UTF8.self))
+        let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: UUID(), inputs: inputs)
+        let binding = try offer.confirmed(nodePlanSHA256: dnsTestDigest("d"))
+        let assignment = ClusterAcceptedAssignment(binding: binding, inputs: inputs, nodeUUID: control,
+            controlNodeUUID: control, clusterOperationUUID: UUID())
+        let holding = try ControlIngressTargets(assignment: assignment, ready: [])
+        let readyID = try XCTUnwrap(UUID(uuidString: readyReplica.placementID(projectUUID: project)))
+        let ready = try ControlIngressTargets(assignment: assignment, ready: [readyID, UUID()])
+        XCTAssertNil(ready.target(service: "remote", port: 8081))
+
+        _ = try await ProjectDNSLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: binding.nodePlanSHA256, store: fixture.store, helper: fixture.helper,
+            runtime: fixture.runtime, ingressTargets: holding
+        )
+        let initialBindings = await fixture.helper.currentIngressBindings()
+        let initialRoute = try XCTUnwrap(initialBindings.first?.routes.first)
+        XCTAssertEqual(initialRoute.clusterTarget?.assignmentUUID, binding.assignmentUUID)
+        XCTAssertEqual(initialRoute.clusterTarget?.nodeUUIDs, [])
+        XCTAssertTrue(initialRoute.backends.isEmpty)
+        let before = try XCTUnwrap(fixture.store.projectDNS.list().first)
+
+        enum Stale: Error { case readiness }
+        await XCTAssertThrowsErrorAsync {
+            try await ProjectDNSLifecycleCoordinator.refresh(
+                preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: binding.nodePlanSHA256,
+                store: fixture.store, helper: fixture.helper, runtime: fixture.runtime, ingressTargets: ready,
+                authorize: { throw Stale.readiness }
+            )
+        }
+        XCTAssertEqual(try fixture.store.projectDNS.list(), [before])
+        for (projection, nodes) in [(ready, [worker]), (holding, [])] {
+            try await ProjectDNSLifecycleCoordinator.refresh(
+                preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: binding.nodePlanSHA256,
+                store: fixture.store, helper: fixture.helper, runtime: fixture.runtime, ingressTargets: projection
+            )
+            let bindings = await fixture.helper.currentIngressBindings()
+            let route = try XCTUnwrap(bindings.first?.routes.first)
+            XCTAssertEqual(route.clusterTarget?.nodeUUIDs, nodes)
+            XCTAssertEqual(route.clusterTarget?.projectUUID, project)
+            XCTAssertEqual(route.clusterTarget?.assignmentUUID, binding.assignmentUUID)
+            XCTAssertTrue(route.backends.isEmpty)
+        }
+        let after = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        XCTAssertEqual(after.id, before.id)
+        XCTAssertEqual(after.generation, before.generation + 2)
+        let audit = await fixture.runtime.audit()
+        XCTAssertEqual(audit.kinds, [.create, .start])
+    }
+
+    func testGatewayRefreshOwnsAndWithdrawsItsPortWithoutReplacingDNS() async throws {
+        let fixture = try makeDNSFixture()
+        defer { fixture.cleanup() }
+        _ = try await ProjectDNSLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: dnsTestDigest("d"),
+            store: fixture.store, helper: fixture.helper, runtime: fixture.runtime
+        )
+        let before = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        let project = try XCTUnwrap(UUID(uuidString: fixture.preparation.projectResourceUUID))
+        let binding = ProjectDNSHostAccessBinding(
+            clusterTarget: .init(projectUUID: project, assignmentUUID: UUID(), serviceName: "api", nodeUUIDs: [UUID()]),
+            listenAddress: "192.168.70.1", clientCIDR: "192.168.70.0/24", port: 8080
+        )
+        enum StaleReadiness: Error { case changed }
+        await XCTAssertThrowsErrorAsync {
+            try await ProjectDNSLifecycleCoordinator.refresh(
+                preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: dnsTestDigest("e"),
+                store: fixture.store, helper: fixture.helper, runtime: fixture.runtime, gatewayBindings: [binding],
+                authorize: { throw StaleReadiness.changed }
+            )
+        }
+        XCTAssertEqual(try fixture.store.projectDNS.list(), [before])
+        XCTAssertTrue(try fixture.store.networkPorts.loadProject(projectUUID: project.uuidString.lowercased()).isEmpty)
+
+        try await ProjectDNSLifecycleCoordinator.refresh(
+            preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: dnsTestDigest("e"),
+            store: fixture.store, helper: fixture.helper, runtime: fixture.runtime, gatewayBindings: [binding]
+        )
+        let serving = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        let active = try XCTUnwrap(fixture.store.networkPorts.loadProject(projectUUID: project.uuidString.lowercased()).first)
+        XCTAssertEqual(serving.generation, before.generation + 1)
+        XCTAssertEqual(active.resourceUUID, serving.id)
+        XCTAssertEqual(active.fencingToken, serving.fencingToken)
+        XCTAssertEqual(active.bindAddress, binding.listenAddress)
+        XCTAssertEqual(active.hostPort, binding.port)
+        XCTAssertEqual(active.lifecycleState, .active)
+        let helper = await fixture.helper.snapshot()
+        XCTAssertEqual(helper?.hostAccessSHA256, active.observedSHA256)
+
+        try await ProjectDNSLifecycleCoordinator.refresh(
+            preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: dnsTestDigest("f"),
+            store: fixture.store, helper: fixture.helper, runtime: fixture.runtime
+        )
+        let withdrawn = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        XCTAssertEqual(withdrawn.generation, serving.generation + 1)
+        XCTAssertNotEqual(withdrawn.lastReadyRecordSHA256, serving.lastReadyRecordSHA256)
+        XCTAssertEqual(try fixture.store.networkPorts.load(id: active.id)?.lifecycleState, .released)
+        let audit = await fixture.runtime.audit()
+        XCTAssertEqual(audit.kinds, [.create, .start])
     }
 
     func testInterruptedRefreshAfterHelperApplyResumesWithoutFenceMismatch()
@@ -1507,6 +1631,7 @@ private actor DNSHelperDriver: ProjectDNSHelperDriving {
     private var applications = 0
     private var predecessorFencingTokens: [String?] = []
     private var policyPlan: NetworkPolicyPlan?
+    private var ingressBindings: [ProjectIngressListenerBinding] = []
 
     init(root: String) {
         self.root = root
@@ -1632,6 +1757,7 @@ private actor DNSHelperDriver: ProjectDNSHelperDriving {
             policyActive: true
         )
         self.policyPlan = policyPlan
+        self.ingressBindings = ingressBindings
         active = (identity, observation)
         return observation
     }
@@ -1659,6 +1785,7 @@ private actor DNSHelperDriver: ProjectDNSHelperDriving {
         }
         self.active = nil
         policyPlan = nil
+        ingressBindings = []
         return ProjectDNSHelperObservation(
             disposition: .absent,
             corefilePath: nil,
@@ -1694,6 +1821,10 @@ private actor DNSHelperDriver: ProjectDNSHelperDriving {
         policyPlan
     }
 
+    func currentIngressBindings() -> [ProjectIngressListenerBinding] {
+        ingressBindings
+    }
+
     func applyCount() -> Int {
         applications
     }
@@ -1726,6 +1857,7 @@ private func makeDNSFixture(
     behavior: DNSRuntimeBehavior = .succeed,
     hostAccess: Bool = false,
     ingress: Bool = false,
+    ingressService: String = "api",
     certificate: Bool = false,
     networkPolicy: HostwrightServiceNetworkPolicy? = nil
 ) throws -> DNSCoordinatorFixture {
@@ -1850,7 +1982,7 @@ private func makeDNSFixture(
                     routes: [
                         HostwrightIngressRoute(
                             hostname: "api.local",
-                            targetService: "api",
+                            targetService: ingressService,
                             targetPort: 8_080
                         ),
                     ]

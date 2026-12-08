@@ -8,7 +8,7 @@ package struct ClusterWorkerAssignmentAuthority: Sendable {
     let caSHA256: String
     let certificateGeneration: Int64
     let membershipEpoch: Int64
-    let sessionMode: ClusterNodeSessionMode
+    package let sessionMode: ClusterNodeSessionMode
     private let expiresAt: Date
 
     package init(

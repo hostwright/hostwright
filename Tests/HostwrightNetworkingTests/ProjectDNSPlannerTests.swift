@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import HostwrightNetworking
 
@@ -45,6 +46,34 @@ final class ProjectDNSPlannerTests: XCTestCase {
         )
         XCTAssertFalse(plan.corefile.contains("10.0.0.4"))
         XCTAssertFalse(plan.corefile.contains("fd00::4"))
+    }
+
+    func testClusterGatewayRecordsAugmentLocalAddressesAndDisappearOnWithdrawal() async throws {
+        let project = try XCTUnwrap(UUID(uuidString: projectUUID))
+        let assignment = UUID(), worker = UUID()
+        let local = ProjectDNSService(name: "api", aliases: ["backend"], replicas: [
+            .init(name: "api-0", isReady: true, ipv4Addresses: ["10.0.0.3"]),
+        ])
+        let bindings = ["api", "remote"].enumerated().map { index, service in
+            ProjectDNSHostAccessBinding(
+                clusterTarget: .init(projectUUID: project, assignmentUUID: assignment, serviceName: service, nodeUUIDs: [worker]),
+                listenAddress: "10.0.0.1", clientCIDR: "10.0.0.0/24", port: 8080 + index
+            )
+        }
+        let active = try ProjectDNSPlanner.makePlan(projectUUID: projectUUID, services: [local], hostAccessBindings: bindings)
+        let names = Set(active.records.filter { $0.address == "10.0.0.1" }.map(\.name))
+        XCTAssertEqual(names, ["api.\(active.zone).", "backend.\(active.zone).", "remote.\(active.zone)."])
+        XCTAssertEqual(Set(active.records.filter { $0.name == "api.\(active.zone)." }.map(\.address)), ["10.0.0.1", "10.0.0.3"])
+        let withdrawn = try ProjectDNSPlanner.makePlan(projectUUID: projectUUID, services: [local])
+        XCTAssertTrue(withdrawn.hostAccessBindings.isEmpty)
+        XCTAssertEqual(Set(withdrawn.records.map(\.address)), ["10.0.0.3"])
+        XCTAssertFalse(withdrawn.corefile.contains("remote.\(withdrawn.zone)"))
+        if let binary = ProcessInfo.processInfo.environment["HOSTWRIGHT_COREDNS_RELOAD_BINARY"] {
+            try await CoreDNSReloadQualification.run(
+                binary: binary, localOnly: withdrawn.corefile, withGateway: active.corefile, name: "api.\(active.zone).",
+                local: ["10.0.0.3"], routed: ["10.0.0.1", "10.0.0.3"]
+            )
+        }
     }
 
     func testPlanIsDeterministicAcrossInputOrderingAndDuplicateAddresses() throws {

@@ -25,7 +25,7 @@ enum ClusterWorkerExecuteSliceWire {
     static let marker = Data([47])
     private static let maximumResponseBytes = 1_024
 
-    private struct Request: Codable {
+    struct Request: Codable {
         let slice: ClusterWorkerPlanSliceRequest
         let confirmation: String
 
@@ -83,6 +83,13 @@ enum ClusterWorkerExecuteSliceWire {
         } outcome: { $0.status.rawValue }
     }
 
+    static func decodeRequest(_ bytes: Data) throws -> Request {
+        let request = try ClusterCanonicalWireJSON.decode(Request.self, from: bytes, limit: ClusterLinkFrame.maximumPayloadBytes)
+        try request.validate()
+        try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.slice.controlRelease).require(.assignment)
+        return request
+    }
+
     static func serve(on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
                       recorder: (any ControlSecurityAuditRecording)?, handler: Handler) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
@@ -90,10 +97,7 @@ enum ClusterWorkerExecuteSliceWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try JSONDecoder().decode(Request.self, from: bytes)
-        try request.validate()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
-        try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.slice.controlRelease).require(.assignment)
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)

@@ -2,6 +2,7 @@ import Foundation
 import HostwrightCLI
 import HostwrightCluster
 import HostwrightControlPlane
+import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightState
@@ -44,16 +45,18 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     let links: DaemonClusterControlLinks
     private let imageTrustStore: SQLiteStateStore?
     let auditRecorder: (any ControlSecurityAuditRecording)?
+    let secretDelivery: DaemonClusterSecretDelivery?
 
     init(
         repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks,
         imageTrustStore: SQLiteStateStore? = nil,
-        auditRecorder: (any ControlSecurityAuditRecording)? = nil
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil, secretDelivery: DaemonClusterSecretDelivery? = nil
     ) {
         self.repository = repository
         self.links = links
         self.imageTrustStore = imageTrustStore
         self.auditRecorder = auditRecorder
+        self.secretDelivery = secretDelivery
     }
 
     func preview(
@@ -63,10 +66,17 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         planControl: ((ClusterWorkerPlanSliceRequest, ClusterWorkerRemovalAuthority) throws -> LifecyclePlan)? = nil
     ) async throws -> Preview {
         guard let authority = try repository.controlAuthority() else { throw DispatchError.controlUnavailable }
-        let (requests, graph) = try prepare(
+        let (requests, graph, manifest) = try prepare(
             offers: offers, operationUUID: operationUUID, command: command,
             timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority, includesControl: planControl != nil
         )
+        if command == .up {
+            do {
+                try ClusterGatewayPlacementValidation.requireUniquePorts(manifest: manifest, graph: graph)
+            } catch let refusal as ClusterGatewayPlacementValidation.Refusal {
+                throw HostwrightDiagnostic(code: .daemonConflict, message: refusal.description)
+            }
+        }
         var nodePlans: [ClusterNodePlanReference] = []
         for request in requests {
             if request.targetNodeUUID == authority.controlNodeUUID {
@@ -115,6 +125,20 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         }
     }
 
+    func requireSecretPolicies(_ preview: Preview, permitsSecretDelivery: Bool) throws {
+        for request in preview.requests {
+            guard let target = try DaemonClusterSecretDelivery.target(for: request) else { continue }
+            guard permitsSecretDelivery, let secretDelivery else {
+                throw HostwrightDiagnostic(code: .secretDenied, message: "Secret delivery requires an authorized confirmed assignment.")
+            }
+            do {
+                try secretDelivery.requirePolicy(target)
+            } catch {
+                throw HostwrightDiagnostic(code: .secretDenied, message: "A planned worker is no longer authorized to receive this project's secrets.")
+            }
+        }
+    }
+
     func executeRemoteSlice(
         _ request: ClusterWorkerPlanSliceRequest, on link: DaemonClusterControlLinks.Link, confirmation: String,
         timeout: Duration, subject: String?, authorize: @escaping @Sendable () throws -> Void
@@ -125,7 +149,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     func execute(
         _ preview: Preview, confirmation: String, completed: Set<UUID> = [], waiting: [UUID: UUID] = [:],
-        subject: String? = nil,
+        subject: String? = nil, permitsSecretDelivery: Bool = false,
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
         control: ControlCallbacks? = nil,
         record: (Outcome) throws -> Void = { _ in }
@@ -172,7 +196,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 }
             } else {
                 let result = try await executeSlice(request, binding: binding, preview: preview, subject: subject,
-                    requireAuthorization: requireAuthorization) {
+                    permitsSecretDelivery: permitsSecretDelivery, deliverSecrets: true, requireAuthorization: requireAuthorization) {
                     try save($0, node: node, latencyMilliseconds: $1)
                 }
                 if result == nil { try save(nil, node: node) }
@@ -209,7 +233,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                     preview: preview, requireAuthorization: requireAuthorization), try evidence.satisfies(gates, operation: request.operationUUID) {
                     revisited[node, default: []].insert(placement)
                     if let result = try await executeSlice(request, binding: binding, preview: preview, participants: participants,
-                         subject: subject,
+                        subject: subject, permitsSecretDelivery: permitsSecretDelivery, deliverSecrets: false,
                         requireAuthorization: requireAuthorization, record: { try save($0, node: node, latencyMilliseconds: $1) }) {
                         advanced = advanced || result.waitingPlacementID != placement
                     }
@@ -245,7 +269,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     private func executeSlice(
         _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview,
-        participants: [DaemonClusterControlLinks.Link] = [], subject: String?,
+        participants: [DaemonClusterControlLinks.Link] = [], subject: String?, permitsSecretDelivery: Bool, deliverSecrets: Bool,
         requireAuthorization: @escaping @Sendable () throws -> Void,
         record: (ClusterWorkerExecuteSliceResult, UInt64?) throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult? {
@@ -260,10 +284,39 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 guard links.areCurrent(participants + [link]) else { throw DispatchError.workerUnavailable(request.targetNodeUUID) }
                 try requireEnrolledWorkers(participants + [link], authority: preview.authority)
             }
+            let authorize: @Sendable () throws -> Void
+            if let target = try DaemonClusterSecretDelivery.target(for: request) {
+                guard permitsSecretDelivery, let secretDelivery else { throw ClusterSecretBindingError.missing }
+                authorize = {
+                    try Task.checkCancellation()
+                    try requireLiveParticipants()
+                    guard try currentLink(node: target.node, authority: preview.authority).id == link.id else {
+                        throw DispatchError.workerUnavailable(target.node)
+                    }
+                    try secretDelivery.requirePolicy(target)
+                }
+                if deliverSecrets {
+                    try await secretDelivery.deliver(target, slice: request, binding: binding, on: link.session,
+                        recorder: auditRecorder, subject: subject, authorize: authorize) { scope in
+                        guard try links.recordIfCurrent(link, requiring: participants, {
+                            try requireAuthorization()
+                            try requireCurrent(preview)
+                            try link.session.requireUnfenced()
+                            try repository.requireActiveWorker(
+                                target.node, authority: preview.authority, presentedLeaf: .server(link.session.worker.certificateSHA256)
+                            )
+                            try secretDelivery.requirePolicy(target)
+                            try secretDelivery.store.events.recordClusterSecretDelivered(operation: request.operationUUID, binding: scope)
+                        }) else { throw DispatchError.workerUnavailable(target.node) }
+                    }
+                }
+            } else {
+                authorize = requireLiveParticipants
+            }
             result = try await executeRemoteSlice(
                 request, on: link, confirmation: binding.nodePlanSHA256,
                 timeout: .seconds(request.start == nil ? 300 : request.timeoutSeconds), subject: subject,
-                authorize: requireLiveParticipants
+                authorize: authorize
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -480,7 +533,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         nodePlans: [ClusterNodePlanReference], expectedClusterSHA256: String, authority: ClusterWorkerRemovalAuthority,
         delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [], includesControl: Bool = false
     ) throws -> Preview {
-        let (requests, graph) = try prepare(
+        let (requests, graph, _) = try prepare(
             offers: offers, operationUUID: operationUUID, command: .up,
             timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority,
             restoredTrust: delegatedImageTrust ?? [:], externallyVerified: externallyVerified, includesControl: includesControl
@@ -543,7 +596,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         timeoutSeconds: Int, parallelism: Int, authority: ClusterWorkerRemovalAuthority,
         restoredTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [],
         includesControl: Bool = false
-    ) throws -> ([ClusterWorkerPlanSliceRequest], ClusterReplicaActionGraph) {
+    ) throws -> ([ClusterWorkerPlanSliceRequest], ClusterReplicaActionGraph, HostwrightManifest) {
         guard (1...ClusterPlanCommitment.maximumNodes).contains(offers.count),
               let first = offers.values.first,
               offers[authority.controlNodeUUID] == nil || (includesControl && command == .up),
@@ -595,14 +648,16 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             delegated = [:]
         }
 
+        let endpointServices = command == .up ? ClusterGatewayPlacementValidation.endpointServices(manifest: manifest, graph: graph) : []
         let generations = offers.mapValues(\.generation)
         let slices = try offers.sorted { $0.key.uuidString < $1.key.uuidString }.map { node, offer in
             return try ClusterWorkerPlanSliceRequest(
                 targetNodeUUID: node, operationUUID: operationUUID, offer: offer, command: command,
-                timeoutSeconds: timeoutSeconds, parallelism: parallelism, assignmentGenerations: generations, imageTrust: delegated[node.uuidString.lowercased()]
+                timeoutSeconds: timeoutSeconds, parallelism: parallelism, assignmentGenerations: generations, imageTrust: delegated[node.uuidString.lowercased()],
+                endpointSlice: endpointServices.isEmpty ? nil : .init(projectUUID: graph.projectUUID, nodeUUID: node, services: endpointServices)
             )
         }
-        return (slices, graph)
+        return (slices, graph, manifest)
     }
 
     func currentLink(node: UUID, authority: ClusterWorkerRemovalAuthority) throws -> DaemonClusterControlLinks.Link {

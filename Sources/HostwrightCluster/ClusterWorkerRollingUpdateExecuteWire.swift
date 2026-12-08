@@ -123,6 +123,12 @@ enum ClusterWorkerRollingUpdateExecuteWire {
         return result
     }
 
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerRollingUpdateExecuteRequest {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerRollingUpdateExecuteRequest.self, from: bytes, limit: requestLimit)
+        try request.validate()
+        return request
+    }
+
     static func serve(
         on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: Handler
@@ -130,9 +136,7 @@ enum ClusterWorkerRollingUpdateExecuteWire {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: requestLimit),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let request = try JSONDecoder().decode(ClusterWorkerRollingUpdateExecuteRequest.self, from: bytes)
-        try request.validate()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireSession = try await session.handoffValidator(for: link, nowMilliseconds: now)

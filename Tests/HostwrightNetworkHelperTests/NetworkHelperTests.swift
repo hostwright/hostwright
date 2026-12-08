@@ -1240,6 +1240,41 @@ final class NetworkHelperTests: XCTestCase {
         )
     }
 
+    func testClusterGatewayBindingsKeepEqualPortsScopedToSeparateProjects() throws {
+        let firstProject = UUID(), secondProject = UUID(), firstNode = UUID(), secondNode = UUID()
+        let firstIdentity = NetworkHelperDNSIdentity(projectUUID: firstProject.uuidString.lowercased(),
+            dnsUUID: UUID().uuidString.lowercased(), generation: 7, fencingToken: UUID().uuidString.lowercased())
+        let secondIdentity = NetworkHelperDNSIdentity(projectUUID: secondProject.uuidString.lowercased(),
+            dnsUUID: UUID().uuidString.lowercased(), generation: 3, fencingToken: UUID().uuidString.lowercased())
+        let firstTarget = ProjectClusterServiceTarget(projectUUID: firstProject, assignmentUUID: UUID(), serviceName: "api", nodeUUIDs: [firstNode])
+        let secondTarget = ProjectClusterServiceTarget(projectUUID: secondProject, assignmentUUID: UUID(), serviceName: "api", nodeUUIDs: [secondNode])
+        let first = ProjectDNSHostAccessBinding(clusterTarget: firstTarget, listenAddress: "192.0.2.1", clientCIDR: "192.0.2.0/24", port: 8080)
+        let second = ProjectDNSHostAccessBinding(clusterTarget: secondTarget, listenAddress: "198.51.100.1", clientCIDR: "198.51.100.0/24", port: 8080)
+        let firstHandoff = try NetworkHelperHostAccessValidation.handoffTarget(binding: first, identity: firstIdentity, nodeUUID: firstNode)
+        let secondHandoff = try NetworkHelperHostAccessValidation.handoffTarget(binding: second, identity: secondIdentity, nodeUUID: secondNode)
+        XCTAssertEqual(firstHandoff.port, secondHandoff.port)
+        XCTAssertEqual(firstHandoff.projectUUID, firstProject)
+        XCTAssertEqual(secondHandoff.projectUUID, secondProject)
+        XCTAssertEqual(firstHandoff.gateway?.dnsUUID, UUID(uuidString: firstIdentity.dnsUUID))
+        XCTAssertEqual(secondHandoff.gateway?.dnsUUID, UUID(uuidString: secondIdentity.dnsUUID))
+        XCTAssertEqual(firstHandoff.gateway?.generation, firstIdentity.generation)
+        XCTAssertEqual(secondHandoff.gateway?.fencingToken, UUID(uuidString: secondIdentity.fencingToken))
+        XCTAssertNotEqual(firstHandoff.gateway?.listenAddress, secondHandoff.gateway?.listenAddress)
+        XCTAssertThrowsError(try NetworkHelperHostAccessValidation.handoffTarget(binding: first, identity: secondIdentity, nodeUUID: firstNode))
+        XCTAssertThrowsError(try NetworkHelperHostAccessValidation.handoffTarget(binding: first, identity: firstIdentity, nodeUUID: secondNode))
+        let invalid = ProjectDNSHostAccessBinding(clusterTarget: firstTarget, listenAddress: "127.0.0.1", clientCIDR: "127.0.0.0/8", port: 8080)
+        XCTAssertThrowsError(try NetworkHelperHostAccessValidation.validated([invalid], projectUUID: firstIdentity.projectUUID))
+
+        try withStore { store, _ in
+            _ = try store.apply(identity: firstIdentity, corefile: corefile(), hostAccessBindings: [first])
+            _ = try store.apply(identity: secondIdentity, corefile: corefile(), hostAccessBindings: [second])
+            let active = try store.activeHostAccessConfigurations()
+            XCTAssertEqual(active.first { $0.identity == firstIdentity }?.bindings, [first])
+            XCTAssertEqual(active.first { $0.identity == secondIdentity }?.bindings, [second])
+            XCTAssertThrowsError(try store.apply(identity: secondIdentity, corefile: corefile(), hostAccessBindings: [first]))
+        }
+    }
+
     func testCanonicalFramingRoundTripsAndRejectsNonCanonicalJSON() throws {
         let request = NetworkHelperRequest(
             requestID: UUID(uuidString:
@@ -2555,11 +2590,16 @@ final class NetworkHelperTests: XCTestCase {
     }
 }
 
-private func firstActiveNonLoopbackIPv4() -> String? {
+func firstActiveNonLoopbackIPv4() -> String? {
+    activeNonLoopbackIPv4Addresses().first
+}
+
+func activeNonLoopbackIPv4Addresses() -> [String] {
     var pointer: UnsafeMutablePointer<ifaddrs>?
-    guard getifaddrs(&pointer) == 0 else { return nil }
+    guard getifaddrs(&pointer) == 0 else { return [] }
     defer { freeifaddrs(pointer) }
     var current = pointer
+    var addresses = Set<String>()
     while let item = current {
         defer { current = item.pointee.ifa_next }
         guard item.pointee.ifa_flags & UInt32(IFF_UP) != 0,
@@ -2583,7 +2623,7 @@ private func firstActiveNonLoopbackIPv4() -> String? {
         ) != nil else {
             continue
         }
-        return buffer.withUnsafeBufferPointer { bytes in
+        let rendered = buffer.withUnsafeBufferPointer { bytes in
             String(
                 decoding: bytes
                     .prefix { $0 != 0 }
@@ -2591,11 +2631,12 @@ private func firstActiveNonLoopbackIPv4() -> String? {
                 as: UTF8.self
             )
         }
+        addresses.insert(rendered)
     }
-    return nil
+    return addresses.sorted()
 }
 
-private func makeLoopbackTCPServer() throws
+func makeLoopbackTCPServer() throws
     -> (descriptor: Int32, port: Int)
 {
     let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
@@ -2701,7 +2742,7 @@ private func makeLoopbackUDPServer() throws
     )
 }
 
-private func connectTCP(address: String, port: Int) throws -> Int32 {
+func connectTCP(address: String, port: Int) throws -> Int32 {
     let descriptor = Darwin.socket(AF_INET, SOCK_STREAM, 0)
     guard descriptor >= 0 else {
         throw NetworkHelperError.bindingUnavailable

@@ -16,6 +16,8 @@ enum ProjectDNSPlanBuilder {
         projectID: String? = nil,
         resourceBindings: [LifecycleResourceBinding] = [],
         hostEnvironment: NetworkHostEnvironmentSnapshot? = nil,
+        gatewayBindings: [ProjectDNSHostAccessBinding] = [],
+        clusterIngressTarget: ((String, Int) throws -> ProjectClusterServiceTarget?)? = nil,
         options: ProjectDNSOptions = ProjectDNSOptions()
     ) throws -> ProjectDNSPlan {
         let observedByIdentity = Dictionary(
@@ -59,7 +61,8 @@ enum ProjectDNSPlanBuilder {
             desiredState: desiredState,
             observedState: observedState,
             resourceBindings: resourceBindings,
-            hostEnvironment: hostEnvironment
+            hostEnvironment: hostEnvironment,
+            clusterTarget: clusterIngressTarget
         )
         let policyPlan = try networkPolicyPlan(
             projectUUID: projectUUID,
@@ -73,7 +76,7 @@ enum ProjectDNSPlanBuilder {
                 projectUUID: projectUUID,
                 desiredState: desiredState,
                 runtimeInventory: runtimeInventory
-            ),
+            ) + gatewayBindings,
             ingressBindings: materializedIngress,
             certificateBindings: try certificateBindings(
                 certificates,
@@ -182,7 +185,8 @@ enum ProjectDNSPlanBuilder {
         desiredState: DesiredRuntimeState,
         observedState: ObservedRuntimeState,
         resourceBindings: [LifecycleResourceBinding],
-        hostEnvironment: NetworkHostEnvironmentSnapshot?
+        hostEnvironment: NetworkHostEnvironmentSnapshot?,
+        clusterTarget: ((String, Int) throws -> ProjectClusterServiceTarget?)?
     ) throws -> [ProjectIngressListenerBinding] {
         guard !ingress.isEmpty else { return [] }
         guard let projectID, !projectID.isEmpty else {
@@ -285,9 +289,15 @@ enum ProjectDNSPlanBuilder {
                 }
             }
             let routes = try listener.routes.map { route in
-                guard let targets = desiredByService[
-                    route.targetService
-                ], !targets.isEmpty else {
+                let targets = desiredByService[route.targetService, default: []]
+                let remote = try clusterTarget?(route.targetService, route.targetPort)
+                if let remote {
+                    guard remote.projectUUID.uuidString.lowercased() == projectUUID, remote.isCanonical,
+                          remote.serviceName == route.targetService else {
+                        throw ProjectDNSPlanningError.invalidIngress("remote target does not match the project and service")
+                    }
+                }
+                guard !targets.isEmpty || remote != nil else {
                     throw ProjectDNSPlanningError.invalidIngress(
                         "route target service '\(route.targetService)' is unavailable"
                     )
@@ -341,7 +351,8 @@ enum ProjectDNSPlanBuilder {
                     targetServiceUUIDs:
                         Array(targetUUIDs).sorted(),
                     targetPort: route.targetPort,
-                    backends: Array(backends)
+                    backends: Array(backends),
+                    clusterTarget: remote
                 )
             }
             return ProjectIngressListenerBinding(
@@ -424,7 +435,7 @@ enum ProjectDNSPlanBuilder {
         )
     }
 
-    private static func exactIPv4Gateway(
+    static func exactIPv4Gateway(
         _ addresses: [String]
     ) -> (address: String, subnet: String)? {
         let candidates = Set(addresses.filter {

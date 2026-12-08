@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import HostwrightNetworking
 import HostwrightRuntime
 import HostwrightSocketSupport
 import Synchronization
@@ -13,6 +14,55 @@ public struct NetworkHelperSocketHandoffTarget: Codable, Equatable, Sendable {
         case gatewayTCP, ingressUpstream
     }
 
+    public struct GatewayScope: Codable, Equatable, Sendable {
+        public let dnsUUID: UUID
+        public let generation: Int
+        public let fencingToken: UUID
+        public let listenAddress: String
+
+        public init(dnsUUID: UUID, generation: Int, fencingToken: UUID, listenAddress: String) throws {
+            guard generation > 0, NetworkHelperHostAccessValidation.isValidGatewayAddress(listenAddress) else {
+                throw NetworkHelperSocketHandoffError.invalidTarget
+            }
+            self.dnsUUID = dnsUUID
+            self.generation = generation
+            self.fencingToken = fencingToken
+            self.listenAddress = listenAddress
+        }
+    }
+
+    public struct IngressScope: Codable, Equatable, Sendable {
+        public let dnsUUID: UUID
+        public let generation: Int
+        public let fencingToken: UUID
+        public let listenerName: String
+        public let hostname: String
+        public let pathPrefix: String
+        public let protocolName: HostwrightIngressRouteProtocol
+        public let method: String
+
+        public init(dnsUUID: UUID, generation: Int, fencingToken: UUID, listenerName: String, hostname: String,
+                    pathPrefix: String, protocolName: HostwrightIngressRouteProtocol, method: String) throws {
+            self.dnsUUID = dnsUUID
+            self.generation = generation
+            self.fencingToken = fencingToken
+            self.listenerName = listenerName
+            self.hostname = hostname
+            self.pathPrefix = pathPrefix
+            self.protocolName = protocolName
+            self.method = method
+            try validate()
+        }
+
+        fileprivate func validate() throws {
+            guard generation > 0, HostwrightNetworkIdentity.isValidManifestName(listenerName),
+                  HostwrightHostAccessPolicy.isValidHostname(hostname), NetworkHelperIngressValidation.validPathPrefix(pathPrefix),
+                  NetworkHelperIngressValidation.allowedMethods.contains(method), protocolName != .websocket || method == "GET" else {
+                throw NetworkHelperSocketHandoffError.invalidTarget
+            }
+        }
+    }
+
     public let requestUUID: UUID
     public let projectUUID: UUID
     public let assignmentUUID: UUID
@@ -20,10 +70,12 @@ public struct NetworkHelperSocketHandoffTarget: Codable, Equatable, Sendable {
     public let serviceName: String
     public let port: UInt16
     public let socketKind: SocketKind
+    public let gateway: GatewayScope?
+    public let ingress: IngressScope?
 
     public init(
         requestUUID: UUID = UUID(), projectUUID: UUID, assignmentUUID: UUID, nodeUUID: UUID, serviceName: String, port: UInt16,
-        socketKind: SocketKind = .gatewayTCP
+        socketKind: SocketKind = .gatewayTCP, gateway: GatewayScope? = nil, ingress: IngressScope? = nil
     ) throws {
         self.requestUUID = requestUUID
         self.projectUUID = projectUUID
@@ -32,6 +84,8 @@ public struct NetworkHelperSocketHandoffTarget: Codable, Equatable, Sendable {
         self.serviceName = serviceName
         self.port = port
         self.socketKind = socketKind
+        self.gateway = gateway
+        self.ingress = ingress
         try validate()
     }
 
@@ -39,6 +93,16 @@ public struct NetworkHelperSocketHandoffTarget: Codable, Equatable, Sendable {
         guard port > 0, serviceName.wholeMatch(of: /[a-z0-9][a-z0-9-]{0,62}/) != nil else {
             throw NetworkHelperSocketHandoffError.invalidTarget
         }
+        if let gateway {
+            guard socketKind == .gatewayTCP, gateway.generation > 0,
+                  NetworkHelperHostAccessValidation.isValidGatewayAddress(gateway.listenAddress) else {
+                throw NetworkHelperSocketHandoffError.invalidTarget
+            }
+        }
+        guard (socketKind == .ingressUpstream) == (ingress != nil) else {
+            throw NetworkHelperSocketHandoffError.invalidTarget
+        }
+        try ingress?.validate()
     }
 }
 
@@ -46,7 +110,7 @@ public final class NetworkHelperReceivedSocket: Sendable {
     public let target: NetworkHelperSocketHandoffTarget
     private let descriptor: Int32
 
-    fileprivate init(target: NetworkHelperSocketHandoffTarget, descriptor: Int32) {
+    init(target: NetworkHelperSocketHandoffTarget, descriptor: Int32) {
         self.target = target
         self.descriptor = descriptor
     }
@@ -68,6 +132,7 @@ public final class NetworkHelperSocketHandoffQueue: Sendable {
 
     private struct Pending {
         var sockets: [NetworkHelperReceivedSocket] = []
+        var reservations: [UUID: UUID] = [:]
         var recent: [UUID: Int64] = [:]
     }
 
@@ -75,19 +140,31 @@ public final class NetworkHelperSocketHandoffQueue: Sendable {
 
     public init() {}
 
-    fileprivate func insert(_ socket: NetworkHelperReceivedSocket, acknowledge: () throws -> Void) throws {
+    func insert(_ socket: NetworkHelperReceivedSocket, acknowledge: () throws -> Void) throws {
+        let request = socket.target.requestUUID
+        let reservation = UUID()
         try state.withLock { pending in
             let now = NetworkHelperConnectionHandler.monotonicMilliseconds()
             pending.recent = pending.recent.filter { $0.value > now }
-            guard pending.sockets.count < Self.capacity,
-                  pending.recent.count < Self.maximumRecentRequests,
-                  pending.recent[socket.target.requestUUID] == nil,
-                  !pending.sockets.contains(where: { $0.target.requestUUID == socket.target.requestUUID }) else {
+            guard pending.sockets.count + pending.reservations.count < Self.capacity,
+                  pending.recent.count + pending.reservations.count < Self.maximumRecentRequests,
+                  pending.reservations[request] == nil, pending.recent[request] == nil,
+                  !pending.sockets.contains(where: { $0.target.requestUUID == request }) else {
                 throw NetworkHelperSocketHandoffError.queueFull
             }
-            try acknowledge()
+            pending.reservations[request] = reservation
+        }
+        defer {
+            state.withLock { pending in
+                if pending.reservations[request] == reservation { pending.reservations[request] = nil }
+            }
+        }
+        try acknowledge()
+        try state.withLock { pending in
+            guard pending.reservations[request] == reservation else { throw NetworkHelperSocketHandoffError.refused }
+            pending.reservations[request] = nil
             pending.sockets.append(socket)
-            pending.recent[socket.target.requestUUID] = now + Self.replayWindowMilliseconds
+            pending.recent[request] = NetworkHelperConnectionHandler.monotonicMilliseconds() + Self.replayWindowMilliseconds
         }
     }
 
@@ -100,7 +177,7 @@ public final class NetworkHelperSocketHandoffQueue: Sendable {
 
 public enum NetworkHelperSocketHandoff {
     private static let timeoutMilliseconds: Int64 = 5_000
-    private static let maximumFrameBytes = 1_024
+    private static let maximumFrameBytes = 4_096
     public static let socketName = "handoff.sock"
 
     private struct Receipt: Codable {
@@ -137,7 +214,9 @@ public enum NetworkHelperSocketHandoff {
         case .gatewayTCP: hw_is_connected_tcp_socket(dataDescriptor) == 1
         case .ingressUpstream: hw_is_connected_unnamed_unix_socket(dataDescriptor) == 1
         }
-        guard isValidDescriptor else { throw NetworkHelperSocketHandoffError.invalidSocket }
+        guard isValidDescriptor, matchesGateway(target, descriptor: dataDescriptor) else {
+            throw NetworkHelperSocketHandoffError.invalidSocket
+        }
         try configure(channel)
         try write(target, to: channel, by: deadline)
         try transfer(channel, events: Int16(POLLOUT), by: deadline) { hw_send_socket_descriptor(channel, dataDescriptor) }
@@ -168,6 +247,7 @@ public enum NetworkHelperSocketHandoff {
         }
         let received = NetworkHelperReceivedSocket(target: target, descriptor: data)
         do {
+            guard matchesGateway(target, descriptor: data) else { throw NetworkHelperSocketHandoffError.invalidSocket }
             try configure(data)
             try authorize(target)
             try queue.insert(received) {
@@ -177,6 +257,20 @@ public enum NetworkHelperSocketHandoff {
             try? write(Receipt(requestUUID: target.requestUUID, accepted: false), to: channel, by: deadline)
             throw error
         }
+    }
+
+    private static func matchesGateway(_ target: NetworkHelperSocketHandoffTarget, descriptor: Int32) -> Bool {
+        guard let gateway = target.gateway else { return true }
+        var local = sockaddr_in()
+        var size = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let result = withUnsafeMutablePointer(to: &local) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.getsockname(descriptor, $0, &size) }
+        }
+        var expected = in_addr()
+        let expectedAddress = gateway.listenAddress.withCString { inet_pton(AF_INET, $0, &expected) }
+        return result == 0 && size == socklen_t(MemoryLayout<sockaddr_in>.size) && local.sin_family == sa_family_t(AF_INET)
+            && UInt16(bigEndian: local.sin_port) == target.port
+            && expectedAddress == 1 && local.sin_addr.s_addr == expected.s_addr
     }
 
     private static func transfer(_ channel: Int32, events: Int16, by deadline: Int64, perform: () -> Int32) throws {

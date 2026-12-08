@@ -529,12 +529,23 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         } catch {
             XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
         }
-        let legacyVersioned = try await session.readCompatibleCapacity(timeout: timeout)
-        XCTAssertEqual(legacyVersioned.productVersion, HostwrightIdentity.version)
-        XCTAssertEqual(try legacyVersioned.sessionMode(), .operational)
-        let received = try await session.readCompatibleCapacity(timeout: timeout)
-        XCTAssertEqual(received, report)
-        XCTAssertEqual(try received.sessionMode(), .observationOnly)
+        XCTAssertThrowsError(try session.requireSecretWorker()) {
+            XCTAssertEqual($0 as? ClusterNodeSessionError, .versionSkew)
+        }
+        let legacyVersioned = try await session.readMeasuredCompatibleCapacity(timeout: timeout)
+        XCTAssertEqual(legacyVersioned.report.productVersion, HostwrightIdentity.version)
+        XCTAssertEqual(try legacyVersioned.report.sessionMode(), .operational)
+        XCTAssertNotNil(session.sampleAcceptedHeartbeat(legacyVersioned, at: nil))
+        XCTAssertNoThrow(try session.requireSecretWorker())
+
+        let received = try await session.readMeasuredCompatibleCapacity(timeout: timeout)
+        XCTAssertEqual(received.report, report)
+        XCTAssertEqual(try received.report.sessionMode(), .observationOnly)
+        XCTAssertNil(session.sampleAcceptedHeartbeat(received, at: nil))
+        XCTAssertNil(session.sampleAcceptedHeartbeat(legacyVersioned, at: nil))
+        XCTAssertThrowsError(try session.requireSecretWorker()) {
+            XCTAssertEqual($0 as? ClusterNodeSessionError, .versionSkew)
+        }
         let query = ClusterWorkerEventsQuery(targetNodeUUID: report.capacity.nodeID, after: nil)
         do {
             _ = try await session.collectEvents(query, timeout: timeout)

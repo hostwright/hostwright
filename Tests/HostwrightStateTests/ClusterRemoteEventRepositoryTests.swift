@@ -6,6 +6,26 @@ import HostwrightObservability
 import XCTest
 
 final class ClusterRemoteEventRepositoryTests: XCTestCase {
+    func testRetainsNamesOnlyWorkerRevocationUnderTheOriginalOperation() throws {
+        try withFixture { fixture in
+            let worker = try fixture.worker()
+            let operation = UUID()
+            try worker.store.events.appendClusterEvent(.secretRevoked,
+                operation: .init(clusterOperationUUID: operation), nodeUUID: worker.node, name: "API_TOKEN")
+            let page = try worker.read()
+            let record = try XCTUnwrap(page.verifiedRecords(node: worker.node).first)
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(record.payloadJSONRedacted.utf8)) as? [String: String])
+            XCTAssertEqual(Set(payload.keys), ["clusterOperationUUID", "nodeUUID", "name"])
+            XCTAssertEqual(payload["name"], "API_TOKEN")
+            XCTAssertEqual(payload["clusterOperationUUID"].flatMap(UUID.init(uuidString:)), operation)
+            XCTAssertThrowsError(try page.verifiedRecords(node: UUID()))
+            XCTAssertEqual(try fixture.receive(page, from: worker), page.nextCursor)
+            XCTAssertEqual(try fixture.receive(page, from: worker), page.nextCursor)
+            let retained = try fixture.repository.retainedPage(node: worker.node, after: nil, pageSize: 8)
+            XCTAssertEqual(retained.events.map(\.clusterOperationUUID), [operation])
+        }
+    }
+
     func testPlanningRefusalSharesTheOperationAndDeduplicatesOnEachLedger() throws {
         try withFixture { fixture in
             let worker = try fixture.worker()

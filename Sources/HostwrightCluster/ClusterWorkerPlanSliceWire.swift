@@ -76,6 +76,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package let supersededStop: SupersededStop?
     package let removal: Removal?
     package let start: Start?
+    package let endpointSlice: ClusterServiceEndpointSlice?
     private let generations: [Generation]
 
     package init(
@@ -83,7 +84,8 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         binding: ClusterAssignmentBinding? = nil, offer: ClusterAssignmentOffer? = nil, command: Command, timeoutSeconds: Int,
         parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version, down: Down? = nil,
         imageTrust: ClusterDelegatedImageTrustBundle? = nil,
-        supersededStop: SupersededStop? = nil, removal: Removal? = nil, start: Start? = nil
+        supersededStop: SupersededStop? = nil, removal: Removal? = nil, start: Start? = nil,
+        endpointSlice: ClusterServiceEndpointSlice? = nil
     ) throws {
         self.requestUUID = requestUUID
         self.targetNodeUUID = targetNodeUUID
@@ -99,6 +101,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         self.supersededStop = supersededStop
         self.removal = removal
         self.start = start
+        self.endpointSlice = endpointSlice
         generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
             .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
         try validate()
@@ -140,6 +143,12 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         if let imageTrust {
             guard command == .up || command == .start, offer != nil else { throw ClusterEnrolledLinkError.invalidHandshake }
             try imageTrust.validate()
+        }
+        if let endpointSlice {
+            guard command == .up, let offer, endpointSlice.projectUUID == offer.projectUUID,
+                  endpointSlice.nodeUUID == targetNodeUUID, !endpointSlice.services.isEmpty else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
         }
         if let down {
             let previous = down.predecessor
@@ -234,6 +243,14 @@ enum ClusterWorkerPlanSliceWire {
         return hash
     }
 
+    static func decodeRequest(_ bytes: Data, isOffer: Bool) throws -> ClusterWorkerPlanSliceRequest {
+        let limit = isOffer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerPlanSliceRequest.self, from: bytes, limit: limit)
+        try request.validate()
+        guard (request.offer != nil) == isOffer, request.down?.wave == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
+        return request
+    }
+
     static func serve(
         on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, isOffer: Bool,
         recorder: (any ControlSecurityAuditRecording)?,
@@ -246,11 +263,7 @@ enum ClusterWorkerPlanSliceWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try JSONDecoder().decode(ClusterWorkerPlanSliceRequest.self, from: bytes)
-        try request.validate()
-        guard (request.offer != nil) == isOffer, request.down?.wave == nil, try ControlPlaneCanonicalJSON.encode(request) == bytes else {
-            throw ClusterEnrolledLinkError.invalidHandshake
-        }
+        let request = try decodeRequest(bytes, isOffer: isOffer)
         try ClusterNodeSessionMode(localRelease: HostwrightIdentity.version, peerRelease: request.controlRelease).require(.assignment)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)

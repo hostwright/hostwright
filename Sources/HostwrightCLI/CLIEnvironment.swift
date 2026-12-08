@@ -79,6 +79,8 @@ public struct CLIEnvironment: @unchecked Sendable {
     public var networkProviderForProvider:
         @Sendable (RuntimeProviderID) throws -> any RuntimeNetworkProvider
     public var runtimeProviderProbes: @Sendable () async -> [RuntimeProviderProbeResult]
+    package var clusterSecretDeliveryEnabled: Bool?
+    package var clusterWorkerSecretStorage: ClusterWorkerSecretInstallation.Storage?
     public var secretStore: () -> any SecretStore
     public var secretResolver: () -> any HostwrightSecretResolving
     public var secretManager: () -> any SecretManager

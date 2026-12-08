@@ -67,10 +67,12 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
         let outcomes: Set<String> = ["cluster.status.observe.observed", "cluster.readiness.collect.collected",
                                      "cluster.readiness.deliver.delivered", "cluster.assignment.generation.observed",
                                      "cluster.assignment.generation.absent"]
+        let controlOutcomes = outcomes.union(["cluster.readiness.gateway-update.acknowledged"])
+        let workerOutcomes = outcomes.union(["cluster.readiness.gateway-update.applied"])
         let controlAudit = ClusterReadAuditHook(
             trail: TamperEvidentAuditTrail(store: control, keyStore: InMemoryAuditSigningKeyStore())
         ) { event in
-            if outcomes.contains(event.reasonCode) {
+            if controlOutcomes.contains(event.reasonCode) {
                 controlFences.withLock { _ = $0.insert(event.reasonCode) }
                 controlCurrent.withLock { $0 = false }
             }
@@ -78,13 +80,13 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
         let workerAudit = ClusterReadAuditHook(
             trail: TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
         ) { event in
-            if outcomes.contains(event.reasonCode), fenceWorkerOnAudit.withLock({ $0 }) {
+            if workerOutcomes.contains(event.reasonCode), fenceWorkerOnAudit.withLock({ $0 }) {
                 workerFences.withLock { _ = $0.insert(event.reasonCode) }
                 workerCurrent.withLock { $0 = false }
             }
         }
         enum Exchange: String, CaseIterable {
-            case status, collect, deliver, absentGeneration, retainedGeneration
+            case status, collect, deliver, gatewayUpdate, absentGeneration, retainedGeneration
         }
 
         for exchange in Exchange.allCases {
@@ -98,7 +100,8 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
                 request.targets.map { .init(target: $0, observation: nil) }
             }, acceptedGeneration: { request, _ in
                 request.projectUUID == project ? retained : nil
-            }, workerExecutionAudit: workerAudit, workerCredentialIsCurrent: { workerCurrent.withLock { $0 } }) { session, timeout, _, _ in
+            }, gatewayReadiness: { _, _, _, authorize in try authorize() },
+               workerExecutionAudit: workerAudit, workerCredentialIsCurrent: { workerCurrent.withLock { $0 } }) { session, timeout, _, _ in
                 func run(_ recorder: (any ControlSecurityAuditRecording)?, _ authorize: @escaping @Sendable () throws -> Void) async throws {
                     let request = ClusterWorkerReadinessCollection(targetNodeUUID: worker.workerID, operationUUID: operation,
                                                                    binding: binding, targets: [target])
@@ -117,6 +120,10 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
                         let delivery = ClusterWorkerReadinessDelivery(targetNodeUUID: worker.workerID, operationUUID: operation,
                                                                       binding: binding, facts: [fact])
                         try await session.deliverReadiness(delivery, timeout: timeout, recorder: recorder, subject: "owner", authorize: authorize)
+                    case .gatewayUpdate:
+                        let update = ClusterGatewayReadinessUpdate(targetNodeUUID: worker.workerID, operationUUID: operation,
+                            binding: binding, sequence: 1, validForMilliseconds: 1_000, placements: [target.placementID])
+                        try await session.publishGatewayReadiness(update, timeout: timeout, recorder: recorder, subject: "owner", authorize: authorize)
                     case .absentGeneration, .retainedGeneration:
                         let requestedProject = exchange == .absentGeneration ? unassignedProject : project
                         let query = ClusterWorkerGenerationRequest(targetNodeUUID: worker.workerID, projectUUID: requestedProject,
@@ -147,8 +154,8 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(controlFences.withLock { $0 }, outcomes)
-        XCTAssertEqual(workerFences.withLock { $0 }, outcomes)
+        XCTAssertEqual(controlFences.withLock { $0 }, controlOutcomes)
+        XCTAssertEqual(workerFences.withLock { $0 }, workerOutcomes)
     }
 
     func testLogTailUsesTheAuthorizedPlacementAndIsAuditedOnBothEnds() async throws {

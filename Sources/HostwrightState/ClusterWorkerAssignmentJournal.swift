@@ -391,6 +391,29 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         }
     }
 
+    package func recordServiceStreamDenial(
+        binding: ClusterAssignmentBinding, operation: UUID?, authority: ClusterWorkerAssignmentAuthority,
+        requireLiveSession: () throws -> Void
+    ) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                let current = try latestBinding(project: binding.projectUUID, cluster: authority.clusterUUID, on: connection)
+                let context: ClusterOperationContext
+                if let operation, current == binding, let assignment = try load(binding, on: connection),
+                   assignment.clusterOperationUUID == operation {
+                    try assignment.requireCurrent(on: connection)
+                    context = .init(clusterOperationUUID: assignment.clusterOperationUUID)
+                } else {
+                    context = .init()
+                }
+                try requireLiveSession()
+                try EventLedger.insertServiceStreamDenial(operation: context, node: authority.nodeUUID, on: connection)
+                try requireLiveSession()
+            }
+        }
+    }
+
     package func predecessorForDown(
         _ previous: ClusterAssignmentBinding, operationUUID: UUID, successor: ClusterAcceptedAssignment,
         authority: ClusterWorkerAssignmentAuthority, kind: ClusterInitialUpJournal.TeardownKind = .down

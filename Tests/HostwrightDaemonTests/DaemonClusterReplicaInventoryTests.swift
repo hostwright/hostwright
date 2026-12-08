@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightObservability
 import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
@@ -12,7 +13,7 @@ import XCTest
 
 final class DaemonClusterReplicaInventoryTests: XCTestCase {
     func testWorkerReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
-        try await exerciseExactReplicaRead(onControl: false)
+        try await exerciseExactReplicaRead(onControl: false, hasRelaySource: true)
     }
 
     func testControlReadsExactPersistedReplicaAndWithholdsLogsIfNativeIdentityChanges() async throws {
@@ -45,7 +46,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
 
     private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
                                          hasWorkerDependency: Bool = false, recording: Bool = false,
-                                         hasReadinessProbe: Bool = false) async throws {
+                                         hasReadinessProbe: Bool = false, hasRelaySource: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -84,6 +85,9 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
             """
+        let relaySource = hasRelaySource ? UUID() : nil
+        let relayConfiguration = hasRelaySource ? "\n    replicas: 2\n    ports: [{target: 8080, protocol: tcp}]"
+            : dependency != nil ? "\n    ports: [{target: 8080, protocol: tcp}]" : ""
         let dependencyManifest = """
 
                 dependsOn: {db: ready}
@@ -98,12 +102,13 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                   readiness:
                     exec: ["/bin/check-ready"]
             """
-        let manifest = try ManifestValidator.validated(baseManifest + (hasReadinessProbe ? "\n" + probeManifest : "")
+        let manifest = try ManifestValidator.validated(baseManifest + relayConfiguration + (hasReadinessProbe ? "\n" + probeManifest : "")
             + (dependency == nil ? "" : "\n" + dependencyManifest))
         let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: nodeID, epoch: 1)
         let placementID = try XCTUnwrap(UUID(uuidString: placement.placementID(projectUUID: project)))
         let dependencyPlacement = dependency.map { ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: $0.workerID, epoch: 1) }
-        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement] + [dependencyPlacement].compactMap { $0 })
+        let relayPlacement = relaySource.map { ClusterReplicaPlacement(serviceName: "web", replicaIndex: 1, nodeUUID: $0, epoch: 1) }
+        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement] + [dependencyPlacement, relayPlacement].compactMap { $0 })
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: control?.controlNodeUUID ?? nodeID)
         let generations = Dictionary(uniqueKeysWithValues: map.replicas.map { ($0.nodeUUID, Int64(1)) })
         let gates = try graph.lifecycleGates(for: nodeID, projectUUID: project, generations: generations, direction: .start)
@@ -260,9 +265,102 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         let samples: [ClusterReplicaObservation]
         if let worker {
             samples = try await reader.observeReplicas([target], binding: binding, operationUUID: operation, authority: worker)
+            if let relaySource {
+                let endpoint = try await reader.serviceEndpoint(target, binding: binding, operationUUID: operation,
+                    sourceNodeUUID: relaySource, serviceName: "web", port: 8080, authority: worker)
+                XCTAssertEqual(endpoint.owner.resourceUUID, resource.uuidString.lowercased())
+                do {
+                    _ = try await reader.serviceEndpoint(target, binding: binding, operationUUID: operation,
+                        sourceNodeUUID: UUID(), serviceName: "web", port: 8080, authority: worker)
+                    XCTFail("A source outside the authenticated project's placement must be denied.")
+                } catch let error as ClusterAssignmentStateError {
+                    XCTAssertEqual(error, .invalidAuthority)
+                }
+            }
         } else {
             samples = try await reader.observeControlReplicas([target], expected: XCTUnwrap(controlStatus),
                                                              authority: XCTUnwrap(control), authorize: {})
+            if let dependency, let control, let controlStatus {
+                func endpoint(source: UUID = dependency.workerID, port: UInt16 = 8080) async throws
+                    -> ClusterAssignedReadinessCollection.VerifiedServiceEndpoint {
+                    try await reader.controlServiceEndpoint(target, expected: controlStatus, sourceNodeUUID: source,
+                        serviceName: "web", port: port, authority: control, authorize: {})
+                }
+                let exact = try await endpoint()
+                XCTAssertEqual(exact.owner.resourceUUID, resource.uuidString.lowercased())
+                for (source, port) in [(UUID(), UInt16(8080)), (dependency.workerID, UInt16(8081))] {
+                    do {
+                        _ = try await endpoint(source: source, port: port)
+                        XCTFail("Control exposed an endpoint outside the confirmed TCP service scope.")
+                    } catch let error as ClusterAssignmentStateError {
+                        XCTAssertEqual(error, .invalidAuthority)
+                    }
+                }
+                adapter.readsUntilReplacement.withLock { $0 = 2 }
+                do {
+                    _ = try await endpoint()
+                    XCTFail("Control exposed an endpoint after its native instance changed.")
+                } catch let error as ClusterAssignmentStateError {
+                    XCTAssertEqual(error, .staleAssignment)
+                }
+                adapter.inventoryChanged.withLock { $0 = false }
+                let sourceStore = SQLiteStateStore(path: root.appendingPathComponent("source-relay.sqlite").path)
+                try sourceStore.migrate()
+                let links = DaemonClusterControlLinks()
+                let transport = Mutex<ClusterQUICLink?>(nil)
+                let ready = Mutex<ClusterGatewayReadinessUpdate?>(nil)
+                let audit = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+                let relay = DaemonClusterServiceRelay(store: store, links: links, auditRecorder: audit, controlRuntime: { _ in adapter })
+                try await dependency.withTransport(workerStore: sourceStore, gatewayReadiness: { update, _, _, authorize in
+                    try authorize()
+                    ready.withLock { $0 = update }
+                }, registerWorkerRelay: { link, _, authorize in
+                    try authorize()
+                    transport.withLock { $0 = link }
+                    return { transport.withLock { $0 = nil } }
+                }) { session, timeout, _, _ in
+                    let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: dependency.workerID, address: "127.0.0.1:4431",
+                        serverSHA256: session.worker.certificateSHA256), authority: control, session: session)
+                    try links.register(link, repository: ClusterWorkerRemovalRepository(store: store))
+                    defer { links.discard(link) }
+                    session.receiveServiceRelays { try await relay.serve($0, from: link) }
+                    let publisher = DaemonClusterGatewayReadiness(store: store, links: links, controlRuntime: { _ in adapter })
+                    try await publisher.publish(project: project, authority: control, sequence: 1)
+                    let sourceBinding = try XCTUnwrap(controlStatus.nodes[dependency.workerID]?.binding)
+                    let update = try XCTUnwrap(ready.withLock { $0 })
+                    XCTAssertEqual(update.binding, sourceBinding)
+                    XCTAssertEqual(update.placements, [placementID])
+                    let raw = try XCTUnwrap(transport.withLock { $0 })
+                    let request = ClusterServiceRelayWire.Request(requestUUID: UUID(), projectUUID: project, operationUUID: operation,
+                        sourceAssignmentUUID: sourceBinding.assignmentUUID, destinationNodeUUID: nodeID,
+                        placementID: placementID, service: "web", port: 8080, release: HostwrightIdentity.version)
+                    let reads = adapter.inventoryReads.withLock { $0 }
+                    do {
+                        let stream = try await withQUICTimeout(timeout) {
+                            try await DaemonClusterServiceRelay.open(request, on: raw, authorize: {}).stream
+                        }
+                        stream.cancel()
+                        XCTFail("A control endpoint without an owned network received an open receipt.")
+                    } catch {
+                        XCTAssertNotEqual(error as? ClusterQUICLinkError, .timedOut)
+                    }
+                    XCTAssertGreaterThan(adapter.inventoryReads.withLock { $0 }, reads)
+                    let export = try audit.exportVerified()
+                    XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+                    let relayRecords = try JSONDecoder().decode(AuditExportBundle.self, from: export).records
+                        .map(\.record).filter { $0.reasonCode.hasPrefix("cluster.relay.service-open.") }
+                    XCTAssertEqual(relayRecords.map(\.outcome), ["accepted", "unconfirmed"])
+                    XCTAssertEqual(Set(relayRecords.compactMap(\.requestID)), [request.requestUUID.uuidString.lowercased()])
+                    XCTAssertEqual(Set(relayRecords.compactMap(\.operationRef)), [operation.uuidString.lowercased()])
+                    let denials = try store.events.loadAll().filter { $0.type == ClusterEventKind.serviceStreamDenied.rawValue }
+                    XCTAssertEqual(denials.count, 1)
+                    let denial = try XCTUnwrap(denials.first)
+                    XCTAssertEqual(denial.severity, .warning)
+                    let projection = try XCTUnwrap(ClusterEventPayload.decode(denial))
+                    XCTAssertEqual(projection.nodeUUID, control.controlNodeUUID)
+                    XCTAssertEqual(projection.clusterOperationUUID, operation)
+                }
+            }
         }
         let observed = try XCTUnwrap(samples.first?.observation)
         XCTAssertEqual(observed.lifecycle, .running)

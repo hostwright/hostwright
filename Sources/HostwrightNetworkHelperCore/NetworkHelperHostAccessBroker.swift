@@ -4,6 +4,8 @@ import Foundation
 import HostwrightNetworking
 
 final class NetworkHelperHostAccessBroker: @unchecked Sendable {
+    typealias GatewaySender = @Sendable (NetworkHelperSocketHandoffTarget, Int32, URL) throws -> Void
+
     private struct Group {
         let identity: NetworkHelperDNSIdentity
         let bindings: [ProjectDNSHostAccessBinding]
@@ -12,7 +14,16 @@ final class NetworkHelperHostAccessBroker: @unchecked Sendable {
     }
 
     private let lock = NSLock()
+    private let runtimeDirectoryURL: URL?
+    private let sendGateway: GatewaySender
     private var groups: [String: Group] = [:]
+
+    init(runtimeDirectoryURL: URL? = nil, sendGateway: @escaping GatewaySender = { target, socket, directory in
+        try NetworkHelperSocketHandoff.send(target: target, dataDescriptor: socket, daemonRuntimeDirectory: directory)
+    }) {
+        self.runtimeDirectoryURL = runtimeDirectoryURL
+        self.sendGateway = sendGateway
+    }
 
     func apply(
         identity: NetworkHelperDNSIdentity,
@@ -20,7 +31,7 @@ final class NetworkHelperHostAccessBroker: @unchecked Sendable {
     ) throws -> String? {
         let identity = try identity.validated()
         let bindings =
-            try NetworkHelperHostAccessValidation.validated(bindings)
+            try NetworkHelperHostAccessValidation.validated(bindings, projectUUID: identity.projectUUID)
         guard !bindings.isEmpty else {
             remove(identity: identity)
             return nil
@@ -32,10 +43,13 @@ final class NetworkHelperHostAccessBroker: @unchecked Sendable {
                 throw NetworkHelperError.bindingUnavailable
             }
             if binding.addressClass == .interface {
-                guard NetworkHelperHostAccessValidation
-                    .isActiveLocalAddress(binding.targetAddress) else {
+                guard let target = binding.targetAddress,
+                      NetworkHelperHostAccessValidation.isActiveLocalAddress(target) else {
                     throw NetworkHelperError.bindingUnavailable
                 }
+            }
+            if binding.clusterTarget != nil, runtimeDirectoryURL == nil {
+                throw NetworkHelperError.bindingUnavailable
             }
         }
         let data = try NetworkHelperCanonicalJSON.encode(bindings)
@@ -63,7 +77,7 @@ final class NetworkHelperHostAccessBroker: @unchecked Sendable {
         previous?.listeners.forEach { $0.stop() }
         do {
             let listeners = try bindings.map {
-                try NetworkHelperHostAccessListener(binding: $0)
+                try NetworkHelperHostAccessListener(binding: $0, identity: identity, runtimeDirectoryURL: runtimeDirectoryURL, sendGateway: sendGateway)
             }
             listeners.forEach { $0.start() }
             groups[key] = Group(
@@ -76,7 +90,7 @@ final class NetworkHelperHostAccessBroker: @unchecked Sendable {
         } catch {
             if let previous {
                 let restored = try? previous.bindings.map {
-                    try NetworkHelperHostAccessListener(binding: $0)
+                    try NetworkHelperHostAccessListener(binding: $0, identity: previous.identity, runtimeDirectoryURL: runtimeDirectoryURL, sendGateway: sendGateway)
                 }
                 restored?.forEach { $0.start() }
                 if let restored {
@@ -146,15 +160,24 @@ private final class NetworkHelperHostAccessListener:
     private static let idleTimeoutMilliseconds: Int64 = 30_000
 
     let binding: ProjectDNSHostAccessBinding
+    private let identity: NetworkHelperDNSIdentity
+    private let runtimeDirectoryURL: URL?
+    private let sendGateway: NetworkHelperHostAccessBroker.GatewaySender
     private let descriptor: Int32
     private let queue: DispatchQueue
     private let lock = NSLock()
     private let stopped = DispatchSemaphore(value: 0)
+    private var ownsDescriptor = false
     private var running = false
     private var activeConnections = 0
+    private var nextClusterNode = 0
 
-    init(binding: ProjectDNSHostAccessBinding) throws {
+    init(binding: ProjectDNSHostAccessBinding, identity: NetworkHelperDNSIdentity, runtimeDirectoryURL: URL?,
+         sendGateway: @escaping NetworkHelperHostAccessBroker.GatewaySender) throws {
         self.binding = binding
+        self.identity = identity
+        self.runtimeDirectoryURL = runtimeDirectoryURL
+        self.sendGateway = sendGateway
         queue = DispatchQueue(
             label:
                 "dev.hostwright.host-access.\(binding.protocolName.rawValue).\(binding.port)",
@@ -167,9 +190,8 @@ private final class NetworkHelperHostAccessListener:
         guard descriptor >= 0 else {
             throw NetworkHelperError.bindingUnavailable
         }
-        var succeeded = false
         defer {
-            if !succeeded {
+            if !ownsDescriptor {
                 Darwin.close(descriptor)
             }
         }
@@ -230,12 +252,16 @@ private final class NetworkHelperHostAccessListener:
               ) == 0 else {
             throw NetworkHelperError.bindingUnavailable
         }
-        succeeded = true
+        ownsDescriptor = true
+    }
+
+    deinit {
+        if ownsDescriptor { Darwin.close(descriptor) }
     }
 
     func start() {
         lock.lock()
-        guard !running else {
+        guard ownsDescriptor, !running else {
             lock.unlock()
             return
         }
@@ -259,6 +285,7 @@ private final class NetworkHelperHostAccessListener:
             return
         }
         running = false
+        ownsDescriptor = false
         lock.unlock()
         _ = Darwin.shutdown(descriptor, SHUT_RDWR)
         _ = stopped.wait(timeout: .now() + 2)
@@ -300,12 +327,14 @@ private final class NetworkHelperHostAccessListener:
                     Darwin.close(client)
                     releaseConnection()
                 }
-                guard configureConnectedSocket(client),
-                      let target = try? connectTarget(
-                        socketType: SOCK_STREAM
-                      ) else {
+                guard configureConnectedSocket(client) else { return }
+                if let cluster = binding.clusterTarget {
+                    guard let directory = runtimeDirectoryURL, let node = selectClusterNode(cluster),
+                          let target = try? NetworkHelperHostAccessValidation.handoffTarget(binding: binding, identity: identity, nodeUUID: node) else { return }
+                    try? sendGateway(target, client, directory)
                     return
                 }
+                guard let target = try? connectTarget(socketType: SOCK_STREAM) else { return }
                 defer { Darwin.close(target) }
                 bridgeTCP(client, target)
             }
@@ -473,6 +502,7 @@ private final class NetworkHelperHostAccessListener:
     }
 
     private func connectTarget(socketType: Int32) throws -> Int32 {
+        guard let targetAddress = binding.targetAddress else { throw NetworkHelperError.invalidRequest }
         let target = Darwin.socket(AF_INET, socketType, 0)
         guard target >= 0 else {
             throw NetworkHelperError.bindingUnavailable
@@ -485,7 +515,7 @@ private final class NetworkHelperHostAccessListener:
             throw NetworkHelperError.bindingUnavailable
         }
         var address = try Self.socketAddress(
-            binding.targetAddress,
+            targetAddress,
             port: binding.port
         )
         let result = withUnsafePointer(to: &address) { pointer in
@@ -598,6 +628,15 @@ private final class NetworkHelperHostAccessListener:
         lock.lock()
         activeConnections -= 1
         lock.unlock()
+    }
+
+    private func selectClusterNode(_ target: ProjectClusterServiceTarget) -> UUID? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard running, !target.nodeUUIDs.isEmpty else { return nil }
+        let node = target.nodeUUIDs[nextClusterNode]
+        nextClusterNode = (nextClusterNode + 1) % target.nodeUUIDs.count
+        return node
     }
 
     private var isRunning: Bool {

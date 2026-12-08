@@ -107,6 +107,12 @@ enum ClusterWorkerEventsWire {
         return envelope.reply
     }
 
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerEventsQuery {
+        let query = try ClusterCanonicalWireJSON.decode(ClusterWorkerEventsQuery.self, from: bytes, limit: maximumRequest)
+        try query.validate()
+        return query
+    }
+
     static func serve(on stream: ClusterQUICStream, marker: Data, session: ClusterLinkWorkerSession, handler: Handler) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let operation = await session.authenticatedChallengeUUID, let format = format(for: marker) else {
@@ -118,9 +124,7 @@ enum ClusterWorkerEventsWire {
         guard let payload = try await stream.receiveFrame(maximumPayloadBytes: maximumRequest + requestHeader.count),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let bytes = try tracedBody(payload, header: requestHeader)
-        let query = try JSONDecoder().decode(ClusterWorkerEventsQuery.self, from: bytes)
-        try query.validate()
-        guard try ControlPlaneCanonicalJSON.encode(query) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let query = try decodeRequest(bytes)
         let handoff = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         let envelope = Envelope(request: query, workerRelease: HostwrightIdentity.version, reply: try await handler(query, handoff, operation))
         try envelope.validate(for: query)

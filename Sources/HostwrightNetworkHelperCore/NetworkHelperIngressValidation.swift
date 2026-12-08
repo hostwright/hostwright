@@ -4,9 +4,10 @@ import HostwrightNetworking
 
 enum NetworkHelperIngressValidation {
   static let maximumBackendsPerRoute = 256
+  static let allowedMethods: Set<String> = ["DELETE", "GET", "HEAD", "OPTIONS", "PATCH", "POST", "PUT"]
 
   static func validated(
-    _ listeners: [ProjectIngressListenerBinding]
+    _ listeners: [ProjectIngressListenerBinding], projectUUID: String? = nil
   ) throws -> [ProjectIngressListenerBinding] {
     guard listeners.count <= HostwrightIngressListener.maximumListeners else {
       throw NetworkHelperError.invalidRequest
@@ -82,21 +83,21 @@ enum NetworkHelperIngressValidation {
           !route.methods.isEmpty,
           route.methods.count <= HostwrightIngressRoute.maximumMethods,
           Set(route.methods).count == route.methods.count,
-          !route.targetServiceUUIDs.isEmpty,
+          !route.targetServiceUUIDs.isEmpty || route.clusterTarget != nil,
           route.targetServiceUUIDs.count <= maximumBackendsPerRoute,
           route.targetServiceUUIDs.allSatisfy(
             canonicalUUID
           ),
           Set(route.targetServiceUUIDs).count == route.targetServiceUUIDs.count,
           (1...65_535).contains(route.targetPort),
-          route.backends.count <= maximumBackendsPerRoute
+          route.backends.count + (route.clusterTarget?.nodeUUIDs.count ?? 0) <= maximumBackendsPerRoute
         else {
           throw NetworkHelperError.invalidRequest
         }
-        let allowedMethods: Set<String> = [
-          "DELETE", "GET", "HEAD", "OPTIONS",
-          "PATCH", "POST", "PUT",
-        ]
+        if let target = route.clusterTarget {
+          guard target.isCanonical, target.projectUUID.uuidString.lowercased() == projectUUID,
+                target.serviceName == route.targetServiceName else { throw NetworkHelperError.invalidRequest }
+        }
         guard Set(route.methods).isSubset(of: allowedMethods),
           route.protocolName != .websocket || route.methods == ["GET"]
         else {
@@ -136,7 +137,8 @@ enum NetworkHelperIngressValidation {
             targetServiceUUIDs:
               route.targetServiceUUIDs,
             targetPort: route.targetPort,
-            backends: route.backends
+            backends: route.backends,
+            clusterTarget: route.clusterTarget
           )
         )
       }
@@ -245,7 +247,7 @@ enum NetworkHelperIngressValidation {
     }
   }
 
-  private static func validPathPrefix(_ value: String) -> Bool {
+  static func validPathPrefix(_ value: String) -> Bool {
     if value == "/" { return true }
     guard value.hasPrefix("/"),
       value.utf8.count <= 1_024,

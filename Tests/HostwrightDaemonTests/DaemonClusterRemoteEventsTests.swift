@@ -173,6 +173,24 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 let export = try controlAudit.exportVerified()
                 return try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
             }
+            do {
+                try await collector.importPage(delayed, query: delayedQuery, from: retired, deadline: .now - .seconds(1))
+                XCTFail("An event page must not be imported after its deadline.")
+            } catch let error as ClusterQUICLinkError {
+                XCTAssertEqual(error, .timedOut)
+            }
+            XCTAssertEqual(try persisted.cursor(node: worker.workerID, authority: authority,
+                                                serverSHA256: first.worker.certificateSHA256), cursor)
+            let rejectedImport = try XCTUnwrap(verifiedControlRecords().first {
+                $0.requestID == delayedQuery.requestUUID.uuidString.lowercased()
+            })
+            let preparedImport = try XCTUnwrap(JSONDecoder().decode(AuditExportBundle.self, from: workerAudit.exportVerified())
+                .records.map(\.record).first { $0.requestID == rejectedImport.requestID })
+            XCTAssertEqual(rejectedImport.outcome, "unconfirmed")
+            XCTAssertEqual(rejectedImport.operationRef, preparedImport.operationRef)
+            XCTAssertEqual(rejectedImport.target, preparedImport.target)
+            XCTAssertEqual(rejectedImport.payloadDigest, preparedImport.payloadDigest)
+
             let beforeLeafChange = try verifiedControlRecords()
             func setEnrolledLeaf(_ fingerprint: String) throws {
                 try control.withValidatedConnection {

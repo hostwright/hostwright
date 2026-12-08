@@ -48,8 +48,7 @@ enum DaemonClusterReplicaExec {
             return result
         } catch {
             try? repository.finish(request: request, succeeded: false, timestamp: timestamp.string(from: Date()))
-            try entry.record(.failed, subject: subject, using: audit)
-            throw error
+            try await entry.fail(error, subject: subject, using: audit)
         }
     }
 }

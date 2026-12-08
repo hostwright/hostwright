@@ -407,6 +407,31 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                 XCTAssertEqual(error, .unauthorizedPeer)
             }
             XCTAssertEqual(adapter.logReads.withLock { $0 }, initialLogReads)
+
+            let exec = ClusterWorkerReplicaExecQuery(target: query.target, arguments: ["/bin/echo", "audit fixture"])
+            let cancelledAudit = ClusterReadAuditHook(trail: audit) { event in
+                if event.reasonCode == "cluster.exec.accepted" { withUnsafeCurrentTask { $0?.cancel() } }
+            }
+            let cancelledExec = Task {
+                try await DaemonClusterReplicaExec.workerExecute(exec, authority: worker, collector: reader, store: store,
+                    audit: cancelledAudit, commandRunner: { _, _, _ in
+                        XCTFail("A cancelled command reached the runtime.")
+                        throw CancellationError()
+                    }, authorize: {})
+            }
+            do {
+                _ = try await cancelledExec.value
+                XCTFail("A cancelled replica command returned a result.")
+            } catch {
+                XCTAssertTrue(error is CancellationError)
+            }
+            let export = try audit.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+            let attempts = try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+                .filter { $0.reasonCode.hasPrefix("cluster.exec.") }
+            XCTAssertEqual(attempts.map(\.outcome), ["accepted", "failed"])
+            XCTAssertEqual(Set(attempts.compactMap(\.requestID)), [exec.target.requestUUID.uuidString.lowercased()])
+            XCTAssertEqual(Set(attempts.compactMap(\.operationRef)), [operation.uuidString.lowercased()])
         }
 
         if usesConfiguredName && !hasReadinessProbe {

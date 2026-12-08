@@ -73,21 +73,38 @@ struct DaemonClusterRemoteEvents: Sendable {
                     try requireEnrolledWorker(link)
                 }
             } catch {
-                let recordUnconfirmed: @Sendable () throws -> Void = { [auditRecorder] in
-                    try Self.recordRead(query, operation: link.session.clusterOperationUUID, control: authority.controlNodeUUID,
-                                        side: .control, command: "event-read", outcome: "unconfirmed", recorder: auditRecorder)
-                }
-                if Task.isCancelled || error is CancellationError {
-                    try await ClusterExecutionWireAudit.recordTerminal(recordUnconfirmed)
-                    throw CancellationError()
-                }
-                try recordUnconfirmed()
-                throw error
+                try await failRead(query, from: link, error: error)
             }
-            try accept(reply, after: cursor, from: link, deadline: deadline, query: query)
+            try await importPage(reply, query: query, from: link, deadline: deadline)
             guard case .page(let page) = reply, page.moreAvailable else { return }
             cursor = page.nextCursor
         }
+    }
+
+    func importPage(
+        _ reply: ClusterWorkerEventsReply, query: ClusterWorkerEventsQuery, from link: DaemonClusterControlLinks.Link,
+        deadline: ContinuousClock.Instant
+    ) async throws {
+        do {
+            try accept(reply, after: query.after, from: link, deadline: deadline, query: query)
+        } catch {
+            try await failRead(query, from: link, error: error)
+        }
+    }
+
+    private func failRead(
+        _ query: ClusterWorkerEventsQuery, from link: DaemonClusterControlLinks.Link, error: any Error
+    ) async throws -> Never {
+        let recordUnconfirmed: @Sendable () throws -> Void = { [auditRecorder] in
+            try Self.recordRead(query, operation: link.session.clusterOperationUUID, control: link.authority.controlNodeUUID,
+                                side: .control, command: "event-read", outcome: "unconfirmed", recorder: auditRecorder)
+        }
+        if Task.isCancelled || error is CancellationError {
+            try await ClusterExecutionWireAudit.recordTerminal(recordUnconfirmed)
+            throw CancellationError()
+        }
+        try recordUnconfirmed()
+        throw error
     }
 
     func accept(_ reply: ClusterWorkerEventsReply, after cursor: String?, from link: DaemonClusterControlLinks.Link,

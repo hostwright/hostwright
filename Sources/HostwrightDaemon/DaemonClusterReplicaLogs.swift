@@ -52,6 +52,12 @@ struct DaemonClusterReplicaAudit: Sendable {
             outcome: phase.rawValue, reasonCode: "cluster.\(verb).\(phase.rawValue)", planRef: planRef,
             operationRef: operation, payloadDigest: digest, deduplicationKey: "cluster:\(verb):\(request):\(phase.rawValue)"))
     }
+
+    func fail(_ error: any Error, subject: String, using audit: any ControlSecurityAuditRecording) async throws -> Never {
+        try await ClusterExecutionWireAudit.recordTerminal { try record(.failed, subject: subject, using: audit) }
+        try Task.checkCancellation()
+        throw error
+    }
 }
 
 struct DaemonClusterReplicaLogs: Sendable {
@@ -132,8 +138,7 @@ struct DaemonClusterReplicaLogs: Sendable {
                 try requireBinding()
                 try entry.record(.init(logs), subject: subject, using: audit)
             } catch {
-                try entry.record(.failed, subject: subject, using: audit)
-                throw error
+                try await entry.fail(error, subject: subject, using: audit)
             }
         } else {
             logs = try await readWorker(query, selected: selected, entry: entry, subject: subject, requireBinding: requireBinding)
@@ -178,8 +183,7 @@ struct DaemonClusterReplicaLogs: Sendable {
             try requireLink()
             return logs
         } catch {
-            try entry.record(.failed, subject: subject, using: audit)
-            throw error
+            try await entry.fail(error, subject: subject, using: audit)
         }
 
     }
@@ -225,8 +229,7 @@ struct DaemonClusterReplicaLogs: Sendable {
             try entry.record(.init(read), subject: subject, using: audit)
             try authorize()
         } catch {
-            try entry.record(.failed, subject: subject, using: audit)
-            throw error
+            try await entry.fail(error, subject: subject, using: audit)
         }
         return read
     }
@@ -289,8 +292,7 @@ extension DaemonClusterReplicaLogs {
             }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
             try requireLink()
         } catch {
-            try entry.record(.failed, subject: subject, using: audit)
-            throw error
+            try await entry.fail(error, subject: subject, using: audit)
         }
         if options.output == .json {
             let page = ExecPage(projectUUID: target.projectUUID, placementID: target.placementID, nodeUUID: target.nodeUUID,

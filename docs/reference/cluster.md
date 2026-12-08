@@ -339,7 +339,13 @@ Cluster Up sends each worker the declared TCP service ports and their planned
 replica placements. The receiving worker verifies the project, receiving node,
 ports, and placements against the canonical manifest and placement map. A
 cross-node preview refuses overlapping gateway ports for different services,
-overlaps with local host-access bindings, and published UDP ports.
+overlaps with local host-access bindings, and published UDP ports. Preview
+also checks the helper's limit of 4,096 combined gateway and local host-access
+listeners per project per node. Project gateway listeners use TCP ports
+1024–65535. A cross-node preview refuses published TCP ports below 1024
+unless each is the target of an ingress route. Use the ingress listener
+to reach those ports. Separate ingress routes can target the same container
+port on different services.
 
 For a confirmed Up, the control daemon publishes ready replicas on the control
 Mac and other workers over each enrolled worker link. Worker CoreDNS refreshes
@@ -350,6 +356,12 @@ assignment, declared TCP port, current native instance, and owned network
 before opening the service connection.
 Withdrawal, expiry, or link replacement closes admission for new gateway
 connections until a fresh update matches the current assignment.
+
+Ingress on the control Mac and enrolled workers distributes connections
+across remote replicas, including replicas on the same node. The helper waits
+for the daemon to connect before sending the HTTP request. If a replica
+doesn't connect, the daemon can try another within the same deadline. POST
+retries are limited to connection failures before any request bytes are sent.
 
 ## Delegate image verification
 

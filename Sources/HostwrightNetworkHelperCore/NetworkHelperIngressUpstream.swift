@@ -40,29 +40,37 @@ extension NetworkHelperIngressListener {
             let dns = UUID(uuidString: identity.dnsUUID), let fence = UUID(uuidString: identity.fencingToken) else {
         throw NetworkHelperError.bindingUnavailable
       }
+      let deadline = NetworkHelperConnectionHandler.monotonicMilliseconds() + timeoutMilliseconds
       let target = try NetworkHelperSocketHandoffTarget(
         projectUUID: cluster.projectUUID, assignmentUUID: cluster.assignmentUUID, nodeUUID: node,
         serviceName: cluster.serviceName, port: port, socketKind: .ingressUpstream,
         ingress: .init(dnsUUID: dns, generation: identity.generation, fencingToken: fence, listenerName: snapshot.binding.name,
-                       hostname: route.hostname, pathPrefix: route.pathPrefix, protocolName: route.protocolName, method: method)
+                       hostname: route.hostname, pathPrefix: route.pathPrefix, protocolName: route.protocolName, method: method,
+                       waitsForConnection: true, connectionDeadlineMilliseconds: deadline)
       )
-      return try connectRemote(target, client: client, handoff: handoff, timeoutMilliseconds: timeoutMilliseconds)
+      return try connectRemote(target, client: client, handoff: handoff, deadline: deadline)
     }
   }
 
   private func connectRemote(
-    _ target: NetworkHelperSocketHandoffTarget, client: Int32, handoff: NetworkHelperIngressHandoff, timeoutMilliseconds: Int64
+    _ target: NetworkHelperSocketHandoffTarget, client: Int32, handoff: NetworkHelperIngressHandoff, deadline: Int64
   ) throws -> Int32 {
     var pair: [Int32] = [-1, -1]
     guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &pair) == 0 else { throw NetworkHelperError.bindingUnavailable }
     let local = pair[0], receiver = pair[1]
-    defer { Darwin.close(receiver) }
     guard Self.configure(local), Self.configure(receiver), trackUpstream(local, client: client) else {
       Darwin.close(local)
+      Darwin.close(receiver)
       throw NetworkHelperError.bindingUnavailable
     }
     do {
-      try handoff.send(target, receiver, handoff.directory, timeoutMilliseconds)
+      do {
+        defer { Darwin.close(receiver) }
+        let remaining = deadline - NetworkHelperConnectionHandler.monotonicMilliseconds()
+        guard remaining > 0 else { throw NetworkHelperSocketHandoffError.timedOut }
+        try handoff.send(target, receiver, handoff.directory, remaining)
+      }
+      try NetworkHelperSocketHandoff.waitForIngressConnection(on: local, by: deadline)
       return local
     } catch {
       closeTrackedDescriptor(local, client: client)

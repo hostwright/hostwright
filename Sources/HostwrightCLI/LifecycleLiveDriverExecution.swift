@@ -189,9 +189,9 @@ extension LifecycleLiveDriver {
         let projectDNSRuntime: LiveProjectDNSRuntimeDriver?
         let projectDNSReconciliation:
             ProjectDNSLifecycleReconciliationResult?
-        let ingressTargets: ControlIngressTargets?
-        if compiled.plan.command == .up, let cluster, case .control = cluster.authority, !preparation.ingress.isEmpty {
-            ingressTargets = try ControlIngressTargets(assignment: cluster.assignment, ready: [])
+        let ingressTargets: ClusterIngressTargets?
+        if compiled.plan.command == .up, let cluster, !preparation.ingress.isEmpty {
+            ingressTargets = try ClusterIngressTargets(assignment: cluster.assignment, ready: [])
         } else {
             ingressTargets = nil
         }

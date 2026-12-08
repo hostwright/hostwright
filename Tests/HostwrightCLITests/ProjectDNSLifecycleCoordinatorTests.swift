@@ -353,13 +353,22 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
     }
 
     func testControlIngressBootstrapsRemoteOnlyRouteAndRefreshesExactReadyTargets() async throws {
+        try await exerciseClusterIngressProjection(onControl: true)
+    }
+
+    func testWorkerIngressBootstrapsRemoteOnlyRouteAndRefreshesExactReadyTargets() async throws {
+        try await exerciseClusterIngressProjection(onControl: false)
+    }
+
+    private func exerciseClusterIngressProjection(onControl: Bool) async throws {
         let fixture = try makeDNSFixture(ingress: true, ingressService: "remote")
         defer { fixture.cleanup() }
         let project = try XCTUnwrap(UUID(uuidString: fixture.preparation.projectResourceUUID))
-        let control = UUID(), worker = UUID(), unavailable = UUID()
+        let source = UUID(), worker = UUID(), unavailable = UUID()
+        let control = onControl ? source : unavailable
         let readyReplica = ClusterReplicaPlacement(serviceName: "remote", replicaIndex: 0, nodeUUID: worker, epoch: 1)
         let placement = ClusterPlacementMap(projectUUID: project, replicas: [
-            .init(serviceName: "api", replicaIndex: 0, nodeUUID: control, epoch: 1),
+            .init(serviceName: "api", replicaIndex: 0, nodeUUID: source, epoch: 1),
             readyReplica, .init(serviceName: "remote", replicaIndex: 1, nodeUUID: unavailable, epoch: 1),
         ])
         let requested = HostwrightResourceSet(cpus: 1, memory: "256MiB")
@@ -377,11 +386,11 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
         let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
             fencingToken: UUID(), inputs: inputs)
         let binding = try offer.confirmed(nodePlanSHA256: dnsTestDigest("d"))
-        let assignment = ClusterAcceptedAssignment(binding: binding, inputs: inputs, nodeUUID: control,
+        let assignment = ClusterAcceptedAssignment(binding: binding, inputs: inputs, nodeUUID: source,
             controlNodeUUID: control, clusterOperationUUID: UUID())
-        let holding = try ControlIngressTargets(assignment: assignment, ready: [])
+        let holding = try ClusterIngressTargets(assignment: assignment, ready: [])
         let readyID = try XCTUnwrap(UUID(uuidString: readyReplica.placementID(projectUUID: project)))
-        let ready = try ControlIngressTargets(assignment: assignment, ready: [readyID, UUID()])
+        let ready = try ClusterIngressTargets(assignment: assignment, ready: [readyID, UUID()])
         XCTAssertNil(ready.target(service: "remote", port: 8081))
 
         _ = try await ProjectDNSLifecycleCoordinator.reconcile(

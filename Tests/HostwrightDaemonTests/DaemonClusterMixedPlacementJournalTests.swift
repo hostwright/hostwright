@@ -4,7 +4,7 @@ import Foundation
 import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightManifest
-import HostwrightNetworkHelperCore
+@testable import HostwrightNetworkHelperCore
 import HostwrightReconciler
 import HostwrightScheduler
 import Synchronization
@@ -266,6 +266,17 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
                 """, bindings: [.text(UUID().uuidString.lowercased()), .text(projectUUID), .text(dnsID), .text(fence),
                     .text(address), .text(digest), .text(digest), .text(groupID), .text(stamp), .text(stamp)])
         }
+        try reopenedStore.withValidatedConnection { connection in
+            try connection.run("UPDATE network_port_reservations SET container_port = 8081 WHERE resource_uuid = ?",
+                               bindings: [.text(dnsID)])
+        }
+        XCTAssertThrowsError(try gateway.requireRoute(target)) {
+            XCTAssertEqual($0 as? NetworkHelperSocketHandoffError, .refused)
+        }
+        try reopenedStore.withValidatedConnection { connection in
+            try connection.run("UPDATE network_port_reservations SET container_port = 8080 WHERE resource_uuid = ?",
+                               bindings: [.text(dnsID)])
+        }
         let route = try gateway.requireRoute(target)
         XCTAssertEqual(route.binding, remote)
         XCTAssertEqual(route.operation, operation)
@@ -281,7 +292,7 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
                       serviceName: "web", port: 8080, socketKind: .ingressUpstream,
                       ingress: .init(dnsUUID: dns, generation: generation, fencingToken: local.fencingToken,
                                      listenerName: "route", hostname: "web.hostwright.internal", pathPrefix: "/remote",
-                                     protocolName: .http, method: method))
+                                     protocolName: .http, method: method, waitsForConnection: true))
         }
         let ingressTarget = try ingress()
         XCTAssertEqual(try gateway.requireRoute(ingressTarget), route)
@@ -402,24 +413,20 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
 
             var sockets = [Int32](repeating: -1, count: 2)
             guard Darwin.socketpair(AF_UNIX, SOCK_STREAM, 0, &sockets) == 0 else { throw POSIXError(.EIO) }
-            let client = sockets[0], accepted = sockets[1]
-            defer {
-                Darwin.close(client)
-                Darwin.close(accepted)
-            }
+            let client = sockets[0]
+            let accepted = NetworkHelperReceivedSocket(target: target, descriptor: sockets[1])
+            defer { Darwin.close(client) }
             var noSignal: Int32 = 1
             var receiveTimeout = timeval(tv_sec: 5, tv_usec: 0)
             guard setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSignal, socklen_t(MemoryLayout<Int32>.size)) == 0,
                   setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
                 throw POSIXError(.EIO)
             }
-            let local = try DaemonClusterServiceSocket.duplicateAcceptedSocket(accepted)
-            let connection = try await gateway.requireRoute(target)
-                .open(serviceName: target.serviceName, port: target.port, client: gateway.services, timeout: timeout,
-                      authorize: authorize)
-            defer { connection.cancel() }
-            let forwarding = Task { try await connection.forward(local) }
+            let forwarding = Task { try await gateway.forward(accepted) }
             defer { forwarding.cancel() }
+            try NetworkHelperSocketHandoff.waitForIngressConnection(
+                on: client, by: NetworkHelperConnectionHandler.monotonicMilliseconds() + 5_000
+            )
             XCTAssertEqual(try receive(banner.count, from: client), banner)
             let written = payload.withUnsafeBytes { Darwin.send(client, $0.baseAddress, $0.count, 0) }
             XCTAssertEqual(written, payload.count)

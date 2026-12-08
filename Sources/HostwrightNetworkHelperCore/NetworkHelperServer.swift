@@ -687,7 +687,7 @@ enum NetworkHelperConnectionHandler {
         ))
     }
 
-    private static func readExact(
+    static func readExact(
         descriptor: Int32,
         byteCount: Int,
         deadlineMilliseconds: Int64

@@ -39,9 +39,7 @@ package struct ClusterWorkerProjectDNS: Sendable {
             }
             let manifest = try ManifestValidator.validated(current.inputs.canonicalManifest)
             let placement = try ClusterSupersededStopPlan.placementMap(current.inputs, project: current.binding.projectUUID)
-            let exposed = Set(manifest.services.filter { service in
-                service.publishedPorts.contains { $0.protocolName == .tcp && $0.containerPortRange.upperBound >= 1_024 }
-            }.map(\.name))
+            let exposed = ClusterGatewayPlacementValidation.readinessServices(in: manifest)
             guard placement.replicas.contains(where: {
                 $0.nodeUUID != current.nodeUUID && exposed.contains($0.serviceName)
             }) else { return true }
@@ -58,18 +56,26 @@ package struct ClusterWorkerProjectDNS: Sendable {
             }
 
             let runtime = try LiveProjectDNSRuntimeDriver(adapter: environment.runtimeAdapterForProvider(prepared.providerID))
+            let gatewayServices = Set(manifest.services.filter {
+                !ClusterGatewayPlacementValidation.gatewayTCPPortRanges(for: $0).isEmpty
+            }.map(\.name))
+            let gatewayReady = readyPlacements.intersection(placement.replicas.compactMap { replica -> UUID? in
+                guard replica.nodeUUID != current.nodeUUID, gatewayServices.contains(replica.serviceName) else { return nil }
+                return UUID(uuidString: replica.placementID(projectUUID: current.binding.projectUUID))
+            })
             let bindings: [ProjectDNSHostAccessBinding]
-            if readyPlacements.isEmpty {
+            if gatewayReady.isEmpty {
                 bindings = []
             } else {
                 let gateway = try await ControlGatewayDNSBindings.currentGateway(preparation: prepared, inventory: runtime.inventory(), store: store)
                 bindings = try ControlGatewayDNSBindings.make(manifest: manifest, placement: placement, source: current.nodeUUID,
-                    assignment: current.binding.assignmentUUID, ready: readyPlacements, address: gateway.address, subnet: gateway.subnet)
+                    assignment: current.binding.assignmentUUID, ready: gatewayReady, address: gateway.address, subnet: gateway.subnet)
             }
             let helper = try LiveProjectDNSHelperDriver(environment: environment, stateDatabasePath: store.path)
             try await ProjectDNSLifecycleCoordinator.refresh(
                 preparation: prepared, observedState: prepared.observedState, planSHA256: plan.planSHA256, store: store,
-                helper: helper, runtime: runtime, gatewayBindings: bindings, authorize: authorize
+                helper: helper, runtime: runtime, gatewayBindings: bindings,
+                ingressTargets: ClusterIngressTargets(assignment: current, ready: readyPlacements), authorize: authorize
             )
             return true
         }

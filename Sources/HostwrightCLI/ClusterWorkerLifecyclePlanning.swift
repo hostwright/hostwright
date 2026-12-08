@@ -308,9 +308,9 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             let runtime = try LiveProjectDNSRuntimeDriver(adapter: environment.runtimeAdapterForProvider(preparation.providerID))
             let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
             let placement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: project)
-            let ingressTargets = try ControlIngressTargets(assignment: assignment, ready: ready)
+            let ingressTargets = try ClusterIngressTargets(assignment: assignment, ready: ready)
             let gatewayServices = Set(manifest.services.filter { service in
-                service.publishedPorts.contains { $0.protocolName == .tcp && $0.containerPortRange.upperBound >= 1_024 }
+                !ClusterGatewayPlacementValidation.gatewayTCPPortRanges(for: service).isEmpty
             }.map(\.name))
             let readyGateway = ready.intersection(placement.replicas.compactMap { replica -> UUID? in
                 guard replica.nodeUUID != localNode, gatewayServices.contains(replica.serviceName) else { return nil }

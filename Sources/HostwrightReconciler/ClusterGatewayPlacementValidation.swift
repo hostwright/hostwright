@@ -4,16 +4,24 @@ import HostwrightNetworking
 import HostwrightState
 
 package enum ClusterGatewayPlacementValidation {
+    private static let minimumGatewayTCPPort = 1_024
+
     package enum Refusal: Error, CustomStringConvertible {
         case crossNodeUDP(service: String)
+        case unsupportedGatewayPort(service: String, port: Int)
         case conflictingPort(node: UUID, port: Int, first: String, second: String)
+        case listenerLimit(node: UUID)
 
         package var description: String {
             switch self {
             case .crossNodeUDP(let service):
                 "Service '\(service)' publishes UDP in a cross-node project."
+            case .unsupportedGatewayPort(let service, let port):
+                "Service '\(service)' publishes TCP port \(port) without an ingress route. Cross-node gateway ports start at \(minimumGatewayTCPPort)."
             case .conflictingPort(let node, let port, let first, let second):
                 "Gateway TCP port \(port) on node \(node.uuidString.lowercased()) is shared by '\(first)' and '\(second)'."
+            case .listenerLimit(let node):
+                "Node \(node.uuidString.lowercased()) exceeds the \(ProjectDNSHostAccessBinding.maximumBindings) project listener limit."
             }
         }
     }
@@ -48,22 +56,48 @@ package enum ClusterGatewayPlacementValidation {
         if let service = services.first(where: { $0.publishedPorts.contains { $0.protocolName == .udp } }) {
             throw Refusal.crossNodeUDP(service: service.name)
         }
-        let routesByService = tcpTargetRanges(manifest)
+        let ingressByService = Dictionary(grouping: manifest.ingress.values.flatMap(\.routes), by: \.targetService)
+        for service in services where placements[service.name] != nil {
+            let ingressPorts = Set(ingressByService[service.name, default: []].map(\.targetPort))
+            let firstUnsupported = service.publishedPorts.compactMap { mapping -> Int? in
+                let ports = mapping.containerPortRange
+                let lastUnsupported = min(ports.upperBound, minimumGatewayTCPPort - 1)
+                guard mapping.protocolName == .tcp, ports.lowerBound <= lastUnsupported else { return nil }
+                return (ports.lowerBound...lastUnsupported).first { !ingressPorts.contains($0) }
+            }.min()
+            if let firstUnsupported {
+                throw Refusal.unsupportedGatewayPort(service: service.name, port: firstUnsupported)
+            }
+        }
+        let limit = ProjectDNSHostAccessBinding.maximumBindings
+        let serviceRoutes = services.map { service in
+            let ranges = gatewayTCPPortRanges(for: service)
+            let count = gatewayTCPPorts(in: ranges, upTo: limit)?.count ?? limit + 1
+            return (service, ranges, count)
+        }
 
         for node in nodes.sorted(by: { $0.uuidString < $1.uuidString }) {
             var routes: [Route] = []
-            for service in services {
+            var gatewayCount = 0
+            var localBindings = Set<String>()
+            for (service, gatewayPorts, portCount) in serviceRoutes {
                 let serviceNodes = placements[service.name, default: []]
                 if serviceNodes.contains(where: { $0 != node }) {
-                    routes.append(contentsOf: routesByService[service.name, default: []].map { Route(ports: $0, target: service.name) })
+                    gatewayCount += portCount
+                    routes.append(contentsOf: gatewayPorts.map { Route(ports: $0, target: service.name) })
                 }
                 if serviceNodes.contains(node) {
-                    for binding in service.hostAccess where binding.protocolName == .tcp {
-                        routes.append(Route(ports: binding.port...binding.port,
-                            target: "hostAccess \(HostwrightHostAccessPolicy.endpointIdentity(binding))"))
+                    let network = service.networks.first?.network ?? ""
+                    for binding in service.hostAccess {
+                        let identity = HostwrightHostAccessPolicy.endpointIdentity(binding)
+                        localBindings.insert("\(network)/\(identity)")
+                        if binding.protocolName == .tcp {
+                            routes.append(Route(ports: binding.port...binding.port, target: "hostAccess \(identity)"))
+                        }
                     }
                 }
             }
+            guard gatewayCount + localBindings.count <= limit else { throw Refusal.listenerLimit(node: node) }
             var longest: Route?
             for route in routes.sorted(by: { ($0.ports.lowerBound, $0.target) < ($1.ports.lowerBound, $1.target) }) {
                 if let prior = longest, prior.ports.contains(route.ports.lowerBound), prior.target != route.target {
@@ -72,6 +106,33 @@ package enum ClusterGatewayPlacementValidation {
                 if longest.map({ $0.ports.upperBound < route.ports.upperBound }) ?? true { longest = route }
             }
         }
+    }
+
+    package static func gatewayTCPPortRanges(for service: HostwrightService) -> [ClosedRange<Int>] {
+        service.publishedPorts.compactMap { mapping in
+            let ports = mapping.containerPortRange
+            let first = max(minimumGatewayTCPPort, ports.lowerBound)
+            guard mapping.protocolName == .tcp, first <= ports.upperBound else { return nil }
+            return first...ports.upperBound
+        }
+    }
+
+    package static func gatewayTCPPorts(in ranges: [ClosedRange<Int>], upTo limit: Int) -> [Int]? {
+        guard limit >= 0 else { return nil }
+        var ports: [Int] = []
+        for range in ranges.sorted(by: { $0.lowerBound < $1.lowerBound }) {
+            let start = max((ports.last ?? 0) + 1, range.lowerBound)
+            guard start <= range.upperBound else { continue }
+            guard range.upperBound - start + 1 <= limit - ports.count else { return nil }
+            ports.append(contentsOf: start...range.upperBound)
+        }
+        return ports
+    }
+
+    package static func readinessServices(in manifest: HostwrightManifest) -> Set<String> {
+        let gateway = manifest.services.filter { !gatewayTCPPortRanges(for: $0).isEmpty }.map(\.name)
+        let ingress = manifest.ingress.values.flatMap { $0.routes.map(\.targetService) }
+        return Set(gateway).union(ingress)
     }
 
     static func permitsServiceStream(

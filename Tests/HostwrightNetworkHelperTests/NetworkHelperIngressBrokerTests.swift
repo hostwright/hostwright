@@ -62,6 +62,7 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
               ingress.protocolName == .http, ingress.method == "GET" else { throw NetworkHelperSocketHandoffError.invalidTarget }
       }
       let socket = try XCTUnwrap(queue.pop())
+      try socket.confirmIngressConnection()
       try await socket.withDescriptor { descriptor in
         guard waitForReadable(descriptor, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
         let request = String(decoding: receiveUntilHeaders(descriptor), as: UTF8.self)
@@ -84,6 +85,64 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
     XCTAssertFalse(waitForReadable(listener, milliseconds: 0))
     let foreign = ProjectClusterServiceTarget(projectUUID: UUID(), assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [node])
     XCTAssertThrowsError(try broker.apply(identity: identity, bindings: [binding(port: port, backendPort: backend.port, clusterTarget: foreign)]))
+  }
+
+  func testRemoteIngressCanTryAnotherNodeBeforeSendingAPost() async throws {
+    let directory = try RuntimeSocketFixture()
+    defer { directory.remove() }
+    let runtime = directory.directory
+    let identity = identity()
+    let project = try XCTUnwrap(UUID(uuidString: identity.projectUUID))
+    let nodes = [
+      try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000001")),
+      try XCTUnwrap(UUID(uuidString: "00000000-0000-4000-8000-000000000002")),
+    ]
+    let remote = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: UUID(), serviceName: "api", nodeUUIDs: Set(nodes))
+    let broker = NetworkHelperIngressBroker(runtimeDirectoryURL: runtime.directoryURL) { target, descriptor, _, timeout in
+      try runtime.withConnectedSocket(timeoutMilliseconds: Int32(timeout)) { channel in
+        try sendLocal(target, dataDescriptor: descriptor, to: channel)
+      }
+    }
+    let port = try availablePort()
+    _ = try broker.apply(identity: identity, bindings: [
+      binding(port: port, backendPort: 8080, backends: [], clusterTarget: remote, methods: ["POST"]),
+    ])
+    defer { broker.remove(identity: identity) }
+
+    let listener = directory.listener.descriptor
+    let queue = NetworkHelperSocketHandoffQueue()
+    let receiver = Task.detached {
+      for (index, node) in nodes.enumerated() {
+        guard waitForReadable(listener, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
+        let channel = Darwin.accept(listener, nil, nil)
+        guard channel >= 0 else { throw NetworkHelperError.ioFailure }
+        defer { Darwin.close(channel) }
+        try NetworkHelperSocketHandoff.receive(fromHelper: channel, helperPID: getpid(), into: queue,
+                                               authenticator: localAuthenticator) { target in
+          guard target.nodeUUID == node, target.ingress?.method == "POST" else { throw NetworkHelperError.bindingUnavailable }
+        }
+        let upstream = try XCTUnwrap(queue.pop())
+        try await upstream.withDescriptor { descriptor in
+          if index == 0 {
+            XCTAssertFalse(waitForReadable(descriptor, milliseconds: 100), "POST bytes reached an unconfirmed upstream.")
+            return
+          }
+          try upstream.confirmIngressConnection()
+          guard waitForReadable(descriptor, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
+          let header = String(decoding: receiveUntilHeaders(descriptor), as: UTF8.self)
+          XCTAssertTrue(header.hasPrefix("POST /v1 HTTP/1.1\r\n"))
+          let response = scopedIngressResponse("remote")
+          guard response.withCString({ Darwin.send(descriptor, $0, response.utf8.count, 0) }) == response.utf8.count else {
+            throw NetworkHelperError.ioFailure
+          }
+        }
+      }
+    }
+    let wire = "POST /v1 HTTP/1.1\r\nHost: api.internal\r\nContent-Length: 0\r\n\r\n"
+    let response = Result { try request(port: port, request: wire) }
+    try await receiver.value
+    XCTAssertTrue(try response.get().hasSuffix("\r\n\r\nremote"))
+    XCTAssertEqual(broker.accessLog(identity: identity).map(\.outcome), [.forwarded])
   }
 
   func testRemoteIngressHandoffCarriesWebSocketUpgradeAndFrame() async throws {
@@ -120,6 +179,7 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
         }
       }
       let upstream = try XCTUnwrap(queue.pop())
+      try upstream.confirmIngressConnection()
       try await upstream.withDescriptor { descriptor in
         guard waitForReadable(descriptor, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
         let header = String(decoding: receiveUntilHeaders(descriptor), as: UTF8.self)
@@ -1794,7 +1854,8 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
     backends: [ProjectIngressBackend]? = nil,
     protocolName: HostwrightIngressRouteProtocol = .http,
     certificate: String? = nil,
-    clusterTarget: ProjectClusterServiceTarget? = nil
+    clusterTarget: ProjectClusterServiceTarget? = nil,
+    methods: [String] = ["GET"]
   ) -> ProjectIngressListenerBinding {
     let resolvedBackends =
       backends ?? [
@@ -1814,7 +1875,7 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
         ProjectIngressRouteBinding(
           hostname: "api.internal",
           pathPrefix: "/v1",
-          methods: ["GET"],
+          methods: methods,
           protocolName: protocolName,
           targetServiceName: "api",
           targetServiceUUIDs: [projectUUID],

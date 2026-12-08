@@ -40,9 +40,12 @@ public struct NetworkHelperSocketHandoffTarget: Codable, Equatable, Sendable {
         public let pathPrefix: String
         public let protocolName: HostwrightIngressRouteProtocol
         public let method: String
+        public let waitsForConnection: Bool?
+        public let connectionDeadlineMilliseconds: Int64?
 
         public init(dnsUUID: UUID, generation: Int, fencingToken: UUID, listenerName: String, hostname: String,
-                    pathPrefix: String, protocolName: HostwrightIngressRouteProtocol, method: String) throws {
+                    pathPrefix: String, protocolName: HostwrightIngressRouteProtocol, method: String,
+                    waitsForConnection: Bool? = nil, connectionDeadlineMilliseconds: Int64? = nil) throws {
             self.dnsUUID = dnsUUID
             self.generation = generation
             self.fencingToken = fencingToken
@@ -51,13 +54,16 @@ public struct NetworkHelperSocketHandoffTarget: Codable, Equatable, Sendable {
             self.pathPrefix = pathPrefix
             self.protocolName = protocolName
             self.method = method
+            self.waitsForConnection = waitsForConnection
+            self.connectionDeadlineMilliseconds = connectionDeadlineMilliseconds
             try validate()
         }
 
         fileprivate func validate() throws {
             guard generation > 0, HostwrightNetworkIdentity.isValidManifestName(listenerName),
                   HostwrightHostAccessPolicy.isValidHostname(hostname), NetworkHelperIngressValidation.validPathPrefix(pathPrefix),
-                  NetworkHelperIngressValidation.allowedMethods.contains(method), protocolName != .websocket || method == "GET" else {
+                  NetworkHelperIngressValidation.allowedMethods.contains(method), protocolName != .websocket || method == "GET",
+                  connectionDeadlineMilliseconds.map({ $0 > 0 && waitsForConnection == true }) ?? true else {
                 throw NetworkHelperSocketHandoffError.invalidTarget
             }
         }
@@ -122,6 +128,11 @@ public final class NetworkHelperReceivedSocket: Sendable {
         return try await use(descriptor)
     }
 
+    package func confirmIngressConnection() throws {
+        guard target.ingress?.waitsForConnection == true else { return }
+        try NetworkHelperSocketHandoff.confirmIngressConnection(on: descriptor, for: target)
+    }
+
     package func cancel() { _ = Darwin.shutdown(descriptor, SHUT_RDWR) }
 }
 
@@ -178,6 +189,7 @@ public final class NetworkHelperSocketHandoffQueue: Sendable {
 public enum NetworkHelperSocketHandoff {
     private static let timeoutMilliseconds: Int64 = 5_000
     private static let maximumFrameBytes = 4_096
+    private static let ingressConnected = Data([1])
     public static let socketName = "handoff.sock"
 
     private struct Receipt: Codable {
@@ -299,6 +311,31 @@ public enum NetworkHelperSocketHandoff {
     private static func write<T: Encodable>(_ value: T, to channel: Int32, by deadline: Int64) throws {
         let frame = try NetworkHelperCanonicalJSON.frame(value)
         try NetworkHelperConnectionHandler.writeAll(descriptor: channel, data: frame, deadlineMilliseconds: deadline)
+    }
+
+    private static func connectionDeadline(for target: NetworkHelperSocketHandoffTarget, now: Int64) throws -> Int64 {
+        let limit = now + timeoutMilliseconds
+        let deadline = min(target.ingress?.connectionDeadlineMilliseconds ?? limit, limit)
+        guard deadline > now else { throw NetworkHelperSocketHandoffError.timedOut }
+        return deadline
+    }
+
+    package static func connectionBudget(for target: NetworkHelperSocketHandoffTarget) throws -> Duration {
+        let now = NetworkHelperConnectionHandler.monotonicMilliseconds()
+        return .milliseconds(try connectionDeadline(for: target, now: now) - now)
+    }
+
+    fileprivate static func confirmIngressConnection(on descriptor: Int32, for target: NetworkHelperSocketHandoffTarget) throws {
+        let deadline = try connectionDeadline(for: target, now: NetworkHelperConnectionHandler.monotonicMilliseconds())
+        try NetworkHelperConnectionHandler.writeAll(descriptor: descriptor, data: ingressConnected,
+            deadlineMilliseconds: deadline)
+    }
+
+    static func waitForIngressConnection(on descriptor: Int32, by deadline: Int64) throws {
+        let marker = try NetworkHelperConnectionHandler.readExact(
+            descriptor: descriptor, byteCount: ingressConnected.count, deadlineMilliseconds: deadline
+        )
+        guard marker == ingressConnected else { throw NetworkHelperSocketHandoffError.refused }
     }
 
     private static func configure(_ channel: Int32) throws {

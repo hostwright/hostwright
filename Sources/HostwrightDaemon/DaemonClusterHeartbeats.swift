@@ -717,21 +717,8 @@ enum DaemonClusterHeartbeats {
                         try requireLiveSession()
                         _ = try authorizeSlice(credential.nodeUUID, target.controlRelease, handoff)
                     }
-                    do {
-                        guard target.targetNodeUUID == authority.nodeUUID else {
-                            throw ClusterEnrolledLinkError.unauthorizedPeer
-                        }
-                        return try await DaemonClusterWorkerService.open(request, store: store, authority: authority,
-                                                                         collector: collector, requireLiveSession: authorize)
-                    } catch is CancellationError {
-                        throw CancellationError()
-                    } catch {
-                        try? ClusterWorkerAssignmentJournal(store: store).recordServiceStreamDenial(
-                            binding: target.binding, operation: target.targetNodeUUID == authority.nodeUUID ? target.operationUUID : nil,
-                            authority: authority, requireLiveSession: authorize
-                        )
-                        throw error
-                    }
+                    return try await DaemonClusterWorkerService.open(request, store: store, authority: authority,
+                                                                     collector: collector, requireLiveSession: authorize)
                 }, gatewayReadiness: { update, transport, handoff, requireLiveSession in
                     let authorize: @Sendable () throws -> Void = {
                         try requireLiveSession()

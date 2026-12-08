@@ -32,9 +32,10 @@ struct DaemonClusterServiceRelay: Sendable {
 
     static func open(
         _ request: ClusterServiceRelayWire.Request, on link: ClusterQUICLink,
-        audit: ClusterExecutionWireAudit? = nil, authorize: @escaping @Sendable () throws -> Void
+        audit: ClusterExecutionWireAudit? = nil, timeout: Duration = .seconds(20),
+        authorize: @escaping @Sendable () throws -> Void
     ) async throws -> Opened {
-        try await withQUICTimeout(.seconds(20)) {
+        try await withQUICTimeout(timeout) {
             try authorize()
             var stream: ClusterQUICStream?
             do {

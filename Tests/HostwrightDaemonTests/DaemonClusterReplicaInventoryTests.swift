@@ -42,6 +42,52 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
     }
     #endif
 
+    private func requireServiceDenials(
+        target: ClusterDependencyTarget, binding: ClusterAssignmentBinding, operation: UUID, relaySource: UUID,
+        worker: ClusterWorkerAssignmentAuthority, reader: ClusterAssignedReadinessCollection, store: SQLiteStateStore,
+        adapter: ReplicaReadAdapter
+    ) async throws {
+        let unknownProject = UUID()
+        let foreignBinding = try ClusterAssignmentBinding(
+            assignmentUUID: UUID(), projectUUID: unknownProject, generation: binding.generation,
+            fencingToken: binding.fencingToken, manifestSHA256: binding.manifestSHA256,
+            placementMapSHA256: binding.placementMapSHA256, nodePlanSHA256: binding.nodePlanSHA256)
+        let foreignTarget = try ClusterDependencyTarget(
+            projectUUID: unknownProject, nodeUUID: target.nodeUUID, placementID: target.placementID,
+            placementEpoch: target.placementEpoch, assignmentGeneration: target.assignmentGeneration)
+        let requests = [
+            (target, binding, UUID(), "web", UInt16(8080)),
+            (target, binding, relaySource, "db", UInt16(8080)),
+            (target, binding, relaySource, "web", UInt16(8081)),
+            (foreignTarget, foreignBinding, relaySource, "web", UInt16(8080)),
+        ]
+        let inventoryReads = adapter.inventoryReads.withLock { $0 }
+        for (target, binding, source, service, port) in requests {
+            let request = try ClusterWorkerServiceStreamRequest(
+                sourceNodeUUID: source, target: .init(targetNodeUUID: target.nodeUUID, operationUUID: operation,
+                    binding: binding, targets: [target]),
+                serviceName: service, port: port)
+            do {
+                _ = try await DaemonClusterWorkerService.open(request, store: store, authority: worker,
+                    collector: reader, requireLiveSession: {})
+                XCTFail("A request outside the receiving assignment's L4 scope reached the endpoint.")
+            } catch let error as ClusterAssignmentStateError {
+                XCTAssertTrue(error == .invalidAuthority || error == .staleAssignment)
+            }
+        }
+        XCTAssertEqual(adapter.inventoryReads.withLock { $0 }, inventoryReads)
+        let reopened = SQLiteStateStore(configuration: store.configuration)
+        let denials = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.serviceStreamDenied.rawValue }
+        let payloads = denials.compactMap(ClusterEventPayload.decode)
+        XCTAssertEqual(payloads.count, requests.count)
+        XCTAssertEqual(Set(payloads.map(\.nodeUUID)), [worker.nodeUUID])
+        XCTAssertEqual(payloads.filter { $0.clusterOperationUUID == operation }.count, 3)
+        for denial in denials {
+            let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(denial.payloadJSONRedacted.utf8)) as? [String: String])
+            XCTAssertEqual(Set(payload.keys), ["clusterOperationUUID", "nodeUUID"])
+        }
+    }
+
     private enum DownInventory { case production, recording }
 
     private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
@@ -269,13 +315,8 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                 let endpoint = try await reader.serviceEndpoint(target, binding: binding, operationUUID: operation,
                     sourceNodeUUID: relaySource, serviceName: "web", port: 8080, authority: worker)
                 XCTAssertEqual(endpoint.owner.resourceUUID, resource.uuidString.lowercased())
-                do {
-                    _ = try await reader.serviceEndpoint(target, binding: binding, operationUUID: operation,
-                        sourceNodeUUID: UUID(), serviceName: "web", port: 8080, authority: worker)
-                    XCTFail("A source outside the authenticated project's placement must be denied.")
-                } catch let error as ClusterAssignmentStateError {
-                    XCTAssertEqual(error, .invalidAuthority)
-                }
+                try await requireServiceDenials(target: target, binding: binding, operation: operation, relaySource: relaySource,
+                                                worker: worker, reader: reader, store: store, adapter: adapter)
             }
         } else {
             samples = try await reader.observeControlReplicas([target], expected: XCTUnwrap(controlStatus),

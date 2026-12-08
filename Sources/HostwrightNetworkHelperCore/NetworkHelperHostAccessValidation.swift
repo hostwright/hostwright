@@ -3,12 +3,10 @@ import Foundation
 import HostwrightNetworking
 
 enum NetworkHelperHostAccessValidation {
-    static let maximumBindings = 4_096
-
     static func validated(
         _ bindings: [ProjectDNSHostAccessBinding], projectUUID: String? = nil
     ) throws -> [ProjectDNSHostAccessBinding] {
-        guard bindings.count <= maximumBindings else {
+        guard bindings.count <= ProjectDNSHostAccessBinding.maximumBindings else {
             throw NetworkHelperError.invalidRequest
         }
 

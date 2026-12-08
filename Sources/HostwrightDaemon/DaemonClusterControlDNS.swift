@@ -37,11 +37,7 @@ struct DaemonClusterControlDNS: Sendable {
               entry.options.controlManifestPath != nil, entry.outcomes[authority.controlNodeUUID]?.status == .executed,
               try !journal.hasTeardown(project: project) else { return }
         let manifest = try ManifestValidator.validated(entry.inputs.canonicalManifest)
-        let gatewayServices = Set(manifest.services.filter { service in
-            service.publishedPorts.contains { $0.protocolName == .tcp && $0.containerPortRange.upperBound >= 1_024 }
-        }.map(\.name))
-        let ingressServices = Set(manifest.ingress.values.flatMap { $0.routes.map(\.targetService) })
-        let exposed = gatewayServices.union(ingressServices)
+        let exposed = ClusterGatewayPlacementValidation.readinessServices(in: manifest)
         let placement = try ClusterSupersededStopPlan.placementMap(entry.inputs, project: project)
         let remote = placement.replicas.filter { $0.nodeUUID != authority.controlNodeUUID && exposed.contains($0.serviceName) }
         guard !remote.isEmpty else { return }

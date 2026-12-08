@@ -420,12 +420,31 @@ final class NetworkHelperSocketHandoffTests: XCTestCase {
         }
     }
 
+    func testExpiredIngressDeadlineWithholdsConnectionConfirmation() throws {
+        let pair = try socketPair()
+        defer { Darwin.close(pair.peer) }
+        let deadline = NetworkHelperConnectionHandler.monotonicMilliseconds() - 1
+        let target = try makeTarget(kind: .ingressUpstream, deadline: deadline)
+        let socket = NetworkHelperReceivedSocket(target: target, descriptor: pair.transfer)
+        XCTAssertThrowsError(try NetworkHelperSocketHandoff.connectionBudget(for: target)) {
+            XCTAssertEqual($0 as? NetworkHelperSocketHandoffError, .timedOut)
+        }
+        XCTAssertThrowsError(try socket.confirmIngressConnection()) {
+            XCTAssertEqual($0 as? NetworkHelperSocketHandoffError, .timedOut)
+        }
+        withExtendedLifetime(socket) {
+            var event = pollfd(fd: pair.peer, events: Int16(POLLIN), revents: 0)
+            XCTAssertEqual(Darwin.poll(&event, 1, 0), 0)
+        }
+    }
+
     private func makeTarget(
-        kind: NetworkHelperSocketHandoffTarget.SocketKind = .gatewayTCP
+        kind: NetworkHelperSocketHandoffTarget.SocketKind = .gatewayTCP, deadline: Int64? = nil
     ) throws -> NetworkHelperSocketHandoffTarget {
         let ingress = kind == .ingressUpstream ? try NetworkHelperSocketHandoffTarget.IngressScope(
             dnsUUID: UUID(), generation: 1, fencingToken: UUID(), listenerName: "api", hostname: "api.internal",
-            pathPrefix: "/v1", protocolName: .http, method: "GET"
+            pathPrefix: "/v1", protocolName: .http, method: "GET",
+            waitsForConnection: deadline == nil ? nil : true, connectionDeadlineMilliseconds: deadline
         ) : nil
         return try NetworkHelperSocketHandoffTarget(
             projectUUID: UUID(), assignmentUUID: UUID(), nodeUUID: UUID(), serviceName: "api", port: 8080,

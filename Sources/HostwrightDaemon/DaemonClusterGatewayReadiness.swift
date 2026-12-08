@@ -66,9 +66,7 @@ struct DaemonClusterGatewayReadiness: Sendable {
         guard let operation = try journal.projectStatus(project: project, authority: authority), operation.operationKind == "up" else { return }
         let placement = try ClusterSupersededStopPlan.placementMap(operation.inputs, project: project)
         let manifest = try ManifestValidator.validated(operation.inputs.canonicalManifest)
-        let services = Set(manifest.services.filter { service in
-            service.publishedPorts.contains { $0.protocolName == .tcp && $0.containerPortRange.upperBound >= 1_024 }
-        }.map(\.name))
+        let services = ClusterGatewayPlacementValidation.readinessServices(in: manifest)
         let published = placement.replicas.filter { services.contains($0.serviceName) }
         guard !published.isEmpty, published.count <= 512 else { return }
         let replicas = Dictionary(grouping: published, by: \.nodeUUID)

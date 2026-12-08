@@ -4,18 +4,11 @@ import Foundation
 package enum ClusterListenerDecoderHarness {
     package static func evaluateWire(_ bytes: Data) {
         if bytes.count == 1, let marker = bytes.first { _ = ClusterLinkStreamPriority(rawValue: marker) }
-        _ = try? ClusterEnrolledLinkHandshake.decodeOpening(bytes) { _ in }
-        if (1...ClusterEnrolledLinkHandshake.challengeLimit).contains(bytes.count) {
-            _ = try? ClusterSessionWireContract.decodeChallenge(bytes)
+        evaluateHandshake(bytes, operation: nil)
+        if bytes.count <= ClusterHandshakeFrame.frameLimit(ClusterEnrollmentQUICExchange.Receipt.maximumBytes, traced: true),
+           let traced = try? ClusterHandshakeFrame.decodeTraced(bytes) {
+            evaluateHandshake(traced.payload, operation: traced.operation)
         }
-        if (1...ClusterLinkWorkerSession.maximumProofBytes).contains(bytes.count) {
-            _ = try? ClusterSessionWireContract.decodeProof(bytes)
-        }
-
-        _ = try? ClusterEnrollmentQUICExchange.Offer.decode(bytes)
-        _ = try? ClusterEnrollmentQUICExchange.Challenge.decode(bytes)
-        _ = try? ClusterEnrollmentQUICExchange.Proof.decode(bytes)
-        _ = try? ClusterEnrollmentQUICExchange.Receipt.decode(bytes)
         _ = try? ClusterEnrolledHeartbeat.decodeCapacity(bytes)
         _ = try? ClusterWorkerRemovalWire.decodeIntent(bytes)
         _ = try? ClusterWorkerRemovalWire.decodeRunProofRequest(bytes)
@@ -26,6 +19,9 @@ package enum ClusterListenerDecoderHarness {
 
         _ = try? ClusterWorkerGenerationWire.decodeRequest(bytes)
         _ = try? ClusterWorkerGenerationWire.decodeReply(bytes)
+        for selector in ClusterOperationSelector.allCases {
+            try? selector.validate(bytes)
+        }
         _ = try? ClusterWorkerImagePullWire.decodeRequest(bytes)
         _ = try? ClusterWorkerImagePullWire.decodeReply(bytes)
         _ = try? ClusterWorkerReadinessCollectionWire.decodeRequest(bytes)
@@ -66,6 +62,21 @@ package enum ClusterListenerDecoderHarness {
         ClusterWorkerSecretValueWire.evaluateValueFrame(bytes)
         _ = try? ClusterRestoreInventoryWire.Request.decode(bytes)
         _ = try? ClusterRestoreInventoryWire.Reply.decode(bytes)
+    }
+
+    private static func evaluateHandshake(_ bytes: Data, operation: UUID?) {
+        _ = try? ClusterEnrolledLinkHandshake.decodeOpening(bytes) { _ in }
+        if (1...ClusterEnrolledLinkHandshake.challengeLimit).contains(bytes.count) {
+            _ = try? ClusterSessionWireContract.decodeChallenge(bytes, operation: operation)
+        }
+        if (1...ClusterLinkWorkerSession.maximumProofBytes).contains(bytes.count) {
+            _ = try? ClusterSessionWireContract.decodeProof(bytes)
+        }
+
+        _ = try? ClusterEnrollmentQUICExchange.Offer.decode(bytes)
+        _ = try? ClusterEnrollmentQUICExchange.Challenge.decode(bytes)
+        _ = try? ClusterEnrollmentQUICExchange.Proof.decode(bytes)
+        _ = try? ClusterEnrollmentQUICExchange.Receipt.decode(bytes)
     }
 
     package static func evaluateDER(_ bytes: Data) {

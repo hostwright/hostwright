@@ -213,7 +213,7 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         do {
             try await withQUICTimeout(.seconds(4)) {
                 let stream = try await dropped.acceptWorkerStream()
-                let offer = try await ClusterEnrollmentQUICExchange.Offer.receive(from: stream)
+                let offer = try await ClusterEnrollmentQUICExchange.Offer.receive(from: stream, operation: dropped.wireOperation())
                 try offer.requireInvitation(invitation)
             }
         } catch {
@@ -257,9 +257,10 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
                 guard let link = await links.next() else { throw ClusterQUICLinkError.closed }
                 defer { link.cancel() }
                 let stream = try await link.openWorkerStream()
+                let operation = try link.wireOperation()
                 let offer = ClusterEnrollmentQUICExchange.Offer(invitation: token.invitation, requests: requests)
-                try await offer.send(to: stream)
-                let challenge = try await ClusterEnrollmentQUICExchange.Challenge.receive(from: stream)
+                try await offer.send(to: stream, operation: operation)
+                let challenge = try await ClusterEnrollmentQUICExchange.Challenge.receive(from: stream, operation: operation)
                 try challenge.requireInvitation(token.invitation)
                 guard let controlMAC = challenge.controlProof else { throw ClusterEnrollmentWireError.invalidMessage }
                 let actual = try requests.proofContext(channelBinding: link.channelBinding, challenge: challenge.nonce)
@@ -270,8 +271,8 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
                 let detached = try token.proof(by: .worker, context: oldContext)
                 try await ClusterEnrollmentQUICExchange.Proof(
                     tokenID: token.invitation.tokenID, mode: .issue, tokenMAC: detached, keyProof: nil
-                ).send(to: stream)
-                _ = try? await ClusterEnrollmentQUICExchange.Receipt.receive(from: stream)
+                ).send(to: stream, operation: operation)
+                _ = try? await ClusterEnrollmentQUICExchange.Receipt.receive(from: stream, operation: operation)
             }
         }
         var denied: Error?
@@ -513,10 +514,10 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         )
         do {
             try await withQUICTimeout(.seconds(2)) {
-                let stream = try await session.openStream()
-                defer { stream.cancel() }
                 try await ClusterWorkerRemovalWire.deliver(wrongEpoch, linkOperationUUID: session.clusterOperationUUID,
-                                                           on: stream, recorder: nil)
+                                                           recorder: nil) {
+                    try await session.openOperationStream(.workerRemoval, operation: wrongEpoch.id, priority: .control, authorize: {})
+                }
             }
             XCTFail("Expected the worker to reject the wrong authenticated epoch")
         } catch {
@@ -552,7 +553,8 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
         }
         for stream in occupied {
             do {
-                try await stream.sendFrame(Data([2]), maximumPayloadBytes: 1)
+                try await stream.sendFrame(ClusterEnrolledHeartbeat.capacityHeader(session.clusterOperationUUID),
+                                             maximumPayloadBytes: ClusterEnrolledHeartbeat.capacityHeaderBytes)
                 XCTFail("Fencing must cancel already-open ordinary streams")
             } catch {
                 XCTAssertEqual(error as? ClusterQUICLinkError, .closed)

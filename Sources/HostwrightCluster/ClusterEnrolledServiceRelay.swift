@@ -1,9 +1,33 @@
 import Foundation
 
 package enum ClusterServiceRelayWire {
-    package static let marker = Data([80])
+    static let selector = ClusterOperationSelector.serviceRelay
     package static let maximumOpenBytes = 2_048
     package static let maximumReplyBytes = 512
+
+    package static func open(
+        _ request: Request, on link: ClusterQUICLink, authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> (stream: ClusterQUICStream, traced: Bool, authorize: @Sendable () throws -> Void) {
+        let opened = try await link.openOperationStream(selector, operation: request.operationUUID, authorize: authorize)
+        return (opened.stream, opened.traced, opened.authorize)
+    }
+
+    package static func receiveRequest(
+        on stream: ClusterQUICStream, requiresTrace: Bool, authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> (Request, Data, traced: Bool) {
+        guard let header = try await stream.receiveFrame(maximumPayloadBytes: ClusterOperationSelector.maximumBytes),
+              !requiresTrace || header != selector.legacy else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        try authorize()
+        try await selector.acknowledge(header, on: stream)
+        guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumOpenBytes) else {
+            throw ClusterEnrolledLinkError.invalidHandshake
+        }
+        let request = try Request.decode(bytes, selector: header)
+        try authorize()
+        return (request, bytes, header != selector.legacy)
+    }
 
     package struct Request: Codable, Sendable {
         package let requestUUID: UUID
@@ -33,6 +57,12 @@ package enum ClusterServiceRelayWire {
 
         package static func decode(_ bytes: Data) throws -> Self {
             try ClusterCanonicalWireJSON.decode(Self.self, from: bytes, limit: maximumOpenBytes)
+        }
+
+        static func decode(_ bytes: Data, selector: Data) throws -> Self {
+            let request = try decode(bytes)
+            try ClusterServiceRelayWire.selector.requireOperation(request.operationUUID, in: selector)
+            return request
         }
     }
 

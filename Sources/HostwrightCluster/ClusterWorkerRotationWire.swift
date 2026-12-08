@@ -3,7 +3,7 @@ import HostwrightControlPlane
 import HostwrightState
 
 enum ClusterWorkerRotationWire {
-    static let marker = Data([44])
+    static let selector = ClusterOperationSelector.workerRotation
     private static let maximumPayload = 300 * 1_024
 
     enum Action: Codable, Sendable {
@@ -77,32 +77,34 @@ enum ClusterWorkerRotationWire {
     }
 
     static func send(
-        _ action: Action, linkOperationUUID: UUID, worker: UUID, on stream: ClusterQUICStream,
-        audit: ClusterExecutionWireAudit?, authorize: () throws -> Void = {}
+        _ action: Action, linkOperationUUID: UUID, worker: UUID, audit: ClusterExecutionWireAudit?,
+        open: (UUID) async throws -> ClusterOperationSelector.Opened
     ) async throws -> Outcome {
         let request = Request(id: UUID(), clusterOperationUUID: action.operationUUID(linkOperationUUID: linkOperationUUID), action: action)
         let payload = try ControlPlaneCanonicalJSON.encode(request)
-        try authorize()
         return try await ClusterExecutionWireAudit.run(audit, request: request.auditRequest(worker: worker, payload: payload), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open(request.clusterOperationUUID)
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: maximumPayload)
             try await stream.finishSending()
             let (reply, _) = try await receive(Reply.self, from: stream)
             try reply.requireMatching(request)
-            try authorize()
+            try opened.authorize()
             return reply.outcome
         } outcome: { $0.auditResult }
     }
 
     static func serve(
-        on stream: ClusterQUICStream, session: ClusterLinkWorkerSession, purpose: ClusterEnrolledLinkHandshake.Purpose,
+        on stream: ClusterQUICStream, header: Data, session: ClusterLinkWorkerSession, purpose: ClusterEnrolledLinkHandshake.Purpose,
         rotation: ClusterWorkerCertificateRotation, localWorker: UUID, localMembershipEpoch: Int64,
         localServerSHA256: String, recorder: (any ControlSecurityAuditRecording)?
     ) async throws {
-        let (request, payload) = try await receive(Request.self, from: stream)
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let (request, payload) = try await readRequest(on: stream, header: header)
         let verified = try await session.verifiedControlPeerAndHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
-        guard let linkOperationUUID = await session.authenticatedChallengeUUID else {
+        guard let linkOperationUUID = await session.authenticatedOperationUUID else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try request.requireMatchingLink(linkOperationUUID)
@@ -118,6 +120,13 @@ enum ClusterWorkerRotationWire {
             maximumPayloadBytes: maximumPayload
         )
         try await stream.finishSending()
+    }
+
+    static func readRequest(on stream: ClusterQUICStream, header: Data) async throws -> (Request, Data) {
+        try await selector.acknowledge(header, on: stream)
+        let (request, bytes) = try await receive(Request.self, from: stream)
+        try selector.requireOperation(request.clusterOperationUUID, in: header)
+        return (request, bytes)
     }
 
     private static func apply(

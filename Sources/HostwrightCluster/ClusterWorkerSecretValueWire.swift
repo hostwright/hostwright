@@ -28,7 +28,7 @@ package struct ClusterWorkerSecretInstallRequest: Codable, Equatable, Sendable {
 }
 
 enum ClusterWorkerSecretValueWire {
-    static let marker = Data([57])
+    static let selector = ClusterOperationSelector.secretInstall
     private static let version: UInt8 = 1
     private static let maximumHeaderBytes = 4 * 1024
     private static let valueHeaderBytes = 1 + MemoryLayout<uuid_t>.size
@@ -51,21 +51,23 @@ enum ClusterWorkerSecretValueWire {
     }
 
     static func send(
-        _ value: HostwrightSecretValue, request: ClusterWorkerSecretInstallRequest, on stream: ClusterQUICStream,
-        audit: ClusterExecutionWireAudit?, authorize: @Sendable () throws -> Void
+        _ value: HostwrightSecretValue, request: ClusterWorkerSecretInstallRequest, audit: ClusterExecutionWireAudit?,
+        authorize: @Sendable () throws -> Void, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws {
         try request.validate()
         let header = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
         try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, header: header), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(header, maximumPayloadBytes: maximumHeaderBytes)
             guard let ready = try await stream.receiveFrame(maximumPayloadBytes: maximumHeaderBytes),
                   try decodeReceipt(ready) == Receipt(request, phase: .ready) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try authorize()
+            try opened.authorize()
             try await stream.sendFrame(encodeValue(value, operation: request.operationUUID), maximumPayloadBytes: maximumValueFrameBytes)
             try await stream.finishSending()
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumHeaderBytes),
@@ -73,7 +75,7 @@ enum ClusterWorkerSecretValueWire {
                   try decodeReceipt(bytes) == Receipt(request, phase: .installed) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try authorize()
+            try opened.authorize()
         } outcome: { _ in "installed" }
         try authorize()
     }
@@ -88,17 +90,25 @@ enum ClusterWorkerSecretValueWire {
         try ClusterCanonicalWireJSON.decode(Receipt.self, from: bytes, limit: maximumHeaderBytes)
     }
 
+    static func decodeRequest(_ bytes: Data, selectorHeader: Data) throws -> ClusterWorkerSecretInstallRequest {
+        let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.operationUUID, in: selectorHeader)
+        return request
+    }
+
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, selectorHeader: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, authorize: ClusterEnrolledHeartbeat.SecretInstallAuthorizer
     ) async throws {
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
+        try requireLive()
+        try await selector.acknowledge(selectorHeader, on: stream)
         guard let header = try await stream.receiveFrame(maximumPayloadBytes: maximumHeaderBytes) else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try decodeRequest(header)
+        let request = try decodeRequest(header, selectorHeader: selectorHeader)
         try requireLive()
         let install = try await authorize(request, handoff, requireLive)
         let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }

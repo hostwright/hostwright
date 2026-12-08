@@ -25,15 +25,18 @@ extension ClusterEnrolledHeartbeat.ControlSession {
         return try await withQUICTimeout(timeout) {
             try requireSecretWorker()
             try authorize()
-            let stream = try await openStream()
-            defer { stream.cancel() }
-            let audit = recorder.flatMap { recorder in
-                subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
-            }
-            return try await ClusterWorkerSecretStageWire.send(request.executionAttempt(), confirmation: confirmation, on: stream, audit: audit) {
+            let requireCurrent: @Sendable () throws -> Void = {
                 try requireSecretWorker()
                 try authorize()
             }
+            let audit = recorder.flatMap { recorder in
+                subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+            }
+            return try await ClusterWorkerSecretStageWire.send(request.executionAttempt(), confirmation: confirmation,
+                audit: audit, authorize: requireCurrent) {
+                    try await openOperationStream(.secretStage, operation: request.operationUUID,
+                                                  priority: .control, authorize: requireCurrent)
+                }
         }
     }
 
@@ -48,14 +51,16 @@ extension ClusterEnrolledHeartbeat.ControlSession {
         try await withQUICTimeout(timeout) {
             try requireSecretWorker()
             try authorize()
-            let stream = try await openStream()
-            defer { stream.cancel() }
+            let requireCurrent: @Sendable () throws -> Void = {
+                try requireSecretWorker()
+                try authorize()
+            }
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            try await ClusterWorkerSecretValueWire.send(value, request: request, on: stream, audit: audit) {
-                try requireSecretWorker()
-                try authorize()
+            try await ClusterWorkerSecretValueWire.send(value, request: request, audit: audit, authorize: requireCurrent) {
+                try await openOperationStream(.secretInstall, operation: request.operationUUID,
+                                              priority: .control, authorize: requireCurrent)
             }
         }
     }

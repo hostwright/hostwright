@@ -14,6 +14,286 @@ import HostwrightState
 final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
     private let timeout: Duration = .seconds(5)
 
+    func testRestoreSelectorAndReplyMatchTheRecoveryScope() throws {
+        let scope = ClusterRestoreInventoryRequest(recoveryUUID: UUID(), clusterUUID: UUID(),
+            controlNodeUUID: UUID(), workerNodeUUID: UUID())
+        let request = ClusterRestoreInventoryWire.Request(nonce: UUID(), release: HostwrightIdentity.version, scope: scope)
+        let bytes = try ControlPlaneCanonicalJSON.encode(request)
+        let selector = ClusterOperationSelector.restoreInventory
+        XCTAssertEqual(try ClusterRestoreInventoryWire.Request.decode(bytes, selector: selector.traced(for: scope.recoveryUUID))
+            .scope, scope)
+        XCTAssertThrowsError(try ClusterRestoreInventoryWire.Request.decode(bytes, selector: selector.traced(for: request.nonce)))
+        let valid = try ClusterRestoreInventoryPage(request: scope, workerMembershipEpoch: 2, entries: [], nextProjectUUID: nil)
+        XCTAssertNoThrow(try ClusterRestoreInventoryWire.Reply(nonce: request.nonce, release: request.release, page: valid)
+            .requireMatching(request))
+        let foreignScope = ClusterRestoreInventoryRequest(recoveryUUID: UUID(), clusterUUID: scope.clusterUUID,
+            controlNodeUUID: scope.controlNodeUUID, workerNodeUUID: scope.workerNodeUUID)
+        let foreign = try ClusterRestoreInventoryPage(request: foreignScope, workerMembershipEpoch: 2, entries: [], nextProjectUUID: nil)
+        XCTAssertThrowsError(try ClusterRestoreInventoryWire.Reply(nonce: request.nonce, release: request.release, page: foreign)
+            .requireMatching(request))
+    }
+
+    func testTracedTunnelPayloadPreservesByteReadsAndHalfClose() async throws {
+        let timeout = self.timeout
+        let fixture = try HeartbeatFixture()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let next = await arrivals.next()
+            return try XCTUnwrap(next)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        control.beginApplicationMeasurements()
+        worker.beginApplicationMeasurements()
+
+        try await withQUICTimeout(timeout) {
+            let outgoing = try await control.openStream(priority: .bulk)
+            defer { outgoing.cancel() }
+            var arrivals = worker.inboundStreams.makeAsyncIterator()
+            let incomingStream = await arrivals.next()
+            let incoming = try XCTUnwrap(incomingStream)
+            defer { incoming.cancel() }
+            let operation = UUID()
+            try await outgoing.traceServicePayload(operation: operation)
+            try await incoming.traceServicePayload(operation: operation)
+            try await outgoing.send(Data([1, 2]), priority: .bulk)
+            try await outgoing.send(Data([3, 4, 5]), priority: .bulk)
+            try await outgoing.finishSending()
+
+            let combined = try await incoming.receive(minimumBytes: 3, maximumBytes: 3)
+            let remaining = try await incoming.receive(minimumBytes: 3, maximumBytes: 3)
+            let end = try await incoming.receive()
+            XCTAssertEqual(combined, Data([1, 2, 3]))
+            XCTAssertEqual(remaining, Data([4, 5]))
+            XCTAssertNil(end)
+
+            let response = Data(repeating: 6, count: ClusterQUICStream.maximumChunkBytes)
+            try await incoming.send(response, priority: .bulk)
+            try await incoming.finishSending()
+            let received = try await outgoing.receive(minimumBytes: response.count)
+            let final = try await outgoing.receive()
+            XCTAssertEqual(received, response)
+            XCTAssertNil(final)
+            XCTAssertEqual(control.applicationMeasurement()?.payloadBytes, UInt64(response.count + 5))
+            XCTAssertEqual(worker.applicationMeasurement()?.payloadBytes, UInt64(response.count + 5))
+
+            let mismatched = try await control.openStream(priority: .bulk)
+            defer { mismatched.cancel() }
+            let mismatchedPeer = await arrivals.next()
+            let raw = try XCTUnwrap(mismatchedPeer)
+            defer { raw.cancel() }
+            try await mismatched.traceServicePayload(operation: operation)
+            let foreign = withUnsafeBytes(of: UUID().uuid) { Data($0) } + Data([1])
+            try await raw.sendFrame(foreign)
+            do {
+                _ = try await mismatched.receive()
+                XCTFail("A foreign operation UUID reached the tunnel payload.")
+            } catch {
+                XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+            }
+            XCTAssertEqual(control.applicationMeasurement()?.payloadBytes, UInt64(response.count + 5))
+        }
+    }
+
+    func testRelaySelectorUsesTheSourceOperation() throws {
+        let sourceOperation = UUID()
+        let destinationOperation = UUID()
+        let request = ClusterServiceRelayWire.Request(requestUUID: UUID(), projectUUID: UUID(),
+            operationUUID: sourceOperation, sourceAssignmentUUID: UUID(), destinationNodeUUID: UUID(),
+            placementID: UUID(), service: "web", port: 8080, release: HostwrightIdentity.version)
+        let body = try ControlPlaneCanonicalJSON.encode(request)
+        let selector = ClusterOperationSelector.serviceRelay
+        XCTAssertEqual(try ClusterServiceRelayWire.Request.decode(body, selector: selector.traced(for: sourceOperation))
+            .operationUUID, sourceOperation)
+        XCTAssertNoThrow(try ClusterServiceRelayWire.Request.decode(body, selector: selector.legacy))
+        for invalid in [selector.traced(for: destinationOperation),
+                        ClusterOperationSelector.workerService.traced(for: sourceOperation)] {
+            XCTAssertThrowsError(try ClusterServiceRelayWire.Request.decode(body, selector: invalid)) {
+                XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+            }
+        }
+    }
+
+    func testServiceStreamSelectorMatchesTheAssignmentOperation() throws {
+        let node = UUID()
+        let operation = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: UUID(), generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let target = try ClusterDependencyTarget(projectUUID: binding.projectUUID, nodeUUID: node, placementID: UUID(),
+            placementEpoch: 1, assignmentGeneration: binding.generation)
+        let collection = ClusterWorkerReadinessCollection(targetNodeUUID: node, operationUUID: operation,
+            binding: binding, targets: [target])
+        let open = try ClusterWorkerServiceStreamRequest(sourceNodeUUID: UUID(), target: collection, serviceName: "web", port: 8080)
+        let body = try ControlPlaneCanonicalJSON.encode(open)
+        let selector = ClusterOperationSelector.workerService
+        XCTAssertEqual(try ClusterWorkerServiceStreamWire.decodeRequest(body, selector: selector.traced(for: operation))
+            .target.operationUUID, operation)
+        XCTAssertNoThrow(try ClusterWorkerServiceStreamWire.decodeRequest(body, selector: selector.legacy))
+        for invalid in [selector.traced(for: collection.requestUUID),
+                        ClusterOperationSelector.imagePreparation.traced(for: operation)] {
+            XCTAssertThrowsError(try ClusterWorkerServiceStreamWire.decodeRequest(body, selector: invalid)) {
+                XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+            }
+        }
+    }
+
+    func testRelayReceiverRejectsUntracedOpeningOnTracedLink() async throws {
+        let timeout = self.timeout
+        let fixture = try HeartbeatFixture()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let link = await arrivals.next()
+            return try XCTUnwrap(link)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        XCTAssertTrue(control.tracesHandshake)
+        let outgoing = try await worker.openStream(priority: .bulk)
+        defer { outgoing.cancel() }
+        try await outgoing.sendFrame(ClusterServiceRelayWire.selector.legacy)
+        try await withQUICTimeout(timeout) {
+            var streams = control.inboundStreams.makeAsyncIterator()
+            let stream = await streams.next()
+            let incoming = try XCTUnwrap(stream)
+            defer { incoming.cancel() }
+            do {
+                _ = try await ClusterServiceRelayWire.receiveRequest(on: incoming, requiresTrace: control.tracesHandshake) {
+                    XCTFail("A legacy opening must fail before relay authorization.")
+                }
+                XCTFail("A traced link must reject a legacy relay opening.")
+            } catch let error as ClusterEnrolledLinkError {
+                XCTAssertEqual(error, .invalidHandshake)
+            }
+        }
+    }
+
+    func testImagePreparationSelectorBindsTheOperationBeforeExecution() throws {
+        let digest = "sha256:" + String(repeating: "a", count: 64)
+        let request = try ClusterWorkerImagePullRequest(nodeUUID: UUID(),
+            reference: "registry.invalid/fixture@\(digest)", platform: "linux/arm64", provider: .automatic)
+        let body = try ControlPlaneCanonicalJSON.encode(request)
+        let selector = ClusterOperationSelector.imagePreparation.traced(for: request.requestUUID)
+        XCTAssertEqual(selector.count, 17)
+        XCTAssertNoThrow(try ClusterOperationSelector.imagePreparation.validate(selector))
+        XCTAssertEqual(try ClusterWorkerImagePullWire.decodeRequest(body, selector: selector), request)
+        XCTAssertEqual(try ClusterWorkerImagePullWire.decodeRequest(body, selector: ClusterOperationSelector.imagePreparation.legacy), request)
+        XCTAssertThrowsError(try ClusterOperationSelector.imagePreparation.validate(Data(selector.dropLast())))
+        let other = ClusterOperationSelector.imagePreparation.traced(for: UUID())
+        XCTAssertThrowsError(try ClusterWorkerImagePullWire.decodeRequest(body, selector: other)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+    }
+
+    func testImagePreparationCanSendTheLegacyRequestAfterASelectorRefusal() async throws {
+        let timeout = self.timeout
+        let fixture = try HeartbeatFixture()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let next = await arrivals.next()
+            return try XCTUnwrap(next)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        let digest = "sha256:" + String(repeating: "b", count: 64)
+        let reference = "registry.invalid/image@\(digest)"
+        let request = try ClusterWorkerImagePullRequest(nodeUUID: fixture.report.capacity.nodeID,
+            reference: reference, platform: "linux/arm64", provider: .automatic)
+        let lock = try RuntimeImageDigestLock(requestedReference: reference, resolvedReference: reference,
+            descriptorDigest: digest, variantDigest: digest, operatingSystem: "linux", architecture: "arm64",
+            providerID: .appleContainerCLI, capabilitySHA256: String(repeating: "c", count: 64), nodeUUID: request.nodeUUID)
+        struct LegacyReply: Encodable {
+            let requestUUID: UUID
+            let lock: RuntimeImageDigestLock
+        }
+
+        let legacyWorker = Task {
+            try await withQUICTimeout(timeout) {
+                var streams = worker.inboundStreams.makeAsyncIterator()
+                let probe = await streams.next()
+                let first = try XCTUnwrap(probe)
+                let selector = try await first.receiveFrame(maximumPayloadBytes: 17)
+                XCTAssertEqual(selector, ClusterOperationSelector.imagePreparation.traced(for: request.requestUUID))
+                try await first.finishSending()
+                first.cancel()
+
+                let fallback = await streams.next()
+                let second = try XCTUnwrap(fallback)
+                defer { second.cancel() }
+                let oldMarker = try await second.receiveFrame(maximumPayloadBytes: 1)
+                XCTAssertEqual(oldMarker, Data([52]))
+                let body = try await second.receiveFrame(maximumPayloadBytes: 8_192)
+                XCTAssertEqual(try JSONDecoder().decode(ClusterWorkerImagePullRequest.self, from: XCTUnwrap(body)), request)
+                let end = try await second.receiveFrame(maximumPayloadBytes: 1)
+                XCTAssertNil(end)
+                let legacy = LegacyReply(requestUUID: request.requestUUID, lock: lock)
+                try await second.sendFrame(ControlPlaneCanonicalJSON.encode(legacy), maximumPayloadBytes: 8_192)
+                try await second.finishSending()
+            }
+        }
+        defer { legacyWorker.cancel() }
+        let result = try await withQUICTimeout(timeout) {
+            let opened = try await ClusterOperationSelector.imagePreparation.open(operation: request.requestUUID,
+                openStream: { try await control.openStream(priority: .bulk) },
+                previouslyTraced: { false }, recordTrace: { XCTFail("The legacy worker did not acknowledge tracing.") },
+                authorize: {})
+            defer { opened.stream.cancel() }
+            return try await ClusterWorkerImagePullWire.send(request, on: opened.stream, authorize: opened.authorize)
+        }
+        try await legacyWorker.value
+        XCTAssertEqual(result, lock)
+    }
+
+    func testTraceNegotiationPreventsAnUnansweredSelectorFromFallingBack() async throws {
+        let fixture = try HeartbeatFixture()
+        let timeout = self.timeout
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var links = listener.links.makeAsyncIterator()
+            let link = await links.next()
+            return try XCTUnwrap(link)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        XCTAssertTrue(control.tracesHandshake)
+        let selector = ClusterOperationSelector.imagePreparation
+        let operation = UUID()
+        async let refused: Void = withQUICTimeout(timeout) {
+            var incoming = worker.inboundStreams.makeAsyncIterator()
+            let next = await incoming.next()
+            let stream = try XCTUnwrap(next)
+            defer { stream.cancel() }
+            let header = try await stream.receiveFrame(maximumPayloadBytes: ClusterOperationSelector.maximumBytes)
+            XCTAssertEqual(header, selector.traced(for: operation))
+            try await stream.finishSending()
+        }
+        do {
+            let unexpected = try await withQUICTimeout(timeout) {
+                try await control.openOperationStream(selector, operation: operation, authorize: {})
+            }
+            unexpected.stream.cancel()
+            XCTFail("A traced link must refuse an unanswered selector.")
+        } catch {
+            XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+        try await refused
+    }
+
     func testGenerationReplyBindsAnEmptyResultToItsRequestAndOperation() throws {
         let request = ClusterWorkerGenerationRequest(targetNodeUUID: UUID(), projectUUID: UUID(), clusterOperationUUID: UUID())
         let expected = ClusterWorkerGenerationWire.Reply(requestUUID: request.requestUUID,
@@ -186,6 +466,22 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             assignment: request.intent.assignment, service: request.intent.serviceName, timeoutSeconds: Int(request.intent.timeoutSeconds))
         let plan = try await session.previewRun(preview, timeout: timeout, authorize: {})
         XCTAssertEqual(plan, request.planJSON)
+        try await withQUICTimeout(timeout) {
+            let mismatched = try await session.openStream()
+            defer { mismatched.cancel() }
+            let header = ClusterOperationSelector.runExecution.traced(for: request.requestUUID)
+            try await mismatched.sendFrame(header)
+            let acknowledgement = try await mismatched.receiveFrame()
+            XCTAssertEqual(acknowledgement, header)
+            try await mismatched.sendFrame(ControlPlaneCanonicalJSON.encode(request))
+            try await mismatched.finishSending()
+            do {
+                let reply = try await mismatched.receiveFrame()
+                XCTAssertNil(reply)
+            } catch is NWError {
+                // Network.framework may reset a rejected stream instead of returning EOF.
+            }
+        }
         return try await session.executeRun(request, timeout: timeout, authorize: {})
     }
 
@@ -205,6 +501,93 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             dispatchDeadlineMilliseconds: Int64(Date().addingTimeInterval(30).timeIntervalSince1970 * 1_000))
         let cluster = try XCTUnwrap(UUID(uuidString: fixture.control.clusterID.rawValue))
         return try ClusterWorkerRunRequest(clusterUUID: cluster, intent: intent, planJSON: "{}")
+    }
+
+    func testEnrolledHandshakeTracesOnBothPeersAndSupportsEitherLegacyDirection() async throws {
+        let fixture = try HeartbeatFixture()
+        let timeout = self.timeout
+        let epoch = ClusterMembershipEpoch(2)
+        for (controlTrace, workerTrace) in [(true, true), (true, false), (false, true)] {
+            let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(
+                adapter: fixture.worker, traceHandshake: workerTrace
+            )
+            defer { listener.cancel() }
+            async let accepted = withQUICTimeout(timeout) {
+                var links = listener.links.makeAsyncIterator()
+                let link = await links.next()
+                return try XCTUnwrap(link)
+            }
+            let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control,
+                                                            handshakeTimeout: timeout, traceHandshake: controlTrace)
+            defer { control.cancel() }
+            let worker = try await accepted
+            defer { worker.cancel() }
+            XCTAssertEqual(control.tracesHandshake, controlTrace && workerTrace)
+            XCTAssertEqual(worker.tracesHandshake, controlTrace && workerTrace)
+            async let admitted = ClusterEnrolledLinkHandshake.acceptEnrolledSession(
+                on: worker, timeout: timeout, authorityForEpoch: { proposed in
+                    XCTAssertEqual(proposed, epoch)
+                    return try Self.handshakeAuthority(worker, epoch: proposed)
+                }, authorizePurpose: { XCTAssertEqual($0, .heartbeat) }
+            )
+            let operation = try await ClusterEnrolledLinkHandshake.authenticateEnrolledSession(
+                on: control, identity: fixture.control.localIdentity, membershipEpoch: epoch,
+                purpose: .heartbeat, timeout: timeout
+            )
+            let (session, purpose) = try await admitted
+            let admittedOperation = await session.authenticatedOperationUUID
+            XCTAssertEqual(purpose, .heartbeat)
+            XCTAssertEqual(admittedOperation, operation)
+            try await session.close()
+        }
+    }
+
+    func testTracedHandshakeRejectsAProofWithADifferentOperation() async throws {
+        let fixture = try HeartbeatFixture()
+        let timeout = self.timeout
+        let epoch = ClusterMembershipEpoch(2)
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var links = listener.links.makeAsyncIterator()
+            let link = await links.next()
+            return try XCTUnwrap(link)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        let authority = try Self.handshakeAuthority(worker, epoch: epoch)
+        let admission = Task {
+            try await ClusterEnrolledLinkHandshake.acceptWorker(on: worker, authority: authority, timeout: timeout)
+        }
+        defer { admission.cancel() }
+        XCTAssertTrue(control.tracesHandshake)
+        let stream = try await control.openStream()
+        defer { stream.cancel() }
+        let operation = UUID()
+        try await ClusterHandshakeFrame.send(Data([1]), operation: operation, to: stream, limit: 1)
+        let framedChallenge = try await ClusterHandshakeFrame.receive(from: stream, operation: operation,
+            limit: ClusterEnrolledLinkHandshake.challengeLimit)
+        let challenge = try ClusterSessionWireContract.decodeChallenge(XCTUnwrap(framedChallenge), operation: operation)
+        XCTAssertEqual(challenge.operationUUID, operation)
+        XCTAssertNotEqual(UUID(uuidString: challenge.challengeID), operation)
+        try await ClusterHandshakeFrame.send(Data([1]), operation: UUID(), to: stream, limit: 1)
+        do {
+            _ = try await admission.value
+            XCTFail("A foreign trace must not authorize a session.")
+        } catch {
+            XCTAssertEqual(error as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
+    private static func handshakeAuthority(
+        _ worker: ClusterQUICLink, epoch: ClusterMembershipEpoch
+    ) throws -> ClusterSessionAuthority {
+        guard case .client(let peer) = worker.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        return try ClusterSessionAuthority(clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+            membershipEpoch: epoch, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
+            credentialGenerationAuthorizer: ExactControlCredential(peer: peer.peer))
     }
 
     func testPinnedNativeLinkAuthenticatesChallengeAndReturnsWorkerCapacity() async throws {
@@ -248,8 +631,8 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             )
             defer { session.cancel() }
             let received = try await session.readCapacity(timeout: timeout)
-            XCTAssertEqual(received, report)
-            XCTAssertEqual(try received.sessionMode(), .observationOnly)
+            XCTAssertEqual(received.capacity, report.capacity)
+            XCTAssertEqual(try received.sessionMode(), .operational)
             let versioned = try await session.readCompatibleCapacity(timeout: timeout)
             XCTAssertEqual(versioned.capacity, report.capacity)
             XCTAssertEqual(versioned.pressure, report.pressure)
@@ -284,7 +667,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             // Network.framework may leave a placeholder stream unready past the open-marker deadline.
             try await Task.sleep(for: .seconds(11))
             let afterRejection = try await session.readCapacity(timeout: timeout)
-            XCTAssertEqual(afterRejection, report)
+            XCTAssertEqual(afterRejection, versioned)
             let operation = session.clusterOperationUUID
             let marker = ClusterWorkerEventsWire.Format.frameTrace.marker(operation: operation)
             let query = ClusterWorkerEventsQuery(targetNodeUUID: report.capacity.nodeID, after: nil)
@@ -325,20 +708,58 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                 XCTFail("The traced response must preserve the exact worker integrity result.")
             }
             XCTAssertEqual(eventRequests.withLock { $0 }, [operation])
-            try await withQUICTimeout(timeout) {
-                let stream = try await session.openStream(priority: .bulk)
-                defer { stream.cancel() }
-                let reply = try await ClusterWorkerEventsWire.send(query, on: stream, operation: operation, format: .legacy)
-                if case .page = reply {
-                    XCTFail("A current worker must still serve older controls.")
+            let legacyOpenings = [Data([2]), Data([6]), ClusterOperationSelector.imagePreparation.legacy,
+                                  ClusterWorkerEventsWire.Format.legacy.marker(operation: operation),
+                                  ClusterWorkerEventsWire.Format.streamTrace.marker(operation: operation)]
+            for opening in legacyOpenings {
+                try await withQUICTimeout(timeout) {
+                    let stream = try await session.openStream(priority: .bulk)
+                    defer { stream.cancel() }
+                    try await stream.sendFrame(opening)
+                    do {
+                        let reply = try await stream.receiveFrame()
+                        XCTAssertNil(reply, "A traced link must reject an operation with an untraced frame.")
+                    } catch is NWError {
+                        // The worker may reset a refused stream.
+                    }
                 }
             }
-            XCTAssertEqual(eventRequests.withLock { $0 }, [operation, operation])
+            XCTAssertEqual(eventRequests.withLock { $0 }, [operation])
         } catch {
             await listener.shutdown()
             throw error
         }
         await listener.shutdown()
+    }
+
+    func testLegacyControlCanUseAnUntracedHeartbeatOnANegotiatedV1Link() async throws {
+        let fixture = try HeartbeatFixture()
+        let timeout = self.timeout
+        let epoch = ClusterMembershipEpoch(2)
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        defer { listener.cancel() }
+        async let accepted = withQUICTimeout(timeout) {
+            var links = listener.links.makeAsyncIterator()
+            let link = await links.next()
+            return try XCTUnwrap(link)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control,
+                                                       handshakeTimeout: timeout, traceHandshake: false)
+        defer { control.cancel() }
+        let worker = try await accepted
+        defer { worker.cancel() }
+        async let serve: Void = ClusterEnrolledHeartbeat.serve(on: worker, timeout: timeout, authorityForEpoch: { proposed in
+            XCTAssertEqual(proposed, epoch)
+            return try Self.handshakeAuthority(worker, epoch: proposed)
+        }, sample: { fixture.report })
+        let session = try await ClusterEnrolledHeartbeat.establishControl(
+            on: control, controlIdentity: fixture.control.localIdentity, membershipEpoch: epoch, timeout: timeout
+        )
+        XCTAssertFalse(session.requiresTracedOperations)
+        let report = try await session.readCapacity(timeout: timeout)
+        XCTAssertEqual(report, fixture.report)
+        session.cancel()
+        try await serve
     }
 
     func testPayloadMeasurementsExcludeFramingAndStreamNegotiation() async throws {
@@ -396,7 +817,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
     func testHeartbeatAndEventsRejectMismatchedTracesAndKeepLegacyPeersObservable() async throws {
         let timeout = self.timeout
         let fixture = try HeartbeatFixture()
-        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker, traceHandshake: false)
         defer { listener.cancel() }
         async let accepted = withQUICTimeout(timeout) {
             var arrivals = listener.links.makeAsyncIterator()
@@ -465,7 +886,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                     try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(response))
                     try await stream.finishSending()
                 }
-                let challenge = await session.authenticatedChallengeUUID
+                let challenge = await session.authenticatedOperationUUID
                 let operation = try XCTUnwrap(challenge)
                 let frameMarker = ClusterWorkerEventsWire.Format.frameTrace.marker(operation: operation)
                 let streamMarker = ClusterWorkerEventsWire.Format.streamTrace.marker(operation: operation)

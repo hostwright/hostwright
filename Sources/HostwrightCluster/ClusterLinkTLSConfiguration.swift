@@ -16,11 +16,19 @@ public enum ClusterLinkTLSPeer: Equatable, Sendable {
 /// Configures Security options for an enrolled cluster peer on a Network.framework transport.
 public struct ClusterLinkTLSConfiguration: Sendable {
     public static let applicationProtocol = "hostwright-cluster-link/1"
+    static let tracedApplicationProtocol = "hostwright-cluster-link/2"
 
+    let applicationProtocols: [String]
     private let adapter: ClusterNodeAgentTransportSecurityAdapter
 
     public init(adapter: ClusterNodeAgentTransportSecurityAdapter) {
+        self.init(adapter: adapter, traceHandshake: false)
+    }
+
+    init(adapter: ClusterNodeAgentTransportSecurityAdapter, traceHandshake: Bool) {
         self.adapter = adapter
+        applicationProtocols = traceHandshake
+            ? [Self.tracedApplicationProtocol, Self.applicationProtocol] : [Self.applicationProtocol]
     }
 
     public func configure(_ options: sec_protocol_options_t, verificationQueue: DispatchQueue) throws {
@@ -34,7 +42,9 @@ public struct ClusterLinkTLSConfiguration: Sendable {
 
         sec_protocol_options_set_min_tls_protocol_version(options, .TLSv13)
         sec_protocol_options_set_max_tls_protocol_version(options, .TLSv13)
-        sec_protocol_options_add_tls_application_protocol(options, Self.applicationProtocol)
+        for applicationProtocol in applicationProtocols {
+            sec_protocol_options_add_tls_application_protocol(options, applicationProtocol)
+        }
         sec_protocol_options_set_local_identity(options, wireIdentity)
         sec_protocol_options_set_peer_authentication_required(options, true)
         sec_protocol_options_set_tls_resumption_enabled(options, false)
@@ -60,7 +70,7 @@ public struct ClusterLinkTLSConfiguration: Sendable {
             throw ClusterLinkTLSError.unexpectedProtocol
         }
         defer { free(UnsafeMutableRawPointer(mutating: protocolName)) }
-        guard String(cString: protocolName) == Self.applicationProtocol else {
+        guard applicationProtocols.contains(String(cString: protocolName)) else {
             throw ClusterLinkTLSError.unexpectedProtocol
         }
 

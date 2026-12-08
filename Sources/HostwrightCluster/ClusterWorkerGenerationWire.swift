@@ -24,7 +24,7 @@ package struct ClusterWorkerGenerationRequest: Codable, Sendable {
 }
 
 enum ClusterWorkerGenerationWire {
-    static let marker = Data([73])
+    static let selector = ClusterOperationSelector.acceptedGeneration
     private static let maximumBytes = 2_048
     typealias Handler = @Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?
 
@@ -47,15 +47,17 @@ enum ClusterWorkerGenerationWire {
     }
 
     static func send(
-        _ request: ClusterWorkerGenerationRequest, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        authorize: () throws -> Void
+        _ request: ClusterWorkerGenerationRequest, audit: ClusterExecutionWireAudit?,
+        authorize: () throws -> Void, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws -> ClusterWorkerAcceptedGeneration? {
         try request.requireCompatibleRelease()
         let payload = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
         let report = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: payload), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: maximumBytes)
             try await stream.finishSending()
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
@@ -64,7 +66,7 @@ enum ClusterWorkerGenerationWire {
             }
             let reply = try decodeReply(bytes)
             try reply.validate(for: request)
-            try authorize()
+            try opened.authorize()
             return reply.report
         } outcome: { $0 == nil ? "absent" : "observed" }
         try authorize()
@@ -82,15 +84,17 @@ enum ClusterWorkerGenerationWire {
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: Handler
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.clusterOperationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
@@ -120,14 +124,15 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         return try await withQUICTimeout(timeout) {
-            let stream = try await openStream()
-            defer { stream.cancel() }
+            let requireCurrent: @Sendable () throws -> Void = {
+                try requireUnfenced()
+                try authorize()
+            }
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            return try await ClusterWorkerGenerationWire.send(request, on: stream, audit: audit) {
-                try requireUnfenced()
-                try authorize()
+            return try await ClusterWorkerGenerationWire.send(request, audit: audit, authorize: requireCurrent) {
+                try await openOperationStream(.acceptedGeneration, operation: request.clusterOperationUUID, priority: .control, authorize: requireCurrent)
             }
         }
     }

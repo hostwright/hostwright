@@ -10,6 +10,23 @@ import HostwrightObservability
 @testable import HostwrightState
 
 final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
+    func testTracedRunProofAcknowledgementBindsTheRemovalOperation() throws {
+        let bytes = Data([1, 2, 3])
+        let removal = UUID()
+        let other = UUID()
+        let legacy = ClusterWorkerRemovalWire.runProofAcknowledgement(bytes, removal: removal, traced: false)
+        let traced = ClusterWorkerRemovalWire.runProofAcknowledgement(bytes, removal: removal, traced: true)
+        XCTAssertEqual(legacy.count, 32)
+        XCTAssertEqual(traced.count, 48)
+        XCTAssertEqual(Data(traced.prefix(16)), withUnsafeBytes(of: removal.uuid) { Data($0) })
+        XCTAssertEqual(Data(traced.suffix(32)), legacy)
+        XCTAssertNotEqual(traced, ClusterWorkerRemovalWire.runProofAcknowledgement(bytes, removal: other, traced: true))
+        let selector = ClusterOperationSelector.runRemovalProof
+        XCTAssertThrowsError(try selector.requireOperation(removal, in: selector.traced(for: other))) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .unauthorizedPeer)
+        }
+    }
+
     func testOfflineResetReplaysTheSameReceiptAfterCredentialDeletionAndRestart() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-offline-reset-\(UUID().uuidString)", isDirectory: true
@@ -76,9 +93,9 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
                 on: control, identity: fixture.client.localIdentity, membershipEpoch: fixture.epoch,
                 purpose: .removal, timeout: fixture.timeout
             )
-            let stream = try await control.openStream()
+            let opened = try await control.openOperationStream(.workerRemoval, operation: intent.id, priority: .control, authorize: {})
+            let stream = opened.stream
             defer { stream.cancel() }
-            try await stream.sendFrame(ClusterWorkerRemovalWire.request, maximumPayloadBytes: 1)
             try await stream.sendFrame(payload, maximumPayloadBytes: 4_096)
             try await stream.finishSending()
             let staged = try await withQUICTimeout(fixture.timeout) {

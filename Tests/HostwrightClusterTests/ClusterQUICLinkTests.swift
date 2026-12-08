@@ -46,8 +46,9 @@ final class ClusterQUICLinkTests: XCTestCase {
                 session.cancel()
                 try await serving
                 XCTAssertEqual(session.worker.certificateSHA256, credentials.server.localIdentity.certificateSHA256)
-                XCTAssertEqual(first, capacity)
-                XCTAssertEqual(second, capacity)
+                XCTAssertEqual(first.capacity, capacity.capacity)
+                XCTAssertEqual(first.pressure, capacity.pressure)
+                XCTAssertEqual(second, first)
             }
         }
     }

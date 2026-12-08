@@ -19,6 +19,12 @@ package enum ClusterRestoreInventoryWire {
         package static func decode(_ bytes: Data) throws -> Self {
             try ClusterCanonicalWireJSON.decode(Self.self, from: bytes, limit: maximumRequestBytes, invalid: ClusterRestoreInventoryError.invalidPage)
         }
+
+        static func decode(_ bytes: Data, selector: Data) throws -> Self {
+            let request = try decode(bytes)
+            try ClusterOperationSelector.restoreInventory.requireOperation(request.scope.recoveryUUID, in: selector)
+            return request
+        }
     }
 
     package struct Reply: Codable {
@@ -34,6 +40,12 @@ package enum ClusterRestoreInventoryWire {
 
         package static func decode(_ bytes: Data) throws -> Self {
             try ClusterCanonicalWireJSON.decode(Self.self, from: bytes, limit: maximumReplyBytes, invalid: ClusterRestoreInventoryError.invalidPage)
+        }
+
+        func requireMatching(_ request: Request) throws {
+            guard nonce == request.nonce, release == request.release, page.request == request.scope else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
         }
     }
 }

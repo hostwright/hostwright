@@ -735,12 +735,9 @@ private struct RotationLoopbackFixture: Sendable {
     }
 
     private static func readRequest(on stream: ClusterQUICStream, session: ClusterLinkWorkerSession) async throws -> ClusterWorkerRotationWire.Request {
-        guard try await stream.receiveFrame(maximumPayloadBytes: 1) == ClusterWorkerRotationWire.marker,
-              let data = try await stream.receiveFrame(maximumPayloadBytes: 300 * 1_024),
-              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw Failure.unexpectedRequest }
-        let request = try JSONDecoder().decode(ClusterWorkerRotationWire.Request.self, from: data)
-        guard try ControlPlaneCanonicalJSON.encode(request) == data else { throw Failure.unexpectedRequest }
-        let linkOperationUUID = await session.authenticatedChallengeUUID
+        let header = try await stream.receiveFrame(maximumPayloadBytes: ClusterOperationSelector.maximumBytes)
+        let (request, _) = try await ClusterWorkerRotationWire.readRequest(on: stream, header: XCTUnwrap(header))
+        let linkOperationUUID = await session.authenticatedOperationUUID
         try request.requireMatchingLink(XCTUnwrap(linkOperationUUID))
         return request
     }

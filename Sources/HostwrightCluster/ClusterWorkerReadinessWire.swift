@@ -35,7 +35,7 @@ package struct ClusterWorkerReadinessDelivery: Codable, Sendable {
 }
 
 enum ClusterWorkerReadinessWire {
-    static let marker = Data([48])
+    static let selector = ClusterOperationSelector.readinessDelivery
     private static let maximumRequestBytes = 262_144
     private static let maximumReplyBytes = 128
 
@@ -59,15 +59,17 @@ enum ClusterWorkerReadinessWire {
     }
 
     static func send(
-        _ request: ClusterWorkerReadinessDelivery, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        requireLive: () throws -> Void
+        _ request: ClusterWorkerReadinessDelivery, audit: ClusterExecutionWireAudit?,
+        requireLive: () throws -> Void, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws {
         try request.validate()
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
         try requireLive()
         try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try requireLive()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(bytes, maximumPayloadBytes: maximumRequestBytes)
             try await stream.finishSending()
             let acknowledgment = try ControlPlaneCanonicalJSON.encode(Acknowledgment(request))
@@ -75,21 +77,23 @@ enum ClusterWorkerReadinessWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try requireLive()
+            try opened.authorize()
         } outcome: { _ in "delivered" }
         try requireLive()
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: Handler
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRequestBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.operationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)

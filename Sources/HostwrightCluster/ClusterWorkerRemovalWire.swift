@@ -31,7 +31,7 @@ package final class ClusterWorkerRemovalHandler: Sendable {
 
     fileprivate func exchangeRunProof(
         _ intent: ClusterWorkerRemovalIntent, references: [ClusterRunRemovalProof.Reference],
-        control: ClusterCertificatePeer, stream: ClusterQUICStream, link: ClusterQUICLink,
+        control: ClusterCertificatePeer, stream: ClusterQUICStream, link: ClusterQUICLink, traced: Bool,
         audit: ClusterExecutionWireAudit?, request: ClusterExecutionWireAudit.Request
     ) async throws {
         acknowledgements.withLock { $0 += 1 }
@@ -40,7 +40,7 @@ package final class ClusterWorkerRemovalHandler: Sendable {
             let staged = try reset.stageRemoval(intent, authenticatedControl: control, lockWaitMilliseconds: 1_500, requireRunProofAck: true)
             let proof = try await reset.prepareRunRemovalProof(intent, reset: staged, references: references, runtime: runtime)
             try proof.requireRemoval(intent)
-            try await ClusterWorkerRemovalWire.sendRunProof(proof, on: stream) {
+            try await ClusterWorkerRemovalWire.sendRunProof(proof, on: stream, traced: traced) {
                 try reset.acknowledgeRunRemovalProof(proof, reset: staged)
             }
         } outcome: { _ in "proof-acknowledged" }
@@ -53,8 +53,7 @@ package final class ClusterWorkerRemovalHandler: Sendable {
 }
 
 enum ClusterWorkerRemovalWire {
-    static let request = Data([43])
-    static let runProofRequest = Data([77])
+    static let request = ClusterOperationSelector.workerRemoval.legacy
     static let runProofTimeout = Duration.seconds(90)
     private static let runProofMaximumBytes = 524_288
     private static let maximumBytes = 4_096
@@ -77,8 +76,8 @@ enum ClusterWorkerRemovalWire {
     }
 
     static func deliver(
-        _ intent: ClusterWorkerRemovalIntent, linkOperationUUID: UUID, on stream: ClusterQUICStream,
-        recorder: (any ControlSecurityAuditRecording)?
+        _ intent: ClusterWorkerRemovalIntent, linkOperationUUID: UUID,
+        recorder: (any ControlSecurityAuditRecording)?, open: () async throws -> ClusterOperationSelector.Opened
     ) async throws {
         let payload = try ControlPlaneCanonicalJSON.encode(intent)
         let expected = acknowledgement(intent, payload: payload)
@@ -87,7 +86,10 @@ enum ClusterWorkerRemovalWire {
         }
         try await ClusterExecutionWireAudit.run(audit, request: auditRequest(intent, linkOperationUUID: linkOperationUUID, payload: payload),
             beginning: "issued") {
-            try await stream.sendFrame(request, maximumPayloadBytes: 1)
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: maximumBytes)
             try await stream.finishSending()
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
@@ -95,12 +97,13 @@ enum ClusterWorkerRemovalWire {
                   try decode(Acknowledgement.self, bytes) == expected else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
+            try opened.authorize()
         } outcome: { _ in "acknowledged" }
     }
 
     static func deliverRunProof(
         _ intent: ClusterWorkerRemovalIntent, references: [ClusterRunRemovalProof.Reference], linkOperationUUID: UUID,
-        on stream: ClusterQUICStream, recorder: (any ControlSecurityAuditRecording)?,
+        recorder: (any ControlSecurityAuditRecording)?, open: () async throws -> ClusterOperationSelector.Opened,
         commit: (ClusterRunRemovalProof) throws -> Void
     ) async throws {
         try ClusterRunRemovalProof.requireSortedReferences(references)
@@ -110,7 +113,10 @@ enum ClusterWorkerRemovalWire {
         }
         let attempt = auditRequest(intent, linkOperationUUID: linkOperationUUID, payload: payload, command: "worker-removal-run-proof")
         try await ClusterExecutionWireAudit.run(audit, request: attempt, beginning: "issued") {
-            try await stream.sendFrame(runProofRequest, maximumPayloadBytes: 1)
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: runProofMaximumBytes)
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: runProofMaximumBytes) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
@@ -118,11 +124,12 @@ enum ClusterWorkerRemovalWire {
             let proof = try decodeRunProof(bytes)
             try proof.requireRemoval(intent)
             try proof.requireRequestedRuns(references)
+            try opened.authorize()
             try commit(proof)
-            let acknowledgement = Data(SHA256.hash(data: bytes))
-            try await stream.sendFrame(acknowledgement, maximumPayloadBytes: 32)
+            let acknowledgement = runProofAcknowledgement(bytes, removal: intent.id, traced: opened.traced)
+            try await stream.sendFrame(acknowledgement, maximumPayloadBytes: acknowledgement.count)
             try await stream.finishSending()
-            guard try await stream.receiveFrame(maximumPayloadBytes: 32) == acknowledgement,
+            guard try await stream.receiveFrame(maximumPayloadBytes: acknowledgement.count) == acknowledgement,
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
@@ -130,24 +137,32 @@ enum ClusterWorkerRemovalWire {
     }
 
     static func sendRunProof(
-        _ proof: ClusterRunRemovalProof, on stream: ClusterQUICStream, commit: () throws -> Void
+        _ proof: ClusterRunRemovalProof, on stream: ClusterQUICStream, traced: Bool, commit: () throws -> Void
     ) async throws {
         let bytes = try ControlPlaneCanonicalJSON.encode(proof)
-        let reply = Data(SHA256.hash(data: bytes))
+        let reply = runProofAcknowledgement(bytes, removal: proof.removalUUID, traced: traced)
         try await stream.sendFrame(bytes, maximumPayloadBytes: runProofMaximumBytes)
-        guard try await stream.receiveFrame(maximumPayloadBytes: 32) == reply,
+        guard try await stream.receiveFrame(maximumPayloadBytes: reply.count) == reply,
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try commit()
-        try await stream.sendFrame(reply, maximumPayloadBytes: 32)
+        try await stream.sendFrame(reply, maximumPayloadBytes: reply.count)
         try await stream.finishSending()
     }
 
+    static func runProofAcknowledgement(_ bytes: Data, removal: UUID, traced: Bool) -> Data {
+        let digest = Data(SHA256.hash(data: bytes))
+        return traced ? withUnsafeBytes(of: removal.uuid) { Data($0) } + digest : digest
+    }
+
     static func receive(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: ClusterWorkerRemovalHandler, transferRunProof: Bool = false
     ) async throws {
+        let selector: ClusterOperationSelector = transferRunProof ? .runRemovalProof : .workerRemoval
+        _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let payload = try await stream.receiveFrame(maximumPayloadBytes: transferRunProof ? runProofMaximumBytes : maximumBytes) else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
@@ -156,17 +171,19 @@ enum ClusterWorkerRemovalWire {
             guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         }
         let intent = try request?.intent ?? decodeIntent(payload)
+        try selector.requireOperation(intent.id, in: header)
         let verified = try await session.verifiedControlPeerAndHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let previousEpoch = UInt64(exactly: intent.previousEpoch),
               verified.handoff.membershipEpoch.value <= previousEpoch,
-              let linkOperationUUID = await session.authenticatedChallengeUUID else {
+              let linkOperationUUID = await session.authenticatedOperationUUID else {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: verified.handoff.nodeID.rawValue, side: .worker) }
         if let request {
             let attempt = auditRequest(intent, linkOperationUUID: linkOperationUUID, payload: payload, command: "worker-removal-run-proof")
             try await handler.exchangeRunProof(intent, references: request.references, control: verified.peer,
-                                               stream: stream, link: link, audit: audit, request: attempt)
+                                               stream: stream, link: link, traced: header != selector.legacy,
+                                               audit: audit, request: attempt)
             return
         }
         let reply = acknowledgement(intent, payload: payload)

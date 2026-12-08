@@ -72,6 +72,21 @@ final class ClusterListenerDecoderCorpusTests: XCTestCase {
         XCTAssertEqual(receipt.requestDigest, Data(SHA256.hash(data: relayBytes)))
     }
 
+    func testTracedHandshakeCorpusBindsTheOpeningAndSignedChallenge() throws {
+        let root = corpus.appendingPathComponent("cluster-listener-wire-v1")
+        let opening = try ClusterHandshakeFrame.decodeTraced(Data(contentsOf: root.appendingPathComponent("traced-session-opening.bin")))
+        let challenge = try ClusterHandshakeFrame.decodeTraced(Data(contentsOf: root.appendingPathComponent("traced-session-challenge.bin")))
+        let wireChallenge = try ClusterSessionWireContract.decodeChallenge(challenge.payload, operation: opening.operation)
+        let (epoch, purpose) = try ClusterEnrolledLinkHandshake.decodeOpening(opening.payload) { _ in }
+        XCTAssertEqual(epoch.value, 2)
+        XCTAssertEqual(purpose, .heartbeat)
+        XCTAssertEqual(wireChallenge.operationUUID, opening.operation)
+        XCTAssertEqual(challenge.operation, opening.operation)
+        XCTAssertThrowsError(try ClusterSessionWireContract.decodeChallenge(challenge.payload, operation: UUID()))
+        XCTAssertThrowsError(try ClusterSessionWireContract.decodeChallenge(challenge.payload))
+        XCTAssertThrowsError(try ClusterHandshakeFrame.decodeTraced(Data(repeating: 0, count: ClusterHandshakeFrame.operationBytes)))
+    }
+
     func testRestoreInventoryUsesItsDedicatedOpeningAndBoundedCanonicalMessages() throws {
         let root = corpus.appendingPathComponent("cluster-listener-wire-v1")
         func seed(_ name: String) throws -> Data { try Data(contentsOf: root.appendingPathComponent(name)) }

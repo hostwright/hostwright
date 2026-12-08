@@ -41,7 +41,7 @@ package struct ClusterWorkerRunPreviewRequest: Codable, Sendable {
 }
 
 enum ClusterWorkerRunPreviewWire {
-    static let marker = Data([69])
+    static let selector = ClusterOperationSelector.runPreview
     private static let requestLimit = 4_096 + 6 * ClusterAssignmentRecoveryInputs.maximumManifestBytes
     private static let replyLimit = 768 * 1_024
     typealias Handler = @Sendable (
@@ -61,21 +61,25 @@ enum ClusterWorkerRunPreviewWire {
         }
     }
 
-    static func send(_ request: ClusterWorkerRunPreviewRequest, on stream: ClusterQUICStream,
-                     audit: ClusterExecutionWireAudit?, authorize: () throws -> Void) async throws -> String {
+    static func send(
+        _ request: ClusterWorkerRunPreviewRequest, audit: ClusterExecutionWireAudit?, authorize: () throws -> Void,
+        open: () async throws -> ClusterOperationSelector.Opened
+    ) async throws -> String {
         try request.validate()
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
         let plan = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
+            let opened = try await open()
+            let stream = opened.stream
+            defer { stream.cancel() }
+            try opened.authorize()
             try await stream.sendFrame(bytes, maximumPayloadBytes: requestLimit)
             try await stream.finishSending()
             guard let encoded = try await stream.receiveFrame(maximumPayloadBytes: replyLimit),
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
             let reply = try decodeReply(encoded)
             try reply.validate(for: request)
-            try authorize()
+            try opened.authorize()
             return reply.planJSON
         } outcome: { _ in "planned" }
         try authorize()
@@ -83,13 +87,15 @@ enum ClusterWorkerRunPreviewWire {
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         recorder: (any ControlSecurityAuditRecording)?, handler: Handler
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        try await selector.acknowledge(header, on: stream)
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: requestLimit),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         let request = try decodeRequest(bytes)
+        try selector.requireOperation(request.operationUUID, in: header)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         guard handoff.clusterID == ClusterID(uuid: request.clusterUUID) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
@@ -134,14 +140,15 @@ extension ClusterEnrolledHeartbeat.ControlSession {
         guard worker.identity.nodeID == ClusterNodeID(uuid: request.nodeUUID),
               worker.identity.clusterID == ClusterID(uuid: request.clusterUUID) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         return try await withQUICTimeout(timeout) {
-            let stream = try await openStream()
-            defer { stream.cancel() }
+            let requireCurrent: @Sendable () throws -> Void = {
+                try requireUnfenced()
+                try authorize()
+            }
             let audit = recorder.flatMap { recorder in
                 subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
             }
-            return try await ClusterWorkerRunPreviewWire.send(request, on: stream, audit: audit) {
-                try requireUnfenced()
-                try authorize()
+            return try await ClusterWorkerRunPreviewWire.send(request, audit: audit, authorize: requireCurrent) {
+                try await openOperationStream(.runPreview, operation: request.operationUUID, priority: .control, authorize: requireCurrent)
             }
         }
     }

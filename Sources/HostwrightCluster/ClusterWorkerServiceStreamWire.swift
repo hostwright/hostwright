@@ -12,19 +12,13 @@ extension ClusterEnrolledHeartbeat.ControlSession {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
         return try await withQUICTimeout(timeout) {
-            let stream = try await openStream(priority: .bulk)
-            do {
-                let audit = recorder.map {
-                    ClusterExecutionWireAudit(recorder: $0, subject: request.sourceNodeUUID.uuidString.lowercased(), side: .control)
-                }
-                try await ClusterWorkerServiceStreamWire.open(request, on: stream, audit: audit) {
-                    try requireUnfenced()
-                    try authorize()
-                }
-                return stream
-            } catch {
-                stream.cancel()
-                throw error
+            let audit = recorder.map {
+                ClusterExecutionWireAudit(recorder: $0, subject: request.sourceNodeUUID.uuidString.lowercased(), side: .control)
+            }
+            try requireUnfenced()
+            try authorize()
+            return try await ClusterWorkerServiceStreamWire.open(request, audit: audit) {
+                try await openOperationStream(.workerService, operation: request.target.operationUUID, authorize: authorize)
             }
         }
     }
@@ -56,7 +50,7 @@ package struct ClusterWorkerServiceStreamRequest: Codable, Sendable {
 }
 
 enum ClusterWorkerServiceStreamWire {
-    static let marker = Data([53])
+    static let selector = ClusterOperationSelector.workerService
     private static let maximumRequestBytes = 4_096
     private static let maximumReplyBytes = 512
 
@@ -80,6 +74,12 @@ enum ClusterWorkerServiceStreamWire {
         return request
     }
 
+    static func decodeRequest(_ bytes: Data, selector: Data) throws -> ClusterWorkerServiceStreamRequest {
+        let request = try decodeRequest(bytes)
+        try Self.selector.requireOperation(request.target.operationUUID, in: selector)
+        return request
+    }
+
     static func decodeReply(_ bytes: Data) throws -> Reply {
         guard (1...maximumReplyBytes).contains(bytes.count) else { throw ClusterEnrolledLinkError.invalidHandshake }
         let reply = try JSONDecoder().decode(Reply.self, from: bytes)
@@ -94,39 +94,52 @@ enum ClusterWorkerServiceStreamWire {
     }
 
     static func open(
-        _ request: ClusterWorkerServiceStreamRequest, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        authorize: @Sendable () throws -> Void
-    ) async throws {
+        _ request: ClusterWorkerServiceStreamRequest, audit: ClusterExecutionWireAudit?,
+        negotiate: () async throws -> ClusterOperationSelector.Opened
+    ) async throws -> ClusterQUICStream {
         try request.validate()
         let bytes = try ControlPlaneCanonicalJSON.encode(request)
-        try authorize()
-        try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
-            try authorize()
-            try await stream.sendFrame(marker, maximumPayloadBytes: 1)
-            try authorize()
-            try await stream.sendFrame(bytes, maximumPayloadBytes: maximumRequestBytes)
-            guard let response = try await stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes),
-                  let reply = try? decodeReply(response),
-                  reply == Reply(request: request, bytes: bytes) else {
-                throw ClusterEnrolledLinkError.invalidHandshake
+        var stream: ClusterQUICStream?
+        do {
+            let opened = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, bytes: bytes), beginning: "issued") {
+                let opened = try await negotiate()
+                stream = opened.stream
+                try opened.authorize()
+                try await opened.stream.sendFrame(bytes, maximumPayloadBytes: maximumRequestBytes)
+                guard let response = try await opened.stream.receiveFrame(maximumPayloadBytes: maximumReplyBytes),
+                      let reply = try? decodeReply(response),
+                      reply == Reply(request: request, bytes: bytes) else {
+                    throw ClusterEnrolledLinkError.invalidHandshake
+                }
+                try opened.authorize()
+                return opened
+            } outcome: { _ in "opened" }
+            try opened.authorize()
+            if opened.traced {
+                try await opened.stream.traceServicePayload(operation: request.target.operationUUID)
             }
-            try authorize()
-        } outcome: { _ in "opened" }
-        try authorize()
+            try opened.authorize()
+            return opened.stream
+        } catch {
+            stream?.cancel()
+            throw error
+        }
     }
 
     static func serve(
-        on stream: ClusterQUICStream, link: ClusterQUICLink, session: ClusterLinkWorkerSession, timeout: Duration,
+        on stream: ClusterQUICStream, selector: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession, timeout: Duration,
         recorder: (any ControlSecurityAuditRecording)?, handler: @escaping ClusterEnrolledHeartbeat.ServiceHandler
     ) async throws {
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)
         let (bytes, request) = try await withQUICTimeout(timeout) {
+            try requireLiveSession()
+            try await Self.selector.acknowledge(selector, on: stream)
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumRequestBytes) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            return (bytes, try decodeRequest(bytes))
+            return (bytes, try decodeRequest(bytes, selector: selector))
         }
         try requireLiveSession()
         let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }
@@ -142,6 +155,9 @@ enum ClusterWorkerServiceStreamWire {
         try await withQUICTimeout(timeout) {
             try requireLiveSession()
             try await stream.sendFrame(reply, maximumPayloadBytes: maximumReplyBytes)
+        }
+        if selector != Self.selector.legacy {
+            try await stream.traceServicePayload(operation: request.target.operationUUID)
         }
         try requireLiveSession()
         try await forward(stream)

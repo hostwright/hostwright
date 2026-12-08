@@ -563,6 +563,8 @@ public struct SchedulerPressureAuthorityCoordinator: Sendable {
   }
 
   private func iso8601(_ date: Date) -> String {
-    ISO8601DateFormatter().string(from: date)
+    // The whole-second formatter can round near-boundary samples into the future.
+    let seconds = date.timeIntervalSince1970.rounded(.down)
+    return ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: seconds))
   }
 }

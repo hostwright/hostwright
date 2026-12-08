@@ -7,6 +7,47 @@ import XCTest
 @testable import HostwrightCluster
 
 final class ClusterRotationAuditTests: XCTestCase {
+    func testCancelledClusterAttemptsRecordKnownOutcomesUnderTheStateFence() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cancelled-audit-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let sides: [(ClusterExecutionWireAudit.Side, String, Bool)] = [(.control, "issued", false), (.worker, "accepted", true)]
+        for (side, beginning, replied) in sides {
+            let store = SQLiteStateStore(path: root.appendingPathComponent("\(side.rawValue).sqlite").path)
+            try store.migrate()
+            let trail = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+            let audit = ClusterExecutionWireAudit(recorder: trail, subject: UUID().uuidString.lowercased(), side: side)
+            let operation = UUID()
+            let request = UUID()
+            let worker = UUID()
+            let bytes = Data("bounded audit fixture".utf8)
+            let binding = ClusterExecutionWireAudit.Request(scope: .assignment, operation: operation, request: request,
+                worker: worker, planSHA256: String(repeating: "a", count: 64), command: "start", payload: bytes)
+            let task = Task {
+                try await StateUpgradeService(store: store).withExclusiveLifecycleFence {
+                    try await ClusterExecutionWireAudit.run(audit, request: binding, beginning: beginning) {
+                        withUnsafeCurrentTask { $0?.cancel() }
+                        if replied { return "executed" }
+                        throw CancellationError()
+                    } outcome: { $0 }
+                }
+            }
+
+            switch await task.result {
+            case .success: XCTFail("Cancelled assignment must not return a reply")
+            case .failure(let error): XCTAssertTrue(error is CancellationError, "\(type(of: error))")
+            }
+            let export = try trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(export).health, .healthy)
+            let records = try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+            XCTAssertEqual(records.map(\.outcome), [beginning, replied ? "executed" : "unconfirmed"])
+            XCTAssertTrue(records.allSatisfy {
+                $0.operationRef == operation.uuidString.lowercased() && $0.requestID == request.uuidString.lowercased()
+            })
+        }
+    }
+
     func testRotationAuditsPairTheExactRequestWithoutRetainingCredentials() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-rotation-audit-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

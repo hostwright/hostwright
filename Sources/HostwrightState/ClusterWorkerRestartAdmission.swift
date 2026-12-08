@@ -101,20 +101,34 @@ package struct ClusterWorkerRestartAdmission: Sendable {
         }
     }
 
+    package func isClaimPending(_ scope: Scope) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try requireAdmitted(scope, on: connection)
+                return try Self.claimIsPending(permissionBindings(scope), on: connection)
+            }
+        }
+    }
+
     package func requireClaimed(_ scope: Scope) throws {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
                 try requireAdmitted(scope, on: connection)
-                let pending = try connection.query(
-                    """
-                    SELECT 1 FROM cluster_assignment_restart_permissions
-                    WHERE assignment_uuid = ? AND resource_uuid = ?
-                    """,
-                    bindings: permissionBindings(scope)
-                ) == [["1"]]
-                guard !pending else { throw ClusterAssignmentStateError.invalidAuthority }
+                guard try !Self.claimIsPending(permissionBindings(scope), on: connection) else {
+                    throw ClusterAssignmentStateError.invalidAuthority
+                }
             }
         }
+    }
+
+    private static func claimIsPending(_ bindings: [SQLiteValue], on connection: SQLiteConnection) throws -> Bool {
+        try connection.query(
+            """
+            SELECT 1 FROM cluster_assignment_restart_permissions
+            WHERE assignment_uuid = ? AND resource_uuid = ?
+            """,
+            bindings: bindings
+        ) == [["1"]]
     }
 
     private func requireAdmitted(_ scope: Scope, on connection: SQLiteConnection) throws {

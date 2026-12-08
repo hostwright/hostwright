@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import HostwrightControlPlane
 @testable import HostwrightCLI
 import HostwrightCore
 import HostwrightManifest
@@ -792,9 +793,17 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             let reopenedJournal = ClusterWorkerAssignmentJournal(store: reopened)
             XCTAssertThrowsError(try reopenedJournal.current(project: poisoned))
             XCTAssertEqual(try reopenedJournal.currentProjects(), [poisoned, worker.project])
+            let recoveryAudit = RecoveryAuditRecorder(trail: TamperEvidentAuditTrail(
+                store: reopened, keyStore: InMemoryAuditSigningKeyStore()
+            ))
+            XCTAssertThrowsError(try fixture.wait {
+                try await engine.resumePersistedUp(accepted: accepted, credential: credential, auditRecorder: recoveryAudit) {}
+            }) { XCTAssertEqual($0 as? RecoveryAuditRecorder.Refusal, .unavailable) }
+            XCTAssertEqual(try reopened.operationGroups.load(id: originalGroup.id), originalGroup)
+            XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
             let next = try fixture.wait {
                 try await ClusterWorkerLifecyclePlanning.resumePersistedProjects(
-                    store: reopened, after: nil, credential: credential, requireOrdinaryMode: {}
+                    store: reopened, after: nil, credential: credential, requireOrdinaryMode: {}, auditRecorder: recoveryAudit
                 ) { digest in
                     XCTAssertEqual(digest, binding.nodePlanSHA256)
                     return engine
@@ -846,14 +855,20 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
                 )
             ], scope: ClusterDependencyFactScope(assignment: assignment, targets: [gate.required]), now: now)
 
-            let first = try fixture.wait {
-                try await engine.executeAccepted(
-                    options: options, binding: binding, operationUUID: worker.operation,
-                    assignmentGenerations: generations, authority: authority
-                )
+            let resumed = try fixture.wait {
+                try await engine.resumePersistedUp(accepted: accepted, credential: credential, auditRecorder: recoveryAudit) {}
             }
+            let first = try XCTUnwrap(resumed)
             XCTAssertEqual(first.status, .succeeded, first.recoveryHintRedacted)
             XCTAssertEqual(first.groupID, waiting.id)
+            let exported = try recoveryAudit.trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(exported).health, .healthy)
+            let records = try JSONDecoder().decode(AuditExportBundle.self, from: exported).records.map(\.record)
+                .filter { $0.reasonCode.hasPrefix("cluster.assignment.resume-up.") }
+            XCTAssertEqual(records.map(\.outcome), ["accepted", "interrupted", "accepted", "succeeded"])
+            XCTAssertEqual(Set(records.compactMap(\.operationRef)), [worker.operation.uuidString.lowercased()])
+            XCTAssertEqual(Set(records.compactMap(\.requestID)).count, 2)
+            XCTAssertEqual(Set(records.compactMap(\.planRef)), ["sha256:\(binding.nodePlanSHA256)"])
             let desiredLocks = try worker.store.imageDigestLocks.load(projectID: waiting.projectID).filter { $0.stateKind == .desired }
             XCTAssertFalse(desiredLocks.isEmpty)
             XCTAssertTrue(desiredLocks.allSatisfy { $0.lock.nodeUUID == worker.worker })

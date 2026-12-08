@@ -66,9 +66,23 @@ struct DaemonClusterRemoteEvents: Sendable {
                 return
             }
             let query = ClusterWorkerEventsQuery(targetNodeUUID: node, after: cursor)
-            let reply = try await link.session.collectEvents(query, timeout: timeout) {
-                guard links.areCurrent([link]) else { throw ClusterRemoteEventError.unauthorizedNode }
-                try requireEnrolledWorker(link)
+            let reply: ClusterWorkerEventsReply
+            do {
+                reply = try await link.session.collectEvents(query, timeout: timeout) {
+                    guard links.areCurrent([link]) else { throw ClusterRemoteEventError.unauthorizedNode }
+                    try requireEnrolledWorker(link)
+                }
+            } catch {
+                let recordUnconfirmed: @Sendable () throws -> Void = { [auditRecorder] in
+                    try Self.recordRead(query, operation: link.session.clusterOperationUUID, control: authority.controlNodeUUID,
+                                        side: .control, command: "event-read", outcome: "unconfirmed", recorder: auditRecorder)
+                }
+                if Task.isCancelled || error is CancellationError {
+                    try await ClusterExecutionWireAudit.recordTerminal(recordUnconfirmed)
+                    throw CancellationError()
+                }
+                try recordUnconfirmed()
+                throw error
             }
             try accept(reply, after: cursor, from: link, deadline: deadline, query: query)
             guard case .page(let page) = reply, page.moreAvailable else { return }
@@ -123,7 +137,6 @@ struct DaemonClusterRemoteEvents: Sendable {
         _ reply: ClusterWorkerEventsReply, query: ClusterWorkerEventsQuery, operation: UUID,
         control: UUID, side: ClusterExecutionWireAudit.Side, recorder: (any ControlSecurityAuditRecording)?
     ) throws {
-        guard let recorder else { return }
         let command: String
         switch reply {
         case .page(let page) where page.retentionGap:
@@ -135,9 +148,18 @@ struct DaemonClusterRemoteEvents: Sendable {
         case .page:
             return
         }
+        try recordRead(query, operation: operation, control: control, side: side, command: command,
+                       outcome: side == .worker ? "prepared" : "received", recorder: recorder)
+    }
+
+    private static func recordRead(
+        _ query: ClusterWorkerEventsQuery, operation: UUID, control: UUID, side: ClusterExecutionWireAudit.Side,
+        command: String, outcome: String, recorder: (any ControlSecurityAuditRecording)?
+    ) throws {
+        guard let recorder else { return }
         let audit = ClusterExecutionWireAudit(recorder: recorder, subject: control.uuidString.lowercased(), side: side)
         let request = ClusterExecutionWireAudit.Request(scope: .link, operation: operation, request: query.requestUUID,
             worker: query.targetNodeUUID, planSHA256: nil, command: command, payload: try ControlPlaneCanonicalJSON.encode(query))
-        try audit.record(request, outcome: side == .worker ? "prepared" : "received")
+        try audit.record(request, outcome: outcome)
     }
 }

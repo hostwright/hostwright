@@ -94,7 +94,8 @@ extension ClusterDisruptionPermitRepository {
             try connection.transaction {
                 try ClusterInitialUpJournal.requireAuthority(authority, on: connection)
                 guard let entry = try ClusterInitialUpJournal.load(project: target.projectUUID, on: connection),
-                      entry.operationUUID == operation, entry.options.matches(authority) else { return nil }
+                      entry.operationUUID == operation, entry.options.matches(authority),
+                      entry.outcomes.values.allSatisfy({ $0.status == .executed }) else { return nil }
                 let scope = try Scope(entry)
                 let current = try rows(in: scope, on: connection)
                 guard let dispatch = current.first(where: { $0.completed && $0.permit.target == target })?.dispatch else { return nil }

@@ -411,9 +411,11 @@ extension LifecycleLiveEffects {
         context: LifecycleSagaContext,
         desiredService: DesiredRuntimeService?
     ) async throws -> LifecycleSpecialNodeEvidence {
-        if !(context.plan.providerID == .appleContainerization && probeKind(for: node) != nil),
-           let inMemory = await state.specialEvidence(for: node.key) {
-            return inMemory
+        if let inMemory = await state.specialEvidence(for: node.key) {
+            if case .noEffect = inMemory { return inMemory }
+            if context.plan.providerID != .appleContainerization || probeKind(for: node) == nil {
+                return inMemory
+            }
         }
         if node.action == .runHook {
             guard let (status, checkpoint) = try loadHookCheckpoint(

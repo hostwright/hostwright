@@ -34,7 +34,8 @@ class AssemblyTests(unittest.TestCase):
         self.raw.mkdir()
         (self.bundle / 'release').mkdir(parents=True)
         (self.bundle / 'Formula').mkdir()
-        manifest = dict(sourceCommit='a'*40, packageVersion=FIXTURE_VERSION, releaseTag='v' + FIXTURE_VERSION)
+        manifest = dict(artifactID='fixture', sourceCommit='a'*40, packageVersion=FIXTURE_VERSION,
+                        releaseTag='v' + FIXTURE_VERSION, payloadFiles=[dict(path='bin/hostwrightd', sha256='c'*64)])
         for key, name in [('archive','artifact.zip'), ('package','artifact.pkg'),
                           ('archiveSBOM','archive.spdx.json'), ('packageSBOM','pkg.spdx.json')]:
             path = self.bundle / 'release' / name
@@ -47,7 +48,8 @@ class AssemblyTests(unittest.TestCase):
         (self.bundle / 'release/release-manifest.json').write_text(json.dumps(manifest))
         (self.bundle / 'Formula/hostwright.rb').write_text('formula')
         self.binding = fixtures.source_fixture(self.bundle)
-        inventory = stage.inventory(self.bundle, 'a'*40, FIXTURE_VERSION, '123', '1')
+        runtime_scan = fixtures.runtime_scan_fixture(self.bundle)
+        inventory = stage.inventory(self.bundle, 'a'*40, FIXTURE_VERSION, '123', '1', runtime_scan=runtime_scan)
         (self.bundle / 'stage-inventory.json').write_text(json.dumps(inventory))
         inventory_hash = stage.digest(self.bundle / 'stage-inventory.json')
         self.inputs = dict(kind='hostwright.qualification-inputs.v1', gates={})

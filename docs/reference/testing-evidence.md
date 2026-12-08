@@ -122,7 +122,14 @@ private node home. This exercises storage lifecycle and placement without
 mounting a volume in a native guest container.
 The trusted release workflow requires a regular daemon at the declared
 artifact path and scans all Mach-O files in the archive for recording-runtime
-markers.
+markers. The gate checks the archive SHA-256 against the verified release
+manifest before scanning. Its JSON receipt records the artifact ID, archive
+and daemon digests, number of Mach-O files checked, and findings. Starting
+with v0.0.3, staging, qualification, and promotion require the receipt in
+the attested inventory. They compare its archive digest to the staged ZIP
+and its daemon digest to the manifest's single `bin/hostwrightd` payload
+record. Trusted release verification checks that the installer carries those
+same signed payload bytes.
 
 Use the [cluster proof scenarios](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#proof-scenarios-v3-80)
 for operator-run checks. `python3 scripts/qualification/cluster-proof-evidence.py

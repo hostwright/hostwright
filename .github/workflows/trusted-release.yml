@@ -337,6 +337,7 @@ jobs:
           echo "package_sbom=$release_dir/$(plutil -extract packageSBOM.fileName raw "$release_dir/release-manifest.json")" >> "$GITHUB_OUTPUT"
 
       - name: Exclude the recording runtime from the signed archive
+        id: recording-runtime-scan
         shell: bash
         env:
           RELEASE_ARCHIVE: ${{ steps.release.outputs.archive }}
@@ -344,7 +345,12 @@ jobs:
         run: |
           set -euo pipefail
           artifact_id="$(plutil -extract artifactID raw "$RELEASE_DIR/release-manifest.json")"
-          python3 scripts/check-test-runtime-artifact.py --archive "$RELEASE_ARCHIVE" --artifact-id "$artifact_id"
+          archive_sha256="$(plutil -extract archive.sha256 raw "$RELEASE_DIR/release-manifest.json")"
+          receipt="$RUNNER_TEMP/hostwright-recording-runtime-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.json"
+          test ! -e "$receipt"
+          python3 scripts/check-test-runtime-artifact.py --archive "$RELEASE_ARCHIVE" --artifact-id "$artifact_id" \
+            --expected-sha256 "$archive_sha256" --json | tee "$receipt"
+          echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
 
       - name: Stage independently verified source bytes and bind product source evidence
         shell: bash
@@ -365,10 +371,12 @@ jobs:
         shell: bash
         env:
           STAGE_BUNDLE: ${{ steps.release.outputs.bundle }}
+          RECORDING_RUNTIME_SCAN: ${{ steps.recording-runtime-scan.outputs.receipt }}
         run: |
           set -euo pipefail
           test -z "$(git status --porcelain=v1 --untracked-files=all)"
-          python3 scripts/release/staged-release.py stage --root "$STAGE_BUNDLE" --commit "$RELEASE_COMMIT" --version "$RELEASE_VERSION" --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT"
+          python3 scripts/release/staged-release.py stage --root "$STAGE_BUNDLE" --commit "$RELEASE_COMMIT" --version "$RELEASE_VERSION" \
+            --run "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --runtime-scan "$RECORDING_RUNTIME_SCAN"
 
       - name: Retain the exact verified output
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1

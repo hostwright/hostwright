@@ -74,10 +74,33 @@ def version(value):
 def channel(value):
     return 'stable' if RELEASE_LINE.is_stable(value) else 'prerelease'
 
-def inventory(root, commit, release_version, run, attempt):
+def require_recording_runtime_scan(report, manifest, archive_digest):
+    payload_files = manifest.get('payloadFiles')
+    daemon_digests = [
+        record.get('sha256') for record in payload_files
+        if isinstance(record, dict) and record.get('path') == 'bin/hostwrightd'
+    ] if isinstance(payload_files, list) else []
+    if (not isinstance(report, dict) or set(report) != {
+            'schemaVersion', 'kind', 'artifactID', 'archiveSHA256', 'daemonSHA256', 'machOFiles', 'status', 'findings'}
+            or type(report['schemaVersion']) is not int or report['schemaVersion'] != 1
+            or report['kind'] != 'hostwright-test-runtime-artifact-scan'
+            or not isinstance(report['artifactID'], str) or not report['artifactID']
+            or report['artifactID'] != manifest.get('artifactID')
+            or report['archiveSHA256'] != archive_digest
+            or not isinstance(report['daemonSHA256'], str)
+            or re.fullmatch(r'[0-9a-f]{64}', report['daemonSHA256']) is None
+            or daemon_digests != [report['daemonSHA256']]
+            or type(report['machOFiles']) is not int or report['machOFiles'] < 1
+            or report['status'] != 'passed' or report['findings'] != []):
+        raise ValueError('recording runtime scan must pass for the exact staged archive')
+
+def inventory(root, commit, release_version, run, attempt, runtime_scan=None):
     if not re.fullmatch('[a-f0-9]{40}', commit) or commit == '0' * 40:
         raise ValueError('invalid source commit')
     version(release_version)
+    line, _ = RELEASE_LINE.shape(release_version)
+    if runtime_scan is None and tuple(map(int, line.split('.'))) >= (0, 0, 3):
+        raise ValueError('staged release requires a recording runtime scan receipt')
     if not re.fullmatch('[1-9][0-9]*', run) or not re.fullmatch('[1-9][0-9]*', attempt):
         raise ValueError('invalid build run identity')
     manifest = load(root / 'release/release-manifest.json')
@@ -106,8 +129,23 @@ def inventory(root, commit, release_version, run, attempt):
         item = manifest[key]
         if files['release/' + item['fileName']] != item['sha256']:
             raise ValueError('manifest asset digest mismatch')
-    return dict(kind='hostwright.stage-inventory.v2', sourceCommit=commit, version=release_version,
-                buildRunID=run, buildRunAttempt=attempt, files=files, correspondingSource=source)
+    result = dict(kind='hostwright.stage-inventory.v2', sourceCommit=commit, version=release_version,
+                  buildRunID=run, buildRunAttempt=attempt, files=files, correspondingSource=source)
+    if runtime_scan is not None:
+        require_recording_runtime_scan(runtime_scan, manifest, files['release/' + manifest['archive']['fileName']])
+        result['recordingRuntimeScan'] = runtime_scan
+    return result
+
+def verified_inventory(root, commit, release_version, run, attempt):
+    path = root / 'stage-inventory.json'
+    checksum = digest(path)
+    recorded = load(path, expected_sha256=checksum)
+    if not isinstance(recorded, dict):
+        raise ValueError('expected a staged inventory object')
+    actual = inventory(root, commit, release_version, run, attempt, runtime_scan=recorded.get('recordingRuntimeScan'))
+    if recorded != actual:
+        raise ValueError('retained staged bytes differ from immutable inventory')
+    return actual, checksum
 
 def verify_published(receipt, release, tag_ref, tag_object, commit, release_version, qualification_run):
     RELEASE_LINE.shape(release_version)
@@ -157,6 +195,7 @@ def main():
     parser.add_argument('--run')
     parser.add_argument('--attempt')
     parser.add_argument('--receipt', type=pathlib.Path)
+    parser.add_argument('--runtime-scan', type=pathlib.Path)
     parser.add_argument('--qualification-run')
     parser.add_argument('--release', type=pathlib.Path)
     parser.add_argument('--tag-ref', type=pathlib.Path)
@@ -165,6 +204,8 @@ def main():
     args = parser.parse_args()
     if args.any_line and args.mode != "version":
         parser.error("--any-line applies only to the version check")
+    if args.runtime_scan is not None and args.mode != 'stage':
+        parser.error('--runtime-scan applies only when staging a build')
     if args.mode == 'channel':
         print(channel(args.version))
         return
@@ -181,20 +222,24 @@ def main():
                                  args.commit, args.version, args.qualification_run)
         print(f'v{args.version} is published with {count} asset digests matching acceptance run {args.qualification_run}.')
         return
-    actual = inventory(args.root, args.commit, args.version, args.run, args.attempt)
     inventory_path = args.root / 'stage-inventory.json'
     if args.mode == 'stage':
+        runtime_scan = None
+        if args.runtime_scan is not None:
+            runtime_scan = load(args.runtime_scan)
+            if not isinstance(runtime_scan, dict):
+                raise ValueError('expected a recording runtime scan object')
+        actual = inventory(args.root, args.commit, args.version, args.run, args.attempt, runtime_scan=runtime_scan)
         with inventory_path.open('x') as handle:
             json.dump(actual, handle, sort_keys=True, separators=(',', ':'))
             handle.write('\n')
         return
-    if load(inventory_path) != actual:
-        raise ValueError('retained staged bytes differ from immutable inventory')
+    actual, inventory_sha256 = verified_inventory(args.root, args.commit, args.version, args.run, args.attempt)
     if args.mode == 'receipt':
         receipt = load(args.receipt)
         expected = dict(kind='hostwright.promotion-receipt.v3', qualificationPolicy=QUALIFICATION_POLICY, sourceCommit=args.commit,
                         version=args.version, buildRunID=args.run, buildRunAttempt=args.attempt,
-                        inventorySHA256=digest(inventory_path), files=actual['files'], correspondingSource=actual['correspondingSource'])
+                        inventorySHA256=inventory_sha256, files=actual['files'], correspondingSource=actual['correspondingSource'])
         if any(receipt.get(key) != value for key, value in expected.items()):
             raise ValueError('aggregate receipt binding mismatch')
         gates = receipt.get('gates', {})

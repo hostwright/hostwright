@@ -33,13 +33,20 @@ def source_fixture(root,commit='a'*40,version=FIXTURE_VERSION):
 
 def release_bundle(root, version):
     (root / 'release').mkdir(); (root / 'Formula').mkdir()
-    manifest = dict(sourceCommit='a'*40, packageVersion=version, releaseTag='v'+version)
+    manifest = dict(artifactID='fixture', sourceCommit='a'*40, packageVersion=version, releaseTag='v'+version,
+                    payloadFiles=[dict(path='bin/hostwrightd', sha256='c'*64)])
     for key, name in [('archive','artifact.zip'), ('package','artifact.pkg'), ('archiveSBOM','artifact.archive.spdx.json'), ('packageSBOM','artifact.pkg.spdx.json')]:
         path = root / 'release' / name; path.write_bytes(key.encode()); manifest[key] = dict(fileName=name, sha256=stage.digest(path))
     for name in ('release-manifest.json.cms','SHA256SUMS','SHA256SUMS.cms','provenance.intoto.json','provenance.intoto.json.cms','release-evidence.json','release-evidence.json.cms'):
         (root / 'release' / name).write_text('test')
     (root / 'release/release-manifest.json').write_text(json.dumps(manifest)); (root / 'Formula/hostwright.rb').write_text('formula')
     source_fixture(root, version=version)
+
+def runtime_scan_fixture(root):
+    manifest = stage.load(root / 'release/release-manifest.json')
+    return dict(schemaVersion=1, kind='hostwright-test-runtime-artifact-scan', artifactID=manifest['artifactID'],
+                archiveSHA256=manifest['archive']['sha256'], daemonSHA256=manifest['payloadFiles'][0]['sha256'],
+                machOFiles=2, status='passed', findings=[])
 
 accept_spec=importlib.util.spec_from_file_location('acceptance',pathlib.Path(__file__).with_name('accept-qualification.py'))
 acceptance=importlib.util.module_from_spec(accept_spec);accept_spec.loader.exec_module(acceptance)
@@ -102,11 +109,59 @@ class StagingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             release_bundle(root, FIXTURE_VERSION)
-            inventory = stage.inventory(root, 'a'*40, FIXTURE_VERSION,'123','1'); self.assertEqual(len(inventory['files']),16)
+            scan = runtime_scan_fixture(root)
+            inventory = stage.inventory(root, 'a'*40, FIXTURE_VERSION, '123', '1', runtime_scan=scan)
+            self.assertEqual(len(inventory['files']), 16)
             for commit, version in [('b'*40,FIXTURE_VERSION), ('a'*40,FIXTURE_VERSION + '-rc.1')]:
-                with self.assertRaises(ValueError): stage.inventory(root,commit,version,'123','1')
+                with self.assertRaises(ValueError):
+                    stage.inventory(root, commit, version, '123', '1', runtime_scan=scan)
             (root/'release/unexpected').write_text('extra')
-            with self.assertRaises(ValueError): stage.inventory(root,'a'*40,FIXTURE_VERSION,'123','1')
+            with self.assertRaises(ValueError):
+                stage.inventory(root, 'a'*40, FIXTURE_VERSION, '123', '1', runtime_scan=scan)
+
+    def test_stage_retains_a_passing_runtime_scan_bound_to_the_archive(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            parent = pathlib.Path(temporary)
+            root = parent / 'bundle'
+            root.mkdir()
+            release_bundle(root, FIXTURE_VERSION)
+            report = runtime_scan_fixture(root)
+            scan = parent / 'runtime-scan.json'
+            scan.write_text(json.dumps(report))
+            options = ['--root', str(root), '--commit', 'a'*40, '--version', FIXTURE_VERSION, '--run', '123', '--attempt', '1']
+            missing = subprocess.run([sys.executable, stage.__file__, 'stage', *options], capture_output=True, text=True)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn('requires a recording runtime scan receipt', missing.stderr)
+            subprocess.run([sys.executable, stage.__file__, 'stage', *options, '--runtime-scan', str(scan)], check=True)
+            path = root / 'stage-inventory.json'
+            recorded = stage.load(path)
+            self.assertEqual(recorded['recordingRuntimeScan'], report)
+            subprocess.run([sys.executable, stage.__file__, 'verify', *options], check=True)
+            for change in ({'archiveSHA256': 'b'*64}, {'daemonSHA256': 'b'*64}, {'daemonSHA256': 'C'*64},
+                           {'artifactID': 'different'}, {'machOFiles': True},
+                           {'status': 'failed'}, {'findings': ['recording marker']}):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**recorded, 'recordingRuntimeScan': {**report, **change}}))
+                    with self.assertRaisesRegex(ValueError, 'scan must pass for the exact staged archive'):
+                        stage.verified_inventory(root, 'a'*40, FIXTURE_VERSION, '123', '1')
+            manifest_path = root / 'release/release-manifest.json'
+            manifest = stage.load(manifest_path)
+            for payload in ([], manifest['payloadFiles'] * 2, [dict(path='bin/hostwrightd', sha256='d'*64)]):
+                manifest_path.write_text(json.dumps({**manifest, 'payloadFiles': payload}))
+                with self.assertRaisesRegex(ValueError, 'scan must pass for the exact staged archive'):
+                    stage.inventory(root, 'a'*40, FIXTURE_VERSION, '123', '1', runtime_scan=report)
+            manifest_path.write_text(json.dumps(manifest))
+            path.write_text(json.dumps({key: value for key, value in recorded.items() if key != 'recordingRuntimeScan'}))
+            with self.assertRaisesRegex(ValueError, 'requires a recording runtime scan receipt'):
+                stage.verified_inventory(root, 'a'*40, FIXTURE_VERSION, '123', '1')
+
+    def test_historical_release_line_still_accepts_its_retained_inventory(self):
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(stage.RELEASE_LINE, 'target', return_value='v0.0.2'):
+            root = pathlib.Path(temporary)
+            release_bundle(root, '0.0.2')
+            inventory = stage.inventory(root, 'a'*40, '0.0.2', '123', '1')
+            (root / 'stage-inventory.json').write_text(json.dumps(inventory))
+            self.assertEqual(stage.verified_inventory(root, 'a'*40, '0.0.2', '123', '1')[0], inventory)
 
 
 class QualificationGateTests(unittest.TestCase):
@@ -335,7 +390,8 @@ class NextReleaseLineFixtureTests(unittest.TestCase):
         staging = load_script('next_stage', 'staged-release.py')
         bundle = self.root / 'bundle'; bundle.mkdir()
         release_bundle(bundle, '0.0.3')
-        self.assertEqual(len(staging.inventory(bundle, 'a'*40, '0.0.3', '123', '1')['files']), 16)
+        scan = runtime_scan_fixture(bundle)
+        self.assertEqual(len(staging.inventory(bundle, 'a'*40, '0.0.3', '123', '1', runtime_scan=scan)['files']), 16)
         with self.assertRaises(ValueError): staging.inventory(bundle, 'a'*40, '0.0.2', '123', '1')
 
     def publish_flags(self, version):

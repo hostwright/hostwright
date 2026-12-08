@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightControlPlane
+import HostwrightCore
 import HostwrightState
 import Network
 
@@ -11,7 +12,7 @@ package enum ClusterEnrollmentWireError: Error, Equatable, Sendable {
 package enum ClusterEnrollmentQUICExchange {
     package static func dial(
         invitation: ClusterEnrollmentInvitation, authority: ClusterEnrollmentAuthority,
-        handshakeTimeout: Duration = .seconds(10)
+        handshakeTimeout: Duration = .seconds(10), auditRecorder: (any ControlSecurityAuditRecording)? = nil
     ) async throws {
         let receiptOnly = try authority.receiptOnlyDial(invitation)
         let identity = try authority.controlClientIdentity()
@@ -20,13 +21,14 @@ package enum ClusterEnrollmentQUICExchange {
         )
         defer { link.cancel() }
         try await withQUICTimeout(exchangeTimeout) {
-            try await exchangeAsControl(over: link, authority: authority)
+            try await exchangeAsControl(over: link, authority: authority, auditRecorder: auditRecorder)
         }
     }
 
     package static func join(
         using token: ClusterEnrollmentToken, policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation,
-        requestDeadline: ContinuousClock.Instant? = nil, receiptOnly: Bool = false
+        requestDeadline: ContinuousClock.Instant? = nil, receiptOnly: Bool = false,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil
     ) async throws -> ClusterWorkerEnrollmentReceipt {
         _ = try workerBudget(for: token, receiptOnly: receiptOnly, requestDeadline: requestDeadline)
         if let receipt = try installation.installedReceipt(for: token, receiptOnly: receiptOnly) {
@@ -51,7 +53,8 @@ package enum ClusterEnrollmentQUICExchange {
                     defer { link.cancel() }
                     do {
                         return try await withQUICTimeout(exchangeTimeout) {
-                            try await exchangeAsWorker(over: link, token: token, requests: requests, installation: installation)
+                            try await exchangeAsWorker(over: link, token: token, requests: requests, installation: installation,
+                                                       auditRecorder: auditRecorder)
                         }
                     } catch {
                         try Task.checkCancellation()
@@ -101,7 +104,38 @@ package enum ClusterEnrollmentQUICExchange {
         }
     }
 
-    static func exchangeAsControl(over link: ClusterEnrollmentQUICLink, authority: ClusterEnrollmentAuthority) async throws {
+    static func enrollmentAuditRequest(
+        invitation: ClusterEnrollmentInvitation, offer: Offer, challenge: Challenge
+    ) throws -> ClusterExecutionWireAudit.Request {
+        let inviteScope = [invitation.clusterUUID, invitation.workerNodeUUID, invitation.tokenID]
+            .map { $0.uuidString.lowercased() }.joined(separator: "/")
+        let attemptDigest = ClusterEnrollmentToken.digest(challenge.nonce)
+        guard let operation = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-enrollment-audit", identifier: inviteScope)),
+              let attempt = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-enrollment-attempt", identifier: attemptDigest)) else {
+            throw ClusterEnrollmentWireError.invalidMessage
+        }
+        let operationName = invitation.isRejoin ? "rejoin" : "join"
+        return .init(scope: .link, operation: operation, request: attempt, worker: invitation.workerNodeUUID,
+                     planSHA256: nil, command: "\(operationName)-\(challenge.mode.rawValue)",
+                     payload: try ControlPlaneCanonicalJSON.encode(offer))
+    }
+
+    static func recordMembershipReceipt(
+        _ receipt: ClusterWorkerEnrollmentReceipt, invitation: ClusterEnrollmentInvitation,
+        attempt: ClusterExecutionWireAudit.Request, audit: ClusterExecutionWireAudit?
+    ) throws {
+        guard let audit else { return }
+        let operation = try invitation.membershipOperationUUID(epoch: receipt.membershipEpoch)
+        let request = ClusterExecutionWireAudit.Request(scope: .link, operation: operation, request: attempt.request,
+            worker: invitation.workerNodeUUID, planSHA256: nil, command: "enrollment-receipt",
+            payload: try ControlPlaneCanonicalJSON.encode(receipt))
+        try audit.record(request, outcome: audit.side == .worker ? "installed" : "acknowledged")
+    }
+
+    static func exchangeAsControl(
+        over link: ClusterEnrollmentQUICLink, authority: ClusterEnrollmentAuthority,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil
+    ) async throws {
         let invitation = link.invitation
         guard case .worker(let worker) = link.peer, worker.workerNodeUUID == invitation.workerNodeUUID else {
             throw ClusterEnrollmentWireError.wrongInvitation
@@ -126,34 +160,41 @@ package enum ClusterEnrollmentQUICExchange {
             try authority.requireRecoverableReceipt(for: invitation)
             challenge = Challenge(tokenID: invitation.tokenID, nonce: nonce, mode: .recover, controlProof: nil)
         }
-        try await challenge.send(to: stream)
-        let proof = try await Proof.receive(from: stream)
-        try proof.requireChallenge(challenge)
-        try Task.checkCancellation()
-        let receipt: ClusterWorkerEnrollmentReceipt
-        switch challenge.mode {
-        case .issue:
-            guard let tokenMAC = proof.tokenMAC else { throw ClusterEnrollmentWireError.invalidMessage }
-            receipt = try authority.enrollWorkerWithReceipt(
-                tokenID: invitation.tokenID, proof: tokenMAC, requests: offer.requests,
-                channelBinding: link.channelBinding, challenge: nonce
-            )
-        case .recover:
-            guard let keyProof = proof.keyProof else { throw ClusterEnrollmentWireError.invalidMessage }
-            receipt = try authority.recoverReceipt(for: invitation, requests: offer.requests, context: context, proof: keyProof)
+        let audit = auditRecorder.map {
+            ClusterExecutionWireAudit(recorder: $0, subject: invitation.controlNodeUUID.uuidString.lowercased(), side: .control)
         }
-        try await Receipt(tokenID: invitation.tokenID, value: receipt).send(to: stream)
-        guard try await stream.receiveFrame(maximumPayloadBytes: 1) == acknowledgement,
-              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
-            throw ClusterEnrollmentWireError.invalidMessage
-        }
-        try await stream.finishSending()
+        let request = try enrollmentAuditRequest(invitation: invitation, offer: offer, challenge: challenge)
+        try await ClusterExecutionWireAudit.run(audit, request: request, beginning: "issued") {
+            try await challenge.send(to: stream)
+            let proof = try await Proof.receive(from: stream)
+            try proof.requireChallenge(challenge)
+            try Task.checkCancellation()
+            let receipt: ClusterWorkerEnrollmentReceipt
+            switch challenge.mode {
+            case .issue:
+                guard let tokenMAC = proof.tokenMAC else { throw ClusterEnrollmentWireError.invalidMessage }
+                receipt = try authority.enrollWorkerWithReceipt(
+                    tokenID: invitation.tokenID, proof: tokenMAC, requests: offer.requests,
+                    channelBinding: link.channelBinding, challenge: nonce
+                )
+            case .recover:
+                guard let keyProof = proof.keyProof else { throw ClusterEnrollmentWireError.invalidMessage }
+                receipt = try authority.recoverReceipt(for: invitation, requests: offer.requests, context: context, proof: keyProof)
+            }
+            try await Receipt(tokenID: invitation.tokenID, value: receipt).send(to: stream)
+            guard try await stream.receiveFrame(maximumPayloadBytes: 1) == acknowledgement,
+                  try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrollmentWireError.invalidMessage
+            }
+            try recordMembershipReceipt(receipt, invitation: invitation, attempt: request, audit: audit)
+            try await stream.finishSending()
+        } outcome: { _ in "acknowledged" }
         await link.waitForShutdown()
     }
 
     static func exchangeAsWorker(
         over link: ClusterEnrollmentQUICLink, token: ClusterEnrollmentToken, requests: ClusterWorkerCertificateRequests,
-        installation: ClusterWorkerEnrollmentInstallation
+        installation: ClusterWorkerEnrollmentInstallation, auditRecorder: (any ControlSecurityAuditRecording)? = nil
     ) async throws -> ClusterWorkerEnrollmentReceipt {
         let invitation = token.invitation
         guard link.invitation == invitation, case .control(let control) = link.peer else {
@@ -161,7 +202,8 @@ package enum ClusterEnrollmentQUICExchange {
         }
         let stream = try await link.openWorkerStream()
         defer { stream.cancel() }
-        try await Offer(invitation: invitation, requests: requests).send(to: stream)
+        let offer = Offer(invitation: invitation, requests: requests)
+        try await offer.send(to: stream)
         let challenge = try await Challenge.receive(from: stream)
         try challenge.requireInvitation(invitation)
         let context = try requests.proofContext(channelBinding: link.channelBinding, challenge: challenge.nonce)
@@ -178,13 +220,21 @@ package enum ClusterEnrollmentQUICExchange {
             let keyProof = try installation.receiptRecoveryProof(for: token, context: context, receiptOnly: link.receiptOnly)
             proof = Proof(tokenID: invitation.tokenID, mode: .recover, tokenMAC: nil, keyProof: keyProof)
         }
-        try await proof.send(to: stream)
-        let receipt = try await Receipt.receive(from: stream)
-        guard receipt.tokenID == invitation.tokenID else { throw ClusterEnrollmentWireError.wrongInvitation }
-        try Task.checkCancellation()
-        try installation.install(
-            receipt.value, for: token, matching: requests, authenticatedControl: control, receiptOnly: link.receiptOnly
-        )
+        let audit = auditRecorder.map {
+            ClusterExecutionWireAudit(recorder: $0, subject: invitation.controlNodeUUID.uuidString.lowercased(), side: .worker)
+        }
+        let request = try enrollmentAuditRequest(invitation: invitation, offer: offer, challenge: challenge)
+        let receipt = try await ClusterExecutionWireAudit.run(audit, request: request, beginning: "accepted") {
+            try await proof.send(to: stream)
+            let receipt = try await Receipt.receive(from: stream)
+            guard receipt.tokenID == invitation.tokenID else { throw ClusterEnrollmentWireError.wrongInvitation }
+            try Task.checkCancellation()
+            try installation.install(
+                receipt.value, for: token, matching: requests, authenticatedControl: control, receiptOnly: link.receiptOnly
+            )
+            try recordMembershipReceipt(receipt.value, invitation: invitation, attempt: request, audit: audit)
+            return receipt
+        } outcome: { _ in "installed" }
         try await stream.sendFrame(acknowledgement, maximumPayloadBytes: 1)
         try await stream.finishSending()
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {

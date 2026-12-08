@@ -175,6 +175,20 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                 }
             }
             XCTAssertEqual(eventRequests.withLock { $0 }, [])
+            enum Authorization: Error { case changed }
+            let authorizationChecks = Mutex(0)
+            do {
+                _ = try await session.collectEvents(query, timeout: timeout) {
+                    let count = authorizationChecks.withLock { count in
+                        count += 1
+                        return count
+                    }
+                    if count > 2 { throw Authorization.changed }
+                }
+                XCTFail("The event request must stop when authorization changes before the body is sent.")
+            } catch Authorization.changed {}
+            XCTAssertEqual(authorizationChecks.withLock { $0 }, 3)
+            XCTAssertEqual(eventRequests.withLock { $0 }, [])
             if case .page = try await session.collectEvents(query, timeout: timeout) {
                 XCTFail("The traced response must preserve the exact worker integrity result.")
             }

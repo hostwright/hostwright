@@ -5,6 +5,7 @@ import HostwrightCluster
 import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 import HostwrightPolicy
 import HostwrightReconciler
 import HostwrightScheduler
@@ -90,6 +91,9 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         let workerStatus = ClusterAssignedReadinessCollection(store: workerStore, runtime: workerEnvironment.runtimeAdapterForProvider,
                                                               allowRecordingInventory: true)
         let links = DaemonClusterControlLinks()
+        let controlReadAudit = TamperEvidentAuditTrail(store: controlStore, keyStore: InMemoryAuditSigningKeyStore())
+        let workerReadAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
+        let actor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: peer.codeDirectoryHash)
         let controller = DaemonClusterLifecycleCommand(store: controlStore, links: links,
             controlEnvironment: { _ in controlEnvironment }, placementPressureProbe: probe)
         let bind = root.appendingPathComponent("control/data", isDirectory: true)
@@ -117,7 +121,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             let projectUUID: UUID
             let placement: ClusterPlacementMap
         }
-        try await fixture.withSession(workerStore: workerStore, planSlice: { request, handoff in
+        try await fixture.withTransport(workerStore: workerStore, recordLinkEvents: true, planSlice: { request, handoff in
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
             do {
                 let options = workerOptions(request, confirmation: nil)
@@ -167,16 +171,23 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 XCTFail("Worker status failed: \(error), group=\(String(describing: group?.status)) checkpoint=\(group?.checkpoint ?? "none")")
                 throw error
             }
-        }, pressureProbe: probe) { session, timeout in
-            let report = try await session.readCompatibleCapacity(timeout: timeout)
-            try ClusterNodeRepository(store: controlStore).recordWorkerReport(report, authenticatedWorker: .init(
-                clusterUUID: authority.clusterUUID, nodeUUID: fixture.workerID, certificateGeneration: authority.authorityGeneration,
-                authoritySHA256: session.worker.authorityCertificateSHA256, presentedLeaf: .server(session.worker.certificateSHA256)),
-                authority: authority)
+        }, readReplicaLogs: { query, handoff, requireLive in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            return try await DaemonClusterReplicaLogs.workerRead(query, authority: workerAuthority,
+                collector: workerStatus, audit: workerReadAudit, authorize: requireLive)
+        }, collectEvents: { query, handoff, operation in
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            return try DaemonClusterRemoteEvents.workerPage(query, store: workerStore, operationUUID: operation)
+        }, pressureProbe: probe) { session, timeout, _, _ in
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: fixture.workerID, address: "127.0.0.1:4431",
-                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
-            try links.register(link, repository: .init(store: controlStore))
+                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session, events: controlStore.events)
+            let roster = ClusterNodeRepository(store: controlStore)
+            let sampleStart = ContinuousClock.now
+            _ = try await DaemonClusterHeartbeats.registerMeasuredLink(link, repository: .init(store: controlStore),
+                roster: roster, links: links, events: controlStore.events, timeout: timeout, sampleAt: sampleStart)
             defer { links.discard(link) }
+            _ = try await DaemonClusterHeartbeats.receiveHeartbeat(link, roster: roster, links: links, events: controlStore.events,
+                timeout: timeout, sampleAt: sampleStart.advanced(by: .seconds(60)))
             let path = control.configuration.configPath
             let dryRun = try await controller.run(.init(command: .up, manifestPath: path, dryRun: true, cluster: true, output: .json),
                 text: manifest, subject: subject)
@@ -213,7 +224,6 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 let handler = DaemonClusterProjectStatus(store: state, links: links)
                 let auth = DaemonClusterInitialUpAuthorization(store: state, rbac: RBACAuthorizationEngine(repository: state.rbac),
                     admission: AdmissionPolicyEngine(repository: state.admission))
-                let actor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: peer.codeDirectoryHash)
                 let arguments = ["status", "--cluster", "--project", preview.projectUUID.uuidString, "--json"]
                 let route = try CLIControlRoute.classify(arguments: arguments)
                 let request = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
@@ -234,6 +244,19 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             XCTAssertEqual(running.observationStatus, "observed")
             XCTAssertEqual(running.observation?.lifecycle, .running)
 
+            let logs = try replicaLogs(store: controlStore, project: preview.projectUUID, links: links, actor: actor,
+                                       controlEnvironment: controlEnvironment, audit: controlReadAudit)
+            try requireWorkerLog(logs, node: fixture.workerID, operation: preview.operationUUID)
+            try await DaemonClusterRemoteEvents(store: controlStore, links: links).collect(link)
+            let initialEvents = try ClusterRemoteEventRepository(store: controlStore).retainedPage(
+                node: fixture.workerID, after: nil, pageSize: 32
+            )
+            let upOperations = initialEvents.events.filter { $0.clusterOperationUUID == preview.operationUUID }
+            XCTAssertEqual(upOperations.map(\.event.type), [
+                ClusterEventKind.assignmentAccepted.rawValue, ClusterEventKind.assignmentCompleted.rawValue,
+            ])
+            let cursor = try XCTUnwrap(initialEvents.nextCursor)
+
             let downCommand = DaemonClusterDownCommand(store: controlStore, dispatch: .init(repository: .init(store: controlStore), links: links),
                 authorization: nil, controlEnvironment: { _ in controlEnvironment })
             let downPreview = try await downCommand.run(.init(command: .down, manifestPath: path, dryRun: true, cluster: true,
@@ -243,13 +266,31 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             let stopped = try await downCommand.run(.init(command: .down, manifestPath: path, confirmationPlanSHA256: down.clusterPlanSHA256,
                 dryRun: false, cluster: true, timeoutSeconds: 30, parallelism: 1, output: .json), text: manifest, subject: subject, caller: nil)
             XCTAssertEqual(stopped.exitCode, 0, stopped.standardOutput + stopped.standardError)
-            let stoppedPage = try status(SQLiteStateStore(configuration: controlStore.configuration))
+            let reopened = SQLiteStateStore(configuration: controlStore.configuration)
+            let stoppedPage = try status(reopened)
             XCTAssertEqual(stoppedPage.operationUUID, down.operationUUID)
             XCTAssertEqual(stoppedPage.operationKind, "down")
             let stoppedReplica = try XCTUnwrap(stoppedPage.replicas.first { $0.nodeUUID == fixture.workerID })
             XCTAssertEqual(stoppedReplica.observationStatus, "observed")
             XCTAssertEqual(stoppedReplica.observation?.lifecycle, .stopped)
             XCTAssertEqual(stoppedReplica.observation?.resourceUUID, running.observation?.resourceUUID)
+            let refused = try replicaLogs(store: reopened, project: preview.projectUUID, links: links, actor: actor,
+                                          controlEnvironment: controlEnvironment, audit: controlReadAudit)
+            XCTAssertNotEqual(refused.exitCode, 0)
+            XCTAssertTrue(refused.standardError.contains("This replica has no verified current assignment."), refused.standardError)
+            XCTAssertTrue(refused.standardOutput.isEmpty)
+            try await DaemonClusterRemoteEvents(store: reopened, links: links).collect(link)
+            let resumedEvents = try ClusterRemoteEventRepository(store: reopened).retainedPage(
+                node: fixture.workerID, after: cursor, pageSize: 32
+            )
+            XCTAssertNil(resumedEvents.retentionGap)
+            let downOperations = resumedEvents.events.filter { $0.clusterOperationUUID == down.operationUUID }
+            XCTAssertEqual(downOperations.map(\.event.type), [
+                ClusterEventKind.assignmentAccepted.rawValue, ClusterEventKind.assignmentCompleted.rawValue,
+            ])
+            XCTAssertTrue(Set(initialEvents.events.map(\.event.id)).isDisjoint(with: resumedEvents.events.map(\.event.id)))
+            try requireClusterMetrics(control: reopened, worker: workerStore, node: fixture.workerID,
+                                      linkOperation: session.clusterOperationUUID, assignments: [preview.operationUUID, down.operationUUID])
         }
     }
 }

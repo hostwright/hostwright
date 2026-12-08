@@ -32,7 +32,9 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
 
         let links = DaemonClusterControlLinks()
         let repository = ClusterWorkerRemovalRepository(store: control)
-        let collector = DaemonClusterRemoteEvents(store: control, links: links)
+        let controlAudit = TamperEvidentAuditTrail(store: control, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: spool, keyStore: InMemoryAuditSigningKeyStore())
+        let collector = DaemonClusterRemoteEvents(store: control, links: links, auditRecorder: controlAudit)
         let persisted = ClusterRemoteEventRepository(store: control)
         let operation = ClusterOperationContext()
         let rolloutPermit = UUID()
@@ -45,7 +47,10 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             if singleEventPages.withLock({ $0 }) {
                 return .page(try ClusterRemoteEventPage.readWorker(store: spool, node: worker.workerID, after: query.after, pageSize: 1))
             }
-            return try DaemonClusterRemoteEvents.workerPage(query, store: spool, operationUUID: operationUUID)
+            let reply = try DaemonClusterRemoteEvents.workerPage(query, store: spool, operationUUID: operationUUID)
+            try DaemonClusterRemoteEvents.recordPageExchange(reply, query: query, operation: operationUUID,
+                control: authority.controlNodeUUID, side: .worker, recorder: workerAudit)
+            return reply
         }
         func register(_ session: ClusterEnrolledHeartbeat.ControlSession) throws -> DaemonClusterControlLinks.Link {
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
@@ -66,7 +71,27 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             try spool.events.appendClusterEvent(.assignmentCompleted, operation: operation, nodeUUID: worker.workerID)
             try spool.events.append([EventLedger.clusterRecord(.assignmentReplicaReplaced, operation: operation,
                 nodeUUID: worker.workerID, rolloutPermitUUID: rolloutPermit)])
-            let delayed = try await first.collectEvents(.init(targetNodeUUID: worker.workerID, after: cursor), timeout: .seconds(2))
+            let delayedQuery = ClusterWorkerEventsQuery(targetNodeUUID: worker.workerID, after: cursor)
+            let delayed = try await first.collectEvents(delayedQuery, timeout: .seconds(2))
+            func verifiedControlRecords() throws -> [AuditRecord] {
+                let export = try controlAudit.exportVerified()
+                return try JSONDecoder().decode(AuditExportBundle.self, from: export).records.map(\.record)
+            }
+            let beforeLeafChange = try verifiedControlRecords()
+            func setEnrolledLeaf(_ fingerprint: String) throws {
+                try control.withValidatedConnection {
+                    try $0.run("UPDATE cluster_nodes SET server_certificate_sha256 = ? WHERE node_uuid = ?",
+                               bindings: [.text(fingerprint), .text(worker.workerID.uuidString.lowercased())])
+                }
+            }
+            try setEnrolledLeaf(String(repeating: "9", count: 64))
+            XCTAssertTrue(links.areCurrent([retired]))
+            XCTAssertThrowsError(try collector.accept(delayed, after: cursor, from: retired,
+                deadline: ContinuousClock.now + .seconds(1), query: delayedQuery)) {
+                XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied)
+            }
+            XCTAssertEqual(try verifiedControlRecords(), beforeLeafChange)
+            try setEnrolledLeaf(first.worker.certificateSHA256)
             first.fence()
             XCTAssertEqual(links.link(for: worker.workerID)?.id, retired.id)
             XCTAssertThrowsError(try collector.accept(delayed, after: cursor, from: retired,
@@ -77,7 +102,7 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
             try await worker.withSession(workerStore: spool, collectEvents: collect) { second, _ in
                 let current = try register(second)
                 let reopened = SQLiteStateStore(configuration: control.configuration)
-                let resumed = DaemonClusterRemoteEvents(store: reopened, links: links)
+                let resumed = DaemonClusterRemoteEvents(store: reopened, links: links, auditRecorder: controlAudit)
                 XCTAssertThrowsError(try resumed.accept(delayed, after: cursor, from: retired,
                                                         deadline: ContinuousClock.now + .seconds(1))) {
                     XCTAssertEqual($0 as? ClusterRemoteEventError, .unauthorizedNode)
@@ -97,6 +122,32 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 let workerGaps = try spool.events.loadAll().filter { $0.type == ClusterEventKind.eventRetentionGap.rawValue }
                 XCTAssertEqual(workerGaps.compactMap { ClusterEventPayload.decode($0)?.clusterOperationUUID },
                                [retired.session.clusterOperationUUID, current.session.clusterOperationUUID])
+                func eventReads(_ trail: TamperEvidentAuditTrail) throws -> [AuditRecord] {
+                    let bytes = try trail.exportVerified()
+                    XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(bytes).health, .healthy)
+                    return try JSONDecoder().decode(AuditExportBundle.self, from: bytes).records.map(\.record)
+                        .filter { $0.reasonCode.hasPrefix("cluster.link.event-") }
+                }
+                let publishedReads = try eventReads(controlAudit)
+                let preparedReads = try eventReads(workerAudit)
+                XCTAssertEqual(publishedReads.map(\.reasonCode), [
+                    "cluster.link.event-page.received", "cluster.link.event-retention-gap.received",
+                ])
+                XCTAssertEqual(preparedReads.map(\.reasonCode), [
+                    "cluster.link.event-page.prepared", "cluster.link.event-retention-gap.prepared",
+                    "cluster.link.event-retention-gap.prepared",
+                ])
+                let firstPrepared = try XCTUnwrap(preparedReads.first)
+                let resumedPrepared = try XCTUnwrap(preparedReads.last)
+                for (received, prepared) in zip(publishedReads, [firstPrepared, resumedPrepared]) {
+                    XCTAssertEqual(received.operationRef, prepared.operationRef)
+                    XCTAssertEqual(received.requestID, prepared.requestID)
+                    XCTAssertEqual(received.target, prepared.target)
+                    XCTAssertEqual(received.payloadDigest, prepared.payloadDigest)
+                }
+                XCTAssertEqual(publishedReads.last?.operationRef, current.session.clusterOperationUUID.uuidString.lowercased())
+                let discarded = try XCTUnwrap(preparedReads.dropFirst().first)
+                XCTAssertFalse(publishedReads.contains { $0.requestID == discarded.requestID })
 
                 let stamp = ISO8601DateFormatter().string(from: Date())
                 let hash = String(repeating: "a", count: 40)
@@ -167,6 +218,11 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 let workerNotices = try spool.events.loadAll().filter { $0.type == ClusterEventKind.eventIntegrityMismatch.rawValue }
                 XCTAssertEqual(try XCTUnwrap(notices.first).payloadJSONRedacted, try XCTUnwrap(workerNotices.first).payloadJSONRedacted)
                 XCTAssertEqual(workerNotices.count, 1)
+                let controlRefusals = try eventReads(controlAudit).filter { $0.reasonCode == "cluster.link.event-integrity-mismatch.received" }
+                let workerRefusals = try eventReads(workerAudit).filter { $0.reasonCode == "cluster.link.event-integrity-mismatch.prepared" }
+                XCTAssertEqual(controlRefusals.count, 4)
+                XCTAssertEqual(controlRefusals.map(\.requestID), workerRefusals.map(\.requestID))
+                XCTAssertEqual(controlRefusals.map(\.payloadDigest), workerRefusals.map(\.payloadDigest))
                 try writePayload(next.payloadJSONRedacted)
                 try await resumed.collect(current)
                 let recovered = try persisted.retainedPage(node: worker.workerID, after: page.nextCursor, pageSize: 4)
@@ -183,6 +239,20 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
                 try await resumed.collect(current)
                 let complete = try persisted.retainedPage(node: worker.workerID, after: recovered.nextCursor, pageSize: 8)
                 XCTAssertEqual(complete.events.map(\.event.id), backlog.map(\.id))
+
+                try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
+                let fencedAudit = ClusterReadAuditHook(trail: controlAudit) { event in
+                    if event.reasonCode == "cluster.link.event-page.received" { current.session.fence() }
+                }
+                let fenced = DaemonClusterRemoteEvents(store: reopened, links: links, auditRecorder: fencedAudit)
+                do {
+                    try await fenced.collect(current)
+                    XCTFail("Event intake must recheck the session after the received audit")
+                } catch {
+                    XCTAssertEqual(error as? ClusterEnrolledLinkError, .unauthorizedPeer)
+                }
+                let afterFence = try persisted.retainedPage(node: worker.workerID, after: recovered.nextCursor, pageSize: 8)
+                XCTAssertEqual(afterFence, complete)
             }
         }
     }

@@ -18,6 +18,11 @@ struct DaemonClusterRestoreInventory: Sendable {
         static func decode(_ bytes: Data) throws -> Self {
             try DaemonClusterRestoreInventory.decode(Self.self, bytes: bytes, limit: maximumRequestBytes)
         }
+
+        func audit(payload: Data) -> ClusterExecutionWireAudit.Request {
+            .init(scope: .link, operation: scope.recoveryUUID, request: nonce, worker: scope.workerNodeUUID,
+                  planSHA256: nil, command: "restore-inventory", payload: payload)
+        }
     }
 
     struct Reply: Codable {
@@ -35,10 +40,12 @@ struct DaemonClusterRestoreInventory: Sendable {
     private static let maximumReplyBytes = ClusterEnrolledHeartbeat.maximumRestoreReplyBytes
     private let state: ClusterRestoreInventoryRepository
     private let workerState: ClusterWorkerRestoreInventoryRepository
+    private let auditRecorder: any ControlSecurityAuditRecording
 
-    init(store: SQLiteStateStore) {
+    init(store: SQLiteStateStore, auditRecorder: any ControlSecurityAuditRecording) {
         state = ClusterRestoreInventoryRepository(store: store)
         workerState = ClusterWorkerRestoreInventoryRepository(store: store)
+        self.auditRecorder = auditRecorder
     }
 
     func sweep(after cursor: UUID?, transportMaterial: @escaping TransportMaterial) async throws -> UUID? {
@@ -78,18 +85,22 @@ struct DaemonClusterRestoreInventory: Sendable {
               peer.notValidBeforeMilliseconds <= now, now < peer.notValidAfterMilliseconds,
               try state.dialTarget(for: scope) == target else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         let request = Request(nonce: UUID(), release: HostwrightIdentity.version, scope: scope)
-        let bytes = try await ClusterEnrolledHeartbeat.readRestoreInventory(
-            ControlPlaneCanonicalJSON.encode(request), on: link, controlIdentity: adapter.localIdentity,
-            restoredEpoch: ClusterMembershipEpoch(epoch), timeout: .seconds(5)
-        )
-        let reply = try Reply.decode(bytes)
-        guard reply.nonce == request.nonce, reply.release == request.release,
-              try state.dialTarget(for: scope) == target else { throw ClusterEnrolledLinkError.unauthorizedPeer }
-        try Task.checkCancellation()
-        try state.record(reply.page, expected: scope, authenticatedWorker: .init(
-            clusterUUID: scope.clusterUUID, nodeUUID: scope.workerNodeUUID, certificateGeneration: target.authorityGeneration,
-            authoritySHA256: peer.authorityCertificateSHA256, presentedLeaf: .server(peer.certificateSHA256)
-        ))
+        let payload = try ControlPlaneCanonicalJSON.encode(request)
+        let audit = ClusterExecutionWireAudit(recorder: auditRecorder, subject: scope.controlNodeUUID.uuidString.lowercased(), side: .control)
+        try await ClusterExecutionWireAudit.run(audit, request: request.audit(payload: payload), beginning: "issued") {
+            let bytes = try await ClusterEnrolledHeartbeat.readRestoreInventory(
+                payload, on: link, controlIdentity: adapter.localIdentity,
+                restoredEpoch: ClusterMembershipEpoch(epoch), timeout: .seconds(5)
+            )
+            let reply = try Reply.decode(bytes)
+            guard reply.nonce == request.nonce, reply.release == request.release,
+                  try state.dialTarget(for: scope) == target else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+            try Task.checkCancellation()
+            try state.record(reply.page, expected: scope, authenticatedWorker: .init(
+                clusterUUID: scope.clusterUUID, nodeUUID: scope.workerNodeUUID, certificateGeneration: target.authorityGeneration,
+                authoritySHA256: peer.authorityCertificateSHA256, presentedLeaf: .server(peer.certificateSHA256)
+            ))
+        } outcome: { _ in "verified" }
     }
 
     func reply(
@@ -98,11 +109,18 @@ struct DaemonClusterRestoreInventory: Sendable {
         let request = try Request.decode(bytes)
         guard request.release == HostwrightIdentity.version else { throw ClusterNodeSessionError.versionSkew }
         try await requireControl(session, credential: credential)
-        let page = try workerState.page(for: request.scope, credential: credential)
+        let audit = ClusterExecutionWireAudit(recorder: auditRecorder, subject: credential.controlNodeUUID.uuidString.lowercased(), side: .worker)
+        let reply = try await ClusterExecutionWireAudit.run(audit, request: request.audit(payload: bytes), beginning: "accepted") {
+            try await requireControl(session, credential: credential)
+            let page = try workerState.page(for: request.scope, credential: credential)
+            try Task.checkCancellation()
+            try await requireControl(session, credential: credential)
+            let reply = try ControlPlaneCanonicalJSON.encode(Reply(nonce: request.nonce, release: HostwrightIdentity.version, page: page))
+            guard reply.count <= Self.maximumReplyBytes else { throw ClusterRestoreInventoryError.invalidPage }
+            return reply
+        } outcome: { _ in "observed" }
         try Task.checkCancellation()
         try await requireControl(session, credential: credential)
-        let reply = try ControlPlaneCanonicalJSON.encode(Reply(nonce: request.nonce, release: HostwrightIdentity.version, page: page))
-        guard reply.count <= Self.maximumReplyBytes else { throw ClusterRestoreInventoryError.invalidPage }
         return reply
     }
 

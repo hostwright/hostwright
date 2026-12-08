@@ -65,18 +65,26 @@ final class ClusterEnrollmentReceiptQUICInMemoryTests: XCTestCase {
         )
         defer { try? FileManager.default.removeItem(at: root) }
         let fixture = try ReceiptQUICFixture(root: root)
+        let worker = try RejoinWorkerLedger(root: root, fixture: fixture)
         let listener = try await ClusterEnrollmentQUICListener.listen(
             policy: fixture.policy, invitation: fixture.invitation, receiptOnly: true
         )
+        let trail = TamperEvidentAuditTrail(store: fixture.store, keyStore: InMemoryAuditSigningKeyStore())
+        let workerTrail = TamperEvidentAuditTrail(store: worker.store, keyStore: InMemoryAuditSigningKeyStore())
+        let committedReceipt: ClusterWorkerEnrollmentReceipt
         do {
             do {
-                _ = try await fixture.recover(on: listener, substituteClientKey: true)
+                _ = try await fixture.recover(on: listener, substituteClientKey: true, auditRecorder: trail)
                 XCTFail("The receipt was returned without both committed private keys")
             } catch {
                 XCTAssertEqual(error as? ClusterEnrollmentError, .invalidProof)
             }
-            let recovered = try await fixture.recover(on: listener, substituteClientKey: false)
+            let recovered = try await fixture.recover(on: listener, substituteClientKey: false, auditRecorder: trail,
+                                                      workerAudit: workerTrail) { receipt in
+                _ = try worker.install(receipt: receipt, fixture: fixture)
+            }
             let receipt = try XCTUnwrap(recovered)
+            committedReceipt = receipt
             XCTAssertEqual(receipt.membershipEpoch, fixture.epoch)
             XCTAssertEqual(receipt.certificates.nodeAgentServerDER, fixture.server.handle.credential.certificateDER)
             XCTAssertEqual(receipt.certificates.nodeAgentClientDER, fixture.client.handle.credential.certificateDER)
@@ -89,6 +97,41 @@ final class ClusterEnrollmentReceiptQUICInMemoryTests: XCTestCase {
             throw error
         }
         await listener.shutdown()
+        let audit = try trail.exportVerified()
+        XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(audit).health, .healthy)
+        let controlRecords = try JSONDecoder().decode(AuditExportBundle.self, from: audit).records.map(\.record)
+        let records = controlRecords.filter { $0.reasonCode.hasPrefix("cluster.link.rejoin-recover.") }
+        XCTAssertEqual(records.map(\.outcome), ["issued", "unconfirmed", "issued", "acknowledged"])
+        let operation = try XCTUnwrap(records.first?.operationRef)
+        XCTAssertNotEqual(operation, fixture.invitation.tokenID.uuidString.lowercased())
+        XCTAssertEqual(Set(records.compactMap(\.operationRef)), [operation])
+        XCTAssertEqual(Set(records.compactMap(\.requestID)).count, 2)
+        let offer = ClusterEnrollmentQUICExchange.Offer(invitation: fixture.invitation, requests: fixture.requests)
+        let digest = ClusterEnrollmentToken.digest(try ControlPlaneCanonicalJSON.encode(offer))
+        for record in records {
+            XCTAssertEqual(record.payloadDigest, "sha256:\(digest)")
+            XCTAssertEqual(record.subjectID, fixture.invitation.controlNodeUUID.uuidString.lowercased())
+            XCTAssertEqual(record.target, "cluster.node.\(fixture.invitation.workerNodeUUID.uuidString.lowercased())")
+        }
+        let controlReceipts = controlRecords.filter { $0.reasonCode == "cluster.link.enrollment-receipt.acknowledged" }
+        XCTAssertEqual(controlReceipts.count, 1)
+        let controlReceipt = try XCTUnwrap(controlReceipts.first)
+        let workerExport = try workerTrail.exportVerified()
+        XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(workerExport).health, .healthy)
+        let workerRecords = try JSONDecoder().decode(AuditExportBundle.self, from: workerExport).records.map(\.record)
+        let workerReceipt = try XCTUnwrap(workerRecords.first { $0.reasonCode == "cluster.link.enrollment-receipt.installed" })
+        let receiptDigest = ClusterEnrollmentToken.digest(try ControlPlaneCanonicalJSON.encode(committedReceipt))
+        XCTAssertEqual(controlReceipt.payloadDigest, "sha256:\(receiptDigest)")
+        XCTAssertEqual(workerReceipt.payloadDigest, controlReceipt.payloadDigest)
+        XCTAssertEqual(workerReceipt.requestID, controlReceipt.requestID)
+        XCTAssertEqual(controlReceipt.requestID, records.last?.requestID)
+        XCTAssertNotEqual(controlReceipt.operationRef, operation)
+        for store in [fixture.store, worker.store] {
+            let event = try XCTUnwrap(store.events.loadAll().last { $0.type == ClusterEventKind.nodeRejoined.rawValue })
+            let operation = try XCTUnwrap(ClusterEventPayload.decode(event)).clusterOperationUUID.uuidString.lowercased()
+            XCTAssertEqual(controlReceipt.operationRef, operation)
+            XCTAssertEqual(workerReceipt.operationRef, operation)
+        }
     }
 }
 
@@ -179,8 +222,11 @@ private struct ReceiptQUICFixture: Sendable {
         )
     }
 
-    func recover(on listener: ClusterEnrollmentQUICListener, substituteClientKey: Bool) async throws
-        -> ClusterWorkerEnrollmentReceipt? {
+    func recover(
+        on listener: ClusterEnrollmentQUICListener, substituteClientKey: Bool,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil, workerAudit: (any ControlSecurityAuditRecording)? = nil,
+        installReceipt: (@Sendable (ClusterWorkerEnrollmentReceipt) throws -> Void)? = nil
+    ) async throws -> ClusterWorkerEnrollmentReceipt? {
         let authority = ClusterEnrollmentAuthority(store: SQLiteStateStore(configuration: store.configuration))
         XCTAssertTrue(try authority.receiptOnlyDial(invitation))
         let controlLink = try await ClusterEnrollmentQUICLink.connect(
@@ -188,7 +234,7 @@ private struct ReceiptQUICFixture: Sendable {
         )
         defer { controlLink.cancel() }
         async let serving: Void = withQUICTimeout(timeout) {
-            try await Wire.exchangeAsControl(over: controlLink, authority: authority)
+            try await Wire.exchangeAsControl(over: controlLink, authority: authority, auditRecorder: auditRecorder)
         }
         let result = try await withQUICTimeout(timeout) {
             var links = listener.links.makeAsyncIterator()
@@ -197,7 +243,8 @@ private struct ReceiptQUICFixture: Sendable {
             defer { workerLink.cancel() }
             let stream = try await workerLink.openWorkerStream()
             defer { stream.cancel() }
-            try await Wire.Offer(invitation: invitation, requests: requests).send(to: stream)
+            let offer = Wire.Offer(invitation: invitation, requests: requests)
+            try await offer.send(to: stream)
             let challenge = try await Wire.Challenge.receive(from: stream)
             try challenge.requireInvitation(invitation)
             XCTAssertEqual(challenge.mode, .recover)
@@ -217,6 +264,13 @@ private struct ReceiptQUICFixture: Sendable {
             }
             let receipt = try await Wire.Receipt.receive(from: stream)
             XCTAssertEqual(receipt.tokenID, invitation.tokenID)
+            if let installReceipt, let workerAudit {
+                try installReceipt(receipt.value)
+                let signedAudit = ClusterExecutionWireAudit(recorder: workerAudit,
+                    subject: invitation.controlNodeUUID.uuidString.lowercased(), side: .worker)
+                let attempt = try Wire.enrollmentAuditRequest(invitation: invitation, offer: offer, challenge: challenge)
+                try Wire.recordMembershipReceipt(receipt.value, invitation: invitation, attempt: attempt, audit: signedAudit)
+            }
             try await stream.sendFrame(Data([1]), maximumPayloadBytes: 1)
             try await stream.finishSending()
             let trailing = try await stream.receiveFrame(maximumPayloadBytes: 1)
@@ -371,7 +425,7 @@ private struct RejoinLoopbackControlCredential: ClusterSessionCredentialGenerati
     }
 }
 
-private struct RejoinWorkerLedger {
+private struct RejoinWorkerLedger: Sendable {
     let store: SQLiteStateStore
     let binding: ClusterAssignmentBinding
     let operation: UUID

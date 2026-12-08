@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightCLI
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightControlTransport
 import HostwrightCore
 import HostwrightDaemonCore
@@ -76,11 +77,14 @@ enum DaemonClusterEnrollment {
     struct Worker: Sendable {
         let policy: ClusterNodeListenerPolicy
         let installation: ClusterWorkerEnrollmentInstallation
+        let auditRecorder: (any ControlSecurityAuditRecording)?
         private let handoff = ListenerHandoff()
 
-        init(policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation) {
+        init(policy: ClusterNodeListenerPolicy, installation: ClusterWorkerEnrollmentInstallation,
+             auditRecorder: (any ControlSecurityAuditRecording)?) {
             self.policy = policy
             self.installation = installation
+            self.auditRecorder = auditRecorder
         }
 
         func join(invitation: Data, rejoin: Bool, deadline: ControlTransportDeadline) async throws -> ClusterWorkerJoinResult {
@@ -98,7 +102,7 @@ enum DaemonClusterEnrollment {
                 let exchange: @Sendable () async throws -> ClusterWorkerEnrollmentReceipt = {
                     try await ClusterEnrollmentQUICExchange.join(
                         using: token, policy: policy, installation: installation, requestDeadline: requestDeadline,
-                        receiptOnly: receiptOnly
+                        receiptOnly: receiptOnly, auditRecorder: auditRecorder
                     )
                 }
                 let joined: ClusterWorkerEnrollmentReceipt?
@@ -129,15 +133,16 @@ enum DaemonClusterEnrollment {
     }
 
     static func worker(
-        configuration: DaemonConfiguration, store: SQLiteStateStore, keychain: SecKeychain?
+        configuration: DaemonConfiguration, store: SQLiteStateStore, keychain: SecKeychain?,
+        auditRecorder: (any ControlSecurityAuditRecording)?
     ) -> Worker? {
         guard configuration.role == .worker, let policy = configuration.clusterListenerPolicy else { return nil }
         let installation = keychain.map { ClusterWorkerEnrollmentInstallation(store: store, keychain: $0) }
             ?? ClusterWorkerEnrollmentInstallation(store: store)
-        return Worker(policy: policy, installation: installation)
+        return Worker(policy: policy, installation: installation, auditRecorder: auditRecorder)
     }
 
-    static func poll(_ authority: ClusterEnrollmentAuthority) async {
+    static func poll(_ authority: ClusterEnrollmentAuthority, auditRecorder: any ControlSecurityAuditRecording) async {
         var acknowledged: [UUID: Int64] = [:]
         var cursor: UUID?
         let clock = ContinuousClock()
@@ -157,7 +162,7 @@ enum DaemonClusterEnrollment {
                         group.addTask {
                             do {
                                 try await ClusterEnrollmentQUICExchange.dial(
-                                    invitation: invitation, authority: authority, handshakeTimeout: .seconds(3)
+                                    invitation: invitation, authority: authority, handshakeTimeout: .seconds(3), auditRecorder: auditRecorder
                                 )
                                 return invitation
                             } catch { return nil }

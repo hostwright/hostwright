@@ -1,10 +1,12 @@
 import Foundation
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightState
 
 struct DaemonClusterCertificateRotation: Sendable {
     let authority: ClusterControlCertificateRotation
     let repository: ClusterCertificateRotationRepository
+    let auditRecorder: any ControlSecurityAuditRecording
 
     private static let timeout = Duration.seconds(6)
 
@@ -12,10 +14,10 @@ struct DaemonClusterCertificateRotation: Sendable {
         let now = try ClusterEnrollmentToken.milliseconds(Date())
         guard let expiry = Int64(exactly: session.worker.notValidAfterMilliseconds), expiry > now,
               expiry - now <= ClusterCertificateRotationRepository.renewalWindowMilliseconds else { return }
-        let request = try await session.prepareRotation(timeout: Self.timeout)
+        let request = try await session.prepareRotation(timeout: Self.timeout, recorder: auditRecorder)
         try Task.checkCancellation()
         let certificates = try authority.issue(request, authenticatedWorker: session.worker)
-        try await session.stageRotation(certificates, rotationUUID: request.rotationUUID, timeout: Self.timeout)
+        try await session.stageRotation(certificates, rotationUUID: request.rotationUUID, timeout: Self.timeout, recorder: auditRecorder)
     }
 
     func candidate(for node: UUID) throws -> ClusterCertificateRotationRepository.ControlRotationCandidate {
@@ -40,7 +42,7 @@ struct DaemonClusterCertificateRotation: Sendable {
         let (link, identity) = try await DaemonClusterHeartbeats.connectPinned(proof, authority: control, enrollment: enrollment)
         try await ClusterEnrolledHeartbeat.confirmRotation(
             candidate.rotationUUID, on: link, controlIdentity: identity, membershipEpoch: ClusterMembershipEpoch(epoch),
-            timeout: Self.timeout
+            timeout: Self.timeout, recorder: auditRecorder
         ) { peer in
             try authority.publish(rotationUUID: candidate.rotationUUID, authenticatedWorker: peer)
             afterPublish()

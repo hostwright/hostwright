@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightObservability
 import HostwrightState
 
@@ -7,6 +8,13 @@ struct DaemonClusterRemoteEvents: Sendable {
     private static let maximumPagesPerPass = 4
     let store: SQLiteStateStore
     let links: DaemonClusterControlLinks
+    let auditRecorder: (any ControlSecurityAuditRecording)?
+
+    init(store: SQLiteStateStore, links: DaemonClusterControlLinks, auditRecorder: (any ControlSecurityAuditRecording)? = nil) {
+        self.store = store
+        self.links = links
+        self.auditRecorder = auditRecorder
+    }
 
     static func workerPage(_ query: ClusterWorkerEventsQuery, store: SQLiteStateStore, operationUUID: UUID) throws -> ClusterWorkerEventsReply {
         let operation = ClusterOperationContext(clusterOperationUUID: operationUUID)
@@ -57,15 +65,19 @@ struct DaemonClusterRemoteEvents: Sendable {
                 if pageIndex == 0 { throw ClusterQUICLinkError.timedOut }
                 return
             }
-            let reply = try await link.session.collectEvents(.init(targetNodeUUID: node, after: cursor), timeout: timeout)
-            try accept(reply, after: cursor, from: link, deadline: deadline)
+            let query = ClusterWorkerEventsQuery(targetNodeUUID: node, after: cursor)
+            let reply = try await link.session.collectEvents(query, timeout: timeout) {
+                guard links.areCurrent([link]) else { throw ClusterRemoteEventError.unauthorizedNode }
+                try requireEnrolledWorker(link)
+            }
+            try accept(reply, after: cursor, from: link, deadline: deadline, query: query)
             guard case .page(let page) = reply, page.moreAvailable else { return }
             cursor = page.nextCursor
         }
     }
 
     func accept(_ reply: ClusterWorkerEventsReply, after cursor: String?, from link: DaemonClusterControlLinks.Link,
-                deadline: ContinuousClock.Instant) throws {
+                deadline: ContinuousClock.Instant, query: ClusterWorkerEventsQuery? = nil) throws {
         let repository = ClusterRemoteEventRepository(store: store)
         let node = link.target.nodeUUID
         let leaf = link.session.worker.certificateSHA256
@@ -73,7 +85,15 @@ struct DaemonClusterRemoteEvents: Sendable {
         let recorded = try links.recordIfCurrent(link, requiring: [link]) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
-            guard leaf == link.target.serverSHA256 else { throw ClusterRemoteEventError.unauthorizedNode }
+            try requireEnrolledWorker(link)
+            if let query {
+                guard query.targetNodeUUID == node, query.after == cursor else { throw ClusterRemoteEventError.cursorConflict }
+                try Self.recordPageExchange(reply, query: query, operation: operation.clusterOperationUUID,
+                    control: link.authority.controlNodeUUID, side: .control, recorder: auditRecorder)
+            }
+            try Task.checkCancellation()
+            try link.session.requireUnfenced()
+            guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
             do {
                 switch reply {
                 case .page(let page):
@@ -89,5 +109,35 @@ struct DaemonClusterRemoteEvents: Sendable {
             }
         }
         guard recorded else { throw ClusterRemoteEventError.unauthorizedNode }
+    }
+
+    private func requireEnrolledWorker(_ link: DaemonClusterControlLinks.Link) throws {
+        let leaf = link.session.worker.certificateSHA256
+        guard leaf == link.target.serverSHA256 else { throw ClusterRemoteEventError.unauthorizedNode }
+        try ClusterWorkerRemovalRepository(store: store).requireActiveWorker(
+            link.target.nodeUUID, authority: link.authority, presentedLeaf: .server(leaf)
+        )
+    }
+
+    static func recordPageExchange(
+        _ reply: ClusterWorkerEventsReply, query: ClusterWorkerEventsQuery, operation: UUID,
+        control: UUID, side: ClusterExecutionWireAudit.Side, recorder: (any ControlSecurityAuditRecording)?
+    ) throws {
+        guard let recorder else { return }
+        let command: String
+        switch reply {
+        case .page(let page) where page.retentionGap:
+            command = "event-retention-gap"
+        case .page(let page) where !page.events.isEmpty:
+            command = "event-page"
+        case .cursorIntegrityMismatch:
+            command = "event-integrity-mismatch"
+        case .page:
+            return
+        }
+        let audit = ClusterExecutionWireAudit(recorder: recorder, subject: control.uuidString.lowercased(), side: side)
+        let request = ClusterExecutionWireAudit.Request(scope: .link, operation: operation, request: query.requestUUID,
+            worker: query.targetNodeUUID, planSHA256: nil, command: command, payload: try ControlPlaneCanonicalJSON.encode(query))
+        try audit.record(request, outcome: side == .worker ? "prepared" : "received")
     }
 }

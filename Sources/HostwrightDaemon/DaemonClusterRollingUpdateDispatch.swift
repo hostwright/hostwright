@@ -82,7 +82,8 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
                 guard executionTime > .zero else { break }
                 let intent: ClusterWorkerRollingUpdateExecuteRequest.Intent? = Self.isExpired(wave) ? .resumeOpened : nil
                 let response = try await link.session.executeRollingUpdate(
-                    .init(authorization, intent: intent), timeout: executionTime, recorder: workers.auditRecorder, subject: approval.subjectID
+                    .init(authorization, intent: intent), timeout: executionTime, recorder: workers.auditRecorder, subject: approval.subjectID,
+                    authorizeReply: requireWorker
                 ) {
                     try requireDisruption()
                     if intent == nil, Self.isExpired(wave) { throw ClusterDisruptionPermitError.stalePermit }
@@ -125,18 +126,20 @@ struct DaemonClusterRollingUpdateDispatch: Sendable {
             let remaining = ContinuousClock.now.duration(to: deadline)
             guard remaining > .zero, let link = try? workers.currentLink(node: node, authority: authority),
                   link.target.serverSHA256 == authorization.serverSHA256 else { return false }
+            let requireWorker: @Sendable () throws -> Void = {
+                try Task.checkCancellation()
+                try authorize()
+                guard try workers.currentLink(node: node, authority: authority).id == link.id else {
+                    throw DaemonClusterWorkerLifecycleDispatch.DispatchError.workerUnavailable(node)
+                }
+                try permits.requireUnsettledDispatch(dispatch, operation: entry, authority: authority, now: Date())
+            }
             do {
                 let reply = try await link.session.executeRollingUpdate(
                     .init(authorization, intent: .verifyUnopenedExpiry), timeout: min(remaining, .seconds(7)),
-                    recorder: workers.auditRecorder, subject: wave.approval.subjectID
-                ) {
-                    try Task.checkCancellation()
-                    try authorize()
-                    guard try workers.currentLink(node: node, authority: authority).id == link.id else {
-                        throw DaemonClusterWorkerLifecycleDispatch.DispatchError.workerUnavailable(node)
-                    }
-                    try permits.requireUnsettledDispatch(dispatch, operation: entry, authority: authority, now: Date())
-                }
+                    recorder: workers.auditRecorder, subject: wave.approval.subjectID,
+                    authorizeReply: requireWorker, authorize: requireWorker
+                )
                 guard let proof = reply.unopenedExpiry else { return false }
                 proofs[permit.id] = proof
                 participants.append(link)

@@ -6,6 +6,7 @@ import datetime as dt
 import hashlib
 import ipaddress
 import json
+import os
 from pathlib import Path
 import re
 import secrets
@@ -13,12 +14,14 @@ import socket
 import statistics
 import struct
 import sys
+import tempfile
 import time
 
 
-GREETING = b"HWM3"
+GREETING = b"HWM4"
 PROBE_ID_BYTES = 16
 BLOCK = bytes(range(256)) * 128
+BLOCK_POSITION = struct.Struct("<I")
 MAX_TRANSFER = 64 * 1024 * 1024
 
 
@@ -85,14 +88,16 @@ def send(sock, data, deadline):
 
 
 def payload(sock, size, deadline, *, upload):
-    while size:
-        count = min(len(BLOCK), size)
+    block = memoryview(bytearray(BLOCK))
+    for position, offset in enumerate(range(0, size, len(block))):
+        # A relay that repeats or reorders whole blocks must fail the byte check.
+        BLOCK_POSITION.pack_into(block, 0, position)
+        chunk = block[:min(len(block), size - offset)]
         if upload:
-            send(sock, BLOCK[:count], deadline)
+            send(sock, chunk, deadline)
         else:
-            if receive(sock, count, deadline) != BLOCK[:count]:
+            if receive(sock, len(chunk), deadline) != chunk:
                 raise ConnectionError("measurement payload changed in transit")
-        size -= count
 
 
 def serve_connection(peer, deadline, probe_id):
@@ -211,9 +216,14 @@ def run(args):
               "transferBytes": args.bytes, "direct": direct, "relayed": relayed,
               "relayMedianLatencyDeltaMilliseconds": relayed["roundTripMilliseconds"]["median"]
               - direct["roundTripMilliseconds"]["median"]}
-    with args.output.open("x", encoding="utf-8") as file:
-        json.dump(report, file, sort_keys=True, indent=2, allow_nan=False)
-        file.write("\n")
+    with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".hostwright-measurement-") as directory:
+        recorded = Path(directory) / "report.json"
+        with recorded.open("x", encoding="utf-8") as file:
+            json.dump(report, file, sort_keys=True, indent=2, allow_nan=False)
+            file.write("\n")
+            file.flush()
+            os.fsync(file.fileno())
+        os.link(recorded, args.output)
 
 
 def main():

@@ -32,6 +32,17 @@ final class Phase01ContractCLITests: XCTestCase {
         XCTAssertEqual(report.capabilities.first { $0.identifier == "multi-host.cluster" }?.state, .experimental)
     }
 
+    func testCapabilitiesJSONReportsDaemonClusterSecretFlag() throws {
+        var environment = CLIEnvironment.live
+        for enabled in [false, true] {
+            environment.clusterSecretDeliveryEnabled = enabled
+            let output = HostwrightCLI.run(arguments: ["capabilities", "--json"], environment: environment)
+            XCTAssertEqual(output.exitCode, 0)
+            let report = try JSONDecoder().decode(HostwrightCapabilityReport.self, from: Data(output.standardOutput.utf8))
+            XCTAssertEqual(report.featureFlags?["cluster.secretDelivery"], enabled)
+        }
+    }
+
     func testCapabilitiesTextShowsTheCurrentControlAndClusterRevisions() {
         let report = HostwrightCLI.run(arguments: ["capabilities"])
         XCTAssertEqual(report.exitCode, 0)

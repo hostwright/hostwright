@@ -453,14 +453,14 @@ final class NetworkHelperStateStore: @unchecked Sendable {
         }
         let validatedBindings =
             try NetworkHelperHostAccessValidation.validated(
-                hostAccessBindings
+                hostAccessBindings, projectUUID: identity.projectUUID
             )
         let hostAccessData = validatedBindings.isEmpty
             ? nil
             : try NetworkHelperCanonicalJSON.encode(validatedBindings)
         let hostAccessSHA256 = hostAccessData.map(Self.sha256)
         let validatedIngress = try NetworkHelperIngressValidation.validated(
-            ingressBindings
+            ingressBindings, projectUUID: identity.projectUUID
         )
         let ingressData = validatedIngress.isEmpty
             ? nil
@@ -825,7 +825,7 @@ final class NetworkHelperStateStore: @unchecked Sendable {
                         identity: pointer.identity,
                         bindings:
                             try NetworkHelperHostAccessValidation
-                                .validated(bindings),
+                                .validated(bindings, projectUUID: pointer.identity.projectUUID),
                         sha256: expected
                     )
                 )
@@ -872,7 +872,7 @@ final class NetworkHelperStateStore: @unchecked Sendable {
                 )
                 result.append(NetworkHelperPersistedIngressConfiguration(
                     identity: pointer.identity,
-                    bindings: try NetworkHelperIngressValidation.validated(bindings),
+                    bindings: try NetworkHelperIngressValidation.validated(bindings, projectUUID: pointer.identity.projectUUID),
                     sha256: expected
                 ))
             }
@@ -2606,10 +2606,9 @@ final class NetworkHelperStateStore: @unchecked Sendable {
             guard Self.sha256(hostAccess) == expected else {
                 throw NetworkHelperError.quarantined
             }
-            _ = try NetworkHelperCanonicalJSON.decode(
-                [ProjectDNSHostAccessBinding].self,
-                from: hostAccess
-            )
+            _ = try NetworkHelperHostAccessValidation.validated(NetworkHelperCanonicalJSON.decode(
+                [ProjectDNSHostAccessBinding].self, from: hostAccess
+            ), projectUUID: pointer.identity.projectUUID)
         }
         if let expected = pointer.ingressSHA256 {
             let ingress = try loadRegularFile(
@@ -2622,7 +2621,7 @@ final class NetworkHelperStateStore: @unchecked Sendable {
                 try NetworkHelperCanonicalJSON.decode(
                     [ProjectIngressListenerBinding].self,
                     from: ingress
-                )
+                ), projectUUID: pointer.identity.projectUUID
             )
         }
         if let expected = pointer.certificateSHA256 {
@@ -2719,7 +2718,7 @@ final class NetworkHelperStateStore: @unchecked Sendable {
                 [ProjectDNSHostAccessBinding].self,
                 from: hostAccess
             )
-            _ = try NetworkHelperHostAccessValidation.validated(bindings)
+            _ = try NetworkHelperHostAccessValidation.validated(bindings, projectUUID: metadata.identity.projectUUID)
         }
         if let expectedIngress = metadata.ingressSHA256 {
             let ingress = try loadRegularFile(
@@ -2732,7 +2731,7 @@ final class NetworkHelperStateStore: @unchecked Sendable {
                 try NetworkHelperCanonicalJSON.decode(
                     [ProjectIngressListenerBinding].self,
                     from: ingress
-                )
+                ), projectUUID: metadata.identity.projectUUID
             )
         }
         if let expectedCertificate = metadata.certificateSHA256 {

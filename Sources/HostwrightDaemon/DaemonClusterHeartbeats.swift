@@ -2,8 +2,10 @@ import Foundation
 import HostwrightCLI
 import HostwrightCluster
 import HostwrightControlPlane
+import HostwrightCore
 import HostwrightObservability
 import HostwrightReconciler
+import HostwrightRuntime
 import HostwrightState
 import Network
 
@@ -14,13 +16,15 @@ enum DaemonClusterHeartbeats {
     private static let exchangeTimeout = Duration.seconds(5)
     static func control(
         store: SQLiteStateStore, enrollment: ClusterEnrollmentAuthority, links: DaemonClusterControlLinks,
-        rotationAuthority: ClusterControlCertificateRotation, auditRecorder: any ControlSecurityAuditRecording
+        rotationAuthority: ClusterControlCertificateRotation, auditRecorder: any ControlSecurityAuditRecording,
+        runtime: @escaping @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter
     ) async {
         let authorityRepository = ClusterWorkerRemovalRepository(store: store)
         let endpoints = ClusterWorkerEndpointRepository(store: store)
         let roster = ClusterNodeRepository(store: store)
         let restoreInventory = DaemonClusterRestoreInventory(store: store, auditRecorder: auditRecorder)
         let events = store.events
+        let serviceRelay = DaemonClusterServiceRelay(store: store, links: links, auditRecorder: auditRecorder, controlRuntime: runtime)
         let rotation = DaemonClusterCertificateRotation(
             authority: rotationAuthority, repository: ClusterCertificateRotationRepository(store: store), auditRecorder: auditRecorder
         )
@@ -37,7 +41,7 @@ enum DaemonClusterHeartbeats {
                 if let authority = try authorityRepository.controlAuthority() {
                     inventoryCursor = nil
                     try await sweep(authority: authority, enrollment: enrollment, endpoints: endpoints,
-                                    authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation, events: events)
+                                    authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation, events: events, serviceRelay: serviceRelay)
                 } else {
                     links.discardAbsent([])
                     inventoryCursor = try await restoreInventory.sweep(after: inventoryCursor) {
@@ -56,7 +60,7 @@ enum DaemonClusterHeartbeats {
         authority: ClusterWorkerRemovalAuthority, enrollment: ClusterEnrollmentAuthority,
         endpoints: ClusterWorkerEndpointRepository, authorityRepository: ClusterWorkerRemovalRepository,
         roster: ClusterNodeRepository, links: DaemonClusterControlLinks, rotation: DaemonClusterCertificateRotation,
-        events: EventLedger
+        events: EventLedger, serviceRelay: DaemonClusterServiceRelay
     ) async throws {
         var seen = Set<UUID>()
         defer { links.discardAbsent(seen) }
@@ -70,7 +74,7 @@ enum DaemonClusterHeartbeats {
                     group.addTask {
                         try? await poll(
                             target, authority: authority, enrollment: enrollment,
-                            authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation, events: events
+                            authorityRepository: authorityRepository, roster: roster, links: links, rotation: rotation, events: events, serviceRelay: serviceRelay
                         )
                     }
                 }
@@ -86,7 +90,7 @@ enum DaemonClusterHeartbeats {
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
         enrollment: ClusterEnrollmentAuthority, authorityRepository: ClusterWorkerRemovalRepository,
         roster: ClusterNodeRepository, links: DaemonClusterControlLinks, rotation: DaemonClusterCertificateRotation,
-        events: EventLedger
+        events: EventLedger, serviceRelay: DaemonClusterServiceRelay
     ) async throws {
         let previous = links.link(for: target.nodeUUID)
         let candidate = try? rotation.candidate(for: target.nodeUUID)
@@ -105,7 +109,7 @@ enum DaemonClusterHeartbeats {
             } else {
                 worker = try await establish(
                     target, authority: authority, enrollment: enrollment, repository: authorityRepository, links: links,
-                    roster: roster, events: events
+                    roster: roster, events: events, serviceRelay: serviceRelay
                 )
                 measuredOnConnect = true
             }
@@ -212,13 +216,14 @@ enum DaemonClusterHeartbeats {
     private static func establish(
         _ target: ClusterWorkerEndpointRepository.Endpoint, authority: ClusterWorkerRemovalAuthority,
         enrollment: ClusterEnrollmentAuthority, repository: ClusterWorkerRemovalRepository, links: DaemonClusterControlLinks,
-        roster: ClusterNodeRepository, events: EventLedger
+        roster: ClusterNodeRepository, events: EventLedger, serviceRelay: DaemonClusterServiceRelay
     ) async throws -> DaemonClusterControlLinks.Link {
         let session = try await connect(target, authority: authority, enrollment: enrollment, authorityRepository: repository)
         let entry = DaemonClusterControlLinks.Link(target: target, authority: authority, session: session, events: events)
         do {
             _ = try await registerMeasuredLink(entry, repository: repository, roster: roster, links: links,
                                                events: events, timeout: exchangeTimeout)
+            session.receiveServiceRelays { stream in try await serviceRelay.serve(stream, from: entry) }
             return entry
         } catch {
             session.cancel()
@@ -243,52 +248,6 @@ enum DaemonClusterHeartbeats {
             link.cancel()
             throw error
         }
-    }
-
-    static func deliverRevokedRemoval(
-        _ intent: ClusterWorkerRemovalIntent, enrollment: ClusterEnrollmentAuthority,
-        repository: ClusterWorkerRemovalRepository, endpoints: ClusterWorkerEndpointRepository,
-        runReferences: [ClusterRunRemovalProof.Reference] = [],
-        commitRunProof: (@Sendable (ClusterRunRemovalProof, String) throws -> Void)? = nil,
-        auditRecorder: (any ControlSecurityAuditRecording)? = nil
-    ) async throws {
-        guard try repository.removal(for: intent.workerUUID) == intent,
-              let authority = try repository.controlAuthority(), authority.clusterUUID == intent.clusterUUID,
-              authority.controlNodeUUID == intent.controlNodeUUID, authority.membershipEpoch >= intent.revokedEpoch,
-              authority.authorityGeneration == intent.authorityGeneration, authority.authoritySHA256 == intent.authoritySHA256,
-              let target = try endpoints.revokedEndpoint(for: intent) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
-        var fingerprints = [target.serverSHA256]
-        if let alternate = intent.rotation?.leaves.serverSHA256, alternate != target.serverSHA256 {
-            fingerprints.append(alternate)
-        }
-        let handoffDeadline = ContinuousClock.now + .seconds(6)
-        var failure: any Error = ClusterEnrolledLinkError.unauthorizedPeer
-        repeat {
-            for serverSHA256 in fingerprints {
-                try Task.checkCancellation()
-                do {
-                    let endpoint = ClusterWorkerEndpointRepository.Endpoint(
-                        nodeUUID: target.nodeUUID, address: target.address, serverSHA256: serverSHA256
-                    )
-                    let (link, identity) = try await connectPinned(endpoint, authority: authority, enrollment: enrollment)
-                    defer { link.cancel() }
-                    guard try repository.controlAuthority() == authority,
-                          try repository.removal(for: intent.workerUUID) == intent else {
-                        throw ClusterEnrolledLinkError.unauthorizedPeer
-                    }
-                    try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: link, controlIdentity: identity,
-                        timeout: commitRunProof == nil ? .seconds(4) : .seconds(90), runReferences: runReferences, commitRunProof: commitRunProof,
-                        recorder: auditRecorder)
-                    return
-                } catch {
-                    failure = error
-                }
-            }
-            // Rotation may be draining the old listener before rebinding the same UDP port.
-            guard intent.rotation != nil, ContinuousClock.now < handoffDeadline else { break }
-            try await Task.sleep(for: .milliseconds(500))
-        } while ContinuousClock.now < handoffDeadline
-        throw failure
     }
 
     static func connectPinned(
@@ -326,7 +285,8 @@ enum DaemonClusterHeartbeats {
 
     static func worker(
         store: SQLiteStateStore, enrollment: DaemonClusterEnrollment.Worker, removal: ClusterWorkerRemovalHandler,
-        rotation: ClusterWorkerCertificateRotation, environment: CLIEnvironment, auditRecorder: any ControlSecurityAuditRecording
+        rotation: ClusterWorkerCertificateRotation, environment: CLIEnvironment, auditRecorder: any ControlSecurityAuditRecording,
+        gateway: DaemonClusterWorkerGateway
     ) async {
         let planning = ClusterWorkerLifecyclePlanning(environment: environment)
         let execution = DaemonWorkerLifecycleExecution(store: store, environment: environment)
@@ -345,7 +305,7 @@ enum DaemonClusterHeartbeats {
                     if transport.proofRotation != nil { await reservation.cancelWhenRejoinStarts { listener.cancel() } }
                     await supervise(listener, membership: membership, transport: transport,
                                     sampler: sampler, removal: removal, rotation: rotation, planning: planning, execution: execution, store: store,
-                                    restoreInventory: restoreInventory, auditRecorder: auditRecorder)
+                                    restoreInventory: restoreInventory, auditRecorder: auditRecorder, gateway: gateway)
                 }
             } catch {}
             do { try await Task.sleep(for: interval) }
@@ -408,7 +368,7 @@ enum DaemonClusterHeartbeats {
         _ listener: ClusterQUICListener, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
         sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
         planning: ClusterWorkerLifecyclePlanning, execution: DaemonWorkerLifecycleExecution, store: SQLiteStateStore,
-        restoreInventory: DaemonClusterRestoreInventory, auditRecorder: any ControlSecurityAuditRecording
+        restoreInventory: DaemonClusterRestoreInventory, auditRecorder: any ControlSecurityAuditRecording, gateway: DaemonClusterWorkerGateway
     ) async {
         await withTaskGroup(of: Void.self) { tasks in
             tasks.addTask {
@@ -417,7 +377,7 @@ enum DaemonClusterHeartbeats {
                         peers.addTask {
                             await serve(link, membership: membership, transport: transport, sampler: sampler,
                                         removal: removal, rotation: rotation, planning: planning, execution: execution, store: store,
-                                        restoreInventory: restoreInventory, auditRecorder: auditRecorder)
+                                        restoreInventory: restoreInventory, auditRecorder: auditRecorder, gateway: gateway)
                         }
                     }
                     peers.cancelAll()
@@ -455,7 +415,7 @@ enum DaemonClusterHeartbeats {
         _ link: ClusterQUICLink, membership: ClusterWorkerMembershipRepository, transport: WorkerTransport,
         sampler: ClusterControlCapacitySampler, removal: ClusterWorkerRemovalHandler, rotation: ClusterWorkerCertificateRotation,
         planning: ClusterWorkerLifecyclePlanning, execution: DaemonWorkerLifecycleExecution, store: SQLiteStateStore,
-        restoreInventory: DaemonClusterRestoreInventory, auditRecorder: any ControlSecurityAuditRecording
+        restoreInventory: DaemonClusterRestoreInventory, auditRecorder: any ControlSecurityAuditRecording, gateway: DaemonClusterWorkerGateway
     ) async {
         defer { link.cancel() }
         let credential = transport.credential
@@ -503,6 +463,32 @@ enum DaemonClusterHeartbeats {
                 command: command, stateDatabasePath: store.path, confirmationPlanSHA256: confirmation,
                 dryRun: confirmation == nil, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism
             )
+        }
+        let stageSecrets: ClusterEnrolledHeartbeat.SecretStageHandler?
+        let authorizeSecretInstall: ClusterEnrolledHeartbeat.SecretInstallAuthorizer?
+        if execution.environment.clusterSecretDeliveryEnabled == true, let storage = execution.environment.clusterWorkerSecretStorage {
+            stageSecrets = { request, confirmation, handoff, requireLiveSession in
+                let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                return try execution.stageSecrets(
+                    request, confirmation: confirmation, options: sliceOptions(request, confirmation: confirmation),
+                    authority: authority, requireLiveSession: {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                    }
+                )
+            }
+            authorizeSecretInstall = { request, handoff, requireLiveSession in
+                let authority = try authorizeSlice(request.scope.nodeUUID, request.controlRelease, handoff)
+                return try await ClusterWorkerSecretInstallation(store: store, storage: storage).authorize(
+                    request, authority: authority, requireLiveSession: {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(request.scope.nodeUUID, request.controlRelease, handoff)
+                    }
+                )
+            }
+        } else {
+            stageSecrets = nil
+            authorizeSecretInstall = nil
         }
         do {
             try await ClusterEnrolledHeartbeat.serve(
@@ -563,7 +549,8 @@ enum DaemonClusterHeartbeats {
                         do {
                             return try planning.preview(
                                 options: options, offer: offer, operationUUID: request.operationUUID,
-                                assignmentGenerations: request.assignmentGenerations, authority: authority, imageTrust: request.imageTrust
+                                assignmentGenerations: request.assignmentGenerations, authority: authority, imageTrust: request.imageTrust,
+                                endpointSlice: request.endpointSlice
                             ).planSHA256
                         } catch SchedulerAdmissionError.insufficientCapacity(let node, _, _) where node == request.targetNodeUUID {
                             _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
@@ -719,6 +706,44 @@ enum DaemonClusterHeartbeats {
                         try await ClusterWorkerImagePreparation.pull(request, authority: authority, store: store,
                             environment: execution.environment, requireLiveSession: authorize)
                     }
+                }, stageSecrets: stageSecrets, authorizeSecretInstall: authorizeSecretInstall,
+                serviceStream: { request, handoff, requireLiveSession in
+                    let target = request.target
+                    let authority = try authorizeSlice(credential.nodeUUID, target.controlRelease, handoff)
+                    let collector = ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider,
+                        probe: { try await execution.readiness.sample($0) })
+                    let authorize: @Sendable () throws -> Void = {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(credential.nodeUUID, target.controlRelease, handoff)
+                    }
+                    do {
+                        guard target.targetNodeUUID == authority.nodeUUID else {
+                            throw ClusterEnrolledLinkError.unauthorizedPeer
+                        }
+                        return try await DaemonClusterWorkerService.open(request, store: store, authority: authority,
+                                                                         collector: collector, requireLiveSession: authorize)
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        try? ClusterWorkerAssignmentJournal(store: store).recordServiceStreamDenial(
+                            binding: target.binding, operation: target.targetNodeUUID == authority.nodeUUID ? target.operationUUID : nil,
+                            authority: authority, requireLiveSession: authorize
+                        )
+                        throw error
+                    }
+                }, gatewayReadiness: { update, transport, handoff, requireLiveSession in
+                    let authorize: @Sendable () throws -> Void = {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(update.targetNodeUUID, update.controlRelease, handoff)
+                    }
+                    try gateway.updateReadiness(update, on: transport, authorize: authorize)
+                }, registerWorkerRelay: { transport, handoff, requireLiveSession in
+                    let authorize: @Sendable () throws -> Void = {
+                        try requireLiveSession()
+                        _ = try authorizeSlice(credential.nodeUUID, HostwrightIdentity.version, handoff)
+                    }
+                    try authorize()
+                    return gateway.register(transport, authorize: authorize)
                 }, executionAuditRecorder: auditRecorder, onOrdinaryLinkState: { state, operationUUID in
                     recordWorkerLinkState(state, operationUUID: operationUUID, nodeUUID: credential.nodeUUID, events: store.events)
                 }

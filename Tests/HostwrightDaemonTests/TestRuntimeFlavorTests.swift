@@ -238,14 +238,32 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let owned = try await RecordedWorkerResetFixture.startService("api", project: project, runtime: node.runtime)
         let unrelated = try await RecordedWorkerResetFixture.startService("web", project: project, runtime: node.runtime)
         try seedRecordedPlacement(store: store, project: project, worker: worker, context: owned)
+        let secret = try store.withValidatedConnection { connection in
+            let rows = try connection.query(
+                "SELECT assignment_uuid FROM cluster_accepted_assignments WHERE project_uuid = ?",
+                bindings: [.text(project.uuidString.lowercased())]
+            )
+            let assignmentUUID = try XCTUnwrap((rows.first?.first ?? nil).flatMap(UUID.init(uuidString:)))
+            let scope = try ClusterSecretBindingScope(assignmentUUID: assignmentUUID, projectUUID: project,
+                nodeUUID: worker, workloadUUID: XCTUnwrap(UUID(uuidString: owned.resourceUUID)), generation: owned.resourceGeneration,
+                serviceName: "api", name: "FIXTURE_TOKEN")
+            try connection.run("""
+                INSERT INTO cluster_secret_bindings (assignment_uuid, workload_uuid, generation, name, service_name, binding_uuid, phase)
+                VALUES (?, ?, ?, ?, ?, ?, 'reserved')
+                """, bindings: [.text(assignmentUUID.uuidString.lowercased()), .text(scope.workloadUUID.uuidString.lowercased()),
+                    .int64(Int64(scope.generation)), .text(scope.name), .text(scope.serviceName), .text(scope.bindingUUID.uuidString.lowercased())])
+            return scope
+        }
 
         var environment = node.environment
         _ = HostwrightDaemonControlService.configureClusterControl(
-            role: node.configuration.role, store: store, clusterKeychain: nil, links: DaemonClusterControlLinks(),
+            role: node.configuration.role, secretDeliveryEnabled: true, store: store,
+            clusterKeychain: nil, links: DaemonClusterControlLinks(),
             authorization: .init(store: store, rbac: RBACAuthorizationEngine(repository: store.rbac),
                                  admission: AdmissionPolicyEngine(repository: store.admission)),
             environment: &environment
         )
+        XCTAssertNil(environment.clusterWorkerSecretStorage)
         let reset = try XCTUnwrap(environment.clusterWorkerReset)
         let plan = try reset.preview()
         XCTAssertEqual(plan.targets.map(\.ownership.resourceUUID), [owned.resourceUUID])
@@ -254,13 +272,6 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let pending = try repository.stageOffline(confirmation: confirmation)
         XCTAssertFalse(pending.completed)
         XCTAssertEqual(pending.planSHA256, confirmation)
-        // This fixture only exercises workload cleanup and holds no actual certificate material.
-        let owner = try XCTUnwrap(repository.credentialOwners(for: pending).first)
-        try repository.recordCredentialRemoval(owner, reset: pending)
-        guard try repository.credentialOwners(for: pending).isEmpty else {
-            return XCTFail("The recording fixture still has a pending credential removal.")
-        }
-
         let initial = try await node.runtime.inventory()
         XCTAssertEqual(initial.authority, .testRecordingRuntimeLedger)
         XCTAssertFalse(initial.authority.isAuthoritative)
@@ -277,6 +288,16 @@ final class TestRuntimeFlavorTests: XCTestCase {
         XCTAssertEqual(before.map(\.kind), ["create", "start", "create", "start"])
 
         let command = ["node", "reset", "--confirm-plan", confirmation, "--json"]
+        let pendingSecret = await runLifecycleCommand(command, environment: environment)
+        XCTAssertNotEqual(pendingSecret.exitCode, 0)
+        XCTAssertEqual(try repository.status(), pending)
+        // The fixture has only journal records. Simulate confirmation from the isolated credential store.
+        try repository.recordSecretRemoval(secret, reset: pending)
+        let pendingCertificate = await runLifecycleCommand(command, environment: environment)
+        XCTAssertNotEqual(pendingCertificate.exitCode, 0)
+        XCTAssertEqual(try repository.status(), pending)
+        try repository.recordCredentialRemoval(XCTUnwrap(repository.credentialOwners(for: pending).first), reset: pending)
+
         let completed = await runLifecycleCommand(command, environment: environment)
         XCTAssertEqual(completed.exitCode, 0, completed.standardError)
         let completion = try XCTUnwrap(repository.status())

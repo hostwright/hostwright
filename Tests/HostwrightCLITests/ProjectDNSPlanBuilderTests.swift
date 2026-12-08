@@ -5,6 +5,34 @@ import HostwrightNetworking
 import HostwrightRuntime
 
 final class ProjectDNSPlanBuilderTests: XCTestCase {
+    func testRemoteOnlyIngressKeepsItsExactRouteAndHoldsWithoutReadyNodes() throws {
+        let project = UUID(), assignment = UUID(), node = UUID()
+        let listener = HostwrightIngressListener(port: 8080, routes: [
+            HostwrightIngressRoute(hostname: "api.internal", targetService: "api", targetPort: 9090),
+        ])
+        func plan(nodes: Set<UUID>?) throws -> ProjectDNSPlan {
+            try ProjectDNSPlanBuilder.build(
+                projectUUID: project.uuidString.lowercased(), desiredState: DesiredRuntimeState(projectName: "demo", services: []),
+                observedState: ObservedRuntimeState(projectName: "demo", services: []), ingress: ["api": listener], projectID: "project-demo",
+                clusterIngressTarget: { service, port in
+                    XCTAssertEqual(service, "api")
+                    XCTAssertEqual(port, 9090)
+                    return nodes.map { .init(projectUUID: project, assignmentUUID: assignment, serviceName: service, nodeUUIDs: $0) }
+                }
+            )
+        }
+        XCTAssertThrowsError(try plan(nodes: nil))
+        let pending = try XCTUnwrap(plan(nodes: []).ingressBindings.first?.routes.first)
+        XCTAssertEqual(pending.clusterTarget?.nodeUUIDs, [])
+        XCTAssertTrue(pending.targetServiceUUIDs.isEmpty)
+        XCTAssertTrue(pending.backends.isEmpty)
+        let ready = try XCTUnwrap(plan(nodes: [node]).ingressBindings.first?.routes.first)
+        XCTAssertEqual(ready.clusterTarget?.nodeUUIDs, [node])
+        XCTAssertEqual(ready.clusterTarget?.projectUUID, project)
+        XCTAssertEqual(ready.clusterTarget?.assignmentUUID, assignment)
+        XCTAssertTrue(ready.backends.isEmpty)
+    }
+
     func testBuildPinsGuardedLoopbackHostAccessToOwnedGateway()
         throws
     {

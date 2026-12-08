@@ -39,19 +39,22 @@ public struct HostwrightCapabilityReport: Codable, Equatable, Sendable {
     public let releaseTarget: String
     public let contracts: HostwrightContractSnapshot
     public let capabilities: [HostwrightCapability]
+    public let featureFlags: [String: Bool]?
 
     public init(
         schemaVersion: Int = 1,
         productVersion: String = HostwrightIdentity.version,
         releaseTarget: String = HostwrightIdentity.releaseTarget,
         contracts: HostwrightContractSnapshot = HostwrightContractSnapshot(),
-        capabilities: [HostwrightCapability]
+        capabilities: [HostwrightCapability],
+        featureFlags: [String: Bool]? = nil
     ) {
         self.schemaVersion = schemaVersion
         self.productVersion = productVersion
         self.releaseTarget = releaseTarget
         self.contracts = contracts
         self.capabilities = capabilities.sorted { $0.identifier < $1.identifier }
+        self.featureFlags = featureFlags
     }
 }
 
@@ -61,6 +64,12 @@ public enum HostwrightUnaryInputCapability {
 
 public enum HostwrightCapabilityCatalog {
     public static let report = HostwrightCapabilityReport(capabilities: catalog)
+
+    package static func configuredReport(clusterSecretDelivery: Bool?) -> HostwrightCapabilityReport {
+        HostwrightCapabilityReport(
+            capabilities: catalog, featureFlags: clusterSecretDelivery.map { ["cluster.secretDelivery": $0] }
+        )
+    }
 
     private static let catalog: [HostwrightCapability] = [
         capability("accelerators.guest-passthrough", "Direct guest GPU and ANE passthrough", .blocked, 10, 219, "GPU and ANE passthrough is deferred for v0.0.2. No supported public Apple API exposes this boundary; the local release makes no accelerator claim.", [.unitContract, .securityAssessment, .hardwareBenchmark]),

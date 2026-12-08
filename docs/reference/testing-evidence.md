@@ -53,8 +53,21 @@ connection has its own `--timeout`, from dial through its final response.
 The JSON records round-trip latency, upload and download throughput,
 acknowledged short connections per second, and the change in median latency
 through the relay. Every connection must reach the same probe instance. The
-report omits endpoint addresses and credentials. Use `--tier loopback` for a
-disposable local smoke test. v0.0.3 records results without a pass threshold.
+report omits endpoint addresses and credentials. Transfers check bytes at their
+expected block positions. The harness publishes a report only after both paths
+finish and the complete file is ready. v0.0.3 records results without a pass
+threshold.
+
+To measure the authenticated worker, control, and worker relay on one Mac, run
+the integration test with a new report path. It compares the relay with a direct
+connection to the same local probe, records the `loopback` tier, and binds the
+report to the XCTest executable under test.
+
+```bash
+report_dir=$(mktemp -d)
+HOSTWRIGHT_LOOPBACK_MEASUREMENT_REPORT="$report_dir/report.json" \
+  swift test --jobs 4 --filter testRelayUsesExactSourceAssignmentAndClosesBothStreamsOnRevocation
+```
 
 ## Passing Rules
 

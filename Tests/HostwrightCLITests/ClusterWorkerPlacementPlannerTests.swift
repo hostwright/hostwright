@@ -956,6 +956,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
             var environment = try fixture.localSchedulerEnvironment(nodeID: worker.worker)
             let secretSentinel = OfflineRecoverySecretSentinel()
             environment.secretResolver = { secretSentinel }
+            environment.clusterSecretDeliveryEnabled = true
             let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
             let authority = try worker.sessionAuthority()
             let engine = ClusterWorkerLifecyclePlanning(environment: environment)
@@ -1295,7 +1296,7 @@ final class ClusterWorkerPlacementPlannerTests: XCTestCase {
     }
 }
 
-private final class OfflineRecoverySecretSentinel: HostwrightSecretResolving {
+final class OfflineRecoverySecretSentinel: HostwrightSecretResolving {
     private let lookups = Mutex(0)
     var count: Int { lookups.withLock { $0 } }
 

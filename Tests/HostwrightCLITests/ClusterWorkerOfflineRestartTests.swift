@@ -47,6 +47,55 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testServiceEndpointRequiresTheDeclaredPortAndExactRunningAssignment() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, steadyServicePort: true)
+            let current = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: fixture.store).current(project: offline.project))
+            let steady = try XCTUnwrap(fixture.store.ownership.loadAll().first { $0.serviceName == "steady" })
+            let placement = try XCTUnwrap(steady.clusterPlacement)
+            let target = try ClusterDependencyTarget(projectUUID: offline.project, nodeUUID: current.nodeUUID,
+                placementID: placement.placementID, placementEpoch: placement.epoch, assignmentGeneration: current.binding.generation)
+            let collector = ClusterAssignedReadinessCollection(store: fixture.store, runtime: offline.environment.runtimeAdapterForProvider)
+            func endpoint(service: String, port: UInt16, source: UUID = offline.authority.controlNodeUUID) throws
+                -> ClusterAssignedReadinessCollection.VerifiedServiceEndpoint {
+                try fixture.wait {
+                    try await collector.serviceEndpoint(target, binding: current.binding, operationUUID: current.clusterOperationUUID,
+                        sourceNodeUUID: source, serviceName: service, port: port, authority: offline.authority)
+                }
+            }
+            XCTAssertThrowsError(try endpoint(service: "steady", port: 81)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+            }
+            XCTAssertThrowsError(try endpoint(service: "api", port: 80)) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+            }
+            XCTAssertThrowsError(try endpoint(service: "steady", port: 80, source: UUID())) {
+                XCTAssertEqual($0 as? ClusterAssignmentStateError, .invalidAuthority)
+            }
+            let verified = try endpoint(service: "steady", port: 80)
+            XCTAssertEqual(verified.owner, steady)
+            XCTAssertEqual(verified.native.lifecycle, .running)
+            XCTAssertEqual(verified.assignment.binding, current.binding)
+            XCTAssertFalse(verified.requiresReadiness)
+            XCTAssertEqual(try fixture.wait { await offline.helper.regularObservations() }, 0)
+
+            let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
+            try journal.recordServiceStreamDenial(binding: current.binding, operation: current.clusterOperationUUID,
+                authority: offline.authority, requireLiveSession: {})
+            let forgedOperation = UUID()
+            try journal.recordServiceStreamDenial(binding: current.binding, operation: forgedOperation,
+                authority: offline.authority, requireLiveSession: {})
+            XCTAssertThrowsError(try journal.recordServiceStreamDenial(binding: current.binding, operation: current.clusterOperationUUID,
+                authority: offline.authority, requireLiveSession: { throw CancellationError() }))
+            let denials = try fixture.store.events.loadAll().filter { $0.type == ClusterEventKind.serviceStreamDenied.rawValue }
+                .compactMap(ClusterEventPayload.decode)
+            XCTAssertEqual(denials.count, 2)
+            XCTAssertTrue(denials.contains { $0.clusterOperationUUID == current.clusterOperationUUID })
+            XCTAssertFalse(denials.contains { $0.clusterOperationUUID == forgedOperation })
+            XCTAssertEqual(Set(denials.map(\.nodeUUID)), [offline.authority.nodeUUID])
+        }
+    }
+
     func testOfflineRestartSkipsAnOpenedDisruptionAndRestartsTheOtherReplica() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, steadyExited: true)
@@ -420,7 +469,8 @@ private struct OfflineRestartFixture: Sendable {
 
     init(
         fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received,
-        withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false, foreignOwnershipMatches: Bool = false
+        withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false, foreignOwnershipMatches: Bool = false,
+        steadyServicePort: Bool = false
     ) throws {
         let store = fixture.store
         let node = UUID()
@@ -457,15 +507,33 @@ private struct OfflineRestartFixture: Sendable {
             clusterUUID: cluster, nodeUUID: node, controlNodeUUID: control, caSHA256: fingerprint,
             certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version, expiresAt: expiry
         )
-        let source = withRemoteDependency ? Self.manifest + "\n" + Self.remoteReadinessServices : Self.manifest
+        var source = Self.manifest
+        if steadyServicePort {
+            source += """
+
+                ports: ["8080:80"]
+              client:
+                image: local/client:latest
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """
+        }
+        if withRemoteDependency { source += "\n" + Self.remoteReadinessServices }
         let manifest = try ManifestValidator.validated(source)
         let canonical = try ManifestCanonicalEncoder.encode(manifest)
         let remote = UUID()
         let placementMap = ClusterPlacementMap(projectUUID: project, replicas: manifest.services.map {
-            ClusterReplicaPlacement(serviceName: $0.name, replicaIndex: 0, nodeUUID: $0.name == "remote" ? remote : node, epoch: 1)
+            let owner: UUID = switch $0.name {
+            case "remote": remote
+            case "client": control
+            default: node
+            }
+            return ClusterReplicaPlacement(serviceName: $0.name, replicaIndex: 0, nodeUUID: owner, epoch: 1)
         })
         let localReplicas = placementMap.replicas.filter { $0.nodeUUID == node }
-        let generations = withRemoteDependency ? [node: Int64(1), remote: 1] : [node: Int64(1)]
+        var generations = withRemoteDependency ? [node: Int64(1), remote: 1] : [node: Int64(1)]
+        if steadyServicePort { generations[control] = 1 }
         let operation = UUID()
         let inputs = try ClusterAssignmentRecoveryInputs(
             canonicalManifest: canonical, canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(placementMap), as: UTF8.self)

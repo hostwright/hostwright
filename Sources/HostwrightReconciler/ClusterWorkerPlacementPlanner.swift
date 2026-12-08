@@ -85,6 +85,7 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         down: ClusterLifecyclePlanScope.Down? = nil, imageTrustPolicySHA256: String? = nil,
         start: ClusterLifecyclePlanScope.Start? = nil,
         bindMountBaseDirectory: String? = nil,
+        endpointSlice: ClusterServiceEndpointSlice? = nil,
         namedVolumeSources: (HostwrightManifest, UUID) -> [String: String] = { _, _ in [:] }
     ) throws -> ClusterAssignedPlacement {
         let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
@@ -112,6 +113,13 @@ package struct ClusterWorkerPlacementPlanner: Sendable {
         let graph = try ClusterReplicaActionGraph(
             manifest: manifest, placements: placements, controlNodeUUID: input.controlNodeUUID
         )
+        if let endpointSlice {
+            let services = ClusterGatewayPlacementValidation.endpointServices(manifest: manifest, graph: graph)
+            guard mode == .up, !services.isEmpty, endpointSlice.projectUUID == input.projectUUID,
+                  endpointSlice.nodeUUID == input.nodeUUID, endpointSlice.services == services else {
+                throw ClusterPlanCommitmentError.confirmationMismatch
+            }
+        }
         if let down {
             guard mode == .down, down.assignmentUUID == input.assignmentUUID,
                   try graph.downReplicaSchedule().sha256() == down.scheduleSHA256 else {

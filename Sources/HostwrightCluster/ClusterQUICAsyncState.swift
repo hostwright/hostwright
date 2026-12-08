@@ -223,7 +223,7 @@ final class QUICClosure: Sendable {
     }
 }
 
-func withQUICTimeout<Result: Sendable>(
+package func withQUICTimeout<Result: Sendable>(
     _ timeout: Duration, _ operation: @escaping @Sendable () async throws -> Result
 ) async throws -> Result {
     try await withThrowingTaskGroup(of: Result.self) { group in

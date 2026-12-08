@@ -1,6 +1,7 @@
 import Darwin
 import Foundation
 import HostwrightNetworking
+import Synchronization
 @preconcurrency import Network
 @preconcurrency import Security
 import XCTest
@@ -10,6 +11,135 @@ import XCTest
 final class NetworkHelperIngressBrokerTests: XCTestCase {
   private let projectUUID = "11111111-1111-4111-8111-111111111111"
   private let dnsUUID = "22222222-2222-4222-8222-222222222222"
+
+  func testMixedIngressBalancesAuthorizedLocalAndScopedRemoteHTTP() async throws {
+    let directory = try RuntimeSocketFixture()
+    defer { directory.remove() }
+    let runtime = directory.directory
+    let backend = try makeServer()
+    defer { Darwin.close(backend.descriptor) }
+    let finished = DispatchSemaphore(value: 0)
+    serveOnce(backend.descriptor, response: scopedIngressResponse("local"), finished: finished)
+    let port = try availablePort()
+    let identity = identity()
+    let project = try XCTUnwrap(UUID(uuidString: identity.projectUUID))
+    let node = UUID(), assignment = UUID()
+    let cluster = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [node])
+    let route = binding(port: port, backendPort: backend.port, clusterTarget: cluster)
+    let allowed = Mutex(false)
+    let broker = NetworkHelperIngressBroker(runtimeDirectoryURL: runtime.directoryURL) { target, descriptor, _, timeout in
+      try runtime.withConnectedSocket(timeoutMilliseconds: Int32(timeout)) { channel in
+        try sendLocal(target, dataDescriptor: descriptor, to: channel)
+      }
+    }
+    _ = try broker.apply(identity: identity, bindings: [route], policySHA256: String(repeating: "a", count: 64),
+                         policyAuthorizer: { _ in allowed.withLock { $0 } })
+    defer { broker.remove(identity: identity) }
+    let wire = "GET /v1 HTTP/1.1\r\nHost: api.internal\r\n\r\n"
+    let listener = directory.listener.descriptor
+    XCTAssertTrue(try request(port: port, request: wire).hasPrefix("HTTP/1.1 403"))
+    XCTAssertFalse(waitForReadable(listener, milliseconds: 0))
+    XCTAssertEqual(finished.wait(timeout: .now()), .timedOut)
+    allowed.withLock { $0 = true }
+    XCTAssertTrue(try request(port: port, request: wire).hasSuffix("\r\n\r\nlocal"))
+    XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+    XCTAssertFalse(waitForReadable(listener, milliseconds: 0))
+
+    let queue = NetworkHelperSocketHandoffQueue()
+    let pid = getpid()
+    let receiver = Task.detached {
+      guard waitForReadable(listener, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
+      let channel = Darwin.accept(listener, nil, nil)
+      guard channel >= 0 else { throw NetworkHelperError.ioFailure }
+      defer { Darwin.close(channel) }
+      try NetworkHelperSocketHandoff.receive(fromHelper: channel, helperPID: pid, into: queue, authenticator: localAuthenticator) { target in
+        guard target.socketKind == .ingressUpstream,
+              target.projectUUID == project, target.assignmentUUID == assignment, target.nodeUUID == node,
+              target.serviceName == "api", target.port == UInt16(backend.port),
+              let ingress = target.ingress, ingress.dnsUUID == UUID(uuidString: identity.dnsUUID),
+              ingress.generation == identity.generation, ingress.fencingToken == UUID(uuidString: identity.fencingToken),
+              ingress.listenerName == "api", ingress.hostname == "api.internal", ingress.pathPrefix == "/v1",
+              ingress.protocolName == .http, ingress.method == "GET" else { throw NetworkHelperSocketHandoffError.invalidTarget }
+      }
+      let socket = try XCTUnwrap(queue.pop())
+      try await socket.withDescriptor { descriptor in
+        guard waitForReadable(descriptor, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
+        let request = String(decoding: receiveUntilHeaders(descriptor), as: UTF8.self)
+        XCTAssertTrue(request.hasPrefix("GET /v1 HTTP/1.1\r\n"))
+        let response = scopedIngressResponse("remote")
+        guard response.withCString({ Darwin.send(descriptor, $0, response.utf8.count, 0) }) == response.utf8.count else {
+          throw NetworkHelperError.ioFailure
+        }
+      }
+    }
+    let response = Result { try request(port: port, request: wire) }
+    try await receiver.value
+    XCTAssertTrue(try response.get().hasSuffix("\r\n\r\nremote"))
+    XCTAssertEqual(broker.accessLog(identity: identity).map(\.outcome), [.rejected, .forwarded, .forwarded])
+    XCTAssertEqual(broker.accessLog(identity: identity).compactMap(\.targetServiceUUID), [projectUUID])
+
+    let pending = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [])
+    _ = try broker.apply(identity: identity, bindings: [binding(port: port, backendPort: backend.port, backends: [], clusterTarget: pending)])
+    XCTAssertTrue(try request(port: port, request: wire).hasPrefix("HTTP/1.1 503"))
+    XCTAssertFalse(waitForReadable(listener, milliseconds: 0))
+    let foreign = ProjectClusterServiceTarget(projectUUID: UUID(), assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [node])
+    XCTAssertThrowsError(try broker.apply(identity: identity, bindings: [binding(port: port, backendPort: backend.port, clusterTarget: foreign)]))
+  }
+
+  func testRemoteIngressHandoffCarriesWebSocketUpgradeAndFrame() async throws {
+    let directory = try RuntimeSocketFixture()
+    defer { directory.remove() }
+    let runtime = directory.directory
+    let ingressPort = try availablePort()
+    let identity = identity()
+    let project = try XCTUnwrap(UUID(uuidString: identity.projectUUID))
+    let node = UUID(), assignment = UUID()
+    let remote = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [node])
+    let broker = NetworkHelperIngressBroker(runtimeDirectoryURL: runtime.directoryURL) { target, descriptor, _, timeout in
+      try runtime.withConnectedSocket(timeoutMilliseconds: Int32(timeout)) { channel in
+        try sendLocal(target, dataDescriptor: descriptor, to: channel)
+      }
+    }
+    _ = try broker.apply(identity: identity, bindings: [
+      binding(port: ingressPort, backendPort: 8080, backends: [], protocolName: .websocket, clusterTarget: remote),
+    ])
+    defer { broker.remove(identity: identity) }
+
+    let listener = directory.listener.descriptor
+    let helperPID = getpid()
+    let queue = NetworkHelperSocketHandoffQueue()
+    let receiver = Task.detached {
+      guard waitForReadable(listener, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
+      let channel = Darwin.accept(listener, nil, nil)
+      guard channel >= 0 else { throw NetworkHelperError.ioFailure }
+      defer { Darwin.close(channel) }
+      try NetworkHelperSocketHandoff.receive(fromHelper: channel, helperPID: helperPID, into: queue, authenticator: localAuthenticator) { target in
+        guard target.projectUUID == project, target.assignmentUUID == assignment, target.nodeUUID == node,
+              target.port == 8080, target.ingress?.protocolName == .websocket, target.ingress?.method == "GET" else {
+          throw NetworkHelperSocketHandoffError.invalidTarget
+        }
+      }
+      let upstream = try XCTUnwrap(queue.pop())
+      try await upstream.withDescriptor { descriptor in
+        guard waitForReadable(descriptor, milliseconds: 2_000) else { throw NetworkHelperError.ioFailure }
+        let header = String(decoding: receiveUntilHeaders(descriptor), as: UTF8.self)
+        XCTAssertTrue(header.lowercased().contains("upgrade: websocket"))
+        var reply = Data(("HTTP/1.1 101 Switching Protocols\r\n"
+          + "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: BACScCJPNqyz+UBoqMH89VmURoA=\r\n\r\n").utf8)
+        reply.append(contentsOf: [0x81, 0x02, 0x6f, 0x6b])
+        guard reply.withUnsafeBytes({ Darwin.send(descriptor, $0.baseAddress, $0.count, 0) }) == reply.count else {
+          throw NetworkHelperError.ioFailure
+        }
+      }
+    }
+    let upgrade = "GET /v1 HTTP/1.1\r\nHost: api.internal\r\nConnection: Upgrade\r\n"
+      + "Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: MDEyMzQ1Njc4OWFiY2RlZg==\r\n\r\n"
+    let reply = Result { try requestBytes(port: ingressPort, request: upgrade) }
+    try await receiver.value
+    let received = try reply.get()
+    XCTAssertTrue(received.starts(with: "HTTP/1.1 101 Switching Protocols".utf8))
+    XCTAssertEqual(Data(received.suffix(4)), Data([0x81, 0x02, 0x6f, 0x6b]))
+  }
 
   func testParserProducesCanonicalRouteFields() throws {
     let request = try NetworkHelperIngressHTTPParser.parse(
@@ -1663,7 +1793,8 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
     backendPort: Int,
     backends: [ProjectIngressBackend]? = nil,
     protocolName: HostwrightIngressRouteProtocol = .http,
-    certificate: String? = nil
+    certificate: String? = nil,
+    clusterTarget: ProjectClusterServiceTarget? = nil
   ) -> ProjectIngressListenerBinding {
     let resolvedBackends =
       backends ?? [
@@ -1688,7 +1819,8 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
           targetServiceName: "api",
           targetServiceUUIDs: [projectUUID],
           targetPort: backendPort,
-          backends: resolvedBackends
+          backends: resolvedBackends,
+          clusterTarget: clusterTarget
         )
       ]
     )
@@ -1919,6 +2051,10 @@ private func serveOneRequestAndDetectSecond(
   }
 }
 
+private func scopedIngressResponse(_ body: String) -> String {
+  "HTTP/1.1 200 OK\r\ncontent-length: \(body.utf8.count)\r\nconnection: close\r\n\r\n\(body)"
+}
+
 private func serveMany(
   _ listener: Int32,
   count: Int,
@@ -2079,6 +2215,13 @@ private func tlsRequest(
 }
 
 private func request(port: Int, request: String) throws -> String {
+  guard let value = String(data: try requestBytes(port: port, request: request), encoding: .utf8) else {
+    throw NetworkHelperError.ioFailure
+  }
+  return value
+}
+
+private func requestBytes(port: Int, request: String) throws -> Data {
   let descriptor = try connect(port: port)
   defer { Darwin.close(descriptor) }
   let sent = request.withCString { pointer in
@@ -2171,7 +2314,7 @@ private func receiveUntilHeaders(_ descriptor: Int32) -> Data {
   return received
 }
 
-private func readToEOF(_ descriptor: Int32) throws -> String {
+private func readToEOF(_ descriptor: Int32) throws -> Data {
   var response = Data()
   var buffer = [UInt8](repeating: 0, count: 4_096)
   while true {
@@ -2181,10 +2324,7 @@ private func readToEOF(_ descriptor: Int32) throws -> String {
     guard count > 0 else { throw NetworkHelperError.ioFailure }
     response.append(contentsOf: buffer[0..<count])
   }
-  guard let value = String(data: response, encoding: .utf8) else {
-    throw NetworkHelperError.ioFailure
-  }
-  return value
+  return response
 }
 
 private func waitForReadable(_ descriptor: Int32, milliseconds: Int32) -> Bool {

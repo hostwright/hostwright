@@ -1440,7 +1440,7 @@ enum NetworkLifecycleCoordinator {
         )
     }
 
-    private static func exactNetwork(
+    static func exactNetwork(
         _ identity: RuntimeNetworkIdentity,
         in inventory: RuntimeInventory,
         providerID: RuntimeProviderID,

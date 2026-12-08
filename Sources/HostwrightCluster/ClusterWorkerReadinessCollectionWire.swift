@@ -13,9 +13,9 @@ package struct ClusterWorkerReadinessCollection: Codable, Sendable {
 
     package init(
         targetNodeUUID: UUID, operationUUID: UUID, binding: ClusterAssignmentBinding,
-        targets: [ClusterDependencyTarget], controlRelease: String = HostwrightIdentity.version
+        targets: [ClusterDependencyTarget], controlRelease: String = HostwrightIdentity.version, requestUUID: UUID = UUID()
     ) {
-        requestUUID = UUID()
+        self.requestUUID = requestUUID
         self.targetNodeUUID = targetNodeUUID
         self.operationUUID = operationUUID
         self.binding = binding
@@ -24,7 +24,7 @@ package struct ClusterWorkerReadinessCollection: Codable, Sendable {
     }
 
     func validate() throws {
-        guard (1...256).contains(targets.count), Set(targets).count == targets.count,
+        guard (1...256).contains(targets.count), Set(targets.map(\.placementID)).count == targets.count,
               targets.allSatisfy({
                   $0.projectUUID == binding.projectUUID && $0.nodeUUID == targetNodeUUID &&
                       $0.assignmentGeneration == binding.generation
@@ -76,14 +76,19 @@ enum ClusterWorkerReadinessCollectionWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-            guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+            let reply = try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
             try reply.validate(for: request)
             try requireLive()
             return reply.facts
         } outcome: { _ in "collected" }
         try requireLive()
         return facts
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerReadinessCollection {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerReadinessCollection.self, from: bytes, limit: maximumBytes)
+        try request.validate()
+        return request
     }
 
     static func serve(
@@ -95,9 +100,7 @@ enum ClusterWorkerReadinessCollectionWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try JSONDecoder().decode(ClusterWorkerReadinessCollection.self, from: bytes)
-        try request.validate()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)

@@ -73,13 +73,19 @@ enum ClusterWorkerImagePullWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-        guard reply.requestUUID == request.requestUUID, try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+        let reply = try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
+        guard reply.requestUUID == request.requestUUID else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try request.requireMatching(reply.lock)
         try authorize()
         return reply.lock
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerImagePullRequest {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerImagePullRequest.self, from: bytes, limit: maximumBytes)
+        try request.validate()
+        return request
     }
 
     static func serve(
@@ -90,9 +96,7 @@ enum ClusterWorkerImagePullWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try JSONDecoder().decode(ClusterWorkerImagePullRequest.self, from: bytes)
-        try request.validate()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)

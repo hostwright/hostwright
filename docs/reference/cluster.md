@@ -56,6 +56,12 @@ hostwrightd --foreground --role worker \
   --cluster-bind-port 8443 --cluster-allow-peer 192.0.2.10/32
 ```
 
+The listener binds only to the named interface and its configured address.
+It applies the peer CIDR list before starting TLS authentication. By default,
+it allows 128 concurrent connections, up to 16 pending TLS handshakes, and 30
+handshake admissions per minute for each peer address. The TLS handshake
+deadline is 10 seconds. Authenticated idle connections close after 90 seconds.
+
 On the control Mac, issue an invitation directly to an interactive terminal.
 The address must point to the worker listener. The invitation expires after
 15 minutes.
@@ -296,6 +302,24 @@ when evaluating where its workloads can run. If connected volumes are bound
 to different nodes, both placement explanation and cluster Up refuse the
 request with diagnostic `HW-SECURITY-001` and exit code 71.
 
+## Cross-node endpoint planning
+
+Cluster Up sends each worker the declared TCP service ports and their planned
+replica placements. The receiving worker verifies the project, receiving node,
+ports, and placements against the canonical manifest and placement map. A
+cross-node preview refuses overlapping gateway ports for different services,
+overlaps with local host-access bindings, and published UDP ports.
+
+For a confirmed Up, the control daemon publishes ready replicas on the control
+Mac and other workers over each enrolled worker link. Worker CoreDNS refreshes
+its existing configuration with gateway addresses for those replicas and
+retains its local replica records. A worker connection to a control replica
+uses the same authenticated relay. The control daemon verifies the source
+assignment, declared TCP port, current native instance, and owned network
+before opening the service connection.
+Withdrawal, expiry, or link replacement closes admission for new gateway
+connections until a fresh update matches the current assignment.
+
 ## Delegate image verification
 
 For a project that declares `imageTrust`, verify each digest-pinned image on
@@ -353,6 +377,11 @@ replaces the value. Use `no-schedule` or `no-execute` as the effect. The
 
 ## Authorize worker secret delivery
 
+Cluster secret delivery is disabled unless both daemons start with
+`--cluster-secret-delivery`. Use `hostwright capabilities --json` on each node
+to check the current daemon's `featureFlags["cluster.secretDelivery"]` value.
+Disabling delivery still allows teardown to revoke existing bindings.
+
 Run the policy command against the control daemon. Use the exact enrolled
 worker and an existing project by name or UUID.
 
@@ -364,7 +393,16 @@ hostwright cluster policy secrets deny --node build-worker --project build
 Worker delivery requires an explicit grant. An exact project rule takes
 precedence over a worker-wide rule. Omitting `--project` requires a global
 grant to update cluster policy. A worker-wide denial clears the worker’s
-project grants as well. These commands update the authorization policy.
+project grants as well. For the first Up of a project that has yet to be registered,
+the control daemon uses a worker-wide grant.
+
+Cluster Up places services with secret references only on eligible workers with
+a grant. On confirmation, the control daemon resolves the declared references
+and sends the values over the current authenticated worker session. The worker stores each value
+under its exact workload generation and uses it only for that workload. Confirmed
+Down, generation removal, and worker reset remove the corresponding managed
+items. Runtime logs for these workloads are withheld to keep application output
+from exposing delivered values.
 
 ## Back up the control store
 

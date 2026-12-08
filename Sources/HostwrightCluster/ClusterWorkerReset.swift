@@ -115,11 +115,13 @@ package struct ClusterWorkerReset: @unchecked Sendable {
         _ reset: ClusterWorkerResetRepository.Reset, runtime: RuntimeResolver
     ) async throws -> ClusterWorkerResetRepository.Reset {
         let runInventory = try await stopWorkloads(reset, runtime: runtime)
+        try revokeReplicaSecrets(reset)
         try revokeRunSecrets(reset)
         while true {
             try Task.checkCancellation()
             let owners = try repository.credentialOwners(for: reset)
             if owners.isEmpty { break }
+            try requireCredentialStore()
             let keychain = try isolatedKeychain.map(ClusterCertificateKeychainStore.init(keychain:))
                 ?? ClusterCertificateKeychainStore.productionDefault()
             for owner in owners {
@@ -136,6 +138,21 @@ package struct ClusterWorkerReset: @unchecked Sendable {
             throw ClusterWorkerResetError.cleanupIncomplete
         }
         return completed
+    }
+
+    private func revokeReplicaSecrets(_ reset: ClusterWorkerResetRepository.Reset) throws {
+        while let scope = try repository.prepareSecretRemoval(for: reset) {
+            try Task.checkCancellation()
+            try requireCredentialStore()
+            let reference = try ClusterWorkerSecretItem.reference(scope.bindingUUID)
+            let keychain = isolatedKeychain.map { MacOSKeychainSecretStore(keychain: $0) } ?? MacOSKeychainSecretStore()
+            do {
+                try keychain.delete(reference: reference, expectedItemID: scope.bindingUUID)
+            } catch SecretStoreError.notFound {
+                // A prior attempt may have removed the item before recording its receipt.
+            }
+            try repository.recordSecretRemoval(scope, reset: reset)
+        }
     }
 
     private func revokeRunSecrets(_ reset: ClusterWorkerResetRepository.Reset) throws {
@@ -233,6 +250,12 @@ package struct ClusterWorkerReset: @unchecked Sendable {
                 try repository.recordRunExit(target, reset: reset, inventory: inventory)
             }
             _ = try await runtime.deleteExactInactiveInstance(request, identity: target.identity, confirmation: confirmation)
+        }
+    }
+
+    private func requireCredentialStore() throws {
+        guard !runtimeMode.allowsRecordingInventory || isolatedKeychain != nil else {
+            throw ClusterWorkerResetError.cleanupIncomplete
         }
     }
 

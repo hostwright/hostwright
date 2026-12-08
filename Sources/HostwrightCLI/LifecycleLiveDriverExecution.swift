@@ -189,6 +189,16 @@ extension LifecycleLiveDriver {
         let projectDNSRuntime: LiveProjectDNSRuntimeDriver?
         let projectDNSReconciliation:
             ProjectDNSLifecycleReconciliationResult?
+        let ingressTargets: ControlIngressTargets?
+        if compiled.plan.command == .up, let cluster, case .control = cluster.authority, !preparation.ingress.isEmpty {
+            ingressTargets = try ControlIngressTargets(assignment: cluster.assignment, ready: [])
+        } else {
+            ingressTargets = nil
+        }
+        let authorizeDNS: @Sendable () throws -> Void = {
+            guard ingressTargets != nil else { return }
+            try cluster?.requireRecoveryAuthority?()
+        }
         let hasPersistedProjectDNS =
             try store.projectDNS.load(
                 projectUUID: preparation.projectResourceUUID
@@ -218,7 +228,7 @@ extension LifecycleLiveDriver {
                                     compiled.plan.planSHA256,
                                 store: store,
                                 helper: helper,
-                                runtime: runtime
+                                runtime: runtime, ingressTargets: ingressTargets, authorize: authorizeDNS
                             )
                     }
             } else {
@@ -438,7 +448,7 @@ extension LifecycleLiveDriver {
                                 compiled.plan.planSHA256,
                             store: store,
                             helper: projectDNSHelper,
-                            runtime: projectDNSRuntime
+                            runtime: projectDNSRuntime, ingressTargets: ingressTargets, authorize: authorizeDNS
                         )
                 }
             }

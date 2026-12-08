@@ -167,7 +167,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       repository: schedulerRepository, clock: { Date() })
     let configPath = configuration.configPath
     let (enrollmentAuthority, clusterLifecycle) = Self.configureClusterControl(
-      role: configuration.role, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
+      role: configuration.role, secretDeliveryEnabled: configuration.clusterSecretDeliveryEnabled, store: store, clusterKeychain: clusterKeychain, links: clusterControlLinks,
       authorization: .init(store: store, rbac: rbacAuthorizer, admission: admissionEngine), auditRecorder: auditTrail,
       schedulerContext: { LocalLifecycleScheduler.context(subjectID: $0, store: store, configPath: configPath, pressure: schedulerPressureCoordinator) },
       environment: &mutableCommandEnvironment

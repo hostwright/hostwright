@@ -38,6 +38,7 @@ public enum DaemonCommand: Equatable, Sendable {
         var clusterBindAddress: String?
         var clusterBindPort: UInt16?
         var clusterAllowedPeers: [String] = []
+        var clusterSecretDeliveryEnabled = false
         var index = 0
 
         while index < arguments.count {
@@ -113,6 +114,10 @@ public enum DaemonCommand: Equatable, Sendable {
                 }
                 clusterBindPort = port
                 index += 2
+            case "--cluster-secret-delivery":
+                guard !clusterSecretDeliveryEnabled else { throw DaemonError.invalidConfiguration("Specify \(argument) once.") }
+                clusterSecretDeliveryEnabled = true
+                index += 1
             case "--cluster-allow-peer":
                 clusterAllowedPeers.append(try value(after: argument, in: arguments, at: index))
                 index += 2
@@ -183,7 +188,8 @@ public enum DaemonCommand: Equatable, Sendable {
             maximumParallelism: maximumParallelism,
             maxIterations: maxIterations,
             clusterHeartbeatPolicy: heartbeatPolicy,
-            clusterListenerPolicy: clusterListener
+            clusterListenerPolicy: clusterListener,
+            clusterSecretDeliveryEnabled: clusterSecretDeliveryEnabled
         )
         try configuration.validate()
         return .run(configuration)
@@ -279,6 +285,7 @@ public enum HostwrightDaemonMain {
 
     Options:
       --role <role>             standalone (default), control, or worker.
+      --cluster-secret-delivery       Enable cluster secret delivery for this daemon.
       --cluster-bind-interface <name>   Worker enrollment network interface.
       --cluster-bind-address <address>  Exact numeric worker address.
       --cluster-bind-port <port>        Worker enrollment UDP port.

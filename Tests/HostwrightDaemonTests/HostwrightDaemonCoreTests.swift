@@ -1515,6 +1515,23 @@ final class HostwrightDaemonCoreTests: XCTestCase {
         }
     }
 
+    func testClusterSecretDeliveryStartupFlagDefaultsOffAndRequiresClusterRole() throws {
+        func parse(_ arguments: [String]) throws -> DaemonConfiguration {
+            guard case .run(let configuration) = try DaemonCommand.parse(
+                arguments: ["--foreground", "--config", "hostwright.yaml"] + arguments,
+                homeDirectory: "/Users/example", environment: [:]
+            ) else { throw DaemonError.invalidConfiguration("Expected the daemon to run.") }
+            return configuration
+        }
+
+        XCTAssertFalse(try parse(["--role", "control"]).clusterSecretDeliveryEnabled)
+        for role in ["control", "worker"] {
+            XCTAssertTrue(try parse(["--role", role, "--cluster-secret-delivery"]).clusterSecretDeliveryEnabled)
+        }
+        XCTAssertThrowsError(try parse(["--cluster-secret-delivery"]))
+        XCTAssertThrowsError(try parse(["--role", "worker", "--cluster-secret-delivery", "--cluster-secret-delivery"]))
+    }
+
     func testCommandParserRequiresForegroundAndConfigButDefaultsStatePath() throws {
         XCTAssertThrowsError(try DaemonCommand.parse(arguments: ["--config", "hostwright.yaml", "--state-db", "/tmp/state.sqlite"])) { error in
             XCTAssertTrue(String(describing: error).contains("--foreground"))

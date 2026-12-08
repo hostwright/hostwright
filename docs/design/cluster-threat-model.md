@@ -176,18 +176,32 @@ V3-57 case in the table above.
 - Use isolated stores, Keychains and owned fixtures. Follow the named-image approval and obtain separate approval for other pulls. Apply the signed-artifact check under V3-19. [Test strategy](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#7-test-strategy)
 - Log bounded denial reason codes and correlation IDs, including the node and operation when authenticated. Treat tokens, secret values and untrusted payload text as sensitive inputs to diagnostics.
 
-### Existing contract and harness tests
+### V3-57 regression selectors
 
-Run `swift test --filter '<selector>'` from the repository root. These selectors exercise the listed local contracts and simulated scenarios. The V3-57 cases track verification at the rollout boundaries described above.
+Run these with `swift test --filter '<selector>'` on the test-runtime build.
+The named cases exercise temporary stores, in-memory credentials, and loopback
+transport. Use the matching V3-57 ID when recording the result. The evidence
+boundary column identifies what still needs a different environment or artifact.
 
-| Threats | Test selector | Existing coverage |
-|---|---|---|
-| TM-001 | `testJoinAddsLearnerAndRejectsStaleDuplicateTokensAndIdentityReuse` | Rejects stale and duplicate tokens and identity reuse in the membership contract. [Membership tests](../../Tests/HostwrightClusterTests/ClusterMembershipTests.swift) |
-| TM-002, TM-003 | `testWrongAuthorityAndRevokedPeerFailClosed` | Verifies wrong-CA and revoked-peer refusal in certificate trust evaluation. [Certificate trust tests](../../Tests/HostwrightClusterTests/ClusterCertificateTrustTests.swift) |
-| TM-002, TM-003, TM-004 | `testInvalidProofIsConsumedAndReplayFailsClosed` and `testMembershipEpochAndCredentialRevocationFenceSessions` | Verify challenge-proof replay resistance and fencing on authority changes. [Session tests](../../Tests/HostwrightClusterTests/ClusterSessionTests.swift) |
-| TM-004, TM-005 | `testEvaluatorRejectsWrongClusterEpochFenceActorAndAuthorityDigest` | Binds mutation authority to the exact cluster, epoch, fence, actor and digest. [Mutation fence tests](../../Tests/HostwrightClusterTests/ClusterMutationFenceTests.swift) |
-| TM-006 | `testDelayedOldFenceIsRejectedAndScenarioReplaysDeterministically` and `testPartitionDropsOnlyTheBlockedLinkAndHealingRestoresDelivery` | Exercise stale-authority refusal and link healing in the simulated harness. [Simulated cluster tests](../../Tests/HostwrightDaemonTests/SimulatedClusterHarnessTests.swift) |
-| TM-007 | `testPendingChallengeCapacityIsBoundedAndExpiredEntriesRecover` | Bounds concurrent pending challenges and verifies reclaimed capacity. [Session tests](../../Tests/HostwrightClusterTests/ClusterSessionTests.swift) |
+| Threat | Local selector | What the case verifies | Evidence boundary |
+|---|---|---|---|
+| TM-001 | `ClusterMembershipTests/testJoinAddsLearnerAndRejectsStaleDuplicateTokensAndIdentityReuse` | Duplicate and stale tokens and reused identity are refused. | Signed enrollment with isolated credentials, including concurrent use and restart. |
+| TM-002 | `ClusterCertificateTrustTests/testWrongAuthorityAndRevokedPeerFailClosed` | The trust contract refuses the wrong CA and a revoked peer. | Run both peer roles through the installed enrollment and transport paths. |
+| TM-003 | `ClusterWorkerRemovalQUICInMemoryTests/testRevokedWorkerLosesLiveStreamsAndOnlyCleanupCanReconnect` | Removal closes existing streams and restricts a subsequent connection to cleanup. | Verify native reset preserves unrelated workloads on the installed worker. |
+| TM-004 | `ClusterRemoteOperationAdmissionTests/testIntentDesiredStateAndSessionBindingsRejectEveryMismatch` | Admission requires exact intent, desired state and session bindings. | Verify operation-class authorization on the signed build. |
+| TM-005 | `SimulatedClusterHarnessTests/testCrashAfterRecordingRecoversWithoutRepeatingCreate` | Replay after a crash avoids a second create effect. | Verify persisted native ownership and changed-plan refusal on the installed worker. |
+| TM-006 | `SimulatedClusterHarnessTests/testDelayedOldFenceIsRejectedAndScenarioReplaysDeterministically` | A delayed action with a stale fence stays refused through scenario replay. | Measure authority delivery, expiry and replacement across the physical partition. |
+| TM-007 | `ClusterQUICLinkTests/testFrameDecoderRequiresAnExactBoundedPayload` and `ClusterListenerDecoderCorpusTests/testListenerDecodersRejectTruncatedFramesAndNoncanonicalRecords` | Frame bounds and canonical listener records are checked before dispatch. | Verify resource bounds while sustained bulk traffic shares the installed link. |
+| TM-008 | `ClusterHostBoundPlacementTests/testSchedulerPinsOnlyHostBoundReplicasAndExplainsEveryRejectedFeature` and `ClusterPlacementTests/testWorkerRejectsHostBindAndSplitVolumePlacement` | Host-bound placements are pinned and workers refuse bind mounts and split volumes. | Verify native stateful placement under partition and distinct IDs when stateless replacement is enabled. |
+| TM-009 | `ClusterNodeListenerPolicyTests/testBindRequiresAnExplicitAddressOnTheNamedInterface` | Listener configuration requires an explicit address on the named interface. | Signed Local Network attribution, denial, enable, restart and upgrade. |
+| TM-010 | `ClusterRemoteEventRepositoryTests/testRemoteEventsPageAndMirrorIndependentWorkerCursors` and `DaemonClusterImagePullTests/testNodeImagePullBindsTheWorkerAndWithholdsAReceiptAfterOperatorChange` | Event cursors are retained per worker and the image path checks current operator and worker scope. | Isolated egress capture of enrollment, denied mutation, event reads, diagnostics and a separately approved pull. |
+| TM-011 | `ClusterRemoteEventRepositoryTests/testRemoteEventIngestRejectsWrongDigestAndRotatedLeafWithoutAdvancing` and `testRemoteRetentionGapAndDigestMismatchProduceOnlyControllerNotices` | A digest mismatch or changed credential leaves the cursor in place. Retention loss is surfaced safely. | Scan all signed rehearsal output surfaces for the disposable secret. |
+| TM-012 | `DaemonClusterMeasuredRosterTests/testRestoredControlStoresAnAheadWorkersInventoryWithoutRestoringRevokedSecretGrants` and `testRestoredControlCannotReceiveInventoryAfterRevocationDuringAudit` | Recovery reads an ahead worker without restoring a grant and refuses a worker revoked during the attempt. | Verify offline-worker hold, scoped reauthorization and loss of the original CA in the installed rehearsal. |
+| TM-013 | `DaemonClusterServiceRelayTests/testRelayUsesExactSourceAssignmentAndClosesBothStreamsOnRevocation` and `ClusterServiceNetworkPreflightTests/testPreviewRejectsAmbiguousGatewayAndCrossNodeUDPBeforeDialing` | Enrolled relay enforces project, source assignment and port. Preflight refuses ambiguous gateways and cross-node UDP. | Verify production helper identity and physical scoped handoff. |
+| TM-014 | `DaemonClusterSecretDispatchTests/testPolicyGatesPlacementAndValueDeliveryAcrossAnEnrolledLink` and `ClusterWorkerSecretStagingTests/testConfirmedWorkerSecretDeliveryActivatesAndRevokesExactGeneration` | Grant withdrawal holds execution. Lost receipts recover without another stored item. Cleanup removes the exact generation binding. | Verify installed isolated Keychain activation and cleanup. |
+| TM-015 | `HostwrightStateTests/testClusterDelegatedImageTrustRejectsReplayAndStaleAssignmentAtomically` | Replayed records and stale assignment bindings cause no durable change. | Verify the installed image trust path across wrong digest, node and policy cases. |
+| TM-016 | `ClusterEnrolledHeartbeatInMemoryTests/testHeartbeatAndEventsRejectMismatchedTracesAndKeepLegacyPeersObservable` | Legacy peers remain observable while mismatched heartbeat and event traces are refused. | Run an installed skew and equal-release recovery with assignment, secret and service requests. |
+| TM-017 | `TestRuntimeFlavorTests/testNormalProviderCatalogStaysClosed` and `python3 scripts/check-test-runtime-artifact.py --self-test` | The normal catalog excludes the recording provider. The scanner distinguishes clean and recording fixtures. | Produce and scan an exact signed v0.0.3 archive and retain its digest-bound receipt. |
 
 ### Signed network and physical qualification
 

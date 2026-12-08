@@ -149,8 +149,10 @@ enum ClusterWorkerRotationWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let decoded = try JSONDecoder().decode(type, from: bytes)
-        guard try ControlPlaneCanonicalJSON.encode(decoded) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
-        return (decoded, bytes)
+        return (try decode(type, bytes), bytes)
+    }
+
+    static func decode<Value: Codable>(_ type: Value.Type, _ bytes: Data) throws -> Value {
+        try ClusterCanonicalWireJSON.decode(type, from: bytes, limit: maximumPayload)
     }
 }

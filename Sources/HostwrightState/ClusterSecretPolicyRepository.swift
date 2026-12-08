@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightCore
 
 package struct ClusterSecretPolicyScope: Equatable, Sendable {
     package let nodeUUID: UUID
@@ -39,7 +40,7 @@ package struct ClusterSecretPolicyRepository: Sendable {
                     throw ClusterSecretPolicyError.targetUnavailable
                 }
                 return ClusterSecretPolicyScope(nodeUUID: node, projectUUID: try project.map {
-                    try Self.projectUUID($0, on: connection)
+                    try Self.projectUUID($0, authority: control, on: connection)
                 })
             }
         }
@@ -57,7 +58,7 @@ package struct ClusterSecretPolicyRepository: Sendable {
                         throw ClusterSecretPolicyError.targetUnavailable
                     }
                     if let project = scope.projectUUID {
-                        guard try Self.isRegisteredProject(project, on: connection) else {
+                        guard try Self.isRegisteredProject(project, authority: control, on: connection) else {
                             throw ClusterSecretPolicyError.targetUnavailable
                         }
                     }
@@ -78,11 +79,24 @@ package struct ClusterSecretPolicyRepository: Sendable {
     }
 
     package func allowsWorker(_ nodeUUID: UUID, projectUUID: UUID, now: Date = Date()) throws -> Bool {
+        try allowsWorker(nodeUUID, projectUUID: projectUUID, requireRegisteredProject: true, now: now)
+    }
+
+    package func allowsInitialPlacement(
+        _ nodeUUID: UUID, projectUUID: UUID, projectName: String, now: Date = Date()
+    ) throws -> Bool {
+        guard UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-\(projectName)")) == projectUUID else {
+            return false
+        }
+        return try allowsWorker(nodeUUID, projectUUID: projectUUID, requireRegisteredProject: false, now: now)
+    }
+
+    private func allowsWorker(_ nodeUUID: UUID, projectUUID: UUID, requireRegisteredProject: Bool, now: Date) throws -> Bool {
         guard let timestamp = ClusterNodeRepository.milliseconds(now) else { return false }
         return try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
                 guard let control = try ClusterWorkerRemovalRepository.controlAuthority(connection),
-                      try Self.isRegisteredProject(projectUUID, on: connection),
+                      try !requireRegisteredProject || Self.isRegisteredProject(projectUUID, authority: control, on: connection),
                       try connection.query("""
                         SELECT 1 FROM cluster_nodes WHERE node_uuid = ? AND \(Self.eligibleWorker)
                           AND leaf_expires_at_ms > ? AND server_certificate_sha256 IS NOT NULL
@@ -101,19 +115,39 @@ package struct ClusterSecretPolicyRepository: Sendable {
         }
     }
 
-    private static func projectUUID(_ identifier: String, on connection: SQLiteConnection) throws -> UUID {
+    private static func projectUUID(
+        _ identifier: String, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
+    ) throws -> UUID {
         let project = identifier.hasPrefix("project-") ? identifier : "project-\(identifier)"
         let rows = try connection.query("""
             SELECT resource_uuid FROM projects WHERE id = ? OR resource_uuid = ?
             """, bindings: [.text(project), UUID(uuidString: identifier).map(key) ?? .null])
-        guard rows.count == 1, let found = rows.first?[0].flatMap(UUID.init(uuidString:)) else {
+        if rows.count == 1, let found = rows.first?[0].flatMap(UUID.init(uuidString:)) {
+            return found
+        }
+        guard rows.isEmpty, let proposed = UUID(uuidString: identifier)
+                  ?? UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: project)),
+              try isRegisteredProject(proposed, authority: authority, on: connection) else {
             throw ClusterSecretPolicyError.targetUnavailable
         }
-        return found
+        return proposed
     }
 
-    private static func isRegisteredProject(_ id: UUID, on connection: SQLiteConnection) throws -> Bool {
-        try connection.query("SELECT 1 FROM projects WHERE resource_uuid = ?", bindings: [key(id)]) == [["1"]]
+    private static func isRegisteredProject(
+        _ id: UUID, authority: ClusterWorkerRemovalAuthority, on connection: SQLiteConnection
+    ) throws -> Bool {
+        if try connection.query("SELECT 1 FROM projects WHERE resource_uuid = ?", bindings: [key(id)]) == [["1"]] {
+            return true
+        }
+        return try connection.query("""
+            SELECT 1 FROM cluster_operation_groups
+            WHERE project_uuid = ? AND direction = 'start' AND lifecycle_command = 'up'
+              AND json_extract(execution_options_json, '$.initialUpVersion') = 1
+              AND lower(json_extract(execution_options_json, '$.clusterUUID')) = ?
+              AND json_extract(execution_options_json, '$.authoritySHA256') = ?
+              AND json_extract(execution_options_json, '$.certificateGeneration') = ?
+            LIMIT 1
+            """, bindings: [key(id), key(authority.clusterUUID), .text(authority.authoritySHA256), .int64(authority.authorityGeneration)]) == [["1"]]
     }
 
     private static func key(_ id: UUID) -> SQLiteValue { .text(id.uuidString.lowercased()) }

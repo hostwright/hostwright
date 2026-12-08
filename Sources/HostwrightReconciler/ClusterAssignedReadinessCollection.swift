@@ -451,7 +451,7 @@ extension ClusterAssignedReadinessCollection {
         try await sampleControlReplicas(targets, expected: expected, authority: authority, authorize: authorize).map(\.observation)
     }
 
-    private func sampleControlReplicas(
+    func sampleControlReplicas(
         _ targets: [ClusterDependencyTarget], expected: ClusterInitialUpJournal.ProjectStatus,
         authority: ClusterWorkerRemovalAuthority, authorize: @Sendable () throws -> Void
     ) async throws -> [ReplicaSample] {

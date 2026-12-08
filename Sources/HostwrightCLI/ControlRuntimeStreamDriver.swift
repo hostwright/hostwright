@@ -102,6 +102,9 @@ public struct ControlRuntimeStreamTargetResolver: Sendable {
             throw InteractiveCommandRunnerError.invalidProjectBinding
         }
         let projectID = "project-\(projectName)"
+        if options.command == .logsFollow {
+            try requireClusterRuntimeLogsReadable(store: store, projectID: projectID, service: serviceName)
+        }
         let project = try store.desiredStates.loadProject(id: projectID)
         guard project.name == projectName,
               HostwrightResourceUUID.isValid(project.resourceUUID),
@@ -166,6 +169,7 @@ public struct ControlRuntimeLogSnapshotReader: Sendable {
             throw ControlRuntimeStreamDriverError.resourceBindingMismatch
         }
         let projectID = "project-\(mapping.desiredState.projectName)"
+        try requireClusterRuntimeLogsReadable(store: store, projectID: projectID, service: serviceName)
         let project = try store.desiredStates.loadProject(id: projectID)
         guard project.name == mapping.desiredState.projectName,
               HostwrightResourceUUID.isValid(project.resourceUUID),

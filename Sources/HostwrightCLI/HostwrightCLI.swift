@@ -249,7 +249,7 @@ public enum HostwrightCLI {
         case .version:
             return CLIRunResult(standardOutput: "\(HostwrightIdentity.version)\n")
         case .capabilities(let output):
-            let report = HostwrightCapabilityCatalog.report
+            let report = HostwrightCapabilityCatalog.configuredReport(clusterSecretDelivery: environment.clusterSecretDeliveryEnabled)
             return CLIRunResult(
                 standardOutput: output == .json
                     ? CLIJSON.capabilities(report)

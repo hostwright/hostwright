@@ -219,6 +219,188 @@ extension HostwrightStateTests {
         }
     }
 
+    func testWorkerServiceDenialsKeepOnlyVerifiedOperationsOnCurrentLinks() throws {
+        try withTemporaryStore { store, _ in
+            enum LinkError: Error { case retired }
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            let assignment = try member.assignment(project: UUID(), generation: 1)
+            let operation = UUID()
+            let untrustedOperation = UUID()
+            _ = try journal.accept(assignment.binding, inputs: assignment.inputs, operationUUID: operation, authority: authority)
+
+            try journal.recordServiceStreamDenial(binding: assignment.binding, operation: operation, authority: authority,
+                                                  requireLiveSession: {})
+            try journal.recordServiceStreamDenial(binding: assignment.binding, operation: untrustedOperation, authority: authority,
+                                                  requireLiveSession: {})
+            var checks = 0
+            XCTAssertThrowsError(try journal.recordServiceStreamDenial(
+                binding: assignment.binding, operation: operation, authority: authority
+            ) {
+                checks += 1
+                if checks == 2 { throw LinkError.retired }
+            })
+            XCTAssertEqual(checks, 2)
+
+            let reopened = SQLiteStateStore(configuration: store.configuration)
+            let denials = try reopened.events.loadAll().filter { $0.type == ClusterEventKind.serviceStreamDenied.rawValue }
+            let payloads = denials.compactMap(ClusterEventPayload.decode)
+            XCTAssertEqual(payloads.count, 2)
+            XCTAssertEqual(Set(payloads.map(\.nodeUUID)), [authority.nodeUUID])
+            XCTAssertEqual(payloads.filter { $0.clusterOperationUUID == operation }.count, 1)
+            XCTAssertFalse(payloads.contains { $0.clusterOperationUUID == untrustedOperation })
+        }
+    }
+
+    func testWorkerSecretBindingJournalFencesInstallAndResumesExactRevocation() throws {
+        enum Interrupted: Error { case handoff, deletion }
+        try withTemporaryStore { store, database in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let project = UUID()
+            let workload = UUID()
+            let offered = try member.assignment(project: project, generation: 1)
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            _ = try journal.accept(offered.binding, inputs: offered.inputs, operationUUID: UUID(), authority: authority)
+            let current = try XCTUnwrap(journal.current(project: project))
+            let scope = try ClusterSecretBindingScope(
+                assignmentUUID: offered.binding.assignmentUUID, projectUUID: project, nodeUUID: member.worker,
+                workloadUUID: workload, generation: 1, serviceName: "api", name: "TOKEN"
+            )
+            let otherGeneration = try ClusterSecretBindingScope(
+                assignmentUUID: offered.binding.assignmentUUID, projectUUID: project, nodeUUID: member.worker,
+                workloadUUID: workload, generation: 2, serviceName: "api", name: "TOKEN"
+            )
+            let repository = ClusterSecretBindingRepository(store: store)
+            let live = {}
+            XCTAssertThrowsError(try repository.reserve(scope, for: current, authority: authority, requireLiveSession: {
+                throw Interrupted.handoff
+            }))
+            XCTAssertNil(try repository.phase(scope, for: current))
+            XCTAssertEqual(try repository.reserve(scope, for: current, authority: authority, requireLiveSession: live), .reserved)
+            XCTAssertEqual(try repository.reserve(otherGeneration, for: current, authority: authority, requireLiveSession: live), .reserved)
+            var checks = 0
+            XCTAssertThrowsError(try repository.markInstalled(scope, for: current, authority: authority, requireLiveSession: {
+                checks += 1
+                if checks == 2 { throw Interrupted.handoff }
+            }))
+            XCTAssertEqual(try repository.phase(scope, for: current), .reserved)
+            XCTAssertEqual(try store.events.loadAll().map(\.type), [ClusterEventKind.assignmentAccepted.rawValue])
+            for _ in 0..<2 {
+                try repository.markInstalled(scope, for: current, authority: authority, requireLiveSession: live)
+            }
+            XCTAssertEqual(try repository.phase(scope, for: current), .installed)
+            XCTAssertThrowsError(try repository.revokeEndedGeneration(
+                workload: workload, generation: 1, service: "api", for: current, requireAuthority: live
+            ) { item in
+                XCTAssertEqual(item, scope.bindingUUID)
+                throw Interrupted.deletion
+            })
+            let reopened = ClusterSecretBindingRepository(store: SQLiteStateStore(path: database.path))
+            XCTAssertEqual(try reopened.phase(scope, for: current), .revoking)
+            XCTAssertThrowsError(try reopened.reserve(scope, for: current, authority: authority, requireLiveSession: live)) {
+                XCTAssertEqual($0 as? ClusterSecretBindingError, .revoked)
+            }
+
+            var deleted: [UUID] = []
+            for _ in 0..<2 {
+                try reopened.revokeEndedGeneration(
+                    workload: workload, generation: 1, service: "api", for: current, requireAuthority: live
+                ) { deleted.append($0) }
+            }
+            XCTAssertEqual(deleted, [scope.bindingUUID])
+            XCTAssertEqual(try reopened.phase(scope, for: current), .revoked)
+            XCTAssertEqual(try reopened.phase(otherGeneration, for: current), .reserved)
+            let successorOffer = try member.assignment(project: project, generation: 2)
+            _ = try journal.accept(successorOffer.binding, inputs: successorOffer.inputs, operationUUID: UUID(), authority: authority)
+            let successor = try XCTUnwrap(journal.current(project: project))
+            XCTAssertThrowsError(try reopened.markInstalled(otherGeneration, for: current, authority: authority, requireLiveSession: live))
+            try reopened.revokeEndedAssignment(current, replacingWith: successor, requireAuthority: live) { deleted.append($0) }
+            XCTAssertEqual(deleted, [scope.bindingUUID, otherGeneration.bindingUUID])
+            let types = try store.events.loadAll().map(\.type)
+            XCTAssertEqual(types.filter { $0 == ClusterEventKind.secretDelivered.rawValue }.count, 1)
+            XCTAssertEqual(types.filter { $0 == ClusterEventKind.secretRevoked.rawValue }.count, 2)
+        }
+    }
+
+    func testWorkerResetResumesExactSecretDeletionBeforeCompleting() throws {
+        try withTemporaryStore { store, database in
+            let member = AssignmentMember(caDER: Data("abc".utf8))
+            try member.install(in: store)
+            let owner = UUID()
+            try store.withValidatedConnection { connection in
+                try connection.run("""
+                    UPDATE cluster_membership
+                    SET credential_owner_uuid = ?, server_certificate_sha256 = ?, client_certificate_sha256 = ?, ca_der_base64 = ?
+                    """, bindings: [.text(owner.uuidString.lowercased()), .text(String(repeating: "a", count: 64)),
+                                   .text(String(repeating: "b", count: 64)), .text("YWJj")])
+                try connection.run("INSERT INTO cluster_worker_credential_owners VALUES (?, ?, ?, 1)", bindings: [
+                    .text(owner.uuidString.lowercased()), .text(member.cluster.uuidString.lowercased()),
+                    .text(member.worker.uuidString.lowercased())
+                ])
+            }
+            let authority = try member.authority()
+            let project = UUID()
+            let assignment = try member.assignment(project: project, generation: 1)
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            _ = try journal.accept(assignment.binding, inputs: assignment.inputs, operationUUID: UUID(), authority: authority)
+            let current = try XCTUnwrap(journal.current(project: project))
+            let scope = try ClusterSecretBindingScope(
+                assignmentUUID: assignment.binding.assignmentUUID, projectUUID: project, nodeUUID: member.worker,
+                workloadUUID: UUID(), generation: 1, serviceName: "api", name: "TOKEN"
+            )
+            _ = try ClusterSecretBindingRepository(store: store).reserve(scope, for: current, authority: authority, requireLiveSession: {})
+            let repository = ClusterWorkerResetRepository(store: store)
+            let plan = try repository.preview()
+            XCTAssertThrowsError(try repository.stageOffline(confirmation: String(repeating: "b", count: 64)))
+            XCTAssertNil(try repository.status())
+            let reset = try repository.stageOffline(confirmation: plan.sha256())
+            XCTAssertFalse(reset.completed)
+            XCTAssertNil(try journal.current(project: project))
+            XCTAssertThrowsError(try repository.finish(reset))
+            XCTAssertThrowsError(try repository.recordSecretRemoval(scope, reset: reset))
+            XCTAssertEqual(try repository.prepareSecretRemoval(for: reset), scope)
+
+            let reopened = ClusterWorkerResetRepository(store: SQLiteStateStore(path: database.path))
+            XCTAssertEqual(try reopened.status(), reset)
+            XCTAssertEqual(try reopened.prepareSecretRemoval(for: reset), scope)
+            try reopened.recordSecretRemoval(scope, reset: reset)
+            XCTAssertNil(try reopened.prepareSecretRemoval(for: reset))
+            XCTAssertThrowsError(try reopened.recordSecretRemoval(scope, reset: reset))
+            XCTAssertThrowsError(try reopened.finish(reset))
+            try reopened.recordCredentialRemoval(try XCTUnwrap(reopened.credentialOwners(for: reset).first), reset: reset)
+            try reopened.finish(reset)
+            XCTAssertEqual(try reopened.status()?.completed, true)
+            XCTAssertEqual(try store.events.loadAll().map(\.type),
+                           [ClusterEventKind.assignmentAccepted.rawValue, ClusterEventKind.secretRevoked.rawValue, "cluster.node.reset"])
+        }
+    }
+
+    func testControlRecordsSecretDeliveryOnceForTheExactBinding() throws {
+        try withTemporaryStore { store, _ in
+            try store.migrate()
+            let binding = try ClusterSecretBindingScope(
+                assignmentUUID: UUID(), projectUUID: UUID(), nodeUUID: UUID(), workloadUUID: UUID(),
+                generation: 1, serviceName: "api", name: "TOKEN"
+            )
+            let operation = UUID()
+            try store.events.recordClusterSecretDelivered(operation: operation, binding: binding)
+            try store.events.recordClusterSecretDelivered(operation: operation, binding: binding)
+            let events = try store.events.loadAll()
+            XCTAssertEqual(events.count, 1)
+            let event = try XCTUnwrap(events.first)
+            XCTAssertEqual(event.type, ClusterEventKind.secretDelivered.rawValue)
+            let payload = try XCTUnwrap(ClusterEventPayload.decode(event))
+            XCTAssertEqual(payload.clusterOperationUUID, operation)
+            XCTAssertEqual(payload.nodeUUID, binding.nodeUUID)
+            XCTAssertEqual(payload.name, "TOKEN")
+        }
+    }
+
+
     func testWorkerExecuteFenceInvokesOnlyTheExactCurrentOperation() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-assignment-\(UUID())")
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1013,8 +1195,12 @@ private struct AssignmentMember {
     let cluster = UUID()
     let worker = UUID()
     let control = UUID()
-    let caDER = Data(UUID().uuidString.utf8)
+    let caDER: Data
     var ca: String { SHA256.hash(data: caDER).map { String(format: "%02x", $0) }.joined() }
+
+    init(caDER: Data = Data(UUID().uuidString.utf8)) {
+        self.caDER = caDER
+    }
 
     func authority(
         epoch: Int64 = 1, release: String = HostwrightIdentity.version, expiresAt: Date = Date().addingTimeInterval(120)

@@ -203,10 +203,10 @@ struct NetworkHelperRequest: Codable, Equatable, Sendable {
                 throw NetworkHelperError.invalidCorefile
             }
             _ = try NetworkHelperHostAccessValidation.validated(
-                hostAccessBindings ?? []
+                hostAccessBindings ?? [], projectUUID: identity.projectUUID
             )
             _ = try NetworkHelperIngressValidation.validated(
-                ingressBindings ?? []
+                ingressBindings ?? [], projectUUID: identity.projectUUID
             )
             _ = try NetworkHelperCertificateValidation.validated(
                 certificateBindings ?? []

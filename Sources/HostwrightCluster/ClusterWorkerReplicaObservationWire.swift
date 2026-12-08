@@ -41,14 +41,24 @@ enum ClusterWorkerReplicaObservationWire {
             try await stream.finishSending()
             guard let response = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-            let reply = try JSONDecoder().decode(Reply.self, from: response)
-            guard try ControlPlaneCanonicalJSON.encode(reply) == response else { throw ClusterEnrolledLinkError.invalidHandshake }
+            let reply = try decodeReply(response)
             try reply.validate(for: request)
             try authorize()
             return reply.samples
         } outcome: { _ in "observed" }
         try authorize()
         return samples
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerReadinessCollection {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerReadinessCollection.self, from: bytes, limit: maximumBytes)
+        try request.validate()
+        guard request.targets.count <= 4 else { throw ClusterEnrolledLinkError.invalidHandshake }
+        return request
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
     }
 
     static func serve(
@@ -58,11 +68,7 @@ enum ClusterWorkerReplicaObservationWire {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let request = try JSONDecoder().decode(ClusterWorkerReadinessCollection.self, from: bytes)
-        try request.validate()
-        guard request.targets.count <= 4, try ControlPlaneCanonicalJSON.encode(request) == bytes else {
-            throw ClusterEnrolledLinkError.invalidHandshake
-        }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLiveSession = try await session.handoffValidator(for: link, nowMilliseconds: now)

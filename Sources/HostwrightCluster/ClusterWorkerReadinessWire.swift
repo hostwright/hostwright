@@ -24,7 +24,7 @@ package struct ClusterWorkerReadinessDelivery: Codable, Sendable {
     }
 
     fileprivate func validate() throws {
-        guard (1...256).contains(facts.count), Set(facts.map(\.target)).count == facts.count,
+        guard (1...256).contains(facts.count), Set(facts.map(\.target.placementID)).count == facts.count,
               facts.allSatisfy({ $0.clusterOperationUUID == operationUUID &&
                   $0.target.projectUUID == binding.projectUUID && $0.target.nodeUUID != targetNodeUUID }) else {
             throw ClusterEnrolledLinkError.invalidHandshake
@@ -89,9 +89,7 @@ enum ClusterWorkerReadinessWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try JSONDecoder().decode(ClusterWorkerReadinessDelivery.self, from: bytes)
-        try request.validate()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)
@@ -105,5 +103,11 @@ enum ClusterWorkerReadinessWire {
         try requireLive()
         try await stream.sendFrame(response, maximumPayloadBytes: maximumReplyBytes)
         try await stream.finishSending()
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerReadinessDelivery {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerReadinessDelivery.self, from: bytes, limit: maximumRequestBytes)
+        try request.validate()
+        return request
     }
 }

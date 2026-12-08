@@ -6,23 +6,18 @@ enum NetworkHelperHostAccessValidation {
     static let maximumBindings = 4_096
 
     static func validated(
-        _ bindings: [ProjectDNSHostAccessBinding]
+        _ bindings: [ProjectDNSHostAccessBinding], projectUUID: String? = nil
     ) throws -> [ProjectDNSHostAccessBinding] {
         guard bindings.count <= maximumBindings else {
             throw NetworkHelperError.invalidRequest
         }
 
-        var identities = Set<String>()
+        var identities = Set<ProjectDNSHostAccessBinding>()
         var hostnames: [String: ProjectDNSHostAccessBinding] = [:]
         var listeners = Set<String>()
         for binding in bindings {
-            guard HostwrightHostAccessPolicy.isValidHostname(
-                binding.hostname
-            ),
-            canonicalIPv4(binding.listenAddress) ==
+            guard canonicalIPv4(binding.listenAddress) ==
                 binding.listenAddress,
-            canonicalIPv4(binding.targetAddress) ==
-                binding.targetAddress,
             canonicalIPv4CIDR(binding.clientCIDR) ==
                 binding.clientCIDR,
             ipv4(binding.listenAddress, belongsTo: binding.clientCIDR),
@@ -31,48 +26,59 @@ enum NetworkHelperHostAccessValidation {
                 throw NetworkHelperError.invalidRequest
             }
 
-            switch binding.addressClass {
-            case .loopback:
-                guard binding.targetAddress == "127.0.0.1" else {
-                    throw NetworkHelperError.invalidRequest
-                }
-            case .interface:
-                guard !isLoopback(binding.targetAddress),
-                      !isUnspecified(binding.targetAddress),
-                      !isMulticast(binding.targetAddress) else {
-                    throw NetworkHelperError.invalidRequest
+            if binding.clusterTarget != nil {
+                guard let project = projectUUID.flatMap(UUID.init(uuidString:)), binding.matchesClusterRoute(project: project),
+                      isValidGatewayAddress(binding.listenAddress) else { throw NetworkHelperError.invalidRequest }
+            } else {
+                guard HostwrightHostAccessPolicy.isValidHostname(binding.hostname), let target = binding.targetAddress,
+                      canonicalIPv4(target) == target, let addressClass = binding.addressClass else { throw NetworkHelperError.invalidRequest }
+                switch addressClass {
+                case .loopback:
+                    guard target == "127.0.0.1" else { throw NetworkHelperError.invalidRequest }
+                case .interface:
+                    guard !isLoopback(target), !isUnspecified(target), !isMulticast(target) else { throw NetworkHelperError.invalidRequest }
                 }
             }
 
-            let identity = [
-                binding.hostname,
-                binding.protocolName.rawValue,
-                String(binding.port),
-                binding.addressClass.rawValue,
-                binding.listenAddress,
-                binding.clientCIDR,
-                binding.targetAddress
-            ].joined(separator: "\u{1f}")
             let listener = [
                 binding.protocolName.rawValue,
                 binding.listenAddress,
                 String(binding.port)
             ].joined(separator: "\u{1f}")
-            if let prior = hostnames[binding.hostname],
+            if binding.clusterTarget == nil, let prior = hostnames[binding.hostname],
                (
                    prior.listenAddress != binding.listenAddress ||
                        prior.clientCIDR != binding.clientCIDR
                ) {
                 throw NetworkHelperError.invalidRequest
             }
-            hostnames[binding.hostname] = binding
-            guard identities.insert(identity).inserted,
+            if binding.clusterTarget == nil { hostnames[binding.hostname] = binding }
+            guard identities.insert(binding).inserted,
                   listeners.insert(listener).inserted else {
                 throw NetworkHelperError.invalidRequest
             }
         }
         return bindings.sorted(
             by: ProjectDNSHostAccessBinding.canonicalPrecedes
+        )
+    }
+
+    static func isValidGatewayAddress(_ address: String) -> Bool {
+        canonicalIPv4(address) == address && !isLoopback(address) && !isUnspecified(address) && !isMulticast(address)
+    }
+
+    static func handoffTarget(
+        binding: ProjectDNSHostAccessBinding, identity: NetworkHelperDNSIdentity, nodeUUID: UUID
+    ) throws -> NetworkHelperSocketHandoffTarget {
+        let identity = try identity.validated()
+        guard let project = UUID(uuidString: identity.projectUUID), let dns = UUID(uuidString: identity.dnsUUID),
+              let fence = UUID(uuidString: identity.fencingToken), let port = UInt16(exactly: binding.port),
+              let clusterTarget = binding.clusterTarget, binding.matchesClusterRoute(project: project),
+              clusterTarget.nodeUUIDs.contains(nodeUUID) else { throw NetworkHelperSocketHandoffError.invalidTarget }
+        return try NetworkHelperSocketHandoffTarget(
+            projectUUID: project, assignmentUUID: clusterTarget.assignmentUUID, nodeUUID: nodeUUID,
+            serviceName: clusterTarget.serviceName, port: port,
+            gateway: .init(dnsUUID: dns, generation: identity.generation, fencingToken: fence, listenAddress: binding.listenAddress)
         )
     }
 

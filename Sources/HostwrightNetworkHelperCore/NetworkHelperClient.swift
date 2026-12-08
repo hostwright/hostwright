@@ -1019,7 +1019,7 @@ public actor NetworkHelperClient {
         throw NetworkHelperClientError.launchTimedOut
     }
 
-    private func connect(
+    func connect(
         to lease: NetworkHelperProcessLease?
     ) throws -> Int32 {
         let socketURL = configuration.runtimeDirectoryURL

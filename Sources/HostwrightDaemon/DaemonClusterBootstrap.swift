@@ -4,12 +4,13 @@ import HostwrightCluster
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightDaemonCore
+import HostwrightSecrets
 import HostwrightState
 @preconcurrency import Security
 
 extension HostwrightDaemonControlService {
   static func configureClusterControl(
-    role: DaemonRole, store: SQLiteStateStore, clusterKeychain: SecKeychain?,
+    role: DaemonRole, secretDeliveryEnabled: Bool = false, store: SQLiteStateStore, clusterKeychain: SecKeychain?,
     links: DaemonClusterControlLinks, authorization: DaemonClusterInitialUpAuthorization, auditRecorder: (any ControlSecurityAuditRecording)? = nil,
     schedulerContext: (@Sendable (String) -> LifecycleSchedulerContext)? = nil,
     environment: inout CLIEnvironment
@@ -24,6 +25,11 @@ extension HostwrightDaemonControlService {
     environment.clusterRecoveryStatus = nil
     environment.clusterRecoveryChange = nil
     environment.runClusterCleanup = nil
+    environment.clusterSecretDeliveryEnabled = secretDeliveryEnabled && role != .standalone
+    let canUseWorkerStorage = role == .worker && secretDeliveryEnabled &&
+      (!environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory || clusterKeychain != nil)
+    environment.clusterWorkerSecretStorage = canUseWorkerStorage
+      ? .init(clusterKeychain.map { MacOSKeychainSecretStore(keychain: $0) } ?? MacOSKeychainSecretStore()) : nil
     environment.runClusterLifecycle = nil
     environment.clusterWorkerEvents = nil
     environment.clusterProjectStatus = nil
@@ -46,8 +52,14 @@ extension HostwrightDaemonControlService {
         return local
       }
     }
+    let secretResolver: (@Sendable () -> any HostwrightSecretResolving)?
+    if secretDeliveryEnabled {
+      secretResolver = { baseEnvironment.secretResolver() }
+    } else {
+      secretResolver = nil
+    }
     let lifecycle = role == .control ? DaemonClusterLifecycleCommand(
-      store: store, links: links, authorization: authorization, controlEnvironment: controlEnvironment, auditRecorder: auditRecorder
+      store: store, links: links, authorization: authorization, controlEnvironment: controlEnvironment, auditRecorder: auditRecorder, secretResolver: secretResolver
     ) : nil
     if let lifecycle {
       let images = DaemonClusterWorkerImagePull(store: store, links: links, audit: auditRecorder)
@@ -140,11 +152,21 @@ extension HostwrightDaemonControlService {
         await withTaskGroup(of: Void.self) { tasks in
           tasks.addTask { await DaemonClusterEnrollment.poll(control, auditRecorder: auditRecorder) }
           if let lifecycle { tasks.addTask { await lifecycle.runRecovery() } }
+          if let lifecycle { tasks.addTask { await lifecycle.runGatewayDNS() } }
+          tasks.addTask {
+            await DaemonClusterGatewayReadiness(store: store, links: links, auditRecorder: auditRecorder,
+              controlRuntime: environment.runtimeAdapterForProvider).run()
+          }
           tasks.addTask { await DaemonClusterRemoteEvents(store: store, links: links, auditRecorder: auditRecorder).run() }
           tasks.addTask { await DaemonClusterRemovalDelivery(store: store, links: links, enrollment: control, auditRecorder: auditRecorder).run() }
+          if let installation = store.configuration.localPathResolution, let executable = Bundle.main.executableURL {
+            let gateway = DaemonClusterControlGateway(store: store,
+                services: .init(store: store, links: links, auditRecorder: auditRecorder))
+            tasks.addTask { await gateway.run(installation: installation, executable: executable) }
+          }
           tasks.addTask {
             await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation,
-                                                 auditRecorder: auditRecorder)
+                                                 auditRecorder: auditRecorder, runtime: environment.runtimeAdapterForProvider)
           }
           await tasks.waitForAll()
         }
@@ -153,11 +175,15 @@ extension HostwrightDaemonControlService {
     guard let worker, let reset = environment.clusterWorkerReset else { return nil }
     let removal = ClusterWorkerRemovalHandler(reset: reset, runtime: environment.runtimeAdapterForProvider)
     let rotation = ClusterWorkerCertificateRotation(store: store, keychain: keychain)
+    let gateway = DaemonClusterWorkerGateway(store: store, auditRecorder: auditRecorder)
     return Task {
       await withTaskGroup(of: Void.self) { tasks in
         tasks.addTask {
-          await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation, environment: environment, auditRecorder: auditRecorder)
+          await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation,
+                                               environment: environment, auditRecorder: auditRecorder, gateway: gateway)
         }
+        tasks.addTask { await gateway.run() }
+        tasks.addTask { await gateway.runDNSRefresh(environment: environment) }
         tasks.addTask { await DaemonWorkerLifecycleExecution(store: store, environment: environment).runRecovery(removal: removal, rotation: rotation) }
         await tasks.waitForAll()
       }

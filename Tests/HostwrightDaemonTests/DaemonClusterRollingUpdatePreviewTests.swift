@@ -1,7 +1,7 @@
 import CryptoKit
 import Foundation
 import HostwrightCLI
-import HostwrightCluster
+@testable import HostwrightCluster
 import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
@@ -217,6 +217,21 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
             .init(dispatch: dispatch, observation: preparedRequest.observation)
         ], expiresAtMilliseconds: dispatch.authorizedAtMilliseconds + 20_000)
         let authorization = try ClusterWorkerRolloutPreparation.Authorization(wave: wave, dispatch: dispatch)
+        if !expireBeforeClaim {
+            let preparation = try ClusterWorkerRollingUpdatePrepareRequest(plan: preparedRequest, authorization: authorization)
+            let preparationBytes = try ControlPlaneCanonicalJSON.encode(preparation)
+            XCTAssertEqual(try ClusterWorkerRollingUpdatePlanWire.decodePreparation(preparationBytes), preparation)
+            XCTAssertThrowsError(try ClusterWorkerRollingUpdatePlanWire.decodePreparation(preparationBytes + Data([32])))
+
+            let execution = try ClusterWorkerRollingUpdateExecuteRequest(authorization, intent: .resumeOpened)
+            let executionBytes = try ControlPlaneCanonicalJSON.encode(execution)
+            let decoded = try ClusterWorkerRollingUpdateExecuteWire.decodeRequest(executionBytes)
+            XCTAssertEqual(try ControlPlaneCanonicalJSON.encode(decoded), executionBytes)
+            XCTAssertThrowsError(try ClusterWorkerRollingUpdateExecuteWire.decodeRequest(Data(executionBytes.dropLast())))
+            XCTAssertThrowsError(try ClusterWorkerRollingUpdateExecuteWire.decodeRequest(
+                executionBytes + Data(repeating: 32, count: 16_385 - executionBytes.count)
+            ))
+        }
         if expireBeforeClaim {
             let assignment = try XCTUnwrap(journal.current(project: project))
             let repository = ClusterWorkerRolloutPreparationRepository(store: store)

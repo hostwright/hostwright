@@ -111,7 +111,7 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
         .nodeJoined, .nodeRejoined, .nodeCertificateRotated,
         .linkConnected, .linkHeartbeat, .linkDisconnected, .linkRestoreInventory,
         .assignmentAccepted, .assignmentCompleted, .assignmentRefused, .assignmentReplicaReplaced,
-        .imagePrepared, .tunnelOpened, .tunnelClosed, .serviceStreamDenied,
+        .imagePrepared, .tunnelOpened, .tunnelClosed, .serviceStreamDenied, .secretRevoked,
     ]
 
     init(_ record: HostwrightEventStreamRecord) throws {
@@ -133,13 +133,14 @@ package struct ClusterRemoteEvent: Codable, Equatable, Sendable {
               let kind = ClusterEventKind(rawValue: type), Self.workerKinds.contains(kind),
               timestamp.utf8.count <= 32, ISO8601DateFormatter().date(from: timestamp) != nil,
               projectID.map({ $0.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9._:-]{0,254}/) != nil }) ?? true,
-              let payload = ClusterEventPayload.decode(payloadJSONRedacted), payload.nodeUUID == node, payload.name == nil else {
+              let payload = ClusterEventPayload.decode(payloadJSONRedacted), payload.nodeUUID == node,
+              (payload.name != nil) == (kind == .secretRevoked) else {
             throw ClusterRemoteEventError.invalidEvent
         }
         let validated = try EventLedger.clusterRecord(
             kind, operation: ClusterOperationContext(clusterOperationUUID: payload.clusterOperationUUID), nodeUUID: node,
             projectID: projectID, severity: severity, link: payload.link,
-            assignmentLatencyMilliseconds: payload.assignmentLatencyMilliseconds, nodeCondition: payload.nodeCondition,
+            assignmentLatencyMilliseconds: payload.assignmentLatencyMilliseconds, name: payload.name, nodeCondition: payload.nodeCondition,
             assignmentRefusal: payload.assignmentRefusal, rolloutPermitUUID: payload.rolloutPermitUUID
         ).redacted()
         guard validated.payloadJSONRedacted == payloadJSONRedacted else { throw ClusterRemoteEventError.invalidEvent }

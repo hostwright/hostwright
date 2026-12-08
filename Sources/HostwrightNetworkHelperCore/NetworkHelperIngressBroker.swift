@@ -16,8 +16,15 @@ final class NetworkHelperIngressBroker: @unchecked Sendable {
 
   private let mutationLock = NSLock()
   private let lock = NSLock()
+  private let handoff: NetworkHelperIngressHandoff?
   private var groups: [String: Group] = [:]
   private var accessLogs: [String: [NetworkHelperIngressAccessLogEntry]] = [:]
+
+  init(runtimeDirectoryURL: URL? = nil, sendUpstream: @escaping NetworkHelperIngressHandoff.Sender = { target, socket, directory, timeout in
+    try NetworkHelperSocketHandoff.send(target: target, dataDescriptor: socket, daemonRuntimeDirectory: directory, maximumWaitMilliseconds: timeout)
+  }) {
+    handoff = runtimeDirectoryURL.map { .init(directory: $0, send: sendUpstream) }
+  }
 
   func apply(
     identity: NetworkHelperDNSIdentity,
@@ -32,30 +39,7 @@ final class NetworkHelperIngressBroker: @unchecked Sendable {
     mutationLock.lock()
     defer { mutationLock.unlock() }
     let identity = try identity.validated()
-    let requestedByName = Dictionary(
-      uniqueKeysWithValues: bindings.map { ($0.name, $0) }
-    )
-    let bindings = try NetworkHelperIngressValidation.validated(
-      bindings
-    ).map { binding in
-      let certificate = requestedByName[binding.name]?.certificate
-      if let certificate,
-        !HostwrightNetworkIdentity.isValidManifestName(
-          certificate
-        )
-      {
-        throw NetworkHelperError.invalidCertificate
-      }
-      return ProjectIngressListenerBinding(
-        name: binding.name,
-        bindAddress: binding.bindAddress,
-        port: binding.port,
-        exposure: binding.exposure,
-        certificate: certificate,
-        peerIdentities: binding.peerIdentities,
-        routes: binding.routes
-      )
-    }
+    let bindings = try NetworkHelperIngressValidation.validated(bindings, projectUUID: identity.projectUUID)
     guard !bindings.isEmpty else {
       guard
         certificateIdentities.isEmpty,
@@ -65,6 +49,9 @@ final class NetworkHelperIngressBroker: @unchecked Sendable {
       }
       removeLocked(identity: identity)
       return nil
+    }
+    guard handoff != nil || !bindings.contains(where: { $0.routes.contains { ($0.clusterTarget?.nodeUUIDs.count ?? 0) > 0 } }) else {
+      throw NetworkHelperError.bindingUnavailable
     }
     let preparedIdentities = try NetworkHelperTLS.prepareIdentities(
       bindings: bindings,
@@ -155,9 +142,11 @@ final class NetworkHelperIngressBroker: @unchecked Sendable {
     let configuration =
       previous?.configuration
       ?? NetworkHelperIngressConfiguration(
+        identity: identity,
         sha256: digest,
         bindings: bindings,
-        policyProvider: policyProvider
+        policyProvider: policyProvider,
+        handoff: handoff
       )
     var created: [NetworkHelperIngressBoundListener] = []
     var next: [String: NetworkHelperIngressBoundListener] = [:]
@@ -243,6 +232,7 @@ final class NetworkHelperIngressBroker: @unchecked Sendable {
       throw NetworkHelperError.conflict
     }
     configuration.replace(
+      identity: identity,
       sha256: digest,
       bindings: bindings,
       policyProvider: policyProvider
@@ -540,25 +530,33 @@ final class NetworkHelperIngressConfiguration:
   @unchecked Sendable
 {
   struct Snapshot {
+    let identity: NetworkHelperDNSIdentity
     let binding: ProjectIngressListenerBinding
     fileprivate let policyProvider: NetworkHelperIngressPolicyProvider
+    let handoff: NetworkHelperIngressHandoff?
   }
 
   private struct Generation {
+    let identity: NetworkHelperDNSIdentity
     let sha256: String
     let bindings: [String: ProjectIngressListenerBinding]
     let policyProvider: NetworkHelperIngressPolicyProvider
   }
 
   private let lock = NSLock()
+  private let handoff: NetworkHelperIngressHandoff?
   private var generation: Generation
 
   init(
+    identity: NetworkHelperDNSIdentity,
     sha256: String,
     bindings: [ProjectIngressListenerBinding],
-    policyProvider: NetworkHelperIngressPolicyProvider
+    policyProvider: NetworkHelperIngressPolicyProvider,
+    handoff: NetworkHelperIngressHandoff?
   ) {
+    self.handoff = handoff
     generation = Generation(
+      identity: identity,
       sha256: sha256,
       bindings: Self.index(bindings),
       policyProvider: policyProvider
@@ -566,11 +564,13 @@ final class NetworkHelperIngressConfiguration:
   }
 
   func replace(
+    identity: NetworkHelperDNSIdentity,
     sha256: String,
     bindings: [ProjectIngressListenerBinding],
     policyProvider: NetworkHelperIngressPolicyProvider
   ) {
     let next = Generation(
+      identity: identity,
       sha256: sha256,
       bindings: Self.index(bindings),
       policyProvider: policyProvider
@@ -589,8 +589,10 @@ final class NetworkHelperIngressConfiguration:
       return nil
     }
     return Snapshot(
+      identity: generation.identity,
       binding: binding,
-      policyProvider: generation.policyProvider
+      policyProvider: generation.policyProvider,
+      handoff: handoff
     )
   }
 
@@ -1221,7 +1223,8 @@ final class NetworkHelperIngressListener:
         return
       }
     }
-    guard !route.backends.isEmpty else {
+    let backends = NetworkHelperIngressUpstream.candidates(for: route)
+    guard !backends.isEmpty else {
       Self.writeError(
         client,
         status: 503,
@@ -1237,22 +1240,20 @@ final class NetworkHelperIngressListener:
       )
       return
     }
-    let ordered = orderedBackends(route.backends)
+    let ordered = orderedBackends(backends)
     let connectionDeadline =
       Self.monotonicMilliseconds()
       + Self.connectTimeoutMilliseconds
     let mayRetry = Self.mayRetry(request)
-    var failedBackend: ProjectIngressBackend?
+    var failedBackend: NetworkHelperIngressUpstream?
     for (index, backend) in ordered.enumerated() {
       let remaining =
         connectionDeadline - Self.monotonicMilliseconds()
       guard remaining > 0 else { break }
       let attemptsRemaining = Int64(ordered.count - index)
-      guard let upstream = try? connect(
-        backend,
-        client: client,
-        timeoutMilliseconds:
-          max(1, remaining / attemptsRemaining)
+      guard let upstream = try? connectUpstream(
+        backend, client: client, snapshot: snapshot, route: route, method: request.method,
+        timeoutMilliseconds: max(1, remaining / attemptsRemaining)
       ) else {
         failedBackend = backend
         continue
@@ -1337,7 +1338,7 @@ final class NetworkHelperIngressListener:
     listenerName: String,
     request: NetworkHelperIngressHTTPRequest?,
     route: ProjectIngressRouteBinding?,
-    backend: ProjectIngressBackend?,
+    backend: NetworkHelperIngressUpstream?,
     outcome: NetworkHelperIngressAccessOutcome,
     started: Int64
   ) {
@@ -1382,8 +1383,8 @@ final class NetworkHelperIngressListener:
   }
 
   private func orderedBackends(
-    _ backends: [ProjectIngressBackend]
-  ) -> [ProjectIngressBackend] {
+    _ backends: [NetworkHelperIngressUpstream]
+  ) -> [NetworkHelperIngressUpstream] {
     lock.lock()
     let start = nextBackend % backends.count
     nextBackend = (nextBackend + 1) % backends.count
@@ -1421,7 +1422,7 @@ final class NetworkHelperIngressListener:
     connections.leave()
   }
 
-  private func trackUpstream(
+  func trackUpstream(
     _ upstream: Int32,
     client: Int32
   ) -> Bool {
@@ -1436,7 +1437,7 @@ final class NetworkHelperIngressListener:
     return true
   }
 
-  private func closeTrackedDescriptor(
+  func closeTrackedDescriptor(
     _ descriptor: Int32,
     client: Int32
   ) {
@@ -1646,96 +1647,6 @@ final class NetworkHelperIngressListener:
     default:
       return false
     }
-  }
-
-  private func connect(
-    _ backend: ProjectIngressBackend,
-    client: Int32,
-    timeoutMilliseconds: Int64
-  ) throws -> Int32 {
-    let family =
-      backend.address.contains(":")
-      ? AF_INET6
-      : AF_INET
-    let descriptor = Darwin.socket(family, SOCK_STREAM, 0)
-    guard descriptor >= 0 else {
-      throw NetworkHelperError.bindingUnavailable
-    }
-    guard
-      trackUpstream(
-        descriptor,
-        client: client
-      )
-    else {
-      Darwin.close(descriptor)
-      throw NetworkHelperError.bindingUnavailable
-    }
-    var succeeded = false
-    defer {
-      if !succeeded {
-        closeTrackedDescriptor(
-          descriptor,
-          client: client
-        )
-      }
-    }
-    guard Self.configure(descriptor) else {
-      throw NetworkHelperError.bindingUnavailable
-    }
-    let flags = fcntl(descriptor, F_GETFL)
-    guard flags >= 0,
-      fcntl(
-        descriptor,
-        F_SETFL,
-        flags | O_NONBLOCK
-      ) == 0
-    else {
-      throw NetworkHelperError.bindingUnavailable
-    }
-    let result = Self.withSocketAddress(
-      backend.address,
-      port: backend.port
-    ) {
-      Darwin.connect(descriptor, $0.address, $0.length)
-    }
-    if result != 0, errno != EINPROGRESS {
-      throw NetworkHelperError.bindingUnavailable
-    }
-    var pollDescriptor = pollfd(
-      fd: descriptor,
-      events: Int16(POLLOUT),
-      revents: 0
-    )
-    guard
-      Darwin.poll(
-        &pollDescriptor,
-        1,
-        Int32(
-          min(
-            timeoutMilliseconds,
-            Int64(Int32.max)
-          )
-        )
-      ) > 0
-    else {
-      throw NetworkHelperError.bindingUnavailable
-    }
-    var socketError: Int32 = 0
-    var length = socklen_t(MemoryLayout<Int32>.size)
-    guard
-      getsockopt(
-        descriptor,
-        SOL_SOCKET,
-        SO_ERROR,
-        &socketError,
-        &length
-      ) == 0,
-      socketError == 0
-    else {
-      throw NetworkHelperError.bindingUnavailable
-    }
-    succeeded = true
-    return descriptor
   }
 
   private static func bridgeWebSocket(
@@ -1978,7 +1889,7 @@ final class NetworkHelperIngressListener:
     }
   }
 
-  private static func configure(_ descriptor: Int32) -> Bool {
+  static func configure(_ descriptor: Int32) -> Bool {
     guard fcntl(descriptor, F_SETFD, FD_CLOEXEC) == 0 else {
       return false
     }
@@ -2044,7 +1955,7 @@ final class NetworkHelperIngressListener:
     }
   }
 
-  private static func withSocketAddress<Result>(
+  static func withSocketAddress<Result>(
     _ address: String,
     port: Int,
     _ body: ((address: UnsafePointer<sockaddr>, length: socklen_t))

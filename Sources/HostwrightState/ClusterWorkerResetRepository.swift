@@ -2,6 +2,7 @@ import CryptoKit
 import Foundation
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightObservability
 import HostwrightRuntime
 
 package enum ClusterWorkerResetError: Error, Equatable, Sendable, StateTransactionPreservedError {
@@ -149,7 +150,6 @@ package struct ClusterWorkerResetRepository: Sendable {
                     WHERE owner_uuid = ? AND cluster_uuid = ? AND node_uuid = ? AND authority_generation = ?
                     """, bindings: [Self.key(member.owner), Self.key(member.clusterUUID), Self.key(member.nodeUUID), .int64(member.generation)]) == [["1"]]
                 else { throw ClusterWorkerResetError.cleanupIncomplete }
-                try Self.requireReplicaSecretsRevoked(member, on: connection)
                 let reset = Reset(
                     id: removal?.id ?? UUID(), clusterUUID: member.clusterUUID, nodeUUID: member.nodeUUID,
                     planSHA256: sha, removalProofSHA256: proof, completed: false
@@ -185,6 +185,20 @@ package struct ClusterWorkerResetRepository: Sendable {
         }
     }
 
+    package func prepareSecretRemoval(for reset: Reset) throws -> ClusterSecretBindingScope? {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard let scope = try Self.nextSecretBinding(current.membership, on: connection) else { return nil }
+                try connection.run(
+                    "UPDATE cluster_secret_bindings SET phase = 'revoking' WHERE binding_uuid = ? AND phase != 'revoked'",
+                    bindings: [Self.key(scope.bindingUUID)]
+                )
+                return scope
+            }
+        }
+    }
+
     package func prepareRunSecretRemoval(for reset: Reset) throws -> ClusterRunSecretBinding? {
         try store.withValidatedConnection { connection in
             try connection.transaction {
@@ -211,6 +225,28 @@ package struct ClusterWorkerResetRepository: Sendable {
                 let current = try pendingPlan(for: reset, on: connection)
                 guard current.runSecrets?.contains(binding) == true else { throw ClusterWorkerResetError.cleanupIncomplete }
                 try binding.transition(from: ["revoking"], to: "revoked", on: connection)
+            }
+        }
+    }
+
+    package func recordSecretRemoval(_ scope: ClusterSecretBindingScope, reset: Reset) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard try Self.nextSecretBinding(current.membership, on: connection) == scope,
+                      try connection.query("SELECT phase FROM cluster_secret_bindings WHERE binding_uuid = ?",
+                                           bindings: [Self.key(scope.bindingUUID)]) == [["revoking"]] else {
+                    throw ClusterWorkerResetError.cleanupIncomplete
+                }
+                try connection.run(
+                    "UPDATE cluster_secret_bindings SET phase = 'revoked' WHERE binding_uuid = ? AND phase = 'revoking'",
+                    bindings: [Self.key(scope.bindingUUID)]
+                )
+                let event = try EventLedger.clusterRecord(
+                    .secretRevoked, operation: ClusterOperationContext(clusterOperationUUID: reset.id),
+                    nodeUUID: reset.nodeUUID, name: scope.name
+                )
+                try EventLedger.insert(event.redacted(), on: connection)
             }
         }
     }
@@ -516,6 +552,29 @@ package struct ClusterWorkerResetRepository: Sendable {
         }
         guard matching.count == 1, matching[0][0] == member.clusterUUID.uuidString.lowercased(),
               matching[0][1] == member.controlNodeUUID.uuidString.lowercased() else { throw ClusterWorkerResetError.cleanupIncomplete }
+    }
+
+    private static func nextSecretBinding(_ member: Membership, on connection: SQLiteConnection) throws -> ClusterSecretBindingScope? {
+        guard let row = try connection.query("""
+            SELECT binding.assignment_uuid, accepted.project_uuid, binding.workload_uuid, binding.generation,
+                   binding.service_name, binding.name, binding.binding_uuid, inputs.control_node_uuid
+            FROM cluster_secret_bindings binding
+            JOIN cluster_assignment_recovery_inputs inputs USING (assignment_uuid)
+            JOIN cluster_accepted_assignments accepted USING (assignment_uuid, cluster_uuid)
+            WHERE inputs.cluster_uuid = ? AND inputs.node_uuid = ? AND binding.phase != 'revoked'
+            ORDER BY binding.binding_uuid LIMIT 1
+            """, bindings: [key(member.clusterUUID), key(member.nodeUUID)]).first else { return nil }
+        guard let assignment = row[0].flatMap(UUID.init(uuidString:)), let project = row[1].flatMap(UUID.init(uuidString:)),
+              let workload = row[2].flatMap(UUID.init(uuidString:)), let generation = row[3].flatMap(Int.init),
+              let service = row[4], let name = row[5], row[7] == member.controlNodeUUID.uuidString.lowercased() else {
+            throw ClusterWorkerResetError.cleanupIncomplete
+        }
+        let scope = try ClusterSecretBindingScope(
+            assignmentUUID: assignment, projectUUID: project, nodeUUID: member.nodeUUID, workloadUUID: workload,
+            generation: generation, serviceName: service, name: name
+        )
+        guard row[6] == scope.bindingUUID.uuidString.lowercased() else { throw ClusterWorkerResetError.cleanupIncomplete }
+        return scope
     }
 
     private static func requireSecretsRevoked(_ member: Membership, on connection: SQLiteConnection) throws {

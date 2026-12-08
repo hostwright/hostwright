@@ -1,0 +1,63 @@
+import CryptoKit
+import Foundation
+
+package enum ClusterListenerDecoderHarness {
+    package static func evaluateWire(_ bytes: Data) {
+        if bytes.count == 1, let marker = bytes.first { _ = ClusterLinkStreamPriority(rawValue: marker) }
+        _ = try? ClusterEnrolledLinkHandshake.decodeOpening(bytes) { _ in }
+        if (1...ClusterEnrolledLinkHandshake.challengeLimit).contains(bytes.count) {
+            _ = try? ClusterSessionWireContract.decodeChallenge(bytes)
+        }
+        if (1...ClusterLinkWorkerSession.maximumProofBytes).contains(bytes.count) {
+            _ = try? ClusterSessionWireContract.decodeProof(bytes)
+        }
+
+        _ = try? ClusterEnrollmentQUICExchange.Offer.decode(bytes)
+        _ = try? ClusterEnrollmentQUICExchange.Challenge.decode(bytes)
+        _ = try? ClusterEnrollmentQUICExchange.Proof.decode(bytes)
+        _ = try? ClusterEnrollmentQUICExchange.Receipt.decode(bytes)
+        _ = try? ClusterEnrolledHeartbeat.decodeCapacity(bytes)
+        _ = try? ClusterWorkerRemovalWire.decodeIntent(bytes)
+        _ = try? ClusterWorkerRemovalWire.decode(ClusterWorkerRemovalWire.Acknowledgement.self, bytes)
+        _ = try? ClusterWorkerRotationWire.decode(ClusterWorkerRotationWire.Request.self, bytes)
+        _ = try? ClusterWorkerRotationWire.decode(ClusterWorkerRotationWire.Reply.self, bytes)
+
+        _ = try? ClusterWorkerGenerationWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerImagePullWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerReadinessCollectionWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerReadinessWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerEventsWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerReplicaObservationWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerReplicaObservationWire.decodeReply(bytes)
+        _ = try? ClusterWorkerReplicaLogsWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerReplicaLogsWire.decodeReply(bytes)
+        _ = try? ClusterWorkerReplicaExecWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerReplicaExecWire.decodeReply(bytes)
+        _ = try? ClusterWorkerPlanSliceWire.decodeRequest(bytes, isOffer: false)
+        _ = try? ClusterWorkerPlanSliceWire.decodeRequest(bytes, isOffer: true)
+        _ = try? ClusterWorkerExecuteSliceWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerRollingUpdatePlanWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerRollingUpdatePlanWire.decodePreparation(bytes)
+        _ = try? ClusterWorkerRollingUpdateExecuteWire.decodeRequest(bytes)
+        _ = try? ClusterGatewayReadinessWire.decodeUpdate(bytes)
+        _ = try? ClusterGatewayReadinessWire.decodeReceipt(bytes)
+        _ = try? ClusterWorkerServiceStreamWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerServiceStreamWire.decodeReply(bytes)
+        _ = try? ClusterServiceRelayWire.Request.decode(bytes)
+        _ = try? ClusterServiceRelayWire.Reply.decode(bytes)
+        _ = try? ClusterWorkerSecretStageWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerSecretStageWire.decodeReply(bytes)
+        _ = try? ClusterWorkerSecretValueWire.decodeRequest(bytes)
+        _ = try? ClusterWorkerSecretValueWire.decodeReceipt(bytes)
+        _ = try? ClusterRestoreInventoryWire.Request.decode(bytes)
+        _ = try? ClusterRestoreInventoryWire.Reply.decode(bytes)
+    }
+
+    package static func evaluateDER(_ bytes: Data) {
+        _ = try? ClusterCertificateValidation.certificate(from: bytes)
+        _ = try? ClusterWorkerCertificateRequests.decodeRequest(bytes)
+        if (8...72).contains(bytes.count) {
+            _ = try? P256.Signing.ECDSASignature(derRepresentation: bytes)
+        }
+    }
+}

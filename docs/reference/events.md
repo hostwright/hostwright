@@ -61,6 +61,11 @@ without replying, the controller can try an older event format only if the
 link has yet to verify a reply in a newer one. A mismatched trace is refused.
 A page from a fenced session cannot advance the retained cursor.
 
+Worker secret revocations retain their original operation UUID and secret name
+in the remote event view. Secret delivery receipts and signed audit records bind
+the lifecycle operation and request UUIDs. The audit digest covers the request
+header. Secret value frames never enter that digest or an audit preimage.
+
 The local metrics snapshot projects link latency, bytes transferred, open
 streams, heartbeat age, and assignment latency from retained cluster records.
 A confirmed cluster Up records the placement decision and each node's planned
@@ -86,6 +91,10 @@ leave the audit trail unchanged.
 Readiness collection and delivery reuse the workload operation UUID and record
 the request digest in both audit trails. A report for a different operation
 cannot satisfy a dependency.
+Gateway readiness publication also correlates both audit trails with the
+assignment operation UUID and canonical request digest. The controller
+rechecks current authorization after recording the acknowledgment before
+returning success.
 An authenticated heartbeat samples application payload bytes and open streams.
 Traced capacity requests and responses carry the signed session's
 `clusterOperationUUID`. During upgrades, the controller can read an older
@@ -111,6 +120,17 @@ worker records installation after committing membership. The controller
 records acknowledgment after the worker confirms installation.
 The records exclude the invitation secret and its consume or recovery proof.
 
+For an enrolled service open, both audit trails record the assignment operation
+UUID and the digest of the canonical open request. An unsuccessful attempt
+remains unconfirmed on the side that could not verify the open. After its
+audit write, the worker rechecks the enrolled controller before opening the
+endpoint. The controller checks current authority again before returning
+the stream.
+The source worker and controller audit a relay open under the source assignment
+operation UUID and the digest of its request. The destination service open
+uses the same request UUID and the destination assignment operation UUID.
+The relay receipt carries the destination operation UUID for tunnel open and
+close events on the source gateway, controller relay, and destination worker.
 Retention and integrity notices carry the UUID of the authenticated link that
 reported the problem in both local ledgers. The worker records one notice per
 link and cursor. The controller keeps the first notice for that worker and cursor.

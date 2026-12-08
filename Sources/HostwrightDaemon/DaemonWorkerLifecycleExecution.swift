@@ -17,6 +17,18 @@ struct DaemonWorkerLifecycleExecution: Sendable {
         readiness = ClusterAssignedLiveReadiness(store: store)
     }
 
+    func stageSecrets(
+        _ request: ClusterWorkerPlanSliceRequest, confirmation: String, options: LifecycleCLIOptions,
+        authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
+    ) throws -> ClusterWorkerSecretStageReceipt {
+        guard request.command == .up, let offer = request.offer else { throw ClusterAssignmentStateError.invalidBinding }
+        return try planner(target: request.targetNodeUUID, confirmation: confirmation).stageSecrets(
+            options: options, offer: offer, operationUUID: request.operationUUID, assignmentGenerations: request.assignmentGenerations,
+            authority: authority, imageTrust: request.imageTrust, endpointSlice: request.endpointSlice,
+            requireLiveSession: requireLiveSession
+        )
+    }
+
     func execute(
         _ request: ClusterWorkerPlanSliceRequest, confirmation: String, options: LifecycleCLIOptions,
         authority: ClusterWorkerAssignmentAuthority, requireLiveSession: @escaping @Sendable () throws -> Void
@@ -134,7 +146,7 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             try await lifecycle.executeOffer(
                 options: options, offer: offer, operationUUID: request.operationUUID,
                 assignmentGenerations: request.assignmentGenerations, authority: authority,
-                imageTrust: request.imageTrust, requireLiveSession: requireLiveSession
+                imageTrust: request.imageTrust, endpointSlice: request.endpointSlice, requireLiveSession: requireLiveSession
             )
         } else if let binding = request.binding {
             try await lifecycle.executeAccepted(

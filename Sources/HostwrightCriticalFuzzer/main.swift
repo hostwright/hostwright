@@ -12,6 +12,8 @@ private enum CriticalFuzzTarget: String, CaseIterable {
   case composeImport = "compose-import"
   case controlStreamV21 = "control-stream-v2.1"
   case clusterLinkFrameV1 = "cluster-link-frame-v1"
+  case clusterListenerWireV1 = "cluster-listener-wire-v1"
+  case clusterListenerDERV1 = "cluster-listener-der-v1"
   case containerizationHelperV1 = "containerization-helper-v1"
   case appleContainerJSON = "apple-container-json"
   case releaseQualificationJSON = "release-qualification-json"
@@ -37,6 +39,10 @@ private enum CriticalFuzzTarget: String, CaseIterable {
       _ = try? ClusterSessionWireContract.decodeSession(frame)
       _ = try? ClusterSessionWireContract.decodeHandoff(frame)
       _ = try? ClusterRemoteOperationIntentWireContract.decode(frame)
+    case .clusterListenerWireV1:
+      ClusterListenerDecoderHarness.evaluateWire(data)
+    case .clusterListenerDERV1:
+      ClusterListenerDecoderHarness.evaluateDER(data)
     case .containerizationHelperV1:
       guard
         data.count <= ContainerizationHelperProtocolV1.maximumPayloadBytes

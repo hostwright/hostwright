@@ -62,14 +62,19 @@ enum ClusterWorkerGenerationWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            let reply = try JSONDecoder().decode(Reply.self, from: bytes)
-            guard try ControlPlaneCanonicalJSON.encode(reply) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+            let reply = try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
             try reply.validate(for: request)
             try authorize()
             return reply.report
         } outcome: { $0 == nil ? "absent" : "observed" }
         try authorize()
         return report
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerGenerationRequest {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerGenerationRequest.self, from: bytes, limit: maximumBytes)
+        try request.requireCompatibleRelease()
+        return request
     }
 
     static func serve(
@@ -81,9 +86,7 @@ enum ClusterWorkerGenerationWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = try JSONDecoder().decode(ClusterWorkerGenerationRequest.self, from: bytes)
-        try request.requireCompatibleRelease()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         let requireLive = try await session.handoffValidator(for: link, nowMilliseconds: now)

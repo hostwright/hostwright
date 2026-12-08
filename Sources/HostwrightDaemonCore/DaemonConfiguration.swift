@@ -21,6 +21,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
     public let maxIterations: Int?
     public let clusterHeartbeatPolicy: ClusterHeartbeatPolicy?
     public let clusterListenerPolicy: ClusterNodeListenerPolicy?
+    public let clusterSecretDeliveryEnabled: Bool
 
     public init(
         mode: DaemonMode = .foregroundDev,
@@ -34,7 +35,8 @@ public struct DaemonConfiguration: Equatable, Sendable {
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
         maxIterations: Int? = nil,
         clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil,
-        clusterListenerPolicy: ClusterNodeListenerPolicy? = nil
+        clusterListenerPolicy: ClusterNodeListenerPolicy? = nil,
+        clusterSecretDeliveryEnabled: Bool = false
     ) {
         self.mode = mode
         self.role = role
@@ -48,6 +50,7 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maxIterations = maxIterations
         self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
         self.clusterListenerPolicy = clusterListenerPolicy
+        self.clusterSecretDeliveryEnabled = clusterSecretDeliveryEnabled
     }
 
     public init(
@@ -62,7 +65,8 @@ public struct DaemonConfiguration: Equatable, Sendable {
         maximumParallelism: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
         maxIterations: Int? = nil,
         clusterHeartbeatPolicy: ClusterHeartbeatPolicy? = nil,
-        clusterListenerPolicy: ClusterNodeListenerPolicy? = nil
+        clusterListenerPolicy: ClusterNodeListenerPolicy? = nil,
+        clusterSecretDeliveryEnabled: Bool = false
     ) {
         self.mode = mode
         self.role = role
@@ -76,9 +80,13 @@ public struct DaemonConfiguration: Equatable, Sendable {
         self.maxIterations = maxIterations
         self.clusterHeartbeatPolicy = clusterHeartbeatPolicy
         self.clusterListenerPolicy = clusterListenerPolicy
+        self.clusterSecretDeliveryEnabled = clusterSecretDeliveryEnabled
     }
 
     public func validate() throws {
+        guard !clusterSecretDeliveryEnabled || role != .standalone else {
+            throw DaemonError.invalidConfiguration("--cluster-secret-delivery requires --role control or --role worker.")
+        }
         guard clusterHeartbeatPolicy == nil || role == .control else {
             throw DaemonError.invalidConfiguration("Node heartbeat grace requires --role control.")
         }

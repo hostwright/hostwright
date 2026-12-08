@@ -81,9 +81,8 @@ enum ClusterWorkerRunWire {
             try await stream.finishSending()
             guard let replyBytes = try await stream.receiveFrame(maximumPayloadBytes: replyLimit),
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-            let reply = try JSONDecoder().decode(Reply.self, from: replyBytes)
+            let reply = try decodeReply(replyBytes)
             try reply.validate(for: request)
-            guard try ControlPlaneCanonicalJSON.encode(reply) == replyBytes else { throw ClusterEnrolledLinkError.invalidHandshake }
             try authorize()
             return reply.receipt
         } outcome: { outcome($0) }
@@ -96,9 +95,7 @@ enum ClusterWorkerRunWire {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: requestLimit),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let request = try JSONDecoder().decode(ClusterWorkerRunRequest.self, from: bytes)
-        try request.validate()
-        guard try ControlPlaneCanonicalJSON.encode(request) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let request = try decodeRequest(bytes)
         let now = try ClusterEnrolledLinkHandshake.milliseconds()
         let handoff = try await session.verifiedHandoff(nowMilliseconds: now)
         guard handoff.clusterID == ClusterID(uuid: request.clusterUUID) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
@@ -118,6 +115,16 @@ enum ClusterWorkerRunWire {
         try requireLive()
         try await stream.sendFrame(encoded, maximumPayloadBytes: replyLimit)
         try await stream.finishSending()
+    }
+
+    static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerRunRequest {
+        let request = try ClusterCanonicalWireJSON.decode(ClusterWorkerRunRequest.self, from: bytes, limit: requestLimit)
+        try request.validate()
+        return request
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: replyLimit)
     }
 
     private static func auditRequest(_ request: ClusterWorkerRunRequest, bytes: Data) -> ClusterExecutionWireAudit.Request {

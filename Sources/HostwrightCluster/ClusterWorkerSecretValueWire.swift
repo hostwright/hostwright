@@ -130,6 +130,14 @@ enum ClusterWorkerSecretValueWire {
         return try HostwrightSecretValue(utf8Data: bytes.dropFirst(valueHeaderBytes))
     }
 
+    static func evaluateValueFrame(_ bytes: Data) {
+        guard (valueHeaderBytes...maximumValueFrameBytes).contains(bytes.count), bytes.first == version else { return }
+        let operation = bytes.dropFirst().prefix(valueHeaderBytes - 1).withUnsafeBytes {
+            UUID(uuid: $0.loadUnaligned(as: uuid_t.self))
+        }
+        _ = try? decodeValue(bytes, operation: operation)
+    }
+
     private static func valueHeader(_ operation: UUID) -> Data {
         withUnsafeBytes(of: operation.uuid) { Data([version]) + Data($0) }
     }

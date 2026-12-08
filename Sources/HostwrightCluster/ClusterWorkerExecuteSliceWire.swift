@@ -39,7 +39,7 @@ enum ClusterWorkerExecuteSliceWire {
         }
     }
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
         let result: ClusterWorkerExecuteSliceResult
     }
@@ -71,16 +71,19 @@ enum ClusterWorkerExecuteSliceWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+            let reply = try decodeReply(bytes)
             guard reply.requestUUID == request.slice.requestUUID, reply.result.operationUUID == slice.operationUUID,
                   reply.result.nodePlanSHA256 == confirmation,
-                  reply.result.waitingPlacementID == nil || reply.result.status == .interrupted,
-                  try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+                  reply.result.waitingPlacementID == nil || reply.result.status == .interrupted else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
             try authorize()
             return reply.result
         } outcome: { $0.status.rawValue }
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumResponseBytes)
     }
 
     static func decodeRequest(_ bytes: Data) throws -> Request {

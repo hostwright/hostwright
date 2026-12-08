@@ -59,7 +59,7 @@ enum ClusterWorkerRemovalWire {
     private static let runProofMaximumBytes = 524_288
     private static let maximumBytes = 4_096
 
-    private struct RunProofRequest: Codable {
+    struct RunProofRequest: Codable {
         let intent: ClusterWorkerRemovalIntent
         let references: [ClusterRunRemovalProof.Reference]
     }
@@ -115,7 +115,7 @@ enum ClusterWorkerRemovalWire {
             guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: runProofMaximumBytes) else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            let proof = try decode(ClusterRunRemovalProof.self, bytes)
+            let proof = try decodeRunProof(bytes)
             try proof.requireRemoval(intent)
             try proof.requireRequestedRuns(references)
             try commit(proof)
@@ -151,14 +151,11 @@ enum ClusterWorkerRemovalWire {
         guard let payload = try await stream.receiveFrame(maximumPayloadBytes: transferRunProof ? runProofMaximumBytes : maximumBytes) else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let request = transferRunProof ? try decode(RunProofRequest.self, payload) : nil
-        if let request {
-            try ClusterRunRemovalProof.requireSortedReferences(request.references)
-        } else {
+        let request = transferRunProof ? try decodeRunProofRequest(payload) : nil
+        if request == nil {
             guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
         }
         let intent = try request?.intent ?? decodeIntent(payload)
-        try intent.validate()
         let verified = try await session.verifiedControlPeerAndHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         guard let previousEpoch = UInt64(exactly: intent.previousEpoch),
               verified.handoff.membershipEpoch.value <= previousEpoch,
@@ -188,6 +185,17 @@ enum ClusterWorkerRemovalWire {
     private static func acknowledgement(_ intent: ClusterWorkerRemovalIntent, payload: Data) -> Acknowledgement {
         let digest = SHA256.hash(data: payload).map { String(format: "%02x", $0) }.joined()
         return Acknowledgement(removalUUID: intent.id, proofSHA256: digest)
+    }
+
+    static func decodeRunProofRequest(_ bytes: Data) throws -> RunProofRequest {
+        let request = try ClusterCanonicalWireJSON.decode(RunProofRequest.self, from: bytes, limit: runProofMaximumBytes)
+        try request.intent.validate()
+        try ClusterRunRemovalProof.requireSortedReferences(request.references)
+        return request
+    }
+
+    static func decodeRunProof(_ bytes: Data) throws -> ClusterRunRemovalProof {
+        try ClusterCanonicalWireJSON.decode(ClusterRunRemovalProof.self, from: bytes, limit: runProofMaximumBytes)
     }
 
     static func decodeIntent(_ bytes: Data) throws -> ClusterWorkerRemovalIntent {

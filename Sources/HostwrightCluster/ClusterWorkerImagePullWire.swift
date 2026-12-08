@@ -54,7 +54,7 @@ enum ClusterWorkerImagePullWire {
         ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
     ) async throws -> RuntimeImageDigestLock
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
         let lock: RuntimeImageDigestLock
     }
@@ -73,13 +73,17 @@ enum ClusterWorkerImagePullWire {
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let reply = try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
+        let reply = try decodeReply(bytes)
         guard reply.requestUUID == request.requestUUID else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try request.requireMatching(reply.lock)
         try authorize()
         return reply.lock
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
     }
 
     static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerImagePullRequest {

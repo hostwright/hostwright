@@ -149,6 +149,35 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(resetEvent.nodeUUID, removalEvent.nodeUUID)
     }
 
+    func testRunRemovalProofDecodesRequestsAndReceiptsLargerThanOrdinaryRemoval() throws {
+        let digest = String(repeating: "a", count: 64)
+        let intent = ClusterWorkerRemovalIntent(
+            id: UUID(), clusterUUID: UUID(), controlNodeUUID: UUID(), workerUUID: UUID(),
+            authorityGeneration: 1, authoritySHA256: digest, previousEpoch: 1, revokedEpoch: 2,
+            revokedAtMilliseconds: 1, activeLeaves: nil, rotation: nil
+        )
+        let project = UUID()
+        let references = (0..<32).map { _ in
+            ClusterRunRemovalProof.Reference(projectUUID: project, operationUUID: UUID(), confirmationSHA256: digest)
+        }.sorted { $0.operationUUID.uuidString < $1.operationUUID.uuidString }
+        let requestBytes = try ControlPlaneCanonicalJSON.encode(ClusterWorkerRemovalWire.RunProofRequest(intent: intent, references: references))
+        let receipt = ClusterWorkerRunJournal.Receipt(exit: nil, absenceSHA256: digest, finishedAtMilliseconds: 1)
+        let proof = try ClusterRunRemovalProof(removal: intent, runs: references.map { .init(reference: $0, receipt: receipt) })
+        let proofBytes = try ControlPlaneCanonicalJSON.encode(proof)
+
+        XCTAssertGreaterThan(requestBytes.count, 4_096)
+        XCTAssertGreaterThan(proofBytes.count, 4_096)
+        let decodedRequest = try ClusterWorkerRemovalWire.decodeRunProofRequest(requestBytes)
+        XCTAssertEqual(decodedRequest.intent, intent)
+        XCTAssertEqual(decodedRequest.references, references)
+        let decodedProof = try ClusterWorkerRemovalWire.decodeRunProof(proofBytes)
+        XCTAssertEqual(decodedProof, proof)
+        try decodedProof.requireRemoval(decodedRequest.intent)
+        try decodedProof.requireRequestedRuns(decodedRequest.references)
+        ClusterListenerDecoderHarness.evaluateWire(requestBytes)
+        ClusterListenerDecoderHarness.evaluateWire(proofBytes)
+    }
+
     func testRunRemovalProofReplaysAfterLostAcknowledgementOnCleanupOnlyReconnect() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-removal-proof-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])

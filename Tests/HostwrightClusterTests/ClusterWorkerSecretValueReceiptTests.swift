@@ -10,6 +10,7 @@ final class ClusterWorkerSecretValueReceiptTests: XCTestCase {
         let operation = UUID()
         let value = try HostwrightSecretValue(String(repeating: "a", count: HostwrightSecretValue.maximumByteCount))
         let frame = ClusterWorkerSecretValueWire.encodeValue(value, operation: operation)
+        ClusterListenerDecoderHarness.evaluateWire(frame)
         XCTAssertEqual(try ClusterWorkerSecretValueWire.decodeValue(frame, operation: operation).utf8Data, value.utf8Data)
         XCTAssertThrowsError(try ClusterWorkerSecretValueWire.decodeValue(frame, operation: UUID()))
         XCTAssertThrowsError(try ClusterWorkerSecretValueWire.decodeValue(frame + Data([0x61]), operation: operation))

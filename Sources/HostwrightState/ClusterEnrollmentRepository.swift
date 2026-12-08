@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import HostwrightCore
 
 public struct ClusterEnrollmentInvitation: Codable, Equatable, Sendable {
     public static let lifetimeMilliseconds: Int64 = 15 * 60 * 1_000
@@ -19,6 +20,15 @@ public struct ClusterEnrollmentInvitation: Codable, Equatable, Sendable {
     public let rejoin: Bool?
 
     public var isRejoin: Bool { rejoin == true }
+
+    package func membershipOperationUUID(epoch: Int64) throws -> UUID {
+        let scope = [clusterUUID.uuidString.lowercased(), workerNodeUUID.uuidString.lowercased(),
+                     String(authorityGeneration), String(epoch)].joined(separator: "/")
+        guard epoch > 0, let operation = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "cluster-worker-enrollment", identifier: scope)) else {
+            throw StateStoreError.invalidRecord("Cannot identify the cluster enrollment event.")
+        }
+        return operation
+    }
 
     init(
         tokenID: UUID, clusterUUID: UUID, controlNodeUUID: UUID, workerNodeUUID: UUID, nodeName: String,

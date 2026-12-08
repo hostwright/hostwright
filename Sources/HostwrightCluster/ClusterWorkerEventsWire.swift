@@ -69,7 +69,8 @@ enum ClusterWorkerEventsWire {
     }
 
     static func send(
-        _ query: ClusterWorkerEventsQuery, on stream: ClusterQUICStream, operation: UUID, format: Format
+        _ query: ClusterWorkerEventsQuery, on stream: ClusterQUICStream, operation: UUID, format: Format,
+        authorize: () throws -> Void = {}
     ) async throws -> ClusterWorkerEventsReply {
         try query.validate()
         let marker = format.marker(operation: operation)
@@ -77,8 +78,10 @@ enum ClusterWorkerEventsWire {
         let replyHeader = format == .legacy ? Data() : marker
         let body = try ControlPlaneCanonicalJSON.encode(query)
         let firstReply: Data?
+        try authorize()
         do {
             try await stream.sendFrame(marker, maximumPayloadBytes: marker.count)
+            try authorize()
             try await stream.sendFrame(requestHeader + body, maximumPayloadBytes: maximumRequest + requestHeader.count)
             try await stream.finishSending()
             firstReply = try await stream.receiveFrame(maximumPayloadBytes: maximumReply + replyHeader.count)
@@ -100,6 +103,7 @@ enum ClusterWorkerEventsWire {
         let envelope = try JSONDecoder().decode(Envelope.self, from: bytes)
         guard try ControlPlaneCanonicalJSON.encode(envelope) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
         try envelope.validate(for: query)
+        try authorize()
         return envelope.reply
     }
 

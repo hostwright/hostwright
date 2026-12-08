@@ -22,6 +22,14 @@ import HostwrightPolicy
 
 final class DaemonClusterMeasuredRosterTests: XCTestCase {
     func testRestoredControlStoresAnAheadWorkersInventoryWithoutRestoringRevokedSecretGrants() async throws {
+        try await checkRestoredControlInventory(revokeOnAudit: false)
+    }
+
+    func testRestoredControlCannotReceiveInventoryAfterRevocationDuringAudit() async throws {
+        try await checkRestoredControlInventory(revokeOnAudit: true)
+    }
+
+    private func checkRestoredControlInventory(revokeOnAudit: Bool) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-restore-inventory-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -30,7 +38,9 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         try control.migrate()
         try worker.migrate()
         let workers = try MeasuredWorkerLink.makeWorkers(controlStore: control, count: 2)
-        try await workers[0].collectRestoreInventory(controlStore: control, workerStore: worker, offline: workers[1])
+        try await workers[0].collectRestoreInventory(
+            controlStore: control, workerStore: worker, offline: workers[1], revokeOnAudit: revokeOnAudit
+        )
     }
 
     func testAuthenticatedWorkerMeasurementReachesAuthorizedShowAndList() async throws {
@@ -1014,7 +1024,9 @@ struct MeasuredWorkerLink: Sendable {
         }
     }
 
-    func collectRestoreInventory(controlStore: SQLiteStateStore, workerStore: SQLiteStateStore, offline: Self) async throws {
+    func collectRestoreInventory(
+        controlStore: SQLiteStateStore, workerStore: SQLiteStateStore, offline: Self, revokeOnAudit: Bool
+    ) async throws {
         let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: worker)
         defer { listener.cancel() }
         let address = "127.0.0.1:\(port)"
@@ -1080,7 +1092,17 @@ struct MeasuredWorkerLink: Sendable {
         let restored = SQLiteStateStore(configuration: controlStore.configuration)
         let repository = ClusterRestoreInventoryRepository(store: restored)
         let request = try XCTUnwrap(repository.pendingRequests().first { $0.workerNodeUUID == workerID })
-        let workerInventory = DaemonClusterRestoreInventory(store: workerStore)
+        let controlAudit = TamperEvidentAuditTrail(store: restored, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
+        let current = Mutex(true)
+        let audit = ClusterReadAuditHook(trail: workerAudit) { event in
+            if revokeOnAudit, event.reasonCode == "cluster.link.restore-inventory.observed" {
+                current.withLock { $0 = false }
+            }
+        }
+        let workerInventory = DaemonClusterRestoreInventory(store: workerStore, auditRecorder: audit)
+        let wireRequest = Mutex<Data?>(nil)
+        let replyError = Mutex<ClusterNodeAgentTransportSecurityError?>(nil)
         let workerTask = Task {
             try await withQUICTimeout(.seconds(8)) {
                 var arrivals = listener.links.makeAsyncIterator()
@@ -1100,30 +1122,34 @@ struct MeasuredWorkerLink: Sendable {
                         return try ClusterSessionAuthority(
                             clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID, membershipEpoch: epoch,
                             credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
-                            credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer)
+                            credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer, isCurrent: { current.withLock { $0 } })
                         )
                     }, restoreInventory: { bytes, session in
-                        try await workerInventory.reply(to: bytes, on: session, credential: credential)
+                        wireRequest.withLock { $0 = bytes }
+                        do {
+                            return try await workerInventory.reply(to: bytes, on: session, credential: credential)
+                        } catch {
+                            replyError.withLock { $0 = error as? ClusterNodeAgentTransportSecurityError }
+                            throw error
+                        }
                     }
                 )
             }
         }
         defer { workerTask.cancel() }
-        _ = try await DaemonClusterRestoreInventory(store: restored).sweep(after: nil) { target in
+        _ = try await DaemonClusterRestoreInventory(store: restored, auditRecorder: controlAudit).sweep(after: nil) { target in
             guard target.request.workerNodeUUID == workerID else { throw ClusterEnrolledLinkError.unauthorizedPeer }
             return (controlLeaf, trust)
         }
         _ = try await workerTask.value
-        for state in [restored, workerStore] {
-            try state.withValidatedConnection(readOnly: true) { connection in
-                let traces = try connection.query("""
-                    SELECT json_extract(payload_json_redacted, '$.clusterOperationUUID'),
-                           json_extract(payload_json_redacted, '$.nodeUUID')
-                    FROM event_ledger WHERE type = 'cluster.link.restore-inventory'
-                    """)
-                XCTAssertEqual(traces, [[request.recoveryUUID.uuidString.uppercased(), workerID.uuidString.uppercased()]])
-            }
+        if revokeOnAudit {
+            XCTAssertEqual(replyError.withLock { $0 }, .handoffAuthorizationFailed(.sessionFenced))
+            XCTAssertFalse(current.withLock { $0 })
+            XCTAssertTrue(try repository.pendingRequests().contains { $0.workerNodeUUID == workerID })
+            return
         }
+        try assertRestoreInventoryTraces(request, payload: XCTUnwrap(wireRequest.withLock { $0 }),
+            control: (restored, controlAudit), worker: (workerStore, workerAudit))
         XCTAssertEqual(try repository.pendingRequests().map(\.workerNodeUUID), [offline.workerID])
         XCTAssertNil(try ClusterWorkerRemovalRepository(store: restored).controlAuthority())
         try restored.withValidatedConnection(readOnly: true) { connection in

@@ -17,6 +17,56 @@ import XCTest
 @testable import HostwrightState
 
 final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
+    func testWorkerRolloutPlanStopsWhenAuditRevokesTheControlCredential() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let control = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try control.migrate()
+        try workerStore.migrate()
+        let worker = try MeasuredWorkerLink(controlStore: control)
+        let project = UUID()
+        let operation = UUID()
+        let previous = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: UUID(), manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker.workerID, placementID: UUID(),
+                                                 placementEpoch: 1, assignmentGeneration: 1)
+        let observation = ClusterDependencyFact(clusterOperationUUID: operation, target: target, sequence: 1, state: .ready,
+                                                 observedAtMilliseconds: 1, resourceUUID: previous, restartVerified: nil)
+        let plan = ClusterWorkerRollingUpdatePlan(planSHA256: digest, previousResourceUUID: previous, replacementResourceUUID: UUID())
+        let trail = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
+        for outcome in ["accepted", "planned"] {
+            let authorized = Mutex(true)
+            let revoke = Mutex(false)
+            let calls = Mutex(0)
+            let hook = ClusterReadAuditHook(trail: trail) { event in
+                if revoke.withLock({ $0 }), event.reasonCode == "cluster.rollout.plan.\(outcome)" {
+                    authorized.withLock { $0 = false }
+                }
+            }
+            try await worker.withTransport(workerStore: workerStore, planRollingUpdate: { _, _ in
+                calls.withLock { $0 += 1 }
+                return plan
+            }, workerExecutionAudit: hook, workerCredentialIsCurrent: { authorized.withLock { $0 } }) { session, timeout, _, _ in
+                let request = try ClusterWorkerRollingUpdatePlanRequest(binding: binding, observation: observation, canonicalManifest: "{}")
+                let live = try await session.planRollingUpdate(request, timeout: timeout, authorize: {})
+                XCTAssertEqual(live, plan)
+                revoke.withLock { $0 = true }
+                let next = try ClusterWorkerRollingUpdatePlanRequest(binding: binding, observation: observation, canonicalManifest: "{}")
+                do {
+                    _ = try await session.planRollingUpdate(next, timeout: timeout, authorize: {})
+                    XCTFail("The worker returned a plan after its audit revoked the control credential.")
+                } catch {
+                    XCTAssertFalse(authorized.withLock { $0 })
+                }
+                XCTAssertEqual(calls.withLock { $0 }, outcome == "accepted" ? 1 : 2)
+            }
+        }
+    }
+
     func testWorkerSealsTheExactNativePredecessorAndTheLocallyResolvedImage() async throws {
         try await verifyWorkerPreparation(expireBeforeClaim: false)
     }
@@ -585,12 +635,38 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                     XCTFail("A wire preparation must name the authenticated worker.")
                 } catch ClusterEnrolledLinkError.unauthorizedPeer {}
                 XCTAssertEqual(preparations.withLock { $0 }, 0)
+                let callerCurrent = Mutex(true)
+                let auditHook = ClusterReadAuditHook(trail: audit) { event in
+                    if ["cluster.rollout.prepare.prepared", "cluster.rollout.verifyUnopenedExpiry.held"].contains(event.reasonCode) {
+                        callerCurrent.withLock { $0 = false }
+                    }
+                }
+                let requireCaller: @Sendable () throws -> Void = {
+                    guard callerCurrent.withLock({ $0 }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                }
+                do {
+                    _ = try await first.prepareRollingUpdate(prepareRequest, timeout: timeout, recorder: auditHook,
+                                                             subject: owner, authorize: requireCaller)
+                    XCTFail("The control returned a preparation after its audit revoked the caller.")
+                } catch ClusterEnrolledLinkError.unauthorizedPeer {}
+                XCTAssertFalse(callerCurrent.withLock { $0 })
                 let acknowledgment = try await first.prepareRollingUpdate(prepareRequest, timeout: timeout, recorder: audit, subject: owner, authorize: {})
                 XCTAssertEqual(acknowledgment.planSHA256, workerPlan)
-                XCTAssertEqual(preparations.withLock { $0 }, 1)
+                XCTAssertEqual(preparations.withLock { $0 }, 2)
+                if verifyExpiry {
+                    let expiry = try ClusterWorkerRollingUpdateExecuteRequest(prepareRequest.authorization, intent: .verifyUnopenedExpiry)
+                    callerCurrent.withLock { $0 = true }
+                    do {
+                        _ = try await first.executeRollingUpdate(expiry, timeout: timeout, recorder: auditHook, subject: owner,
+                                                                 authorizeReply: requireCaller, authorize: {})
+                        XCTFail("The control returned an expiry reply after its audit revoked the caller.")
+                    } catch ClusterEnrolledLinkError.unauthorizedPeer {}
+                    XCTAssertFalse(callerCurrent.withLock { $0 })
+                }
                 let executeRequest = try ClusterWorkerRollingUpdateExecuteRequest(prepareRequest.authorization)
                 do {
-                    _ = try await second.executeRollingUpdate(executeRequest, timeout: timeout, recorder: audit, subject: owner, authorize: {})
+                    _ = try await second.executeRollingUpdate(executeRequest, timeout: timeout, recorder: audit, subject: owner,
+                                                              authorizeReply: {}, authorize: {})
                     XCTFail("An unrelated worker cannot acknowledge rollout execution.")
                 } catch ClusterEnrolledLinkError.unauthorizedPeer {}
                 ageOfFirstWorker.withLock { $0 = 60_000 }

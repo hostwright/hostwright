@@ -78,6 +78,11 @@ Drain audits and receipts carry the operation UUID of the source stop, retained
 peer, or destination start. The audit identifies each retry separately.
 Enrolled rolling updates record planning, preparation, execution, and expiry
 checks on both nodes. An expiry check has its own request ID and outcome.
+Worker event pages with records, retention gaps, and integrity refusals
+carry matching operation UUIDs, request IDs, and request digests in the
+controller and worker audit trails. The controller records receipt on the
+current enrolled link before importing the page. Empty background polls
+leave the audit trail unchanged.
 Readiness collection and delivery reuse the workload operation UUID and record
 the request digest in both audit trails. A report for a different operation
 cannot satisfy a dependency.
@@ -94,6 +99,17 @@ heartbeat. A condition change caused by a local timeout has its own operation UU
 For controller recovery, `cluster.link.restore-inventory` pairs the worker's
 inventory read with the controller's accepted receipt using the recovery UUID.
 Each ledger records one event per worker and recovery without listing workloads.
+The signed audit trails also use the same request nonce and canonical request
+digest to distinguish attempts within one recovery.
+For worker removal, the signed trails share the removal UUID, authenticated
+connection UUID, and intent digest. Acknowledgment means the reset was staged.
+The worker records completion separately after cleanup.
+Enrollment and rejoin audit entries share an invitation correlation ID, a
+challenge-derived attempt ID, and an offer digest. Each peer records the
+membership event's operation UUID and the digest of the same receipt. The
+worker records installation after committing membership. The controller
+records acknowledgment after the worker confirms installation.
+
 Retention and integrity notices carry the UUID of the authenticated link that
 reported the problem in both local ledgers. The worker records one notice per
 link and cursor. The controller keeps the first notice for that worker and cursor.
@@ -116,6 +132,9 @@ The controller and worker events carry the same `clusterOperationUUID` and
 Credential rotations use the rotation UUID as the `clusterOperationUUID`.
 The controller records its roster update, and the worker records promotion
 of its new credentials. Both events use `cluster.node.certificate-rotated`.
+Signed audit records pair each rotation request with its request UUID and digest.
+Preparation uses the authenticated link UUID, while staging and confirmation
+use the rotation UUID.
 Join and rejoin events correlate a committed membership on both nodes using
 the cluster, worker, authority generation, and membership epoch. The events
 omit invitation tokens and their identifiers.

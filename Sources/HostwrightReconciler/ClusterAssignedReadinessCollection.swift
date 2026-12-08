@@ -441,9 +441,12 @@ extension ClusterAssignedReadinessCollection {
             throw ClusterDependencyFactError.invalidFact
         }
         let journal = ClusterWorkerAssignmentJournal(store: store)
-        return try await journal.withCurrent(binding, operationUUID: operationUUID, authority: authority) { assignment in
-            try await sampleWorkerReplicas(targets, assignment: assignment, journal: journal, authority: authority).map(\.observation)
+        guard let assignment = try journal.current(project: binding.projectUUID), assignment.binding == binding,
+              assignment.clusterOperationUUID == operationUUID else {
+            throw ClusterAssignmentStateError.staleAssignment
         }
+        try journal.requireCurrent(assignment, authority: authority)
+        return try await sampleWorkerReplicas(targets, assignment: assignment, journal: journal, authority: authority).map(\.observation)
     }
 
     private func sampleWorkerReplicas(

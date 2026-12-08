@@ -14,15 +14,15 @@ enum DaemonClusterHeartbeats {
     private static let exchangeTimeout = Duration.seconds(5)
     static func control(
         store: SQLiteStateStore, enrollment: ClusterEnrollmentAuthority, links: DaemonClusterControlLinks,
-        rotationAuthority: ClusterControlCertificateRotation
+        rotationAuthority: ClusterControlCertificateRotation, auditRecorder: any ControlSecurityAuditRecording
     ) async {
         let authorityRepository = ClusterWorkerRemovalRepository(store: store)
         let endpoints = ClusterWorkerEndpointRepository(store: store)
         let roster = ClusterNodeRepository(store: store)
-        let restoreInventory = DaemonClusterRestoreInventory(store: store)
+        let restoreInventory = DaemonClusterRestoreInventory(store: store, auditRecorder: auditRecorder)
         let events = store.events
         let rotation = DaemonClusterCertificateRotation(
-            authority: rotationAuthority, repository: ClusterCertificateRotationRepository(store: store)
+            authority: rotationAuthority, repository: ClusterCertificateRotationRepository(store: store), auditRecorder: auditRecorder
         )
         let clock = ContinuousClock()
         var inventoryCursor: UUID?
@@ -247,7 +247,8 @@ enum DaemonClusterHeartbeats {
 
     static func deliverRevokedRemoval(
         _ intent: ClusterWorkerRemovalIntent, enrollment: ClusterEnrollmentAuthority,
-        repository: ClusterWorkerRemovalRepository, endpoints: ClusterWorkerEndpointRepository
+        repository: ClusterWorkerRemovalRepository, endpoints: ClusterWorkerEndpointRepository,
+        auditRecorder: (any ControlSecurityAuditRecording)? = nil
     ) async throws {
         guard try repository.removal(for: intent.workerUUID) == intent,
               let authority = try repository.controlAuthority(), authority.clusterUUID == intent.clusterUUID,
@@ -273,7 +274,8 @@ enum DaemonClusterHeartbeats {
                           try repository.removal(for: intent.workerUUID) == intent else {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
-                    try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: link, controlIdentity: identity, timeout: .seconds(4))
+                    try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(intent, on: link, controlIdentity: identity,
+                                                                           timeout: .seconds(4), recorder: auditRecorder)
                     return
                 } catch {
                     failure = error
@@ -327,7 +329,7 @@ enum DaemonClusterHeartbeats {
         let execution = DaemonWorkerLifecycleExecution(store: store, environment: environment)
         let membership = ClusterWorkerMembershipRepository(store: store)
         let sampler = ClusterControlCapacitySampler(store: store)
-        let restoreInventory = DaemonClusterRestoreInventory(store: store)
+        let restoreInventory = DaemonClusterRestoreInventory(store: store, auditRecorder: auditRecorder)
         while !Task.isCancelled {
             do {
                 try await removal.resumePending()
@@ -504,7 +506,7 @@ enum DaemonClusterHeartbeats {
                 },
                 sample: { try sampler.measure(nodeID: credential.nodeUUID) }, removal: removal,
                 rotation: .init(
-                    service: rotation, localMembershipEpoch: credential.membershipEpoch,
+                    service: rotation, localWorker: credential.nodeUUID, localMembershipEpoch: credential.membershipEpoch,
                     localServerSHA256: transport.adapter.localIdentity.certificateSHA256, proofOnly: transport.proofRotation != nil
                 ), restoreInventoryAuthority: { epoch in
                     guard transport.proofRotation == nil, !removal.isAcknowledging,
@@ -643,7 +645,13 @@ enum DaemonClusterHeartbeats {
                           try transport.isCurrent(membership: membership, rotation: rotation) else {
                         throw ClusterEnrolledLinkError.unauthorizedPeer
                     }
-                    return try DaemonClusterRemoteEvents.workerPage(request, store: store, operationUUID: operation)
+                    let reply = try DaemonClusterRemoteEvents.workerPage(request, store: store, operationUUID: operation)
+                    guard try transport.isCurrent(membership: membership, rotation: rotation) else {
+                        throw ClusterEnrolledLinkError.unauthorizedPeer
+                    }
+                    try DaemonClusterRemoteEvents.recordPageExchange(reply, query: request, operation: operation,
+                        control: credential.controlNodeUUID, side: .worker, recorder: auditRecorder)
+                    return reply
                 },
                 acceptedGeneration: { request, handoff in
                     let authority = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)

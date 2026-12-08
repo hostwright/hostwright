@@ -172,7 +172,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       schedulerContext: { LocalLifecycleScheduler.context(subjectID: $0, store: store, configPath: configPath, pressure: schedulerPressureCoordinator) },
       environment: &mutableCommandEnvironment
     )
-    let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain)
+    let workerEnrollment = DaemonClusterEnrollment.worker(configuration: configuration, store: store, keychain: clusterKeychain, auditRecorder: auditTrail)
     let commandEnvironment = mutableCommandEnvironment
     let cursorService = ControlStreamCursorCodec.keychainServiceName(stateDatabasePath: authoritativeStatePath)
     let streamCursorCodec = try ControlStreamCursorCodec(keyStore: MacOSAuditSigningKeyStore(service: cursorService))

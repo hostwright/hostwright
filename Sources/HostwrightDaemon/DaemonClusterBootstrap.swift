@@ -104,9 +104,9 @@ extension HostwrightDaemonControlService {
       environment.revokeClusterWorker = { node, authority, operation in
         try Task.checkCancellation()
         let (intent, link) = try links.revoke(node, authority: authority, operation: operation, repository: removals)
-        if let link, (try? await link.session.removeWorker(intent, timeout: .seconds(4))) != nil { return intent }
+        if let link, (try? await link.session.removeWorker(intent, timeout: .seconds(4), recorder: auditRecorder)) != nil { return intent }
         try? await DaemonClusterHeartbeats.deliverRevokedRemoval(
-          intent, enrollment: enrollment, repository: removals, endpoints: endpoints
+          intent, enrollment: enrollment, repository: removals, endpoints: endpoints, auditRecorder: auditRecorder
         )
         return intent
       }
@@ -133,11 +133,12 @@ extension HostwrightDaemonControlService {
         ?? ClusterControlCertificateRotation(store: store)
       return Task {
         await withTaskGroup(of: Void.self) { tasks in
-          tasks.addTask { await DaemonClusterEnrollment.poll(control) }
+          tasks.addTask { await DaemonClusterEnrollment.poll(control, auditRecorder: auditRecorder) }
           if let lifecycle { tasks.addTask { await lifecycle.runRecovery() } }
-          tasks.addTask { await DaemonClusterRemoteEvents(store: store, links: links).run() }
+          tasks.addTask { await DaemonClusterRemoteEvents(store: store, links: links, auditRecorder: auditRecorder).run() }
           tasks.addTask {
-            await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation)
+            await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation,
+                                                 auditRecorder: auditRecorder)
           }
           await tasks.waitForAll()
         }

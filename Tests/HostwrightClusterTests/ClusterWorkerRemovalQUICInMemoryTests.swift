@@ -215,6 +215,8 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         XCTAssertEqual(endpoint.serverSHA256, fixture.oldServerSHA256)
         let resetState = ClusterWorkerResetRepository(store: fixture.workerStore)
         XCTAssertNil(try resetState.status())
+        let controlAudit = TamperEvidentAuditTrail(store: fixture.controlStore, keyStore: InMemoryAuditSigningKeyStore())
+        let workerAudit = TamperEvidentAuditTrail(store: fixture.workerStore, keyStore: InMemoryAuditSigningKeyStore())
         // Native removal stages and acknowledges the exact reset. Its later runtime and Keychain cleanup is separate.
         let removal = ClusterWorkerRemovalHandler(reset: ClusterWorkerReset(store: fixture.workerStore)) { _ in
             throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest
@@ -222,18 +224,37 @@ final class ClusterWorkerRemovalQUICInMemoryTests: XCTestCase {
         try await fixture.withPeers(server: fixture.originalServer) { control, worker in
             async let serving: Void = ClusterEnrolledHeartbeat.serve(
                 on: worker, timeout: fixture.timeout, authorityForEpoch: { try fixture.authority(for: worker, epoch: $0) },
-                sample: { throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest }, removal: removal
+                sample: { throw WorkerRemovalLoopbackFixture.Failure.unexpectedRequest }, removal: removal,
+                executionAuditRecorder: workerAudit
             )
             try await ClusterEnrolledHeartbeat.deliverRevokedRemoval(
-                intent, on: control, controlIdentity: fixture.client.localIdentity, timeout: fixture.timeout
+                intent, on: control, controlIdentity: fixture.client.localIdentity, timeout: fixture.timeout, recorder: controlAudit
             )
             try await serving
         }
         let staged = try XCTUnwrap(resetState.status())
         XCTAssertEqual(staged.id, intent.id)
         XCTAssertEqual(staged.nodeUUID, intent.workerUUID)
-        XCTAssertEqual(staged.removalProofSHA256, ClusterEnrollmentToken.digest(try ControlPlaneCanonicalJSON.encode(intent)))
+        let proof = ClusterEnrollmentToken.digest(try ControlPlaneCanonicalJSON.encode(intent))
+        XCTAssertEqual(staged.removalProofSHA256, proof)
         XCTAssertFalse(staged.completed)
+
+        var attempts = Set<String>()
+        for (trail, outcomes) in [(controlAudit, ["issued", "acknowledged"]), (workerAudit, ["accepted", "staged"])] {
+            let bytes = try trail.exportVerified()
+            XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(bytes).health, .healthy)
+            let records = try JSONDecoder().decode(AuditExportBundle.self, from: bytes).records.map(\.record)
+                .filter { $0.reasonCode.hasPrefix("cluster.link.worker-removal.") }
+            XCTAssertEqual(records.map(\.outcome), outcomes)
+            for record in records {
+                attempts.insert(try XCTUnwrap(record.requestID))
+                XCTAssertEqual(record.subjectID, intent.controlNodeUUID.uuidString.lowercased())
+                XCTAssertEqual(record.operationRef, intent.id.uuidString.lowercased())
+                XCTAssertEqual(record.target, "cluster.node.\(intent.workerUUID.uuidString.lowercased())")
+                XCTAssertEqual(record.payloadDigest, "sha256:\(proof)")
+            }
+        }
+        XCTAssertEqual(attempts.count, 1)
     }
 }
 

@@ -515,7 +515,8 @@ final class ClusterWorkerEnrollmentInstallationTests: XCTestCase {
             try await withQUICTimeout(.seconds(2)) {
                 let stream = try await session.openStream()
                 defer { stream.cancel() }
-                try await ClusterWorkerRemovalWire.deliver(wrongEpoch, on: stream)
+                try await ClusterWorkerRemovalWire.deliver(wrongEpoch, linkOperationUUID: session.clusterOperationUUID,
+                                                           on: stream, recorder: nil)
             }
             XCTFail("Expected the worker to reject the wrong authenticated epoch")
         } catch {

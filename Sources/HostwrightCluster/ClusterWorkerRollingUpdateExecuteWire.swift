@@ -97,12 +97,12 @@ enum ClusterWorkerRollingUpdateExecuteWire {
 
     static func send(
         _ request: ClusterWorkerRollingUpdateExecuteRequest, on stream: ClusterQUICStream, audit: ClusterExecutionWireAudit?,
-        authorize: () throws -> Void, requireLive: () throws -> Void
+        authorize: () throws -> Void, authorizeReply: () throws -> Void
     ) async throws -> ClusterWorkerRollingUpdateExecuteResult {
         try request.validate()
         let payload = try ControlPlaneCanonicalJSON.encode(request)
         try authorize()
-        return try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: payload), beginning: "issued") {
+        let result = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: payload), beginning: "issued") {
             try await stream.sendFrame(marker, maximumPayloadBytes: 1)
             try authorize()
             try await stream.sendFrame(payload, maximumPayloadBytes: requestLimit)
@@ -116,9 +116,11 @@ enum ClusterWorkerRollingUpdateExecuteWire {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
             try reply.result.validate(for: request)
-            try requireLive()
+            try authorizeReply()
             return reply.result
         } outcome: { $0.status.rawValue }
+        try authorizeReply()
+        return result
     }
 
     static func serve(
@@ -137,13 +139,16 @@ enum ClusterWorkerRollingUpdateExecuteWire {
         try requireSession()
         let audit = recorder.map { ClusterExecutionWireAudit(recorder: $0, subject: handoff.nodeID.rawValue, side: .worker) }
         let result = try await ClusterExecutionWireAudit.run(audit, request: auditRequest(request, payload: bytes), beginning: "accepted") {
+            try requireSession()
             let result = try await handler(request, handoff, requireSession)
             try result.validate(for: request)
             try requireSession()
             return result
         } outcome: { $0.status.rawValue }
         let reply = Reply(requestUUID: request.requestUUID, clusterOperationUUID: request.authorization.dispatch.permit.operationUUID, result: result)
-        try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: replyLimit)
+        let response = try ControlPlaneCanonicalJSON.encode(reply)
+        try requireSession()
+        try await stream.sendFrame(response, maximumPayloadBytes: replyLimit)
         try await stream.finishSending()
     }
 }

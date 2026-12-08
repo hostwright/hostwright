@@ -1201,9 +1201,10 @@ struct MeasuredWorkerLink: Sendable {
     }
 
     func ingestMeasurement(
-        from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository, pressureProbe: (any HostPressureProbe)? = nil
+        from workerStore: SQLiteStateStore, into roster: ClusterNodeRepository, pressureProbe: (any HostPressureProbe)? = nil,
+        capacityReport: (@Sendable () throws -> ClusterNodeCapacityReport)? = nil
     ) async throws -> ClusterNodeCapacityReport {
-        try await withSession(workerStore: workerStore, pressureProbe: pressureProbe) { session, timeout in
+        try await withTransport(workerStore: workerStore, pressureProbe: pressureProbe, capacityReport: capacityReport) { session, timeout, _, _ in
             let report = try await session.readCompatibleCapacity(timeout: timeout)
             try roster.recordWorkerReport(report, authenticatedWorker: .init(
                 clusterUUID: authority.clusterUUID, nodeUUID: workerID, certificateGeneration: authority.authorityGeneration,
@@ -1276,6 +1277,7 @@ struct MeasuredWorkerLink: Sendable {
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
+        capacityReport: (@Sendable () throws -> ClusterNodeCapacityReport)? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
             async throws -> RuntimeImageDigestLock)? = nil,
         workerExecutionAudit: (any ControlSecurityAuditRecording)? = nil,
@@ -1324,6 +1326,7 @@ struct MeasuredWorkerLink: Sendable {
                             credentialGenerationAuthorizer: LiveControlLeaf(peer: peer.peer, isCurrent: workerCredentialIsCurrent)
                         )
                     }, sample: {
+                        if let capacityReport { return try capacityReport() }
                         let now = Date()
                         let pressure = pressureProbe.map { probe in
                             SchedulerPressureAuthorityCoordinator(probe: probe, repository: workerStore.schedulerAdmissions, clock: { now })

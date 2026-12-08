@@ -77,7 +77,7 @@ final class DaemonClusterRunIntegrationTests: XCTestCase {
                 XCTAssertEqual(request.freshManifest, canonical)
                 return try await DaemonWorkerRunExecution.preview(request, store: store, environment: environment,
                     authority: workerAuthority, requireLink: requireLink)
-            }, pressureProbe: RunFixturePressure()) { session, timeout, _, _ in
+            }, capacityReport: { try Self.fixtureCapacity(store: store, node: node) }) { session, timeout, _, _ in
                 let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: node, address: "127.0.0.1:4431",
                     serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
                 let roster = ClusterNodeRepository(store: controller)
@@ -367,8 +367,7 @@ final class DaemonClusterRunIntegrationTests: XCTestCase {
             let now = Date()
             let roster = ClusterNodeRepository(store: store)
             let identity = try XCTUnwrap(roster.localControlIdentity())
-            let pressure = SchedulerPressureAuthorityCoordinator(probe: RunFixturePressure(), repository: store.schedulerAdmissions, clock: { now })
-            let report = try ClusterControlCapacitySampler(store: store).measure(nodeID: authority.controlNodeUUID, now: now, pressure: pressure)
+            let report = try Self.fixtureCapacity(store: store, node: authority.controlNodeUUID, now: now)
             try roster.recordLocalControlReport(report, identity: identity, now: now)
         } else {
             _ = try await installBase(manifest: manifest, project: project, node: authority.controlNodeUUID, authority: authority,
@@ -523,12 +522,12 @@ final class DaemonClusterRunIntegrationTests: XCTestCase {
         let roster = ClusterNodeRepository(store: controlStore)
         let report: ClusterNodeCapacityReport
         if let fixture {
-            report = try await fixture.ingestMeasurement(from: executionStore, into: roster, pressureProbe: RunFixturePressure())
+            report = try await fixture.ingestMeasurement(from: executionStore, into: roster,
+                capacityReport: { try Self.fixtureCapacity(store: executionStore, node: node) })
         } else {
             let now = Date()
             let identity = try XCTUnwrap(roster.localControlIdentity())
-            let pressure = SchedulerPressureAuthorityCoordinator(probe: RunFixturePressure(), repository: controlStore.schedulerAdmissions, clock: { now })
-            report = try ClusterControlCapacitySampler(store: controlStore).measure(nodeID: node, now: now, pressure: pressure)
+            report = try Self.fixtureCapacity(store: controlStore, node: node, now: now)
             try roster.recordLocalControlReport(report, identity: identity, now: now)
         }
         let status = try XCTUnwrap(roster.load(nameOrUUID: node.uuidString))
@@ -541,6 +540,18 @@ final class DaemonClusterRunIntegrationTests: XCTestCase {
             assignments: [node: binding], placementPins: [node: pin], authority: authority)
         try initial.record(operation: operation, project: project, node: node, outcome: .init(status: .executed), authority: authority)
         return workerAuthority
+    }
+
+    private static func fixtureCapacity(store: SQLiteStateStore, node: UUID, now: Date = Date()) throws -> ClusterNodeCapacityReport {
+        let repository = store.schedulerAdmissions
+        let capacity = try ResourceVector(["cpu": 4, "memory": 8 * 1_024 * 1_024 * 1_024])
+        let persisted = try repository.nodeCapacity(nodeID: node)
+        let snapshot = try persisted ?? repository.recordNodeCapacity(snapshot: .init(nodeID: node, capacity: capacity,
+            generation: 1, observedAt: ISO8601DateFormatter().string(from: now)))
+        let coordinator = SchedulerPressureAuthorityCoordinator(probe: RunFixturePressure(), repository: repository, clock: { now })
+        _ = try coordinator.refresh(nodeIDs: [node])
+        let pressure = try XCTUnwrap(repository.hostPressure(nodeID: node))
+        return try .init(capacity: snapshot, pressure: pressure)
     }
 
     private func nativeAdapter(root: URL, helper: RunNativeProbe) throws -> AppleContainerizationRuntimeAdapter {

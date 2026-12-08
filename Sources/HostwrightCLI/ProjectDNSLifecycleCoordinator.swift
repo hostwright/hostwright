@@ -150,7 +150,7 @@ enum ProjectDNSLifecycleCoordinator {
         store: SQLiteStateStore,
         helper: any ProjectDNSHelperDriving,
         runtime: any ProjectDNSRuntimeDriving,
-        ingressTargets: ControlIngressTargets? = nil, authorize: @Sendable () throws -> Void = {}
+        ingressTargets: ClusterIngressTargets? = nil, authorize: @Sendable () throws -> Void = {}
     ) async throws -> ProjectDNSLifecycleReconciliationResult {
         guard !preparation.desiredState.networks.isEmpty ||
                 !preparation.ingress.isEmpty ||
@@ -318,7 +318,7 @@ enum ProjectDNSLifecycleCoordinator {
         store: SQLiteStateStore,
         helper: any ProjectDNSHelperDriving,
         runtime: any ProjectDNSRuntimeDriving,
-        gatewayBindings: [ProjectDNSHostAccessBinding] = [], ingressTargets: ControlIngressTargets? = nil,
+        gatewayBindings: [ProjectDNSHostAccessBinding] = [], ingressTargets: ClusterIngressTargets? = nil,
         authorize: @Sendable () throws -> Void = {}
     ) async throws {
         try authorize()

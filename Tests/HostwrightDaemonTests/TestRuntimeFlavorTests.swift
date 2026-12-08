@@ -106,14 +106,11 @@ final class TestRuntimeFlavorTests: XCTestCase {
             manifestText: manifest,
             manifestPath: node.configuration.configPath
         )
-        let result = try runDaemon(
-            arguments: ["--test-runtime"] + arguments,
-            environment: ["HOME": home.path, "PATH": home.path]
-        )
-        guard result.status == 0, result.output.contains("Successful: 2"),
-              result.output.contains("Failed: 0") else {
+        let result = await node.run(shutdownToken: DaemonShutdownToken(), controlServiceFactory: nil)
+        guard result.exitCode == 0, result.standardOutput.contains("Successful: 2"),
+              result.standardOutput.contains("Failed: 0") else {
             let diagnostics = try store.events.loadAll().map(\.message).joined(separator: "\n")
-            XCTFail(result.output + diagnostics)
+            XCTFail(result.standardOutput + result.standardError + diagnostics)
             return
         }
 
@@ -125,12 +122,10 @@ final class TestRuntimeFlavorTests: XCTestCase {
         XCTAssertEqual(metadata.runtimeName, "hostwright-test-recording-v1")
         XCTAssertNil(RuntimeProviderCompatibility.mutationIncompatibility(metadata))
 
-        let restarted = try runDaemon(
-            arguments: ["--test-runtime"] + arguments,
-            environment: ["HOME": home.path, "PATH": home.path]
-        )
-        XCTAssertEqual(restarted.status, 0, restarted.output)
-        XCTAssertTrue(restarted.output.contains("Successful: 2"), restarted.output)
+        let reopened = try HostwrightTestRuntimeCommand.node(arguments: arguments)
+        let restarted = await reopened.run(shutdownToken: DaemonShutdownToken(), controlServiceFactory: nil)
+        XCTAssertEqual(restarted.exitCode, 0, restarted.standardError)
+        XCTAssertTrue(restarted.standardOutput.contains("Successful: 2"), restarted.standardOutput)
         let afterRestart = try await runtime.recordedActions()
         XCTAssertEqual(afterRestart, actions)
 
@@ -409,14 +404,12 @@ final class TestRuntimeFlavorTests: XCTestCase {
     #endif
 
     private func runDaemon(
-        arguments: [String],
-        environment: [String: String] = ProcessInfo.processInfo.environment
+        arguments: [String]
     ) throws -> (status: Int32, output: String) {
         let process = Process()
         process.executableURL = Bundle(for: Self.self).bundleURL.deletingLastPathComponent()
             .appendingPathComponent("hostwrightd")
         process.arguments = arguments
-        process.environment = environment
         let output = Pipe()
         process.standardOutput = output
         process.standardError = output

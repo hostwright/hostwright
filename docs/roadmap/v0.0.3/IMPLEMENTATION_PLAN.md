@@ -230,14 +230,7 @@ The control Mac decides *what* runs *where*. Each worker runs the existing v0.0.
   - cancellation;
   - keepalive;
   - a priority lane so heartbeats and control RPC are never starved by bulk data.
-- **Transport is chosen by a spike (V3-91) before V3-23.** Candidates:
-  1. **QUIC in Network.framework.** Either side opens streams natively. Unconfirmed: whether a Network.framework QUIC listener accepts client certificates. One Apple forum reply doubts QUIC server support, and no source found shows mutual TLS over QUIC working.
-  2. **gRPC or HTTP/2 over `swift-nio-transport-services`,** which uses Network.framework TLS. These packages are already resolved transitively through Apple's containerization package; using them directly adds direct dependencies and `third-party-license-inventory.json` entries. gRPC lets only the client start calls, so streams the worker opens still need an application-level multiplexer inside one long-lived bidirectional call.
-  3. **A small hand-written multiplexer over Network.framework TLS 1.3.** This is the known-working baseline: `ServiceTunnelTransport.swift` already runs TLS 1.3 with mutual authentication on Network.framework.
-- **Selection criteria:**
-  - (a) the stream requirements above;
-  - (b) mutual TLS with a non-exportable Keychain `SecIdentity`, which rules out plain `swift-nio-ssl` unless it signs through a custom key callback;
-  - (c) the least new code to review and fuzz.
+- **Transport**: [V3-91 selected Network.framework QUIC](../../design/adr-0018-multi-mac-cluster-mode.md#node-link-transport) for independent bidirectional streams and mutual TLS with non-exportable Keychain identities. Its loaded loopback sample had lower control latency than the TCP multiplexer. The HTTP/2 candidate lacked independent worker-initiated RPCs. Qualify control progress under constrained-link bulk load with V3-23 and V3-48.
 - **Rejected:**
   - Per-connection dialing in both directions, which fails behind NAT.
   - A relay server, which is a new hosted component.
@@ -253,7 +246,7 @@ The control Mac decides *what* runs *where*. Each worker runs the existing v0.0.
 - **Join:**
   1. On the worker, `hostwright node join` reads the token from echo-free standard input (`SecretInput.swift:27-40`), never from arguments, so it stays out of shell history and the process list. It creates the node's non-exportable key and opens a join-only listener with an ephemeral certificate.
   2. The control Mac dials it. The worker checks the CA fingerprint from the token.
-  3. Both sides prove possession of the token secret with a MAC over the TLS exporter value (channel binding), so a relay cannot forward the exchange. V3-14 confirms that Network.framework exposes the exporter. **Fallback** if it does not: both sides MAC a transcript that includes the SHA-256 fingerprints of both certificates in the handshake, as each side observed them. The worker's ephemeral certificate and the control node's CA-signed client certificate are both covered, so a relay presenting a different certificate fails the check.
+  3. Both sides prove possession of the token secret with a MAC over the TLS exporter value (channel binding), so a relay cannot forward the exchange. The [V3-14 spike](../../design/adr-0018-multi-mac-cluster-mode.md#node-link-transport) confirmed exporter support. **Design alternative if exporter support is unavailable:** both sides MAC a transcript that includes the SHA-256 fingerprints of both certificates in the handshake, as each side observed them. The worker's ephemeral certificate and the control node's CA-signed client certificate are both covered, so a relay presenting a different certificate fails the check.
   4. The worker sends signing requests for its own public keys, and the control Mac issues node certificates for exactly those keys (`node-agent-server` and `node-agent-client` roles, `ClusterMutualTLSVerifier` SAN rules). Today `ClusterCertificateLifecycle` creates authority and leaf keys in one local Keychain (`:1161`, `:1235`), so issuing for a key generated on another Mac is new code (V3-24).
 - **Certificates:** short-lived (default 7 days) and rotated over the link before expiry.
 - **Expired while offline:** a node that stays offline past its certificate lifetime cannot reconnect, because renewal happens only over the link. `hostwright node add <name> --rejoin` issues a token bound to the existing node UUID, and `node join --rejoin` on the worker re-enrolls it. Its local ledger and accepted assignments are kept and reconcile on reconnect (D15, V3-94).
@@ -882,7 +875,7 @@ Never cut: join and identity, placement IDs and fencing, placement, cross-Mac TC
 
 1. **D3, node-local reconciliation.** Is any part of a remote `RuntimeAdapter` worth keeping, for example for observation only?
 2. **D4, cluster plan hash.** Is a per-node SHA list the right confirmation binding? Is partial application acceptable with the outcome table?
-3. **D7, control-initiated star with transport chosen by spike.** Are the V3-91 criteria the right ones? Is the star topology acceptable for v0.0.3?
+3. **D7, control-initiated star over Network.framework QUIC.** Does control traffic keep progressing under bulk load on constrained paths (V3-23 and V3-48)?
 4. **D3, placement IDs and the placement filter.** Is a placement ID per (node, placement epoch), with revision UUIDs from the existing update logic, the right fix for re-placement, and is the full-manifest-plus-placement-map assignment sound?
 5. **D4, cross-node action graph with remote gates.** Is confirming gates (identities, conditions, expected generations) and checking readiness fresh at each gate enough to keep cross-node ordering safe?
 6. **D9.** Is lifting preferred affinity and `scheduleAnyway` worth the scoring complexity now? Is keeping preemption blocked consistent with "complete"?
@@ -927,11 +920,9 @@ Never cut: join and identity, placement IDs and fencing, placement, cross-Mac TC
 ### Known unknowns
 
 - EC2 Mac: auto-login, holding a GUI session, Keychain unlock for a LaunchAgent (V3-15).
-- Whether the Local Network decision persists across signed upgrades (V3-14).
-- Network.framework support for the TLS exporter used for join channel binding (V3-14, with the D8 fallback).
+- Whether the Local Network consent behavior measured on the signed bridged guest also holds on the supported physical-Mac upgrade path (V3-14, D16).
 - Cost of the extra helper-to-daemon hop for service traffic (V3-48).
 - CoreDNS reload behavior under frequent endpoint changes.
 - Single-link throughput between a home connection and a cloud Mac.
-- Whether a Network.framework QUIC listener accepts client certificates (V3-91).
 - Whether two macOS users can run Apple `container` at the same time on one Mac (V3-92).
 - Whether Scaleway offers macOS 26 (V3-15).

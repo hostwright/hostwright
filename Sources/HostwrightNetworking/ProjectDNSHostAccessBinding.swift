@@ -24,6 +24,8 @@ public struct ProjectClusterServiceTarget: Codable, Equatable, Hashable, Sendabl
 }
 
 public struct ProjectDNSHostAccessBinding: Codable, Equatable, Hashable, Sendable {
+    package static let maximumBindings = 4_096
+
     public let hostname: String
     public let protocolName: HostwrightHostAccessProtocol
     public let addressClass: HostwrightHostAccessAddressClass?

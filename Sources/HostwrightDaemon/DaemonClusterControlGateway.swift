@@ -14,12 +14,12 @@ struct DaemonClusterControlGateway: Sendable {
         let operation: UUID
 
         func open(
-            serviceName: String, port: UInt16, client: DaemonClusterServiceClient, timeout: Duration,
+            serviceName: String, port: UInt16, client: DaemonClusterServiceClient, timeout: Duration, splitTimeout: Bool = false,
             authorize: @escaping @Sendable () throws -> Void
         ) async throws -> DaemonClusterServiceClient.Connection {
             let deadline = ContinuousClock.now + timeout
             var refusal: any Error = NetworkHelperSocketHandoffError.refused
-            for destination in destinations {
+            for (index, destination) in destinations.enumerated() {
                 try Task.checkCancellation()
                 try authorize()
                 let remaining = ContinuousClock.now.duration(to: deadline)
@@ -28,7 +28,8 @@ struct DaemonClusterControlGateway: Sendable {
                     binding: binding, targets: [destination])
                 let request = try ClusterWorkerServiceStreamRequest(sourceNodeUUID: source, target: query, serviceName: serviceName, port: port)
                 do {
-                    return try await client.open(request, timeout: remaining, authorize: authorize)
+                    let budget = splitTimeout ? remaining / (destinations.count - index) : remaining
+                    return try await client.open(request, timeout: budget, authorize: authorize)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch {
@@ -80,10 +81,13 @@ struct DaemonClusterControlGateway: Sendable {
             }
             try requireActiveGateway(target, scope: gateway)
         case .ingressUpstream:
-            guard let ingress = target.ingress, Self.permitsIngressRoute(target, scope: ingress, manifest: manifest) else {
+            guard let ingress = target.ingress,
+                  try DaemonClusterGatewaySockets.activeDNS(
+                    project: project, id: ingress.dnsUUID, generation: ingress.generation, fence: ingress.fencingToken, store: store
+                  ) != nil,
+                  DaemonClusterGatewaySockets.permitsIngressRoute(target, scope: ingress, manifest: manifest) else {
                 throw NetworkHelperSocketHandoffError.refused
             }
-            _ = try requireActiveDNS(project: project, id: ingress.dnsUUID, generation: ingress.generation, fence: ingress.fencingToken)
         }
         let placement = try ClusterSupersededStopPlan.placementMap(current.inputs, project: project)
         let replicas = placement.replicas.filter { $0.nodeUUID == target.nodeUUID && $0.serviceName == target.serviceName }
@@ -96,53 +100,36 @@ struct DaemonClusterControlGateway: Sendable {
             return try ClusterDependencyTarget(projectUUID: project, nodeUUID: target.nodeUUID, placementID: placementID,
                 placementEpoch: replica.epoch, assignmentGeneration: destination.binding.generation)
         }
-        return Route(source: authority.controlNodeUUID, destinations: scopes, binding: destination.binding, operation: destination.operation)
-    }
-
-    static func permitsIngressRoute(
-        _ target: NetworkHelperSocketHandoffTarget, scope: NetworkHelperSocketHandoffTarget.IngressScope, manifest: HostwrightManifest
-    ) -> Bool {
-        guard let listener = manifest.ingress[scope.listenerName] else { return false }
-        return listener.routes.count(where: {
-            $0.hostname == scope.hostname && $0.pathPrefix == scope.pathPrefix && $0.protocolName == scope.protocolName
-                && $0.methods.contains(scope.method) && $0.targetService == target.serviceName && $0.targetPort == Int(target.port)
-        }) == 1
-    }
-
-    private func requireActiveDNS(project: UUID, id: UUID, generation: Int, fence: UUID) throws -> ProjectDNSStateRecord {
-        guard let dns = try store.projectDNS.load(id: id.uuidString.lowercased()), dns.projectUUID == project.uuidString.lowercased(),
-              dns.generation == Int64(generation), dns.fencingToken == fence.uuidString.lowercased(),
-              dns.lifecycleState == .available, dns.finalizerState == .active, dns.lastReadyRecordSHA256 != nil else {
-            throw NetworkHelperSocketHandoffError.refused
-        }
-        return dns
+        return Route(source: authority.controlNodeUUID,
+            destinations: DaemonClusterGatewaySockets.ingressOrder(scopes, for: target),
+            binding: destination.binding, operation: destination.operation)
     }
 
     private func requireActiveGateway(
         _ target: NetworkHelperSocketHandoffTarget, scope: NetworkHelperSocketHandoffTarget.GatewayScope
     ) throws {
-        let project = target.projectUUID.uuidString.lowercased()
-        let dns = try requireActiveDNS(project: target.projectUUID, id: scope.dnsUUID, generation: scope.generation, fence: scope.fencingToken)
-        let reservations = try store.networkPorts.loadProject(projectUUID: project).filter {
-            $0.resourceUUID == dns.id && $0.providerID == dns.providerID && $0.providerGeneration == dns.providerGeneration
-                && $0.fencingToken == dns.fencingToken && $0.lifecycleState == .active && $0.finalizerState == .active
-                && $0.bindAddress == scope.listenAddress && $0.hostPort == Int(target.port) && $0.protocolName == .tcp
+        guard let dns = try DaemonClusterGatewaySockets.activeDNS(
+            project: target.projectUUID, id: scope.dnsUUID, generation: scope.generation, fence: scope.fencingToken, store: store
+        ), try DaemonClusterGatewaySockets.hasActiveReservation(for: target, scope: scope, dns: dns, store: store) else {
+            throw NetworkHelperSocketHandoffError.refused
         }
-        guard reservations.count == 1 else { throw NetworkHelperSocketHandoffError.refused }
     }
 
-    private func forward(_ socket: NetworkHelperReceivedSocket) async throws {
+    func forward(_ socket: NetworkHelperReceivedSocket) async throws {
         let target = socket.target
         let route = try requireRoute(target)
         let authorize: @Sendable () throws -> Void = {
             guard try requireRoute(target) == route else { throw NetworkHelperSocketHandoffError.refused }
         }
         let connection = try await route.open(serviceName: target.serviceName, port: target.port,
-            client: services, timeout: .seconds(5), authorize: authorize)
+            client: services, timeout: NetworkHelperSocketHandoff.connectionBudget(for: target),
+            splitTimeout: target.socketKind == .ingressUpstream, authorize: authorize)
         defer { connection.cancel() }
         try await socket.withDescriptor { descriptor in
             let local = try DaemonClusterServiceSocket.duplicateAcceptedSocket(descriptor)
             try await store.events.withServiceTunnel(operationUUID: route.operation, nodeUUID: target.nodeUUID) {
+                try connection.check()
+                try socket.confirmIngressConnection()
                 try await connection.forward(local)
             }
         }

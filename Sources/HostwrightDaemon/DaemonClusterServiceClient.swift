@@ -53,7 +53,7 @@ struct DaemonClusterServiceClient: Sendable {
             stream.cancel()
         }
 
-        private func check() throws {
+        func check() throws {
             do { try requireCurrent() }
             catch {
                 cancel()

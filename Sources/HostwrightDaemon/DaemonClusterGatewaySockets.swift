@@ -1,10 +1,50 @@
 import Darwin
 import Foundation
 import HostwrightCore
+import HostwrightManifest
 import HostwrightNetworkHelperCore
 import HostwrightRuntime
+import HostwrightState
 
 enum DaemonClusterGatewaySockets {
+    static func ingressOrder<Replica>(_ replicas: [Replica], for target: NetworkHelperSocketHandoffTarget) -> [Replica] {
+        guard target.socketKind == .ingressUpstream, replicas.count > 1 else { return replicas }
+        let bytes = target.requestUUID.uuid
+        let seed = (UInt32(bytes.12) << 24) | (UInt32(bytes.13) << 16) | (UInt32(bytes.14) << 8) | UInt32(bytes.15)
+        let start = Int(seed) % replicas.count
+        return Array(replicas[start...]) + Array(replicas[..<start])
+    }
+
+    static func permitsIngressRoute(
+        _ target: NetworkHelperSocketHandoffTarget, scope: NetworkHelperSocketHandoffTarget.IngressScope, manifest: HostwrightManifest
+    ) -> Bool {
+        guard let listener = manifest.ingress[scope.listenerName] else { return false }
+        return listener.routes.count(where: {
+            $0.hostname == scope.hostname && $0.pathPrefix == scope.pathPrefix && $0.protocolName == scope.protocolName
+                && $0.methods.contains(scope.method) && $0.targetService == target.serviceName && $0.targetPort == Int(target.port)
+        }) == 1
+    }
+
+    static func activeDNS(project: UUID, id: UUID, generation: Int, fence: UUID, store: SQLiteStateStore) throws -> ProjectDNSStateRecord? {
+        guard let dns = try store.projectDNS.load(id: id.uuidString.lowercased()), dns.projectUUID == project.uuidString.lowercased(),
+              dns.generation == Int64(generation), dns.fencingToken == fence.uuidString.lowercased(),
+              dns.lifecycleState == .available, dns.finalizerState == .active, dns.lastReadyRecordSHA256 != nil else { return nil }
+        return dns
+    }
+
+    static func hasActiveReservation(
+        for target: NetworkHelperSocketHandoffTarget, scope: NetworkHelperSocketHandoffTarget.GatewayScope,
+        dns: ProjectDNSStateRecord, store: SQLiteStateStore
+    ) throws -> Bool {
+        let port = Int(target.port)
+        let reservations = try store.networkPorts.loadProject(projectUUID: target.projectUUID.uuidString.lowercased())
+        return reservations.count(where: {
+            $0.resourceUUID == dns.id && $0.providerID == dns.providerID && $0.providerGeneration == dns.providerGeneration
+                && $0.fencingToken == dns.fencingToken && $0.lifecycleState == .active && $0.finalizerState == .active
+                && $0.bindAddress == scope.listenAddress && $0.hostPort == port && $0.containerPort == port && $0.protocolName == .tcp
+        }) == 1
+    }
+
     static func run(
         installation: HostwrightLocalPathResolution, executable: URL,
         authorize: @escaping @Sendable (NetworkHelperSocketHandoffTarget) throws -> Void,

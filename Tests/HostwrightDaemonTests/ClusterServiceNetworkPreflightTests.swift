@@ -40,6 +40,52 @@ final class ClusterServiceNetworkPreflightTests: XCTestCase {
         }
     }
 
+    func testIngressTargetsBelowGatewayListenerRangeCanShareAPort() throws {
+        let manifest = try ManifestValidator.validated("""
+        version: 3
+        project: gateway
+        networks:
+          backend: {}
+        ingress:
+          public:
+            port: 8080
+            routes:
+              - {hostname: api.example.test, pathPrefix: /, methods: [GET], targetService: api, targetPort: 80}
+              - {hostname: web.example.test, pathPrefix: /, methods: [GET], targetService: web, targetPort: 80}
+        services:
+          api:
+            image: local/api:latest
+            resources:
+              requests: {cpus: 1, memory: 256MiB}
+              limits: {cpus: 1, memory: 256MiB}
+            networks: [backend]
+            ports: [{target: 80, protocol: tcp}]
+          web:
+            image: local/web:latest
+            resources:
+              requests: {cpus: 1, memory: 256MiB}
+              limits: {cpus: 1, memory: 256MiB}
+            networks: [backend]
+            ports: [{target: 80, protocol: tcp}]
+          observer:
+            image: local/observer:latest
+            resources:
+              requests: {cpus: 1, memory: 256MiB}
+              limits: {cpus: 1, memory: 256MiB}
+        """)
+        let control = UUID()
+        let placement = ClusterPlacementMap(projectUUID: UUID(), replicas: [
+            .init(serviceName: "api", replicaIndex: 0, nodeUUID: UUID(), epoch: 1),
+            .init(serviceName: "web", replicaIndex: 0, nodeUUID: UUID(), epoch: 1),
+            .init(serviceName: "observer", replicaIndex: 0, nodeUUID: control, epoch: 1),
+        ])
+        let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placement, controlNodeUUID: control)
+        XCTAssertNoThrow(try ClusterGatewayPlacementValidation.requireUniquePorts(manifest: manifest, graph: graph))
+        let endpoints = ClusterGatewayPlacementValidation.endpointServices(manifest: manifest, graph: graph)
+        XCTAssertEqual(endpoints.map(\.name), ["api", "web"])
+        XCTAssertTrue(endpoints.allSatisfy { $0.ports == [.init(80...80)] })
+    }
+
     func testControllerSendsActualEndpointsAndWorkerRechecksPlacement() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-endpoints-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
@@ -165,7 +211,7 @@ final class ClusterServiceNetworkPreflightTests: XCTestCase {
         }
     }
 
-    func testPreviewRejectsAmbiguousGatewayAndCrossNodeUDPBeforeDialing() async throws {
+    func testPreviewRejectsInvalidGatewayPlansBeforeDialing() async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-cluster-gateway-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -181,7 +227,8 @@ final class ClusterServiceNetworkPreflightTests: XCTestCase {
         let dispatch = DaemonClusterWorkerLifecycleDispatch(
             repository: ClusterWorkerRemovalRepository(store: store), links: DaemonClusterControlLinks()
         )
-        func preview(backendPort: Int, apiProtocol: String = "tcp") async throws {
+        func preview(backendPorts: [String], apiProtocol: String = "tcp") async throws {
+            let backendMappings = backendPorts.map { "{target: \($0), protocol: tcp}" }.joined(separator: ", ")
             let manifest = try ManifestValidator.validated("""
                 version: 3
                 project: gateway
@@ -197,7 +244,7 @@ final class ClusterServiceNetworkPreflightTests: XCTestCase {
                     resources:
                       requests: {cpus: 1, memory: 256MiB}
                       limits: {cpus: 1, memory: 256MiB}
-                    ports: [{target: \(backendPort), protocol: tcp}]
+                    ports: [\(backendMappings)]
                   observer:
                     image: local/observer:latest
                     resources:
@@ -216,11 +263,13 @@ final class ClusterServiceNetworkPreflightTests: XCTestCase {
             _ = try await dispatch.preview(offers: offers, operationUUID: UUID(), command: .up, timeoutSeconds: 30, parallelism: 1)
         }
         for (port, proto, explanation) in [
-            (8_080, "tcp", "Gateway TCP port 8080 on node \(workers[2].workerID.uuidString.lowercased()) is shared by 'api' and 'backend'."),
-            (8_081, "udp", "Service 'api' publishes UDP in a cross-node project."),
+            ("8080", "tcp", "Gateway TCP port 8080 on node \(workers[2].workerID.uuidString.lowercased()) is shared by 'api' and 'backend'."),
+            ("8081", "udp", "Service 'api' publishes UDP in a cross-node project."),
+            ("80", "tcp", "Service 'backend' publishes TCP port 80 without an ingress route. Cross-node gateway ports start at 1024."),
+            ("1023-1024", "tcp", "Service 'backend' publishes TCP port 1023 without an ingress route. Cross-node gateway ports start at 1024."),
         ] {
             do {
-                try await preview(backendPort: port, apiProtocol: proto)
+                try await preview(backendPorts: [port], apiProtocol: proto)
                 XCTFail("The invalid gateway must be refused before worker planning.")
             } catch let refusal as HostwrightDiagnostic {
                 XCTAssertEqual(refusal.code, .daemonConflict)
@@ -228,12 +277,48 @@ final class ClusterServiceNetworkPreflightTests: XCTestCase {
             }
         }
         do {
-            try await preview(backendPort: 8_081)
-            XCTFail("The valid gateway should proceed to the configured worker links.")
-        } catch let unavailable as DaemonClusterWorkerLifecycleDispatch.DispatchError {
-            let first = try XCTUnwrap(workers.map(\.workerID).min { $0.uuidString < $1.uuidString })
-            XCTAssertEqual(unavailable, .workerUnavailable(first))
+            let backendPorts = stride(from: 12_000, to: 16_096, by: 256).map { "\($0)-\($0 + 255)" }
+            try await preview(backendPorts: backendPorts)
+            XCTFail("A plan with more than 4096 gateway listeners must be refused before worker planning.")
+        } catch let refusal as HostwrightDiagnostic {
+            XCTAssertEqual(refusal.code, .daemonConflict)
+            XCTAssertEqual(refusal.message,
+                "Node \(workers[2].workerID.uuidString.lowercased()) exceeds the 4096 project listener limit.")
+        }
+        for ports in [["8081"], ["1024"]] {
+            do {
+                try await preview(backendPorts: ports)
+                XCTFail("The valid gateway should proceed to the configured worker links.")
+            } catch let unavailable as DaemonClusterWorkerLifecycleDispatch.DispatchError {
+                let first = try XCTUnwrap(workers.map(\.workerID).min { $0.uuidString < $1.uuidString })
+                XCTAssertEqual(unavailable, .workerUnavailable(first))
+            }
         }
         XCTAssertNil(try ClusterInitialUpJournal(store: store).load(project: project))
+    }
+
+    func testGatewayLimitIncludesDistinctLocalHostAccessListeners() throws {
+        let control = UUID()
+        let worker = UUID()
+        let placement = ClusterPlacementMap(projectUUID: UUID(), replicas: [
+            .init(serviceName: "api", replicaIndex: 0, nodeUUID: worker, epoch: 1),
+            .init(serviceName: "observer", replicaIndex: 0, nodeUUID: control, epoch: 1),
+        ])
+        let ranges = stride(from: 12_000, to: 16_096, by: 256).map {
+            HostwrightPublishedPort(target: .init(start: $0, end: $0 + 255))
+        }
+        let api = HostwrightService(name: "api", image: "local/api:latest", publishedPorts:
+            ranges + [.init(target: .init(start: 12_003, end: 12_007))])
+        var observer = HostwrightService(name: "observer", image: "local/observer:latest")
+        func validate(_ observer: HostwrightService) throws {
+            let manifest = HostwrightManifest(version: 3, project: "gateway", services: [api, observer])
+            let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: placement, controlNodeUUID: control)
+            try ClusterGatewayPlacementValidation.requireUniquePorts(manifest: manifest, graph: graph)
+        }
+        XCTAssertNoThrow(try validate(observer))
+        observer.hostAccess = [.init(hostname: "observer.example.test", protocolName: .udp, port: 8080)]
+        XCTAssertThrowsError(try validate(observer)) { error in
+            XCTAssertTrue(String(describing: error).contains("4096 project listener limit"), "\(error)")
+        }
     }
 }

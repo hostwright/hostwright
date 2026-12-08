@@ -9,6 +9,28 @@ enum DaemonClusterWorkerService {
         collector: ClusterAssignedReadinessCollection, requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> @Sendable (ClusterQUICStream) async throws -> Void {
         let scope = request.target
+        do {
+            guard scope.targetNodeUUID == authority.nodeUUID else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+            return try await openAuthorized(request, store: store, authority: authority, collector: collector,
+                                            requireLiveSession: requireLiveSession)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            try? ClusterWorkerAssignmentJournal(store: store).recordServiceStreamDenial(
+                binding: scope.binding, operation: scope.targetNodeUUID == authority.nodeUUID ? scope.operationUUID : nil,
+                authority: authority, requireLiveSession: requireLiveSession
+            )
+            throw error
+        }
+    }
+
+    private static func openAuthorized(
+        _ request: ClusterWorkerServiceStreamRequest, store: SQLiteStateStore, authority: ClusterWorkerAssignmentAuthority,
+        collector: ClusterAssignedReadinessCollection, requireLiveSession: @escaping @Sendable () throws -> Void
+    ) async throws -> @Sendable (ClusterQUICStream) async throws -> Void {
+        let scope = request.target
         guard scope.targets.count == 1, let target = scope.targets.first else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }

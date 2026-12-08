@@ -5,7 +5,7 @@ import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
 
-struct ControlIngressTargets: Sendable {
+struct ClusterIngressTargets: Sendable {
     private struct Route: Hashable, Sendable {
         let service: String
         let port: Int
@@ -14,7 +14,6 @@ struct ControlIngressTargets: Sendable {
     private let targets: [Route: ProjectClusterServiceTarget]
 
     init(assignment: ClusterAcceptedAssignment, ready: Set<UUID>) throws {
-        guard assignment.nodeUUID == assignment.controlNodeUUID else { throw ClusterAssignmentStateError.invalidAuthority }
         guard assignment.binding.manifestSHA256 == assignment.inputs.manifestSHA256,
               assignment.binding.placementMapSHA256 == assignment.inputs.placementMapSHA256 else {
             throw ClusterAssignmentStateError.invalidBinding
@@ -47,7 +46,7 @@ struct ControlIngressTargets: Sendable {
 extension ProjectDNSLifecycleCoordinator {
     static func buildPlan(
         preparation: LifecycleCommandPreparation, observedState: ObservedRuntimeState, inventory: RuntimeInventory,
-        gatewayBindings: [ProjectDNSHostAccessBinding] = [], ingressTargets: ControlIngressTargets?
+        gatewayBindings: [ProjectDNSHostAccessBinding] = [], ingressTargets: ClusterIngressTargets?
     ) throws -> ProjectDNSPlan {
         try ProjectDNSPlanBuilder.build(
             projectUUID: preparation.projectResourceUUID, desiredState: preparation.desiredState, observedState: observedState,

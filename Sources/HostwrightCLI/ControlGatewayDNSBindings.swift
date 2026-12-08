@@ -55,16 +55,10 @@ enum ControlGatewayDNSBindings {
             let target = ProjectClusterServiceTarget(
                 projectUUID: project, assignmentUUID: assignment, serviceName: service.name, nodeUUIDs: nodes
             )
-            var ports = Set<Int>()
-            for mapping in service.publishedPorts where mapping.protocolName == .tcp {
-                let range = mapping.containerPortRange
-                let first = max(1_024, range.lowerBound)
-                guard first <= range.upperBound else { continue }
-                guard range.upperBound - first + 1 <= 4_096 else { throw portLimit() }
-                ports.formUnion(first...range.upperBound)
-                guard ports.count <= 4_096 - bindings.count else { throw portLimit() }
-            }
-            bindings.append(contentsOf: ports.sorted().map {
+            let ranges = ClusterGatewayPlacementValidation.gatewayTCPPortRanges(for: service)
+            guard let ports = ClusterGatewayPlacementValidation.gatewayTCPPorts(in: ranges,
+                upTo: ProjectDNSHostAccessBinding.maximumBindings - bindings.count) else { throw portLimit() }
+            bindings.append(contentsOf: ports.map {
                ProjectDNSHostAccessBinding(clusterTarget: target, listenAddress: address, clientCIDR: subnet, port: $0)
             })
         }

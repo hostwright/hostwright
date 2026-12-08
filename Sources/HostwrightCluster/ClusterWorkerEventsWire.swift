@@ -51,7 +51,7 @@ enum ClusterWorkerEventsWire {
         marker.first.flatMap(Format.init(rawValue:))
     }
 
-    private struct Envelope: Codable {
+    struct Envelope: Codable {
         let request: ClusterWorkerEventsQuery
         let workerRelease: String
         let reply: ClusterWorkerEventsReply
@@ -100,11 +100,14 @@ enum ClusterWorkerEventsWire {
         guard try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
-        let envelope = try JSONDecoder().decode(Envelope.self, from: bytes)
-        guard try ControlPlaneCanonicalJSON.encode(envelope) == bytes else { throw ClusterEnrolledLinkError.invalidHandshake }
+        let envelope = try decodeReply(bytes)
         try envelope.validate(for: query)
         try authorize()
         return envelope.reply
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Envelope {
+        try ClusterCanonicalWireJSON.decode(Envelope.self, from: bytes, limit: maximumReply)
     }
 
     static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerEventsQuery {

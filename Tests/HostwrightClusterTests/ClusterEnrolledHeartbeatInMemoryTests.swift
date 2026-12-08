@@ -76,6 +76,31 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         }
     }
 
+    func testRunPreviewAndExecutionUseTheListenerHarnessDecoders() throws {
+        let request = try runRequest(HeartbeatFixture())
+        let preview = try ClusterWorkerRunPreviewRequest(clusterUUID: request.clusterUUID, nodeUUID: request.intent.nodeUUID,
+            operationUUID: request.intent.operationUUID, baseOperationUUID: request.intent.baseOperationUUID,
+            assignment: request.intent.assignment, service: request.intent.serviceName, timeoutSeconds: Int(request.intent.timeoutSeconds))
+        let planned = ClusterWorkerRunPreviewWire.Reply(requestUUID: preview.requestUUID, operationUUID: preview.operationUUID,
+            planJSON: request.planJSON)
+        let completed = ClusterWorkerRunWire.Reply(requestUUID: request.requestUUID, operationUUID: request.intent.operationUUID,
+            nodePlanSHA256: request.intent.nodePlanSHA256, receipt: nil)
+
+        let previewBytes = try ControlPlaneCanonicalJSON.encode(preview)
+        let requestBytes = try ControlPlaneCanonicalJSON.encode(request)
+        let planBytes = try ControlPlaneCanonicalJSON.encode(planned)
+        let receiptBytes = try ControlPlaneCanonicalJSON.encode(completed)
+        for bytes in [previewBytes, requestBytes, planBytes, receiptBytes] {
+            ClusterListenerDecoderHarness.evaluateWire(bytes)
+        }
+        let decodedPreview = try ClusterWorkerRunPreviewWire.decodeRequest(previewBytes)
+        let decodedRequest = try ClusterWorkerRunWire.decodeRequest(requestBytes)
+        XCTAssertEqual(decodedPreview.assignment, preview.assignment)
+        XCTAssertEqual(decodedRequest.intent, request.intent)
+        try ClusterWorkerRunPreviewWire.decodeReply(planBytes).validate(for: decodedPreview)
+        try ClusterWorkerRunWire.decodeReply(receiptBytes).validate(for: decodedRequest)
+    }
+
     func testRunReplyRejectsAnExitFromAnotherOperation() throws {
         let fixture = try HeartbeatFixture()
         let request = try runRequest(fixture)

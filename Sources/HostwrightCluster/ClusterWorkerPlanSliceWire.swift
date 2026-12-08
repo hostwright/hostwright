@@ -225,8 +225,7 @@ enum ClusterWorkerPlanSliceWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            let reply = try JSONDecoder().decode(Reply.self, from: response)
-            guard try ControlPlaneCanonicalJSON.encode(reply) == response else { throw ClusterEnrolledLinkError.invalidHandshake }
+            let reply = try decodeReply(response)
             try reply.requireMatching(request)
             switch (reply.nodePlanSHA256, reply.refusal) {
             case (let hash?, nil) where validDigest(hash): break
@@ -241,6 +240,10 @@ enum ClusterWorkerPlanSliceWire {
         }
         guard let hash = reply.nodePlanSHA256 else { throw ClusterEnrolledLinkError.invalidHandshake }
         return hash
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumResponseBytes)
     }
 
     static func decodeRequest(_ bytes: Data, isOffer: Bool) throws -> ClusterWorkerPlanSliceRequest {

@@ -88,7 +88,7 @@ enum ClusterWorkerRollingUpdatePlanWire {
         ClusterWorkerRollingUpdatePrepareRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
     ) async throws -> ClusterWorkerRollingUpdatePlan
 
-    private struct Reply: Codable {
+    struct Reply: Codable {
         let requestUUID: UUID
         let clusterOperationUUID: UUID
         let plan: ClusterWorkerRollingUpdatePlan
@@ -127,10 +127,9 @@ enum ClusterWorkerRollingUpdatePlanWire {
     ) async throws -> ClusterWorkerRollingUpdatePlan {
         guard let bytes = try await stream.receiveFrame(maximumPayloadBytes: maximumResponseBytes),
               try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let reply = try JSONDecoder().decode(Reply.self, from: bytes)
+        let reply = try decodeReply(bytes)
         guard reply.requestUUID == request.requestUUID,
-              reply.clusterOperationUUID == request.observation.clusterOperationUUID,
-              try ControlPlaneCanonicalJSON.encode(reply) == bytes else {
+              reply.clusterOperationUUID == request.observation.clusterOperationUUID else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
         try reply.plan.validate(for: request)
@@ -157,6 +156,10 @@ enum ClusterWorkerRollingUpdatePlanWire {
         } outcome: { _ in "prepared" }
         try authorize()
         return plan
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumResponseBytes)
     }
 
     static func decodePreparation(_ bytes: Data) throws -> ClusterWorkerRollingUpdatePrepareRequest {

@@ -62,13 +62,17 @@ enum ClusterWorkerGenerationWire {
                   try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            let reply = try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
+            let reply = try decodeReply(bytes)
             try reply.validate(for: request)
             try authorize()
             return reply.report
         } outcome: { $0 == nil ? "absent" : "observed" }
         try authorize()
         return report
+    }
+
+    static func decodeReply(_ bytes: Data) throws -> Reply {
+        try ClusterCanonicalWireJSON.decode(Reply.self, from: bytes, limit: maximumBytes)
     }
 
     static func decodeRequest(_ bytes: Data) throws -> ClusterWorkerGenerationRequest {

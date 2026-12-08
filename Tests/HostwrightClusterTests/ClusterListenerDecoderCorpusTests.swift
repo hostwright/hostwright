@@ -102,6 +102,26 @@ final class ClusterListenerDecoderCorpusTests: XCTestCase {
         }
     }
 
+    func testReplyCorpusUsesCanonicalBoundedProductionDecoders() throws {
+        let root = corpus.appendingPathComponent("cluster-listener-wire-v1")
+        let replies: [(String, (Data) throws -> Void)] = [
+            ("image-preparation-reply.json", { _ = try ClusterWorkerImagePullWire.decodeReply($0) }),
+            ("accepted-generation-reply.json", { _ = try ClusterWorkerGenerationWire.decodeReply($0) }),
+            ("lifecycle-plan-reply.json", { _ = try ClusterWorkerPlanSliceWire.decodeReply($0) }),
+            ("lifecycle-execution-reply.json", { _ = try ClusterWorkerExecuteSliceWire.decodeReply($0) }),
+            ("readiness-collection-reply.json", { _ = try ClusterWorkerReadinessCollectionWire.decodeReply($0) }),
+            ("worker-events-reply.json", { _ = try ClusterWorkerEventsWire.decodeReply($0) }),
+            ("rollout-planning-reply.json", { _ = try ClusterWorkerRollingUpdatePlanWire.decodeReply($0) }),
+            ("rollout-execution-reply.json", { _ = try ClusterWorkerRollingUpdateExecuteWire.decodeReply($0) }),
+        ]
+        for (name, decode) in replies {
+            let bytes = try Data(contentsOf: root.appendingPathComponent(name))
+            XCTAssertNoThrow(try decode(bytes), name)
+            XCTAssertThrowsError(try decode(bytes + Data([32])), name)
+            XCTAssertThrowsError(try decode(Data(bytes.dropLast())), name)
+        }
+    }
+
     func testDERCorpusReachesEveryDecoder() throws {
         let root = corpus.appendingPathComponent("cluster-listener-der-v1")
         func seed(_ name: String) throws -> Data { try Data(contentsOf: root.appendingPathComponent(name)) }

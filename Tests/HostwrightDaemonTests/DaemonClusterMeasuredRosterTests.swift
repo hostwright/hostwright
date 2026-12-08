@@ -1230,7 +1230,7 @@ struct MeasuredWorkerLink: Sendable {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
-        readReplicaLogs: ClusterEnrolledHeartbeat.ReplicaLogsHandler? = nil,
+        readReplicaLogs: ClusterEnrolledHeartbeat.ReplicaLogsHandler? = nil, executeReplica: ClusterEnrolledHeartbeat.ReplicaExecHandler? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
@@ -1243,7 +1243,7 @@ struct MeasuredWorkerLink: Sendable {
             workerStore: workerStore, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
             prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate, executeSlice: executeSlice,
             deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
-            readReplicaLogs: readReplicaLogs, collectEvents: collectEvents,
+            readReplicaLogs: readReplicaLogs, executeReplica: executeReplica, collectEvents: collectEvents,
             acceptedGeneration: acceptedGeneration, pressureProbe: pressureProbe,
             workerExchangeTimeout: workerExchangeTimeout, prepareImage: prepareImage, workerExecutionAudit: workerExecutionAudit
         ) { session, timeout, _, _ in
@@ -1273,7 +1273,7 @@ struct MeasuredWorkerLink: Sendable {
         deliverReadiness: (@Sendable (ClusterWorkerReadinessDelivery, ClusterSessionHandoff) async throws -> Void)? = nil,
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
-        readReplicaLogs: ClusterEnrolledHeartbeat.ReplicaLogsHandler? = nil,
+        readReplicaLogs: ClusterEnrolledHeartbeat.ReplicaLogsHandler? = nil, executeReplica: ClusterEnrolledHeartbeat.ReplicaExecHandler? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         pressureProbe: (any HostPressureProbe)? = nil, workerExchangeTimeout: Duration? = nil,
@@ -1336,7 +1336,7 @@ struct MeasuredWorkerLink: Sendable {
                     prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate,
                     executeSlice: executeSlice, executeRun: executeRun, previewRun: previewRun,
                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness, observeReplicas: observeReplicas,
-                    readReplicaLogs: readReplicaLogs, collectEvents: collectEvents,
+                    readReplicaLogs: readReplicaLogs, executeReplica: executeReplica, collectEvents: collectEvents,
                     acceptedGeneration: acceptedGeneration, prepareImage: prepareImage,
                     executionAuditRecorder: workerExecutionAudit, onOrdinaryLinkState: { state, operationUUID in
                         if recordLinkEvents {

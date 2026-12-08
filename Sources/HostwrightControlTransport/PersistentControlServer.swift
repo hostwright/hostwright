@@ -66,27 +66,6 @@ public struct PersistentControlAdmissionEvaluation: Equatable, Sendable {
   }
 }
 
-public struct PersistentControlPreparedRequest: @unchecked Sendable {
-  public typealias Execution = @Sendable (
-    ControlRequestEnvelope, ControlTransportDeadline
-  ) throws -> ControlResponseEnvelope
-
-  public let request: ControlRequestEnvelope
-  let execution: Execution?
-  let cleanup: @Sendable () -> Void
-
-  public init(
-    request: ControlRequestEnvelope,
-    execution: Execution? = nil,
-    cleanup: @escaping @Sendable () -> Void = {}
-  ) throws {
-    try request.validate()
-    self.request = request
-    self.execution = execution
-    self.cleanup = cleanup
-  }
-}
-
 public struct PersistentControlConnectionServer: Sendable {
   public typealias Handler =
     @Sendable (
@@ -765,7 +744,7 @@ public struct PersistentControlConnectionServer: Sendable {
           requestID: request.requestID,
           status: status,
           operationReference: response.operationRef,
-          responseCanonicalJSON: canonicalResponse,
+          responseCanonicalJSON: (effectivePrepared ?? prepared).retainsTerminalResponse ? canonicalResponse : nil,
           updatedAt: ISO8601DateFormatter().string(from: now())
         )
       } catch {

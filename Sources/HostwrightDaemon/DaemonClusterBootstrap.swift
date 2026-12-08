@@ -29,6 +29,8 @@ extension HostwrightDaemonControlService {
     environment.clusterProjectStatus = nil
     environment.clusterReplicaLogScope = nil
     environment.readClusterReplicaLogs = nil
+    environment.clusterReplicaExecScope = nil
+    environment.executeClusterReplica = nil
     environment.pullClusterImage = nil
     environment.previewClusterDrain = nil
     environment.confirmClusterDrain = nil
@@ -73,6 +75,8 @@ extension HostwrightDaemonControlService {
                                             controlRuntime: baseEnvironment.runtimeAdapterForProvider)
         environment.clusterReplicaLogScope = { try logs.scope($0) }
         environment.readClusterReplicaLogs = { try await logs.read($0, caller: $1) }
+        environment.clusterReplicaExecScope = { try logs.scope($0) }
+        environment.executeClusterReplica = { try await logs.execute($0, caller: $1) }
       }
       let status = DaemonClusterProjectStatus(store: store, links: links, auditRecorder: auditRecorder,
                                               controlRuntime: baseEnvironment.runtimeAdapterForProvider)

@@ -243,7 +243,7 @@ public enum CLICommand: Equatable, Sendable {
     case clusterRecoveryChange(ClusterRecoveryChange)
     case clusterWorkerEvents(ClusterWorkerEventsOptions)
     case clusterProjectStatus(ClusterProjectStatusOptions)
-    case clusterReplicaLogs(ClusterReplicaLogOptions)
+    case clusterReplicaLogs(ClusterReplicaLogOptions), clusterReplicaExec(ClusterReplicaExecOptions)
     case nodeAdd(ClusterNodeAddOptions)
     case nodeJoin(rejoin: Bool, output: CLIOutputFormat)
     case nodeRemove(ClusterNodeRemoveOptions)
@@ -372,7 +372,7 @@ public enum CLICommand: Equatable, Sendable {
         case "up", "down", "run", "start", "stop", "restart", "rm", "update":
             return .lifecycle(options: try LifecycleCLIParser.parse(arguments: arguments))
         case "exec", "attach", "copy", "export", "inspect", "stats":
-            return .interactive(options: try InteractiveCLIParser.parse(arguments: arguments))
+            return try interactiveCommand(arguments: arguments)
         case "logs":
             return try logsCommand(arguments: arguments)
         case "events":

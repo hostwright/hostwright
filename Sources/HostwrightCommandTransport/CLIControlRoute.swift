@@ -34,7 +34,7 @@ public struct CLIControlRoute: Equatable, Sendable {
     public static func classify(arguments: [String]) throws -> CLIControlRoute {
         try validateArguments(arguments)
         let command = try CLICommand.parse(arguments: arguments)
-        let output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
+        var output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
         let operation: String
         let subcommand: String
         let scope: CLIControlAuthorizationScope
@@ -50,6 +50,11 @@ public struct CLIControlRoute: Equatable, Sendable {
         case .clusterReplicaLogs:
             operation = ClusterReplicaLogOptions.operation
             subcommand = "cluster"
+            scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
+        case .clusterReplicaExec(let options):
+            operation = ClusterReplicaExecOptions.operation
+            subcommand = "cluster"
+            output = options.output
             scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
         case .clusterWorkerEvents(let options):
             operation = ClusterWorkerEventsOptions.operation
@@ -523,7 +528,8 @@ public struct CLIControlRoute: Equatable, Sendable {
              .clusterProjectStatus, .clusterReplicaLogs, .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:
             return false
         case .runtimeMigrate, .apply, .lifecycle, .cleanup, .benchmark, .extensionCheck,
-             .initManifest, .clusterInit, .clusterRecoveryChange, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata:
+             .initManifest, .clusterInit, .clusterRecoveryChange, .clusterSecretPolicy, .nodeAdd, .nodeJoin, .nodeRemove, .nodeMetadata,
+             .clusterReplicaExec:
             return true
         case .plugin(let options):
             switch options.action {

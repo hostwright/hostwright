@@ -10,6 +10,7 @@ import HostwrightReconciler
 import Synchronization
 import XCTest
 @testable import HostwrightDaemon
+@testable import HostwrightRuntime
 @testable import HostwrightState
 
 final class DaemonClusterReplicaLogsTests: XCTestCase {
@@ -245,14 +246,26 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
             let result: ClusterReplicaLogRead = placement == webID
                 ? .tail(try ClusterReplicaLogTail(lineLimit: 2, raw: "before\n{\"token\":\"test-fixture-token\"}\nservice ready\n"))
                 : .exactRedactionUnavailable
-            let entry = try DaemonClusterReplicaLogAudit(query)
+            let entry = try DaemonClusterReplicaAudit(query)
             try entry.record(.accepted, subject: authority.controlNodeUUID.uuidString.lowercased(), using: workerAudit)
             try entry.record(.init(result), subject: authority.controlNodeUUID.uuidString.lowercased(), using: workerAudit)
             if retireOperatorOnReply.withLock({ $0 }) { try retireOperator() }
             return result
         }
 
-        try await worker.withSession(workerStore: spool, readReplicaLogs: respond) { session, _ in
+        try await worker.withSession(workerStore: spool, readReplicaLogs: respond, executeReplica: { query, handoff, requireLive in
+            try requireLive()
+            XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
+            XCTAssertEqual(query.target.targets.first?.placementID.uuidString.lowercased(), webID)
+            XCTAssertEqual(query.target.binding, binding)
+            XCTAssertEqual(query.arguments, ["/bin/echo", "S7 fixture argument"])
+            let entry = try DaemonClusterReplicaAudit(query)
+            let subject = authority.controlNodeUUID.uuidString.lowercased()
+            try entry.record(.accepted, subject: subject, using: workerAudit)
+            try requireLive()
+            try entry.record(.succeeded, subject: subject, using: workerAudit)
+            return RuntimeReplicaExecResult(exitCode: 0, standardOutput: "fixture output\n", standardError: "", truncated: false)
+        }) { session, _ in
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
                 serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
             try links.register(link, repository: ClusterWorkerRemovalRepository(store: control))
@@ -334,6 +347,39 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
             XCTAssertEqual(checks.withLock { $0 }, 2)
             XCTAssertEqual(try auditRecords(workerAudit).map(\.requestID), workerEntries.map(\.requestID))
 
+            let execRoute = try CLIControlRoute.classify(arguments: ["exec", "web", "--cluster", "--project", project.uuidString,
+                "--json", "--", "/bin/echo", "S7 fixture argument"])
+            XCTAssertTrue(execRoute.mutating)
+            let execRequest = ControlRequestEnvelope(protocolRevision: .current, requestID: UUID().uuidString.lowercased(),
+                operation: execRoute.operation, timeoutMilliseconds: 5_000, body: execRoute.requestBody())
+            var execEnvironment = CLIEnvironment.live.authorizingClusterLifecycle(as: subject.identifier,
+                caller: .init(request: execRequest, actor: subject))
+            execEnvironment.clusterReplicaExecScope = { try logs.scope($0) }
+            execEnvironment.executeClusterReplica = { try await logs.execute($0, caller: $1) }
+            let exec = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: execRequest, environment: execEnvironment))
+            let decision = try rbac.authorize(subject: subject, request: exec.request, authoritativeProjectIdentifier: project.uuidString.lowercased(),
+                authoritativeResourceIdentifier: webID, at: Date())
+            XCTAssertEqual(decision.effect, .allow)
+            let execResult = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: exec))
+            XCTAssertEqual(execResult.exitCode, 0, execResult.standardError)
+            let executed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(execResult.standardOutput.utf8)) as? [String: Any])
+            XCTAssertEqual(executed["standardOutput"] as? String, "fixture output\n")
+            XCTAssertEqual((executed["operationUUID"] as? String)?.lowercased(), operation.uuidString.lowercased())
+            XCTAssertEqual((executed["placementID"] as? String)?.lowercased(), webID)
+            let execAudits = try [controllerAudit, workerAudit].map { trail in
+                let bundle = try JSONDecoder().decode(AuditExportBundle.self, from: trail.exportVerified())
+                for row in bundle.records {
+                    let bytes = try XCTUnwrap(Data(base64Encoded: row.canonicalPreimageBase64))
+                    XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("S7 fixture argument"))
+                    XCTAssertFalse(String(decoding: bytes, as: UTF8.self).contains("fixture output"))
+                }
+                return bundle.records.map(\.record).filter { $0.reasonCode.hasPrefix("cluster.exec.") }
+            }
+            XCTAssertEqual(execAudits[0].map(\.outcome), ["issued", "succeeded"])
+            XCTAssertEqual(execAudits[1].map(\.outcome), ["accepted", "succeeded"])
+            XCTAssertEqual(execAudits[0].map(\.payloadDigest), execAudits[1].map(\.payloadDigest))
+            XCTAssertEqual(execAudits[0].map(\.requestID), execAudits[1].map(\.requestID))
+
             retireOperatorOnIssue.withLock { $0 = true }
             let notDispatched = try CLIControlResultContract.result(from: CLIControlCommandExecutor.execute(prepared: prepare("web")))
             XCTAssertNotEqual(notDispatched.exitCode, 0)
@@ -353,7 +399,7 @@ final class DaemonClusterReplicaLogsTests: XCTestCase {
 
     private func auditRecords(_ audit: TamperEvidentAuditTrail) throws -> [AuditRecord] {
         let bundle = try JSONDecoder().decode(AuditExportBundle.self, from: audit.exportVerified())
-        return bundle.records.map(\.record)
+        return bundle.records.map(\.record).filter { $0.reasonCode.hasPrefix("cluster.logs.") }
     }
 }
 

@@ -676,6 +676,17 @@ enum DaemonClusterHeartbeats {
                         _ = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
                     }
                 },
+                executeReplica: { request, handoff, requireLive in
+                    let target = request.target
+                    let authority = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
+                    let collector = ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider,
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory)
+                    return try await DaemonClusterReplicaExec.workerExecute(request, authority: authority, collector: collector,
+                        store: store, audit: auditRecorder, commandRunner: DaemonClusterReplicaExec.commandRunner(environment: execution.environment)) {
+                        try requireLive()
+                        _ = try authorizeSlice(target.targetNodeUUID, target.controlRelease, handoff)
+                    }
+                },
                 collectEvents: { request, handoff, operation in
                     guard request.targetNodeUUID == credential.nodeUUID,
                           handoff.clusterID == ClusterID(uuid: credential.clusterUUID),

@@ -4,6 +4,37 @@ import XCTest
 @testable import HostwrightRuntime
 
 final class RuntimeInteractiveOperationsTests: XCTestCase {
+    func testReplicaExecUsesTheExactContainerWithoutStdinAndBoundsOutput() async throws {
+        let prefix = "token=disposable-canary\n"
+        let output = prefix + String(repeating: "é", count: RuntimeReplicaExecResult.maximumOutputBytes)
+        let runner = RecordingInteractiveProcessRunner(output: Data(output.utf8))
+        let executor = AppleContainerInteractiveExecutor(executableResolver: InteractiveExecutableResolver(), processRunner: runner)
+        let result = try await executor.executeReplicaCommand(resourceIdentifier: managedIdentifier,
+            arguments: ["/usr/bin/printf", "%s", ""], capability: snapshot(), authorize: {})
+        XCTAssertEqual(result.exitCode, 0)
+        XCTAssertTrue(result.truncated)
+        XCTAssertTrue(result.standardOutput.hasPrefix("token=[REDACTED]\n"))
+        XCTAssertFalse(result.standardOutput.contains("disposable-canary"))
+        XCTAssertLessThanOrEqual(result.standardOutput.utf8.count, RuntimeReplicaExecResult.maximumOutputBytes)
+        XCTAssertEqual(runner.arguments, ["exec", managedIdentifier, "/usr/bin/printf", "%s", ""])
+        try result.validate()
+    }
+
+    func testReplicaExecRefusesRevokedOrInvalidRequestsBeforeLaunching() async throws {
+        enum Refusal: Error { case revoked }
+        let runner = RecordingInteractiveProcessRunner(output: Data())
+        let executor = AppleContainerInteractiveExecutor(executableResolver: InteractiveExecutableResolver(), processRunner: runner)
+        do {
+            _ = try await executor.executeReplicaCommand(resourceIdentifier: managedIdentifier,
+                arguments: ["/bin/true"], capability: snapshot(), authorize: { throw Refusal.revoked })
+            XCTFail("An operator fence refusal must prevent execution.")
+        } catch Refusal.revoked {}
+        XCTAssertEqual(runner.runCount, 0)
+        XCTAssertThrowsError(try AppleContainerInteractiveExecutor.validateReplicaExecArguments(["/bin/true", "bad\0argument"]))
+        XCTAssertThrowsError(try AppleContainerInteractiveExecutor.validateReplicaExecArguments([""]))
+        XCTAssertThrowsError(try AppleContainerInteractiveExecutor.validateReplicaExecArguments([String(repeating: "x", count: 16_385)]))
+    }
+
     func testCapabilityContractFailsBeforeProcessExecution() async throws {
         let runner = RecordingInteractiveProcessRunner(
             output: Data(#"{"id":"fixture"}"#.utf8)

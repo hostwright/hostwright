@@ -5,7 +5,8 @@ import HostwrightScheduler
 
 extension DaemonClusterLifecycleCommand {
     static func makePlacement(
-        project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode]
+        project: UUID, admissions: [ManifestSchedulerAdmission], workloads: [SchedulerWorkload], candidates: [SchedulerNode],
+        missingSecretPlacementGrant: Bool = false
     ) throws -> ClusterPlacementMap {
         let candidateNodes = Set(candidates.map(\.nodeID))
         if let admission = admissions.first(where: {
@@ -18,6 +19,9 @@ extension DaemonClusterLifecycleCommand {
             let message = (["Service '\(admission.serviceName)' requires placement on the control node."] + reasons)
                 .joined(separator: " ")
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: message)
+        }
+        guard !missingSecretPlacementGrant else {
+            throw HostwrightDiagnostic(code: .secretDenied, message: "No eligible enrolled worker is authorized to receive this project's secrets.")
         }
         guard !workloads.isEmpty, !candidates.isEmpty else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "No enrolled worker is available for this project.")

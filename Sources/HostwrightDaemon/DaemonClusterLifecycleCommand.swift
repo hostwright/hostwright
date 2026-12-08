@@ -306,14 +306,13 @@ final class DaemonClusterLifecycleCommand: Sendable {
                       try policy.allowsInitialPlacement(node.nodeID, projectUUID: project, projectName: name, now: now) else { return nil }
                 return node.nodeID
             })
-            if !protectedWorkloads.isEmpty, permitted.isEmpty {
-                throw HostwrightDiagnostic(code: .secretDenied, message: "No eligible enrolled worker is authorized to receive this project's secrets.")
-            }
             let input = try DaemonClusterSecretPlacement.restrict(
                 workloads: constrained.workloads, nodes: constrained.nodes, protectedWorkloads: protectedWorkloads, allowed: permitted.contains
             )
-            let proposed = try Self.makePlacement(project: project, admissions: admissions, workloads: input.workloads,
-                                                  candidates: input.nodes)
+            let proposed = try Self.makePlacement(
+                project: project, admissions: admissions, workloads: input.workloads, candidates: input.nodes,
+                missingSecretPlacementGrant: !protectedWorkloads.isEmpty && permitted.isEmpty
+            )
             let placed = Set(proposed.replicas.map(\.nodeUUID))
             let placement = ClusterPlacementMap(projectUUID: project, replicas: proposed.replicas, nodeMetadata: input.nodes
                 .filter { placed.contains($0.nodeID) }.map { .init($0.snapshot) })

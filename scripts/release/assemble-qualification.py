@@ -19,11 +19,8 @@ def assemble(a):
         raise ValueError('input and export directories must be explicit absolute paths')
     if a.input_root.is_symlink() or not a.input_root.is_dir() or a.output.exists() or a.output.is_symlink():
         raise ValueError('unsafe input root or existing export')
-    actual = staged.inventory(a.stage, a.commit, a.version, a.run, a.attempt)
     inventory_path = a.stage / 'stage-inventory.json'
-    inventory_hash = staged.digest(inventory_path)
-    if staged.load(inventory_path, expected_sha256=inventory_hash) != actual:
-        raise ValueError('staged inventory changed')
+    actual, inventory_hash = staged.verified_inventory(a.stage, a.commit, a.version, a.run, a.attempt)
     source_binding = staged.source_stage.verify_contract(a.stage, a.commit, a.version)
     if source_binding != actual['correspondingSource']:
         raise ValueError('independent source verification differs from staged inventory')

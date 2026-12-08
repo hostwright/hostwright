@@ -87,11 +87,8 @@ def arguments():
     return p.parse_args()
 
 def accept(a):
-    actual = staged.inventory(a.stage, a.commit, a.version, a.run, a.attempt)
     inventory_path = a.stage / 'stage-inventory.json'
-    inventory_hash = staged.digest(inventory_path)
-    if staged.load(inventory_path, expected_sha256=inventory_hash) != actual:
-        raise ValueError('staged inventory changed')
+    actual, inventory_hash = staged.verified_inventory(a.stage, a.commit, a.version, a.run, a.attempt)
     independently_verified_source=staged.source_stage.verify_contract(a.stage,a.commit,a.version)
     if independently_verified_source!=actual['correspondingSource']:
         raise ValueError('independent source verification differs from staged inventory')

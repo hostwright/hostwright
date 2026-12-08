@@ -2,6 +2,8 @@
 """Reject recording runtime markers in a Mach-O binary or release archive."""
 
 import argparse
+import hashlib
+import json
 from pathlib import Path
 import re
 import shutil
@@ -9,6 +11,7 @@ import stat
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from typing import BinaryIO
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 
@@ -47,13 +50,20 @@ def scan(binary: Path) -> list[str]:
     return findings
 
 
+def digest(source: BinaryIO) -> str:
+    source.seek(0)
+    checksum = hashlib.sha256()
+    for block in iter(lambda: source.read(1024 * 1024), b""):
+        checksum.update(block)
+    return checksum.hexdigest()
 
-def scan_archive(archive: Path, artifact_id: str) -> tuple[int, list[str]]:
+
+def scan_archive(archive: Path | BinaryIO, artifact_id: str) -> tuple[int, list[str], str]:
     daemon = artifact_id + "/bin/hostwrightd"
     scanned = 0
     findings = []
     seen = set()
-    daemon_scanned = False
+    daemon_digest = None
     with ZipFile(archive) as package, TemporaryDirectory(prefix="hostwright-test-runtime-archive-") as directory:
         binary = Path(directory) / "payload"
         for member in package.infolist():
@@ -71,11 +81,28 @@ def scan_archive(archive: Path, artifact_id: str) -> tuple[int, list[str]]:
                     destination.write(magic)
                     shutil.copyfileobj(source, destination)
             scanned += 1
-            daemon_scanned |= member.filename == daemon
+            if member.filename == daemon:
+                with binary.open("rb") as payload:
+                    daemon_digest = digest(payload)
             findings.extend(f"{member.filename}: {marker}" for marker in scan(binary))
-    if not daemon_scanned:
+    if daemon_digest is None:
         raise ValueError("archive does not contain a regular Mach-O daemon at the declared artifact path")
-    return scanned, findings
+    return scanned, findings, daemon_digest
+
+
+def scan_release_archive(archive: Path, artifact_id: str, expected_sha256: str | None) -> dict:
+    with archive.open("rb") as source:
+        before = digest(source)
+        if expected_sha256 is not None and before != expected_sha256:
+            raise ValueError("archive SHA-256 differs from the verified release manifest")
+        source.seek(0)
+        checked, findings, daemon_digest = scan_archive(source, artifact_id)
+        if digest(source) != before:
+            raise ValueError("archive SHA-256 changed during the recording runtime scan")
+    return {"schemaVersion": 1, "kind": "hostwright-test-runtime-artifact-scan", "artifactID": artifact_id,
+            "archiveSHA256": before, "daemonSHA256": daemon_digest, "machOFiles": checked,
+            "status": "failed" if findings else "passed",
+            "findings": findings}
 
 
 def self_test() -> None:
@@ -107,13 +134,27 @@ def self_test() -> None:
             package.write(Path(directory) / LITERAL_MARKERS[0], "sidecar/hostwright-control")
             package.writestr("fixture/share/plain.txt", "a regular data file")
         expected = [f"{path}/hostwright-control: {LITERAL_MARKERS[0]}" for path in ("fixture/bin", "sidecar")]
-        if scan_archive(archive, "fixture") != (3, expected):
+        daemon_digest = hashlib.sha256((Path(directory) / "clean").read_bytes()).hexdigest()
+        if scan_archive(archive, "fixture") != (3, expected, daemon_digest):
             raise ValueError("archive fixture did not identify both recording companions")
         with ZipFile(archive, "w") as package:
             package.write(Path(directory) / "clean", "fixture/bin/hostwrightd")
             package.write(Path(directory) / "clean", "fixture/bin/hostwright-control")
-        if scan_archive(archive, "fixture") != (2, []):
+        if scan_archive(archive, "fixture") != (2, [], daemon_digest):
             raise ValueError("archive fixture rejected a clean release")
+        checksum = hashlib.sha256(archive.read_bytes()).hexdigest()
+        report = scan_release_archive(archive, "fixture", checksum)
+        if report != {"schemaVersion": 1, "kind": "hostwright-test-runtime-artifact-scan", "artifactID": "fixture",
+                      "archiveSHA256": checksum, "daemonSHA256": daemon_digest,
+                      "machOFiles": 2, "status": "passed", "findings": []}:
+            raise ValueError("archive scan receipt did not describe the exact clean fixture")
+        try:
+            scan_release_archive(archive, "fixture", "0" * 64)
+        except ValueError as error:
+            if "differs from the verified release manifest" not in str(error):
+                raise
+        else:
+            raise ValueError("archive scan accepted a different release digest")
         for file_type in (stat.S_IFREG, stat.S_IFLNK, stat.S_IFIFO):
             with ZipFile(archive, "w") as package:
                 member = ZipInfo("fixture/bin/hostwrightd")
@@ -138,19 +179,24 @@ def main() -> int:
     mode.add_argument("--self-test", action="store_true")
     mode.add_argument("--archive", type=Path)
     parser.add_argument("--artifact-id")
+    parser.add_argument("--expected-sha256")
+    parser.add_argument("--json", action="store_true")
     args = parser.parse_args()
     if args.archive is not None:
         if not args.artifact_id or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._+-]*", args.artifact_id):
             parser.error("--archive requires the release manifest's --artifact-id")
-    elif args.artifact_id is not None:
-        parser.error("--artifact-id requires --archive")
+        if args.expected_sha256 is not None and not re.fullmatch(r"[0-9a-f]{64}", args.expected_sha256):
+            parser.error("--expected-sha256 must contain 64 lowercase hexadecimal digits")
+    elif args.artifact_id is not None or args.expected_sha256 is not None or args.json:
+        parser.error("--artifact-id, --expected-sha256 and --json require --archive")
 
     try:
         if args.self_test:
             self_test()
             return 0
         if args.archive is not None:
-            checked, findings = scan_archive(args.archive, args.artifact_id)
+            report = scan_release_archive(args.archive, args.artifact_id, args.expected_sha256)
+            checked, findings = report["machOFiles"], report["findings"]
         else:
             checked, findings = 1, scan(args.binary)
     except subprocess.CalledProcessError as error:
@@ -162,6 +208,9 @@ def main() -> int:
         return 1
 
     artifact = args.archive if args.archive is not None else args.binary
+    if args.json:
+        print(json.dumps(report, sort_keys=True))
+        return 1 if findings else 0
     if findings:
         print(f"test-runtime artifact check failed for {artifact}: found {', '.join(findings)}", file=sys.stderr)
         return 1

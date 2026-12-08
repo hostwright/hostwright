@@ -23,6 +23,7 @@ extension HostwrightDaemonControlService {
     ) : nil
     environment.clusterRecoveryStatus = nil
     environment.clusterRecoveryChange = nil
+    environment.runClusterCleanup = nil
     environment.runClusterLifecycle = nil
     environment.clusterWorkerEvents = nil
     environment.clusterProjectStatus = nil
@@ -53,6 +54,9 @@ extension HostwrightDaemonControlService {
           authorize: authorization.imagePullFence(options, worker: worker, caller: caller))
       }
       environment.clusterNodeRoster = ClusterNodeRepository(store: store)
+      environment.runClusterCleanup = { request, caller in
+        try await lifecycle.runCleanup(request, caller: caller)
+      }
       environment.runClusterLifecycle = { options, manifest, subject, caller in
         try await lifecycle.run(options, text: manifest, subject: subject, caller: caller)
       }
@@ -84,7 +88,6 @@ extension HostwrightDaemonControlService {
         let operatorFence = try authorization.drainFence(project: project, node: node, digest: digest, caller: caller)
         return try await drain.confirm(project: project, node: node, digest: digest, output: output, operatorFence: operatorFence)
       }
-      let endpoints = ClusterWorkerEndpointRepository(store: store)
       environment.clusterWorkerRemovals = removals
       let invitations = ClusterEnrollmentRepository(store: store)
       environment.rejoinWorkerUUID = { try invitations.workerUUID(named: $0) }
@@ -101,13 +104,11 @@ extension HostwrightDaemonControlService {
       environment.clusterRecoveryStatus = ClusterRestoreRecoveryStatusRepository(store: store)
       let recovery = DaemonClusterRecoveryChanges(store: store, enrollment: enrollment)
       environment.clusterRecoveryChange = { try recovery.apply($0) }
+      let removalDelivery = DaemonClusterRemovalDelivery(store: store, links: links, enrollment: enrollment, auditRecorder: auditRecorder)
       environment.revokeClusterWorker = { node, authority, operation in
         try Task.checkCancellation()
         let (intent, link) = try links.revoke(node, authority: authority, operation: operation, repository: removals)
-        if let link, (try? await link.session.removeWorker(intent, timeout: .seconds(4), recorder: auditRecorder)) != nil { return intent }
-        try? await DaemonClusterHeartbeats.deliverRevokedRemoval(
-          intent, enrollment: enrollment, repository: removals, endpoints: endpoints, auditRecorder: auditRecorder
-        )
+        try? await removalDelivery.deliver(intent, on: link)
         return intent
       }
       environment.initializeCluster = {
@@ -136,6 +137,7 @@ extension HostwrightDaemonControlService {
           tasks.addTask { await DaemonClusterEnrollment.poll(control, auditRecorder: auditRecorder) }
           if let lifecycle { tasks.addTask { await lifecycle.runRecovery() } }
           tasks.addTask { await DaemonClusterRemoteEvents(store: store, links: links, auditRecorder: auditRecorder).run() }
+          tasks.addTask { await DaemonClusterRemovalDelivery(store: store, links: links, enrollment: control, auditRecorder: auditRecorder).run() }
           tasks.addTask {
             await DaemonClusterHeartbeats.control(store: store, enrollment: control, links: links, rotationAuthority: rotation,
                                                  auditRecorder: auditRecorder)

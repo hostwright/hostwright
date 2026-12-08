@@ -7,6 +7,7 @@ import XCTest
 import HostwrightClusterTestSupport
 import HostwrightControlPlane
 import HostwrightCore
+import HostwrightRuntime
 import HostwrightScheduler
 import HostwrightState
 
@@ -73,6 +74,112 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         XCTAssertThrowsError(try reply.requireMatching(request)) {
             XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
         }
+    }
+
+    func testRunReplyRejectsAnExitFromAnotherOperation() throws {
+        let fixture = try HeartbeatFixture()
+        let request = try runRequest(fixture)
+        let unrelated = ClusterWorkerRunJournal.Receipt(exit: .init(runtimeInstanceID: UUID().uuidString.lowercased(),
+            initExit: .init(operationID: UUID().uuidString.lowercased(), exitCode: 0)),
+            absenceSHA256: String(repeating: "e", count: 64), finishedAtMilliseconds: 1)
+        let reply = ClusterWorkerRunWire.Reply(requestUUID: request.requestUUID, operationUUID: request.intent.operationUUID,
+            nodePlanSHA256: request.intent.nodePlanSHA256, receipt: unrelated)
+        XCTAssertThrowsError(try reply.validate(for: request)) {
+            XCTAssertEqual($0 as? ClusterEnrolledLinkError, .invalidHandshake)
+        }
+    }
+
+    func testWorkerRunRetriesOverAReconnectedAuthenticatedLink() async throws {
+        let fixture = try HeartbeatFixture()
+        let request = try runRequest(fixture)
+        let exit = RuntimeExitedInstance(runtimeInstanceID: UUID().uuidString.lowercased(),
+            initExit: .init(operationID: request.intent.operationUUID.uuidString.lowercased(), exitCode: 7))
+        let receipt = ClusterWorkerRunJournal.Receipt(exit: exit, absenceSHA256: String(repeating: "e", count: 64), finishedAtMilliseconds: 1)
+        let attempts = RunLinkAttempts()
+        let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: fixture.worker)
+        do {
+            do {
+                _ = try await exchangeRun(request, fixture: fixture, listener: listener, port: port, attempts: attempts, receipt: receipt)
+                XCTFail("The retired link returned a receipt.")
+            } catch {}
+            let retry = try ClusterWorkerRunRequest(clusterUUID: request.clusterUUID, intent: request.intent, planJSON: request.planJSON)
+            XCTAssertNotEqual(retry.requestUUID, request.requestUUID)
+            let recovered = try await exchangeRun(retry, fixture: fixture, listener: listener, port: port, attempts: attempts, receipt: receipt)
+            XCTAssertEqual(recovered, receipt)
+            let received = await attempts.requests
+            XCTAssertEqual(received, [request.requestUUID, retry.requestUUID])
+        } catch {
+            await listener.shutdown()
+            throw error
+        }
+        await listener.shutdown()
+    }
+
+    private func exchangeRun(
+        _ request: ClusterWorkerRunRequest, fixture: HeartbeatFixture, listener: ClusterQUICListener, port: UInt16,
+        attempts: RunLinkAttempts, receipt: ClusterWorkerRunJournal.Receipt
+    ) async throws -> ClusterWorkerRunJournal.Receipt? {
+        let timeout = self.timeout
+        async let accepted = withQUICTimeout(timeout) {
+            var arrivals = listener.links.makeAsyncIterator()
+            let next = await arrivals.next()
+            return try XCTUnwrap(next)
+        }
+        let control = try await ClusterQUICLink.connect(host: "127.0.0.1", port: port, adapter: fixture.control)
+        defer { control.cancel() }
+        let worker = try await accepted
+        guard case .client(let peer) = worker.authenticatedPeer else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let epoch = ClusterMembershipEpoch(2)
+        let report = fixture.report
+        let server = Task {
+            try await ClusterEnrolledHeartbeat.serve(on: worker, timeout: timeout, authorityForEpoch: { proposed in
+                guard proposed == epoch else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                return try ClusterSessionAuthority(clusterID: peer.peer.identity.clusterID, nodeID: peer.peer.identity.nodeID,
+                    membershipEpoch: proposed, credentials: ClusterSessionCredentialCatalog([peer.sessionCredential]),
+                    credentialGenerationAuthorizer: ExactControlCredential(peer: peer.peer))
+            }, sample: { report }, executeRun: { received, _, requireLive in
+                try requireLive()
+                guard received.intent == request.intent, received.planJSON == request.planJSON else {
+                    throw ClusterEnrolledLinkError.invalidHandshake
+                }
+                if await attempts.isFirst(received.requestUUID) { worker.cancel() }
+                return receipt
+            }, previewRun: { received, _, requireLive in
+                try requireLive()
+                guard received.operationUUID == request.intent.operationUUID,
+                      received.assignment == request.intent.assignment,
+                      received.service == request.intent.serviceName else { throw ClusterEnrolledLinkError.invalidHandshake }
+                return request.planJSON
+            })
+        }
+        defer { worker.cancel(); server.cancel() }
+        let session = try await ClusterEnrolledHeartbeat.establishControl(
+            on: control, controlIdentity: fixture.control.localIdentity, membershipEpoch: epoch, timeout: timeout)
+        defer { session.cancel() }
+        let preview = try ClusterWorkerRunPreviewRequest(clusterUUID: request.clusterUUID, nodeUUID: request.intent.nodeUUID,
+            operationUUID: request.intent.operationUUID, baseOperationUUID: request.intent.baseOperationUUID,
+            assignment: request.intent.assignment, service: request.intent.serviceName, timeoutSeconds: Int(request.intent.timeoutSeconds))
+        let plan = try await session.previewRun(preview, timeout: timeout, authorize: {})
+        XCTAssertEqual(plan, request.planJSON)
+        return try await session.executeRun(request, timeout: timeout, authorize: {})
+    }
+
+    private func runRequest(_ fixture: HeartbeatFixture) throws -> ClusterWorkerRunRequest {
+        let project = UUID()
+        let operation = UUID()
+        let digest = String(repeating: "a", count: 64)
+        let binding = try ClusterAssignmentBinding(assignmentUUID: UUID(), projectUUID: project, generation: 1, fencingToken: UUID(),
+            manifestSHA256: digest, placementMapSHA256: digest, nodePlanSHA256: digest)
+        let ownership = RuntimeInventoryOwnershipEvidence(resourceUUID: ClusterWorkerRunIntent.resourceUUID(operationUUID: operation),
+            projectUUID: project.uuidString.lowercased(), resourceGeneration: 1, projectGeneration: 1,
+            providerID: .appleContainerization, providerGeneration: 1, fencingToken: ClusterWorkerRunIntent.fencingToken(operationUUID: operation))
+        let intent = try ClusterWorkerRunIntent(operationUUID: operation, baseOperationUUID: UUID(), assignment: binding,
+            nodeUUID: fixture.report.capacity.nodeID, projectName: "demo", serviceName: "api", ownership: ownership, nodePlanSHA256: digest,
+            capabilitySHA256: digest, imageDescriptorDigest: "sha256:" + digest, confirmationSHA256: String(repeating: "b", count: 64),
+            subjectID: "test-operator", timeoutSeconds: 10,
+            dispatchDeadlineMilliseconds: Int64(Date().addingTimeInterval(30).timeIntervalSince1970 * 1_000))
+        let cluster = try XCTUnwrap(UUID(uuidString: fixture.control.clusterID.rawValue))
+        return try ClusterWorkerRunRequest(clusterUUID: cluster, intent: intent, planJSON: "{}")
     }
 
     func testPinnedNativeLinkAuthenticatesChallengeAndReturnsWorkerCapacity() async throws {
@@ -485,6 +592,15 @@ private struct ExactControlCredential: ClusterSessionCredentialGenerationAuthori
     func permits(_ credential: ClusterSessionCredential, nowMilliseconds: UInt64) throws -> Bool {
         try credential == peer.sessionCredential()
             && peer.notValidBeforeMilliseconds <= nowMilliseconds && nowMilliseconds < peer.notValidAfterMilliseconds
+    }
+}
+
+private actor RunLinkAttempts {
+    private(set) var requests: [UUID] = []
+
+    func isFirst(_ request: UUID) -> Bool {
+        requests.append(request)
+        return requests.count == 1
     }
 }
 

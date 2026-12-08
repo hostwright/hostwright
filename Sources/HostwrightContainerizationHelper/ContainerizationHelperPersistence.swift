@@ -59,6 +59,7 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
     var hasStartedInstance: Bool?
     var startOperationID: String?
     var initExit: RuntimeInventoryInitExit?
+    var runTimeoutSeconds: Int64?
     var phase: ContainerizationHelperPersistedPhase
     var failureCategory: String?
 
@@ -143,6 +144,11 @@ final class ContainerizationHelperStateStore: @unchecked Sendable {
     private static func validMutationHistory(_ record: ContainerizationHelperPersistedRecord) -> Bool {
         guard record.mutationContext.validationIssue == nil,
               record.startOperationID.map(RuntimeInventoryInitExit.isValidOperationID) ?? true else { return false }
+        if let timeout = record.runTimeoutSeconds {
+            guard ContainerizationHelperRunPayload.timeoutRange.contains(timeout), record.hasStartedInstance == true else {
+                return false
+            }
+        }
         if let exit = record.initExit {
             guard let instance = record.runtimeInstanceID, record.phase == .stopped, record.hasStartedInstance == true,
                   exit.operationID == record.startOperationID,
@@ -228,11 +234,38 @@ final class ContainerizationHelperStateStore: @unchecked Sendable {
             throw ContainerizationHelperPersistenceError.inputTooLarge
         }
 
-        let finalURL = recordURL(for: record.resourceIdentifier)
+        try saveAtomically(data, at: recordURL(for: record.resourceIdentifier), afterRename: afterRecordRename)
+    }
+
+    func recordRunCreateDeadline(_ deadline: Int64) throws {
+        guard deadline > 0 else { throw ContainerizationHelperPersistenceError.invalidRecord }
+        if deadline <= (try runCreateDeadline()) { return try syncDirectory(rootURL) }
+        try saveAtomically(Data(String(deadline).utf8), at: runCreateDeadlineURL)
+    }
+
+    func runCreateDeadline() throws -> Int64 {
+        let url = runCreateDeadlineURL
+        var metadata = stat()
+        if lstat(url.path, &metadata) != 0 {
+            guard errno == ENOENT else { throw ContainerizationHelperPersistenceError.operationFailed }
+            return 0
+        }
+        let size = try Self.requirePrivateRegularFile(url).st_size
+        guard (1...19).contains(size),
+              let deadline = Int64(String(decoding: try Data(contentsOf: url), as: UTF8.self)), deadline > 0 else {
+            throw ContainerizationHelperPersistenceError.invalidRecord
+        }
+        return deadline
+    }
+
+    private var runCreateDeadlineURL: URL { rootURL.appendingPathComponent("run-create-deadline", isDirectory: false) }
+
+    private func saveAtomically(_ data: Data, at finalURL: URL, afterRename: () throws -> Void = {}) throws {
+        let directory = finalURL.deletingLastPathComponent()
         if FileManager.default.fileExists(atPath: finalURL.path) {
             _ = try Self.requirePrivateRegularFile(finalURL)
         }
-        let temporaryURL = recordsURL.appendingPathComponent(
+        let temporaryURL = directory.appendingPathComponent(
             ".write-\(UUID().uuidString.lowercased())",
             isDirectory: false
         )
@@ -257,8 +290,8 @@ final class ContainerizationHelperStateStore: @unchecked Sendable {
             throw ContainerizationHelperPersistenceError.operationFailed
         }
         removeTemporary = false
-        try afterRecordRename()
-        try syncDirectory(recordsURL)
+        try afterRename()
+        try syncDirectory(directory)
     }
 
     func removeRecord(resourceIdentifier: String) throws {

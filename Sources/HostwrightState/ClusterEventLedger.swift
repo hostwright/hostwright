@@ -86,7 +86,7 @@ extension EventLedger {
                 AND saga.checkpoint = 'verified'
                 AND membership.singleton = 1 AND inputs.node_uuid = ? AND inputs.accepted_release = ?
                 AND (
-                    (saga.planned_action_type IN ('up', 'down') AND inputs.superseded_stop_plan_json IS NULL)
+                    (saga.planned_action_type IN ('up', 'start', 'down', 'stop') AND inputs.superseded_stop_plan_json IS NULL)
                     OR (saga.planned_action_type = 'stop'
                         AND json_extract(inputs.superseded_stop_plan_json, '$.groupID') = saga.id)
                 )

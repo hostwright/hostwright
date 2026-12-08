@@ -111,14 +111,38 @@ package struct ClusterDependencyFactRepository: Sendable {
     package func recordControlDown(
         target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?, assignment: ClusterAcceptedAssignment,
         predecessor: ClusterAssignmentBinding, previousOperation: UUID, schedule: ClusterDownReplicaSchedule,
-        observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority
+        observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority, kind: ClusterInitialUpJournal.TeardownKind = .down
     ) throws -> ClusterDependencyFact {
         guard assignment.nodeUUID == authority.controlNodeUUID, assignment.controlNodeUUID == authority.controlNodeUUID,
               state == .stopped || state == .unavailable else { throw ClusterDependencyFactError.unauthorizedSource }
         return try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
             guard try ClusterInitialUpJournal.requireControlTeardownSource(assignment.binding, operation: assignment.clusterOperationUUID,
                 predecessor: predecessor, previousOperation: previousOperation, placements: [target.placementID], schedule: schedule,
-                authority: authority, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+                authority: authority, kind: kind, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+        }
+    }
+
+    package func recordControlStart(
+        target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?, assignment: ClusterAcceptedAssignment,
+        plan: ClusterInitialUpJournal.RetainedStartPlan, schedule: ClusterDownReplicaSchedule,
+        observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority
+    ) throws -> ClusterDependencyFact {
+        guard [.unavailable, .started, .ready, .completed].contains(state) else { throw ClusterDependencyFactError.unauthorizedSource }
+        return try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
+            guard try ClusterInitialUpJournal.requireControlStart(plan, binding: assignment.binding,
+                schedule: schedule, authority: authority, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
+        }
+    }
+
+    package func recordControlRemoval(
+        target: ClusterDependencyTarget, state: ClusterDependencyState, resourceUUID: UUID?, assignment: ClusterAcceptedAssignment,
+        plan: ClusterInitialUpJournal.RemovalPlan, schedule: ClusterDownReplicaSchedule,
+        observedAt: Date, now: Date, authority: ClusterWorkerRemovalAuthority
+    ) throws -> ClusterDependencyFact {
+        guard state == .removed || state == .unavailable else { throw ClusterDependencyFactError.unauthorizedSource }
+        return try recordLocal(target: target, state: state, resourceUUID: resourceUUID, assignment: assignment, observedAt: observedAt, now: now) {
+            guard try ClusterInitialUpJournal.requireControlRemoval(plan, binding: assignment.binding,
+                schedule: schedule, authority: authority, on: $0) == assignment else { throw ClusterAssignmentStateError.staleAssignment }
         }
     }
 

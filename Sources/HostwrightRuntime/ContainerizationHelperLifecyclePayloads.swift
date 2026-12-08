@@ -23,6 +23,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
     public let networks: [RuntimeDesiredNetworkAttachment]
     public let cpuCount: Int?
     public let memoryBytes: UInt64?
+    public let runDispatchDeadlineMilliseconds: Int64?
     public let networkPolicy: HostwrightServiceNetworkPolicy?
 
     public init(
@@ -37,7 +38,8 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         networks: [RuntimeDesiredNetworkAttachment] = [],
         cpuCount: Int? = nil,
         memoryBytes: UInt64? = nil,
-        networkPolicy: HostwrightServiceNetworkPolicy? = nil
+        networkPolicy: HostwrightServiceNetworkPolicy? = nil,
+        runDispatchDeadlineMilliseconds: Int64? = nil
     ) {
         self.resourceIdentifier = resourceIdentifier
         self.resourceUUID = resourceUUID
@@ -51,6 +53,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         self.cpuCount = cpuCount
         self.memoryBytes = memoryBytes
         self.networkPolicy = networkPolicy
+        self.runDispatchDeadlineMilliseconds = runDispatchDeadlineMilliseconds
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -66,6 +69,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         case cpuCount
         case memoryBytes
         case networkPolicy
+        case runDispatchDeadlineMilliseconds
     }
 
     public init(from decoder: Decoder) throws {
@@ -102,7 +106,8 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
             networkPolicy: try values.decodeIfPresent(
                 HostwrightServiceNetworkPolicy.self,
                 forKey: .networkPolicy
-            )
+            ),
+            runDispatchDeadlineMilliseconds: try values.decodeIfPresent(Int64.self, forKey: .runDispatchDeadlineMilliseconds)
         )
     }
 
@@ -122,6 +127,17 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
             try values.encode(networks, forKey: .networks)
         }
         try values.encodeIfPresent(networkPolicy, forKey: .networkPolicy)
+        try values.encodeIfPresent(runDispatchDeadlineMilliseconds, forKey: .runDispatchDeadlineMilliseconds)
+    }
+}
+
+public struct ContainerizationHelperRunCreateObservation: Codable, Equatable, Sendable {
+    public let resourceIdentifier: String
+    public let dispatchDeadlineMilliseconds: Int64
+
+    public init(resourceIdentifier: String, dispatchDeadlineMilliseconds: Int64) {
+        self.resourceIdentifier = resourceIdentifier
+        self.dispatchDeadlineMilliseconds = dispatchDeadlineMilliseconds
     }
 }
 

@@ -476,11 +476,11 @@ enum LifecycleImageLockBinder {
     }
 
     static func withLock(
-        _ service: DesiredRuntimeService,
-        lock: RuntimeImageDigestLock
+        _ service: DesiredRuntimeService, lock: RuntimeImageDigestLock,
+        identity: RuntimeServiceIdentity? = nil, dependencies: [RuntimeServiceDependency]? = nil
     ) -> DesiredRuntimeService {
         DesiredRuntimeService(
-            identity: service.identity,
+            identity: identity ?? service.identity,
             logicalServiceName: service.logicalServiceName,
             replicaIndex: service.replicaIndex,
             image: lock.resolvedReference,
@@ -495,7 +495,7 @@ enum LifecycleImageLockBinder {
             entrypoint: service.entrypoint,
             command: service.command,
             initProcess: service.initProcess,
-            dependencies: service.dependencies,
+            dependencies: dependencies ?? service.dependencies,
             environment: service.environment,
             labels: service.labels,
             ports: service.ports,
@@ -1098,8 +1098,8 @@ public struct LifecycleCommandPlanCompiler: Sendable {
 
     static func assignedMode(_ command: LifecycleCommandKind) throws -> MultiServiceReconciliationMode {
         switch command {
-        case .up, .update: return .up
-        case .down: return .down
+        case .up, .update, .start: return .up
+        case .down, .stop: return .down
         case .rm: return .remove
         default: throw LifecycleCommandRunnerError.invalidInput("This command has no assigned lifecycle planner.")
         }

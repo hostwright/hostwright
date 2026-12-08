@@ -157,6 +157,10 @@ final class DaemonClusterLifecycleCommand: Sendable {
     private let placementPressureProbe: (any HostPressureProbe)?
     private let controlReadiness: ClusterAssignedLiveReadiness
     private let teardown: DaemonClusterDownCommand
+    private let removal: DaemonClusterRemoveCommand
+    private let starting: DaemonClusterStartCommand
+    private let restarting: DaemonClusterRestartCommand
+    private let running: DaemonClusterRunCommand
     private let pending = Mutex(PendingPreviews())
 
     init(
@@ -175,15 +179,40 @@ final class DaemonClusterLifecycleCommand: Sendable {
         dispatch = DaemonClusterWorkerLifecycleDispatch(
             repository: ClusterWorkerRemovalRepository(store: store), links: links, imageTrustStore: store, auditRecorder: auditRecorder
         )
-        teardown = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization,
+        let teardownCommand = DaemonClusterDownCommand(store: store, dispatch: dispatch, authorization: authorization,
+            controlEnvironment: controlEnvironment)
+        teardown = teardownCommand
+        removal = DaemonClusterRemoveCommand(store: store, dispatch: dispatch, authorization: authorization,
                                             controlEnvironment: controlEnvironment)
+        let startCommand = DaemonClusterStartCommand(store: store, dispatch: dispatch, authorization: authorization,
+            controlEnvironment: controlEnvironment)
+        starting = startCommand
+        restarting = DaemonClusterRestartCommand(store: store, dispatch: dispatch, authorization: authorization,
+            teardown: teardownCommand, starting: startCommand)
+        running = DaemonClusterRunCommand(store: store, dispatch: dispatch, authorization: authorization, controlEnvironment: controlEnvironment)
+    }
+
+    func runCleanup(_ request: ClusterCleanupRequest, caller: ClusterLifecycleCaller) async throws -> CLIRunResult? {
+        try await removal.runCleanup(request, caller: caller)
     }
 
     func run(
         _ options: LifecycleCLIOptions, text: String, subject: String, caller: ClusterLifecycleCaller? = nil
     ) async throws -> CLIRunResult {
-        if options.command == .down {
+        if options.command == .down || options.command == .stop {
             return try await teardown.run(options, text: text, subject: subject, caller: caller)
+        }
+        if options.command == .rm {
+            return try await removal.run(options, text: text, subject: subject, caller: caller)
+        }
+        if options.command == .start {
+            return try await starting.run(options, text: text, subject: subject, caller: caller)
+        }
+        if options.command == .restart {
+            return try await restarting.run(options, text: text, subject: subject, caller: caller)
+        }
+        if options.command == .run {
+            return try await running.run(options, text: text, subject: subject, caller: caller)
         }
         if options.command == .update {
             let manifest = try ManifestValidator.validated(text)

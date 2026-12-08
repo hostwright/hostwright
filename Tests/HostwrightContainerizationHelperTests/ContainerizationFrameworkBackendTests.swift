@@ -5,6 +5,7 @@ import Foundation
 import HostwrightCore
 import HostwrightNetworking
 import HostwrightRuntime
+import Synchronization
 import XCTest
 
 @testable import HostwrightContainerizationHelper
@@ -96,6 +97,25 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         XCTAssertNotEqual(record.allocationVerified, true)
         let operations = await driver.operations()
         XCTAssertEqual(operations, ["resolve", "create", "stop"])
+        let instance = try XCTUnwrap(record.runtimeInstanceID.flatMap(UUID.init(uuidString:)))
+        let ownership = RuntimeInventoryOwnershipEvidence(resourceUUID: context.resourceUUID, projectUUID: context.projectResourceUUID,
+            resourceGeneration: context.resourceGeneration, projectGeneration: context.projectGeneration,
+            providerID: context.providerID, providerGeneration: context.providerGeneration, fencingToken: context.fencingToken)
+        let observation = try await backend.observePassive()
+        let failed = try XCTUnwrap(observation.containers.first)
+        XCTAssertEqual(failed.lifecycle, .failed)
+        XCTAssertEqual(UUID(uuidString: failed.runtimeID), instance)
+        XCTAssertEqual(failed.ownership, ownership)
+        let wrong = ContainerizationHelperInstancePayload(resourceIdentifier: request.resourceIdentifier,
+            runtimeInstanceUUID: UUID(), expectedOwnership: ownership)
+        await XCTAssertThrowsErrorAsync { _ = try await backend.deleteExact(wrong, context: context) }
+        let exact = ContainerizationHelperInstancePayload(resourceIdentifier: request.resourceIdentifier,
+            runtimeInstanceUUID: instance, expectedOwnership: ownership)
+        let result = try await backend.deleteExact(exact, context: context)
+        XCTAssertEqual(result.lifecycle, .missing)
+        XCTAssertTrue(try store.loadRecords().isEmpty)
+        let retired = try await backend.observePassive()
+        XCTAssertTrue(retired.containers.isEmpty)
     }
 
     func testFailedStartAndRestartReadbackDiscardPriorVerifiedAllocation() async throws {
@@ -1208,6 +1228,56 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         XCTAssertEqual(try store.loadRecords()[0].previousMutationContexts, [original])
     }
 
+    func testExpiredRunCreateObservationWaitsForInFlightCreateAndFencesLateReplayAcrossClockRollback() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state"))
+        let driver = RecordingContainerizationDriver()
+        let clock = Mutex<Int64>(1_000)
+        let backend = try ContainerizationFrameworkBackend(snapshot: snapshot(), store: store, driver: driver,
+            runClockMilliseconds: { clock.withLock { $0 } })
+        let context = mutationContext()
+        let create = try createRequest(context: context, runDispatchDeadlineMilliseconds: 2_000)
+        let observation = ContainerizationHelperRunCreateObservation(resourceIdentifier: create.resourceIdentifier,
+            dispatchDeadlineMilliseconds: 2_000)
+        await XCTAssertThrowsErrorAsync { _ = try await backend.observeAfterRunCreateDeadline(observation) }
+
+        await driver.blockNextResolve()
+        let pending = Task { try await backend.create(create, context: context) }
+        let waitUntil = ContinuousClock.now + .seconds(5)
+        while ContinuousClock.now < waitUntil {
+            if await driver.hasBlockedResolve() { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        guard await driver.hasBlockedResolve() else {
+            pending.cancel()
+            await driver.resumeResolve()
+            return XCTFail("Create never reached the suspended native resolve call.")
+        }
+        clock.withLock { $0 = 2_000 }
+        await XCTAssertThrowsErrorAsync { _ = try await backend.observeAfterRunCreateDeadline(observation) }
+        XCTAssertEqual(try store.runCreateDeadline(), 0)
+
+        pending.cancel()
+        await driver.resumeResolve()
+        await XCTAssertThrowsErrorAsync { _ = try await pending.value }
+        let absent = try await backend.observeAfterRunCreateDeadline(observation)
+        XCTAssertTrue(absent.containers.isEmpty)
+        XCTAssertEqual(try store.runCreateDeadline(), 2_000)
+        await XCTAssertThrowsErrorAsync { _ = try await backend.create(create, context: context) }
+
+        let reopenedDriver = RecordingContainerizationDriver()
+        clock.withLock { $0 = 1_000 }
+        let reopened = try ContainerizationFrameworkBackend(snapshot: snapshot(), store: store, driver: reopenedDriver,
+            runClockMilliseconds: { clock.withLock { $0 } })
+        await XCTAssertThrowsErrorAsync { _ = try await reopened.create(create, context: context) }
+        let rejectedOperations = await reopenedDriver.operations()
+        XCTAssertEqual(rejectedOperations, [])
+        let fresh = try createRequest(context: context, runDispatchDeadlineMilliseconds: 3_000)
+        _ = try await reopened.create(fresh, context: context)
+        XCTAssertEqual(try store.loadRecords().count, 1)
+    }
+
     func testCancelledReservedCreateDoesNotPublishAfterResolution() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }
@@ -1633,6 +1703,81 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         XCTAssertEqual(operations, ["resolve", "create", "start", "stop"])
     }
 
+    func testOneOffExitReplaysAfterHelperReopenWithoutStartingAgain() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state", isDirectory: true))
+        let driver = RecordingContainerizationDriver()
+        let capabilities = snapshot()
+        let backend = try ContainerizationFrameworkBackend(snapshot: capabilities, store: store, driver: driver)
+        let context = mutationContext(operationID: "one-off-operation")
+        let proof = try await prepareOneOff(backend: backend, store: store, context: context)
+        let wrong = ContainerizationHelperInstancePayload(resourceIdentifier: proof.resourceIdentifier,
+            runtimeInstanceUUID: UUID(), expectedOwnership: proof.expectedOwnership)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.startToExit(.init(instance: wrong, timeoutSeconds: 12), context: context)
+        }
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.startToExit(.init(instance: proof, timeoutSeconds: 301), context: context)
+        }
+        await driver.reportNextInitExit(7)
+        let request = ContainerizationHelperRunPayload(instance: proof, timeoutSeconds: 12)
+        let first = try await backend.startToExit(request, context: context)
+        XCTAssertEqual(first.runtimeInstanceID, proof.runtimeInstanceUUID.uuidString.lowercased())
+        XCTAssertEqual(first.initExit, .init(operationID: context.operationID, exitCode: 7))
+        let reopened = try ContainerizationFrameworkBackend(snapshot: capabilities, store: store, driver: driver)
+        let replay = try await reopened.startToExit(request, context: context)
+        XCTAssertEqual(replay, first)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await reopened.startToExit(.init(instance: proof, timeoutSeconds: 13), context: context)
+        }
+        await XCTAssertThrowsErrorAsync {
+            let mutation = ContainerizationHelperMutationPayload(resourceIdentifier: proof.resourceIdentifier,
+                resourceUUID: context.resourceUUID, expectedOwnership: proof.expectedOwnership)
+            _ = try await reopened.start(mutation, context: context)
+        }
+        let operations = await driver.operations()
+        XCTAssertEqual(operations, ["resolve", "create", "start", "wait:12", "stop"])
+    }
+
+    func testOneOffUnverifiedExitDoesNotPermitAnotherStart() async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let store = try ContainerizationHelperStateStore(rootURL: parent.appendingPathComponent("state", isDirectory: true))
+        let driver = RecordingContainerizationDriver()
+        let capabilities = snapshot()
+        let backend = try ContainerizationFrameworkBackend(snapshot: capabilities, store: store, driver: driver)
+        let context = mutationContext(operationID: "interrupted-one-off")
+        let proof = try await prepareOneOff(backend: backend, store: store, context: context)
+        let request = ContainerizationHelperRunPayload(instance: proof, timeoutSeconds: 1)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await backend.startToExit(request, context: context)
+        }
+        let reopened = try ContainerizationFrameworkBackend(snapshot: capabilities, store: store, driver: driver)
+        await XCTAssertThrowsErrorAsync {
+            _ = try await reopened.startToExit(request, context: context)
+        }
+        let record = try XCTUnwrap(store.loadRecords().first)
+        XCTAssertEqual(record.phase, .stopped)
+        XCTAssertNil(record.initExit)
+        let operations = await driver.operations()
+        XCTAssertEqual(operations, ["resolve", "create", "start", "wait:1", "stop"])
+    }
+
+    private func prepareOneOff(
+        backend: ContainerizationFrameworkBackend, store: ContainerizationHelperStateStore, context: RuntimeMutationContext
+    ) async throws -> ContainerizationHelperInstancePayload {
+        let create = try createRequest(context: context)
+        _ = try await backend.create(create, context: context)
+        let record = try XCTUnwrap(store.loadRecords().first)
+        let instance = try XCTUnwrap(record.runtimeInstanceID.flatMap(UUID.init(uuidString:)))
+        let ownership = RuntimeInventoryOwnershipEvidence(resourceUUID: context.resourceUUID, projectUUID: context.projectResourceUUID,
+            resourceGeneration: context.resourceGeneration, projectGeneration: context.projectGeneration,
+            providerID: context.providerID, providerGeneration: context.providerGeneration, fencingToken: context.fencingToken)
+        return ContainerizationHelperInstancePayload(resourceIdentifier: create.resourceIdentifier,
+            runtimeInstanceUUID: instance, expectedOwnership: ownership)
+    }
+
     func testExactClusterStopAndRetirementRefuseAReplacedNativeInstance() async throws {
         let parent = try makePrivateParent()
         defer { try? FileManager.default.removeItem(at: parent) }
@@ -1816,7 +1961,8 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
         networks: [RuntimeDesiredNetworkAttachment] = [],
         networkPolicy: HostwrightServiceNetworkPolicy? = nil,
         cpuCount: Int? = 1,
-        memoryBytes: UInt64? = 536_870_912
+        memoryBytes: UInt64? = 536_870_912,
+        runDispatchDeadlineMilliseconds: Int64? = nil
     ) throws -> ContainerizationHelperCreatePayload {
         let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "api")
         return ContainerizationHelperCreatePayload(
@@ -1832,7 +1978,8 @@ final class ContainerizationFrameworkBackendTests: XCTestCase {
             networks: networks,
             cpuCount: cpuCount,
             memoryBytes: memoryBytes,
-            networkPolicy: networkPolicy
+            networkPolicy: networkPolicy,
+            runDispatchDeadlineMilliseconds: runDispatchDeadlineMilliseconds
         )
     }
 
@@ -2008,6 +2155,14 @@ private actor RecordingContainerizationDriver: ContainerizationHelperRuntimeDriv
     func observeInitExit(_ record: ContainerizationHelperPersistedRecord) async throws -> Int32? {
         defer { nextInitExitCode = nil }
         return nextInitExitCode
+    }
+
+    func waitForInitExit(_ record: ContainerizationHelperPersistedRecord, timeoutSeconds: Int64) async throws -> Int32 {
+        events.append("wait:\(timeoutSeconds)")
+        guard let code = try await observeInitExit(record) else {
+            throw ContainerizationHelperBackendError.unavailable("No exit was observed before the deadline.")
+        }
+        return code
     }
     private var runningResources = Set<String>()
     private var appliedPolicies = Set<String>()

@@ -23,6 +23,16 @@ final class DaemonClusterControlLinks: Sendable {
 
     private let links = Mutex<[UUID: Link]>([:])
 
+    private let removalDeliveries = Mutex<Set<UUID>>([])
+
+    func beginRemovalDelivery(_ operation: UUID) -> Bool {
+        removalDeliveries.withLock { $0.insert(operation).inserted }
+    }
+
+    func endRemovalDelivery(_ operation: UUID) {
+        _ = removalDeliveries.withLock { $0.remove(operation) }
+    }
+
     func link(for node: UUID) -> Link? { links.withLock { $0[node] } }
 
     func snapshot() -> [Link] {
@@ -34,10 +44,10 @@ final class DaemonClusterControlLinks: Sendable {
     }
 
     @discardableResult
-    func recordIfCurrent(_ link: Link, requiring participants: [Link] = [], _ record: () throws -> Void) rethrows -> Bool {
+    func recordIfCurrent(_ link: Link? = nil, requiring participants: [Link] = [], _ record: () throws -> Void) rethrows -> Bool {
         try links.withLock { current in
-            guard current[link.target.nodeUUID]?.id == link.id,
-                  Self.areCurrent(participants, in: current) else { return false }
+            if let link, current[link.target.nodeUUID]?.id != link.id { return false }
+            guard Self.areCurrent(participants, in: current) else { return false }
             try record()
             return true
         }

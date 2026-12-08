@@ -22,6 +22,12 @@ package struct ClusterWorkerResetRepository: Sendable {
     }
 
     package struct Target: Encodable, Equatable, Sendable {
+        package struct Run: Encodable, Equatable, Sendable {
+            package let context: RuntimeMutationContext
+            package let nativeInstanceUUID: UUID?
+            package let createClaimed: Bool
+        }
+
         package let projectName: String
         package let serviceName: String
         package let instanceName: String?
@@ -29,15 +35,33 @@ package struct ClusterWorkerResetRepository: Sendable {
         package let ownership: RuntimeInventoryOwnershipEvidence
         package let placementID: String
         package let placementEpoch: Int64
+        package var run: Run? = nil
 
         package var identity: RuntimeServiceIdentity {
             RuntimeServiceIdentity(projectName: projectName, serviceName: serviceName, instanceName: instanceName)
+        }
+
+        package func matchingRunContainer(in inventory: RuntimeInventory) throws -> RuntimeInventoryContainer? {
+            guard let run, inventory.authority == .appleContainerizationRuntimeList else {
+                throw ClusterWorkerResetError.cleanupIncomplete
+            }
+            let matches = inventory.containers.filter {
+                $0.name == resourceIdentifier || $0.runtimeID == resourceIdentifier || $0.ownership?.resourceUUID == ownership.resourceUUID
+            }
+            guard let container = matches.first else { return nil }
+            guard matches.count == 1, run.createClaimed, container.name == resourceIdentifier, container.ownership == ownership,
+                  let instance = UUID(uuidString: container.runtimeID), instance != UUID(uuidString: ownership.resourceUUID),
+                  run.nativeInstanceUUID.map({ $0 == instance }) ?? true else {
+                throw ClusterWorkerResetError.cleanupIncomplete
+            }
+            return container
         }
     }
 
     package struct Plan: Encodable, Equatable, Sendable {
         package let membership: Membership
         package let targets: [Target]
+        package let runSecrets: [ClusterRunSecretBinding]?
 
         package func sha256() throws -> String {
             try ClusterWorkerResetRepository.digest(self)
@@ -73,15 +97,15 @@ package struct ClusterWorkerResetRepository: Sendable {
     }
 
     package func stageOffline(confirmation: String) throws -> Reset {
-        try stage(confirmation: confirmation, removal: nil)
+        try stage(confirmation: confirmation, removal: nil, requireRunProofAck: false)
     }
 
-    package func stageRemoval(_ intent: ClusterWorkerRemovalIntent) throws -> Reset {
+    package func stageRemoval(_ intent: ClusterWorkerRemovalIntent, requireRunProofAck: Bool = false) throws -> Reset {
         try intent.validate()
-        return try stage(confirmation: nil, removal: intent)
+        return try stage(confirmation: nil, removal: intent, requireRunProofAck: requireRunProofAck)
     }
 
-    private func stage(confirmation: String?, removal: ClusterWorkerRemovalIntent?) throws -> Reset {
+    private func stage(confirmation: String?, removal: ClusterWorkerRemovalIntent?, requireRunProofAck: Bool) throws -> Reset {
         let proof = try removal.map(Self.digest)
         func requireReplay(_ saved: Reset) throws {
             let matches = removal.map { saved.id == $0.id && saved.removalProofSHA256 == proof }
@@ -117,6 +141,7 @@ package struct ClusterWorkerResetRepository: Sendable {
                         throw ClusterWorkerResetError.confirmationMismatch
                     }
                     try requireReplay(saved)
+                    if requireRunProofAck { try Self.requireRunProofDelivery(saved, on: connection) }
                     return saved
                 }
                 guard try connection.query("""
@@ -124,7 +149,7 @@ package struct ClusterWorkerResetRepository: Sendable {
                     WHERE owner_uuid = ? AND cluster_uuid = ? AND node_uuid = ? AND authority_generation = ?
                     """, bindings: [Self.key(member.owner), Self.key(member.clusterUUID), Self.key(member.nodeUUID), .int64(member.generation)]) == [["1"]]
                 else { throw ClusterWorkerResetError.cleanupIncomplete }
-                try Self.requireSecretsRevoked(member, on: connection)
+                try Self.requireReplicaSecretsRevoked(member, on: connection)
                 let reset = Reset(
                     id: removal?.id ?? UUID(), clusterUUID: member.clusterUUID, nodeUUID: member.nodeUUID,
                     planSHA256: sha, removalProofSHA256: proof, completed: false
@@ -137,6 +162,7 @@ package struct ClusterWorkerResetRepository: Sendable {
                         Self.key(reset.id), Self.key(reset.clusterUUID), Self.key(reset.nodeUUID),
                         .text(sha), optionalText(proof)
                     ])
+                if requireRunProofAck { try Self.requireRunProofDelivery(reset, on: connection) }
                 return reset
             }
         }
@@ -148,10 +174,52 @@ package struct ClusterWorkerResetRepository: Sendable {
         }
     }
 
+    package func recordRunExit(_ target: Target, reset: Reset, inventory: RuntimeInventory, now: Date = Date()) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let plan = try pendingPlan(for: reset, on: connection)
+                try ClusterWorkerRunJournal(store: store).recordResetRunExit(
+                    target, member: plan.membership, inventory: inventory, on: connection, now: now
+                )
+            }
+        }
+    }
+
+    package func prepareRunSecretRemoval(for reset: Reset) throws -> ClusterRunSecretBinding? {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard let record = try connection.query("""
+                    SELECT secret.operation_uuid, secret.workload_uuid, secret.name
+                    FROM cluster_ephemeral_run_secrets secret JOIN cluster_ephemeral_runs run USING (operation_uuid)
+                    WHERE run.node_uuid = ? AND secret.phase != 'revoked'
+                    ORDER BY secret.operation_uuid, secret.name LIMIT 1
+                    """, bindings: [Self.key(reset.nodeUUID)]).first else { return nil }
+                guard let operation = record[0].flatMap(UUID.init(uuidString:)), let workload = record[1].flatMap(UUID.init(uuidString:)),
+                      let name = record[2] else { throw ClusterWorkerResetError.cleanupIncomplete }
+                let binding = try ClusterRunSecretBinding(operationUUID: operation, workloadUUID: workload, name: name)
+                guard current.runSecrets?.contains(binding) == true else { throw ClusterWorkerResetError.cleanupIncomplete }
+                try binding.transition(from: ["reserved", "installed"], to: "revoking", on: connection)
+                return binding
+            }
+        }
+    }
+
+    package func recordRunSecretRemoval(_ binding: ClusterRunSecretBinding, reset: Reset) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard current.runSecrets?.contains(binding) == true else { throw ClusterWorkerResetError.cleanupIncomplete }
+                try binding.transition(from: ["revoking"], to: "revoked", on: connection)
+            }
+        }
+    }
+
     package func credentialOwners(for reset: Reset) throws -> [CredentialOwner] {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
                 let current = try pendingPlan(for: reset, on: connection)
+                guard try !Self.awaitingRunProofAck(reset, on: connection) else { throw ClusterWorkerResetError.cleanupIncomplete }
                 try Self.requireSecretsRevoked(current.membership, on: connection)
                 return try connection.query("""
                     SELECT owner_uuid, authority_generation FROM cluster_worker_credential_owners
@@ -169,7 +237,9 @@ package struct ClusterWorkerResetRepository: Sendable {
     package func recordCredentialRemoval(_ owner: CredentialOwner, reset: Reset) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
-                _ = try pendingPlan(for: reset, on: connection)
+                let current = try pendingPlan(for: reset, on: connection)
+                guard try !Self.awaitingRunProofAck(reset, on: connection) else { throw ClusterWorkerResetError.cleanupIncomplete }
+                try Self.requireSecretsRevoked(current.membership, on: connection)
                 try connection.run("""
                     DELETE FROM cluster_worker_credential_owners
                     WHERE owner_uuid = ? AND cluster_uuid = ? AND node_uuid = ? AND authority_generation = ?
@@ -178,15 +248,23 @@ package struct ClusterWorkerResetRepository: Sendable {
         }
     }
 
-    package func finish(_ reset: Reset, now: Date = Date()) throws {
+    package func finish(_ reset: Reset, runInventory: RuntimeInventory? = nil, now: Date = Date()) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {
                 let current = try pendingPlan(for: reset, on: connection)
+                guard try !Self.awaitingRunProofAck(reset, on: connection) else { throw ClusterWorkerResetError.cleanupIncomplete }
                 try Self.requireSecretsRevoked(current.membership, on: connection)
                 let scope = [Self.key(reset.clusterUUID), Self.key(reset.nodeUUID)]
                 guard try connection.query("""
                     SELECT 1 FROM cluster_worker_credential_owners WHERE cluster_uuid = ? AND node_uuid = ? LIMIT 1
                     """, bindings: scope).isEmpty else { throw ClusterWorkerResetError.cleanupIncomplete }
+                let retired = try ClusterWorkerRunJournal(store: store).finishResetRuns(
+                    current.membership, inventory: runInventory, on: connection, now: now
+                )
+                if let digest = reset.removalProofSHA256, !retired.isEmpty, try Self.readRunRemovalProof(reset, on: connection) == nil {
+                    let proof = ClusterRunRemovalProof(removalUUID: reset.id, workerUUID: reset.nodeUUID, removalSHA256: digest, runs: retired)
+                    try Self.saveRunRemovalProof(proof, on: connection, now: now)
+                }
                 try connection.run("""
                     DELETE FROM cluster_worker_certificate_rotation WHERE singleton = 1 AND EXISTS (
                         SELECT 1 FROM cluster_membership WHERE singleton = 1 AND cluster_uuid = ? AND node_uuid = ?
@@ -207,6 +285,161 @@ package struct ClusterWorkerResetRepository: Sendable {
         }
     }
 
+    package func awaitingRunProofAck() throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            guard let reset = try Self.status(connection), !reset.completed else { return false }
+            return try Self.awaitingRunProofAck(reset, on: connection)
+        }
+    }
+
+    static func awaitingRunProofAck(_ reset: Reset, on connection: SQLiteConnection) throws -> Bool {
+        guard let digest = reset.removalProofSHA256 else { return false }
+        return try connection.query("""
+            SELECT 1 FROM operation_ledger WHERE id = ? AND plan_hash = ? AND status = 'pending'
+            """, bindings: [.text(runProofDeliveryID(reset.id)), .text(digest)]) == [["1"]]
+    }
+
+    private static func requireRunProofDelivery(_ reset: Reset, on connection: SQLiteConnection) throws {
+        guard let digest = reset.removalProofSHA256 else { throw ClusterWorkerResetError.removalAuthorityMismatch }
+        let stamp = ISO8601DateFormatter().string(from: Date())
+        try connection.run("""
+            INSERT INTO operation_ledger (id, created_at, updated_at, planned_action_type, status, idempotency_key, plan_hash, payload_json_redacted)
+            VALUES (?, ?, ?, 'cluster.worker.reset.run-delivery', 'pending', ?, ?, '{}')
+            ON CONFLICT(id) DO NOTHING
+            """, bindings: [.text(runProofDeliveryID(reset.id)), .text(stamp), .text(stamp), key(reset.id), .text(digest)])
+    }
+
+    package func runRemovalAbsenceTargets(
+        _ reset: Reset, references: [ClusterRunRemovalProof.Reference]
+    ) throws -> [ClusterRunRemovalProof.Reference] {
+        try ClusterRunRemovalProof.requireSortedReferences(references)
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard try Self.awaitingRunProofAck(reset, on: connection) else { throw ClusterWorkerResetError.confirmationMismatch }
+                return try references.filter {
+                    try ClusterWorkerRunJournal.permitsRemovalAbsenceProbe($0, member: current.membership, on: connection)
+                }
+            }
+        }
+    }
+
+    package func verifyRunRemovalAbsence(
+        _ reset: Reset, reference: ClusterRunRemovalProof.Reference, inventory: RuntimeInventory, now: Date = Date()
+    ) throws -> ClusterWorkerRunJournal.Receipt {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard try Self.awaitingRunProofAck(reset, on: connection) else { throw ClusterWorkerResetError.confirmationMismatch }
+                return try ClusterWorkerRunJournal.removalAbsenceReceipt(reference, inventory: inventory,
+                    member: current.membership, on: connection, now: now)
+            }
+        }
+    }
+
+    package func prepareRunRemovalProof(
+        _ reset: Reset, references: [ClusterRunRemovalProof.Reference], inventory: RuntimeInventory?,
+        fencedAbsence: [ClusterRunRemovalProof.Reference: ClusterWorkerRunJournal.Receipt] = [:], now: Date = Date()
+    ) throws -> ClusterRunRemovalProof {
+        try ClusterRunRemovalProof.requireSortedReferences(references)
+        return try store.withValidatedConnection { connection in
+            try connection.transaction {
+                let current = try pendingPlan(for: reset, on: connection)
+                guard let digest = reset.removalProofSHA256 else { throw ClusterWorkerResetError.removalAuthorityMismatch }
+                if let proof = try Self.readRunRemovalProof(reset, on: connection) {
+                    try proof.requireRequestedRuns(references)
+                    return proof
+                }
+                guard try Self.awaitingRunProofAck(reset, on: connection) else { throw ClusterWorkerResetError.confirmationMismatch }
+                try Self.requireSecretsRevoked(current.membership, on: connection)
+                let retired = try ClusterWorkerRunJournal(store: store).finishResetRuns(current.membership, inventory: inventory,
+                    on: connection, now: now, recordFinished: false)
+                guard Set(fencedAbsence.keys).isSubset(of: Set(references)) else { throw ClusterWorkerResetError.confirmationMismatch }
+                let byReference = Dictionary(uniqueKeysWithValues: retired.map { ($0.reference, $0.receipt) })
+                let receipts = try references.compactMap { reference -> ClusterRunRemovalProof.Run? in
+                    if let receipt = byReference[reference.receiptKey] { return .init(reference: reference, receipt: receipt) }
+                    if let completed = try ClusterWorkerRunJournal.completedRemovalRun(reference, member: current.membership, on: connection) {
+                        return completed
+                    }
+                    if let receipt = fencedAbsence[reference] {
+                        guard let scope = reference.nativeScope, receipt.finishedAtMilliseconds >= scope.dispatchDeadlineMilliseconds,
+                              receipt.exit == nil, receipt.absenceSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil,
+                              try ClusterWorkerRunJournal.permitsRemovalAbsenceProbe(reference, member: current.membership, on: connection) else {
+                            throw ClusterWorkerResetError.cleanupIncomplete
+                        }
+                        return .init(reference: reference, receipt: receipt)
+                    }
+                    guard try !ClusterWorkerRunJournal.permitsRemovalAbsenceProbe(reference, member: current.membership, on: connection) else {
+                        throw ClusterWorkerResetError.cleanupIncomplete
+                    }
+                    return nil
+                }
+                let proof = ClusterRunRemovalProof(removalUUID: reset.id, workerUUID: reset.nodeUUID, removalSHA256: digest, runs: receipts)
+                try Self.saveRunRemovalProof(proof, on: connection, now: now)
+                return proof
+            }
+        }
+    }
+
+    package func acknowledgeRunRemovalProof(_ proof: ClusterRunRemovalProof, reset: Reset) throws {
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                guard try Self.status(connection) == reset, try Self.readRunRemovalProof(reset, on: connection) == proof else {
+                    throw ClusterWorkerResetError.confirmationMismatch
+                }
+                try connection.run("""
+                    UPDATE operation_ledger SET status = 'acknowledged' WHERE id = ? AND plan_hash = ?
+                    """, bindings: [.text(Self.runProofDeliveryID(reset.id)), .text(proof.removalSHA256)])
+                guard try connection.query("SELECT changes()") == [["1"]] else { throw ClusterWorkerResetError.confirmationMismatch }
+            }
+        }
+    }
+
+    package func runRemovalProof(for removal: ClusterWorkerRemovalIntent) throws -> ClusterRunRemovalProof? {
+        try removal.validate()
+        return try store.withValidatedConnection(readOnly: true) { connection in
+            guard let reset = try Self.status(connection), reset.id == removal.id,
+                  reset.clusterUUID == removal.clusterUUID, reset.nodeUUID == removal.workerUUID,
+                  reset.removalProofSHA256 == (try removal.proofSHA256()) else { return nil }
+            guard let proof = try Self.readRunRemovalProof(reset, on: connection) else { return nil }
+            try proof.requireRemoval(removal)
+            return proof
+        }
+    }
+
+    private static func readRunRemovalProof(_ reset: Reset, on connection: SQLiteConnection) throws -> ClusterRunRemovalProof? {
+        guard let row = try connection.query("""
+            SELECT planned_action_type, plan_hash, idempotency_key,
+                   CASE WHEN length(CAST(payload_json_redacted AS BLOB)) <= 524288 THEN payload_json_redacted END
+            FROM operation_ledger WHERE id = ?
+            """, bindings: [.text(runRemovalLedgerID(reset.id))]).first else { return nil }
+        guard row[0] == "cluster.worker.reset.runs", let digest = reset.removalProofSHA256, row[1] == digest,
+              row[2] == reset.id.uuidString.lowercased(), let payload = row[3] else {
+            throw ClusterWorkerResetError.removalAuthorityMismatch
+        }
+        let proof = try JSONDecoder().decode(ClusterRunRemovalProof.self, from: Data(payload.utf8))
+        guard try ControlPlaneCanonicalJSON.encode(proof) == Data(payload.utf8),
+              proof.removalUUID == reset.id, proof.workerUUID == reset.nodeUUID, proof.removalSHA256 == digest else {
+            throw ClusterWorkerResetError.removalAuthorityMismatch
+        }
+        return proof
+    }
+
+    private static func runProofDeliveryID(_ id: UUID) -> String { "cluster-worker-reset-run-delivery:\(id.uuidString.lowercased())" }
+
+    private static func saveRunRemovalProof(_ proof: ClusterRunRemovalProof, on connection: SQLiteConnection, now: Date) throws {
+        let stamp = ISO8601DateFormatter().string(from: now)
+        let payload = try ControlPlaneCanonicalJSON.encode(proof)
+        guard payload.count <= 524_288 else { throw ClusterWorkerResetError.cleanupIncomplete }
+        try connection.run("""
+            INSERT INTO operation_ledger (id, created_at, updated_at, planned_action_type, status, idempotency_key, plan_hash, payload_json_redacted)
+            VALUES (?, ?, ?, 'cluster.worker.reset.runs', 'recorded', ?, ?, ?)
+            """, bindings: [.text(runRemovalLedgerID(proof.removalUUID)), .text(stamp), .text(stamp), key(proof.removalUUID),
+                .text(proof.removalSHA256), .text(String(decoding: payload, as: UTF8.self))])
+    }
+
+    private static func runRemovalLedgerID(_ id: UUID) -> String { "cluster-worker-reset-runs:\(id.uuidString.lowercased())" }
+
     private func pendingPlan(for reset: Reset, on connection: SQLiteConnection) throws -> Plan {
         guard !reset.completed, try Self.status(connection) == reset else { throw ClusterWorkerResetError.confirmationMismatch }
         let current = try plan(on: connection)
@@ -226,7 +459,7 @@ package struct ClusterWorkerResetRepository: Sendable {
             ORDER BY resource_uuid, resource_identifier LIMIT ?
             """, bindings: [Self.key(member.nodeUUID), .int(RuntimeInventoryLimits.maximumContainers + 1)])
         guard rows.count <= RuntimeInventoryLimits.maximumContainers else { throw ClusterWorkerResetError.cleanupIncomplete }
-        let targets = try rows.map { row -> Target in
+        let placements = try rows.map { row -> Target in
             let record = try ownershipRecord(from: Array(row.prefix(17)))
             guard let project = record.projectID, project.hasPrefix("project-"), let service = record.serviceName,
                   let projectUUID = record.projectResourceUUID.flatMap(UUID.init(uuidString:)),
@@ -247,8 +480,14 @@ package struct ClusterWorkerResetRepository: Sendable {
             return Target(projectName: identity.projectName, serviceName: service, instanceName: identity.instanceName,
                           resourceIdentifier: record.resourceIdentifier, ownership: ownership, placementID: placement, placementEpoch: epoch)
         }
-        guard Set(targets.map(\.ownership.resourceUUID)).count == targets.count else { throw ClusterWorkerResetError.cleanupIncomplete }
-        return Plan(membership: member, targets: targets)
+        let runs = try ClusterWorkerRunJournal.resetWork(member, on: connection)
+        let targets = (placements + runs.targets).sorted {
+            ($0.ownership.resourceUUID, $0.resourceIdentifier) < ($1.ownership.resourceUUID, $1.resourceIdentifier)
+        }
+        guard targets.count <= RuntimeInventoryLimits.maximumContainers,
+              Set(targets.map(\.ownership.resourceUUID)).count == targets.count,
+              Set(targets.map(\.resourceIdentifier)).count == targets.count else { throw ClusterWorkerResetError.cleanupIncomplete }
+        return Plan(membership: member, targets: targets, runSecrets: runs.secrets.isEmpty ? nil : runs.secrets)
     }
 
     private static func requirePlacement(
@@ -280,14 +519,18 @@ package struct ClusterWorkerResetRepository: Sendable {
     }
 
     private static func requireSecretsRevoked(_ member: Membership, on connection: SQLiteConnection) throws {
+        try requireReplicaSecretsRevoked(member, on: connection)
         guard try connection.query("""
-            SELECT 1 FROM cluster_secret_bindings binding JOIN cluster_assignment_recovery_inputs inputs USING (assignment_uuid)
-            WHERE inputs.cluster_uuid = ? AND inputs.node_uuid = ? AND binding.phase != 'revoked' LIMIT 1
-            """, bindings: [key(member.clusterUUID), key(member.nodeUUID)]).isEmpty,
-            try connection.query("""
             SELECT 1 FROM cluster_ephemeral_run_secrets secret JOIN cluster_ephemeral_runs run USING (operation_uuid)
             WHERE run.node_uuid = ? AND secret.phase != 'revoked' LIMIT 1
             """, bindings: [key(member.nodeUUID)]).isEmpty else { throw ClusterWorkerResetError.cleanupIncomplete }
+    }
+
+    private static func requireReplicaSecretsRevoked(_ member: Membership, on connection: SQLiteConnection) throws {
+        guard try connection.query("""
+            SELECT 1 FROM cluster_secret_bindings binding JOIN cluster_assignment_recovery_inputs inputs USING (assignment_uuid)
+            WHERE inputs.cluster_uuid = ? AND inputs.node_uuid = ? AND binding.phase != 'revoked' LIMIT 1
+            """, bindings: [key(member.clusterUUID), key(member.nodeUUID)]).isEmpty else { throw ClusterWorkerResetError.cleanupIncomplete }
     }
 
     private static func membership(_ connection: SQLiteConnection) throws -> Membership? {
@@ -308,7 +551,7 @@ package struct ClusterWorkerResetRepository: Sendable {
                           authoritySHA256: authority, owner: owner, serverSHA256: server, clientSHA256: client)
     }
 
-    private static func status(_ connection: SQLiteConnection) throws -> Reset? {
+    static func status(_ connection: SQLiteConnection) throws -> Reset? {
         guard let row = try connection.query("""
             SELECT reset_uuid, cluster_uuid, node_uuid, plan_sha256, removal_proof_sha256, completed
             FROM cluster_worker_reset WHERE singleton = 1

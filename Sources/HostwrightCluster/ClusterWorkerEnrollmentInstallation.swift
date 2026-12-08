@@ -100,9 +100,10 @@ package struct ClusterWorkerEnrollmentInstallation: @unchecked Sendable {
     }
 
     package func serverTransport(
-        for credential: ClusterWorkerMembershipRepository.Credential, now: Date
+        for credential: ClusterWorkerMembershipRepository.Credential, now: Date, removalOnly: Bool = false
     ) throws -> ClusterNodeAgentTransportSecurityAdapter {
-        guard try repository.workerCredential() == credential,
+        let current = try removalOnly ? repository.workerRemovalCredential() : repository.workerCredential()
+        guard current == credential,
               let value = UInt64(exactly: credential.generation) else {
             throw ClusterWorkerCredentialError.invalidAuthority
         }

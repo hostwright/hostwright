@@ -123,8 +123,8 @@ enum LifecycleCLIParser {
                 )
                 index += 2
             case "--cluster":
-                guard (command == .up || command == .down || command == .update), !cluster else {
-                    throw CLIUsageError("--cluster is available once on up, down, and update.")
+                guard [.up, .down, .start, .stop, .restart, .rm, .run, .update].contains(command), !cluster else {
+                    throw CLIUsageError("--cluster is available once on up, down, start, stop, restart, rm, run, and update.")
                 }
                 cluster = true
                 index += 1
@@ -213,8 +213,16 @@ enum LifecycleCLIParser {
         guard dryRun != (confirmationPlanSHA256 != nil) else {
             throw CLIUsageError("\(rawCommand) requires exactly one of --dry-run or --confirm-plan.")
         }
-        if command == .run, serviceNames.count != 1 {
-            throw CLIUsageError("run requires exactly one --service value.")
+        if command == .run {
+            guard serviceNames.count == 1 else {
+                throw CLIUsageError("run requires exactly one --service value.")
+            }
+            if cluster {
+                guard !parallelismSelected || parallelism == 1 else {
+                    throw CLIUsageError("run --cluster executes one instance and accepts only --parallelism 1.")
+                }
+                parallelism = 1
+            }
         }
         guard (workloadProfileID == nil) == (workloadProfileSHA256 == nil) else {
             throw CLIUsageError("\(rawCommand) requires workload profile ID and hash together.")

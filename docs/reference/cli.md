@@ -97,12 +97,13 @@ hostwright up [path] [--service <name>] [--state-db <path>] (--dry-run | --confi
 hostwright down [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright down [path] --cluster (--dry-run | --confirm-plan <hash>) [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright start [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
-hostwright stop [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
+hostwright stop [path] [--cluster|--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright restart [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright rm [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright update [path] [--service <name>] [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright update [path] --cluster (--dry-run | --confirm-plan <hash>) [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
 hostwright run [path] --service <name> [--state-db <path>] (--dry-run | --confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--output text|json]
+hostwright run [path] --cluster --service <name> (--dry-run | --confirm-plan <hash>) [--timeout <1-300>] [--output text|json]
 hostwright exec <service> [--manifest <path>] [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--tty | --no-tty] [--no-stdin] [--output text|json] -- <command> [args...]
 hostwright attach <service> [--manifest <path>] [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--tty | --no-tty] [--no-stdin]
 hostwright copy (<absolute-host-path> <service:/absolute/container/path> | <service:/absolute/container/path> <absolute-host-path>) [--manifest <path>] [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--output text|json]
@@ -583,6 +584,15 @@ reopening its state. A reverse dependency waits for fresh stop evidence from
 the current enrolled worker link before releasing the next wave. Starting a
 confirmed Down supersedes the original Up confirmation.
 
+## `hostwright stop --cluster`
+
+Run on the control node with the complete manifest used for cluster Up. Review
+`hostwright stop <path> --cluster --dry-run` and confirm the exact hash with
+`--confirm-plan`. Stop preserves the assigned containers and verifies each
+reverse dependency wave before starting the next. Repeat the same confirmation
+after a lost reply to resume from the recorded wave. The confirmation is tied
+to the operator identity generation that approved it.
+
 ## `hostwright explain placement <service>`
 
 Run on the control node of an initialized cluster. The command uses the
@@ -842,6 +852,8 @@ It never deletes images, volumes, networks, or unmanaged containers and never us
 If one runtime delete fails after another succeeds, the process exits with code `72` and preserves successful deletions in the report. If a delete succeeds but success-state persistence fails, the process reports state unavailable and keeps the deletion visible in stdout.
 
 See `docs/reference/team-workflow.md` for the strict JSON schemas and review sequence.
+
+For an enrolled project, run cleanup on the control daemon with its managed state and the original manifest after the confirmed cluster Down completes. The dry run returns one plan token per node and a single `cleanup-cluster-…` confirmation token. Pass that aggregate token to `--confirm-cleanup`. The daemon checks exact ownership and live state, then reports which nodes verified deletion. If a reply is lost, repeat the same confirmation to resume the saved operation.
 
 ## `hostwright benchmark ... --confirm-live`
 

@@ -109,6 +109,7 @@ challenge-derived attempt ID, and an offer digest. Each peer records the
 membership event's operation UUID and the digest of the same receipt. The
 worker records installation after committing membership. The controller
 records acknowledgment after the worker confirms installation.
+The records exclude the invitation secret and its consume or recovery proof.
 
 Retention and integrity notices carry the UUID of the authenticated link that
 reported the problem in both local ledgers. The worker records one notice per

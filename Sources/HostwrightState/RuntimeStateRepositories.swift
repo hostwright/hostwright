@@ -809,7 +809,7 @@ public struct OwnershipRepository: Sendable {
         expectedResourceUUID: String,
         expectedFencingToken: String,
         newFencingToken: String,
-        observedAt: String
+        observedAt: String, requiresStandaloneOwnership: Bool = false
     ) throws -> OwnershipRecord? {
         guard HostwrightResourceUUID.isValid(expectedResourceUUID),
               HostwrightResourceUUID.isValid(expectedFencingToken),
@@ -836,7 +836,7 @@ public struct OwnershipRepository: Sendable {
                 )
                 guard let current = try currentRows.first.map(
                     ownershipRecord(from:)
-                ) else {
+                ), !requiresStandaloneOwnership || current.clusterPlacement == nil else {
                     return nil
                 }
                 var metadataJSON = current.metadataJSONRedacted

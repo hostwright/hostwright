@@ -172,6 +172,20 @@ package struct ClusterWorkerMembershipRepository: Sendable {
         }
     }
 
+    package func workerRemovalCredential() throws -> Credential {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                guard let reset = try ClusterWorkerResetRepository.status(connection), !reset.completed,
+                      try ClusterWorkerResetRepository.awaitingRunProofAck(reset, on: connection),
+                      let credential = try credential(on: connection),
+                      credential.clusterUUID == reset.clusterUUID, credential.nodeUUID == reset.nodeUUID else {
+                    throw ClusterWorkerCredentialError.invalidAuthority
+                }
+                return credential
+            }
+        }
+    }
+
     func workerCredential(on connection: SQLiteConnection) throws -> Credential {
         try requireWorkerStore(on: connection)
         guard let credential = try credential(on: connection) else { throw ClusterWorkerCredentialError.unavailable }

@@ -102,3 +102,26 @@ enum ClusterWorkerGenerationWire {
         try await stream.finishSending()
     }
 }
+
+extension ClusterEnrolledHeartbeat.ControlSession {
+    package func acceptedGeneration(
+        _ request: ClusterWorkerGenerationRequest, timeout: Duration,
+        recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
+        authorize: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> ClusterWorkerAcceptedGeneration? {
+        guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        return try await withQUICTimeout(timeout) {
+            let stream = try await openStream()
+            defer { stream.cancel() }
+            let audit = recorder.flatMap { recorder in
+                subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+            }
+            return try await ClusterWorkerGenerationWire.send(request, on: stream, audit: audit) {
+                try requireUnfenced()
+                try authorize()
+            }
+        }
+    }
+}

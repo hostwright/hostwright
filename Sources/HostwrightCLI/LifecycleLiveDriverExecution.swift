@@ -24,6 +24,8 @@ struct ClusterLifecycleExecutionContext: Sendable {
     var downWave: ClusterAssignedDownWave? = nil
     var controlDown: ClusterControlDownWave? = nil
     var controlEvidence: ClusterControlDependencyEvidence? = nil
+    var controlRemoval: ClusterControlRemoval? = nil
+    var controlStart: ClusterControlStart? = nil
 
     var workerAssignment: ClusterAcceptedAssignment? {
         if case .worker = authority { return assignment }
@@ -36,10 +38,16 @@ struct ClusterLifecycleExecutionContext: Sendable {
             try ClusterWorkerAssignmentJournal(store: store).requireCurrent(assignment, authority: session)
         case .control(let control):
             let journal = ClusterInitialUpJournal(store: store)
-            let current = try controlDown.map {
+            let current = try (controlStart.map {
                 try $0.requireAssignment(journal: journal, binding: assignment.binding,
                                          operation: assignment.clusterOperationUUID, authority: control)
-            } ?? journal.requireControlAssignment(binding: assignment.binding, operation: assignment.clusterOperationUUID, authority: control)
+            } ?? controlRemoval.map {
+                try $0.requireAssignment(journal: journal, binding: assignment.binding,
+                                         operation: assignment.clusterOperationUUID, authority: control)
+            } ?? controlDown.map {
+                try $0.requireAssignment(journal: journal, binding: assignment.binding,
+                                         operation: assignment.clusterOperationUUID, authority: control)
+            }) ?? journal.requireControlAssignment(binding: assignment.binding, operation: assignment.clusterOperationUUID, authority: control)
             guard current == assignment else { throw ClusterAssignmentStateError.staleAssignment }
         }
     }
@@ -373,7 +381,7 @@ extension LifecycleLiveDriver {
                     return try await executor.executeControlAssignment(
                         plan: compiled.plan, binding: cluster.assignment.binding, authority: control,
                         groupID: groupID, lockOwner: "hostwright-control:\(operationID)", down: cluster.controlDown,
-                        controlEvidence: cluster.controlEvidence, authorize: authorize
+                        controlEvidence: cluster.controlEvidence, removal: cluster.controlRemoval, start: cluster.controlStart, authorize: authorize
                     )
                 }
             }
@@ -434,7 +442,7 @@ extension LifecycleLiveDriver {
                         )
                 }
             }
-            if manifestDeclaresNamedVolumes &&
+            if manifestDeclaresNamedVolumes && (cluster == nil || compiled.plan.command != .remove) &&
                 lifecycleRequiresNamedVolumeDetach(
                 compiled.plan.command
                 ) {
@@ -461,7 +469,7 @@ extension LifecycleLiveDriver {
                         )
                 }
             }
-            if manifestDeclaresNamedVolumes &&
+            if manifestDeclaresNamedVolumes && cluster == nil &&
                 compiled.plan.command == .remove {
                 try hostwrightWaitForAsync {
                     try await StorageLifecycleCoordinator
@@ -479,7 +487,7 @@ extension LifecycleLiveDriver {
                         )
                 }
             }
-            if compiled.plan.command == .remove {
+            if compiled.plan.command == .remove, cluster == nil {
                 if let projectDNSHelper,
                    let projectDNSRuntime {
                     try hostwrightWaitForAsync {

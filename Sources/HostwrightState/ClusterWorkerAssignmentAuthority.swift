@@ -36,6 +36,24 @@ package struct ClusterWorkerAssignmentAuthority: Sendable {
         }
     }
 
+    package func requireFreshRunProject(_ project: UUID, store: SQLiteStateStore) throws {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction { try requireFreshRunProject(project, on: connection) }
+        }
+    }
+
+    func requireFreshRunProject(_ project: UUID, on connection: SQLiteConnection) throws {
+        try require(on: connection)
+        let key = SQLiteValue.text(project.uuidString.lowercased())
+        guard try connection.query(
+            """
+            SELECT 1 FROM projects WHERE resource_uuid = ?
+            UNION ALL
+            SELECT 1 FROM cluster_accepted_assignments WHERE project_uuid = ?
+            """, bindings: [key, key]
+        ).isEmpty else { throw ClusterAssignmentStateError.staleAssignment }
+    }
+
     func require(on connection: SQLiteConnection) throws {
         try sessionMode.require(.assignment)
         guard Date() < expiresAt, try connection.query(

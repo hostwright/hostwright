@@ -89,6 +89,9 @@ extension ClusterDisruptionPermitRepository {
                 guard saved.approval == approval else { throw ClusterDisruptionPermitError.stalePermit }
                 return saved
             }
+            guard try !ClusterControlRunJournal.hasPendingRun(project: operation.projectUUID, on: connection) else {
+                throw ClusterDisruptionPermitError.unresolvedPredecessor
+            }
             guard try latestAbandonedApproval(operation.operationUUID, on: connection) == approval.replacesExpiredApprovalSHA256 else {
                 throw ClusterDisruptionPermitError.stalePermit
             }

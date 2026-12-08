@@ -48,7 +48,7 @@ package enum ClusterWorkerImageTrust {
         input: ClusterAssignmentPlanningInput, placement: ClusterPlacementSlice, plan: LifecyclePlan, now: Date = Date()
     ) throws {
         let manifest = try ManifestValidator.validated(input.inputs.canonicalManifest)
-        guard manifest.imageTrust != nil, plan.command == .up else {
+        guard manifest.imageTrust != nil, plan.command == .up || plan.command == .start else {
             guard bundle == nil else { throw ClusterDelegatedImageTrustError.bindingMismatch }
             return
         }

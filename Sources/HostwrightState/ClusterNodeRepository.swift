@@ -160,15 +160,24 @@ package struct ClusterNodeRepository: Sendable {
     ) throws {
         guard let now = milliseconds(Date()) else { throw ClusterHeartbeatError.invalidClock }
         for (node, pin) in pins {
-            let row = try connection.query(
-                rosterWithMetadata + " WHERE node_uuid = ?",
-                bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
-            ).first
             let role: ClusterNodeStatusRecord.Role = node == controlNode ? .control : .worker
-            guard let row, let current = try eligiblePlacementPin(row, now: now, role: role), current == pin else {
-                throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
-            }
+            _ = try requirePlacementCapacity(node: node, pin: pin, role: role, now: now, on: connection)
         }
+    }
+
+    static func requirePlacementCapacity(
+        node: UUID, pin: PlacementPin, role: ClusterNodeStatusRecord.Role = .worker, now: Int64, on connection: SQLiteConnection
+    ) throws -> ResourceVector {
+        let row = try connection.query(
+            rosterWithMetadata + " WHERE node_uuid = ?",
+            bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
+        ).first
+        guard let row else { throw SchedulerAdmissionError.staleInput(field: "cluster-placement") }
+        let entry = try status(row, now: now)
+        guard let report = entry.capacity, try eligiblePlacementPin(entry, role: role) == pin else {
+            throw SchedulerAdmissionError.staleInput(field: "cluster-placement")
+        }
+        return report.capacity.capacity
     }
 
     static func requireRolloutTarget(_ node: UUID, now: Int64, on connection: SQLiteConnection) throws {
@@ -176,15 +185,14 @@ package struct ClusterNodeRepository: Sendable {
             rosterWithMetadata + " WHERE node_uuid = ?",
             bindings: ClusterHeartbeatRepository.conditionBindings(now: now) + [.text(node.uuidString.lowercased())]
         ).first
-        guard let row, try eligiblePlacementPin(row, now: now) != nil else {
+        guard let row, try eligiblePlacementPin(status(row, now: now)) != nil else {
             throw ClusterDisruptionPermitError.invalidObservation
         }
     }
 
     private static func eligiblePlacementPin(
-        _ row: [String?], now: Int64, role: ClusterNodeStatusRecord.Role = .worker
+        _ entry: ClusterNodeStatusRecord, role: ClusterNodeStatusRecord.Role = .worker
     ) throws -> PlacementPin? {
-        let entry = try status(row, now: now)
         guard entry.role == role, entry.condition == "Ready", !entry.cordoned, entry.capacityStatus == .current,
               let report = entry.capacity, let metadata = try entry.placementMetadataDigest() else { return nil }
         return PlacementPin(name: entry.name, metadataDigest: metadata, report: report)

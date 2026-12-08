@@ -1,4 +1,5 @@
 import Foundation
+import HostwrightState
 
 public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
     public let nodeUUID: UUID
@@ -8,6 +9,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
     public let operationUUID: UUID
     public let remoteGates: [ClusterLifecycleDependencyGate]
     package let down: Down?
+    package let start: Start?
     package let imageTrustPolicySHA256: String?
     package let supersededStop: SupersededStop?
 
@@ -30,6 +32,21 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         }
     }
 
+    package struct Start: Codable, Equatable, Sendable {
+        package let assignmentUUID: UUID
+        package let previousAssignmentUUID: UUID
+        package let previousOperationUUID: UUID
+        package let previousKind: ClusterInitialUpJournal.TeardownKind
+
+        package init(assignmentUUID: UUID, previousAssignmentUUID: UUID, previousOperationUUID: UUID,
+                     previousKind: ClusterInitialUpJournal.TeardownKind) {
+            self.assignmentUUID = assignmentUUID
+            self.previousAssignmentUUID = previousAssignmentUUID
+            self.previousOperationUUID = previousOperationUUID
+            self.previousKind = previousKind
+        }
+    }
+
     package struct Down: Codable, Equatable, Sendable {
         package let assignmentUUID: UUID
         package let previousAssignmentUUID: UUID
@@ -48,7 +65,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         nodeUUID: UUID, assignmentGeneration: Int64, placementMapSHA256: String,
         fencingToken: UUID, operationUUID: UUID, remoteGates: [ClusterLifecycleDependencyGate], down: Down? = nil,
         imageTrustPolicySHA256: String? = nil,
-        supersededStop: SupersededStop? = nil
+        start: Start? = nil, supersededStop: SupersededStop? = nil
     ) {
         self.nodeUUID = nodeUUID
         self.assignmentGeneration = assignmentGeneration
@@ -57,6 +74,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         self.operationUUID = operationUUID
         self.remoteGates = remoteGates.sorted { $0.orderingKey.lexicographicallyPrecedes($1.orderingKey) }
         self.down = down
+        self.start = start
         self.imageTrustPolicySHA256 = imageTrustPolicySHA256
         self.supersededStop = supersededStop
     }
@@ -74,8 +92,15 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
             throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent cluster assignment scope.")
         }
         if let imageTrustPolicySHA256 {
-            guard command == .up, imageTrustPolicySHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
+            guard command == .up || command == .start, imageTrustPolicySHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
                 throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent delegated image trust scope.")
+            }
+        }
+        if command == .start || start != nil {
+            guard command == .start, let start, down == nil, supersededStop == nil, assignmentGeneration > 1,
+                  start.previousOperationUUID != operationUUID, start.assignmentUUID != start.previousAssignmentUUID,
+                  nodes.allSatisfy({ [.start, .verify, .runHook].contains($0.action) }) else {
+                throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent retained Start scope.")
             }
         }
         if let stop = supersededStop {
@@ -91,7 +116,7 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
             else { throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent superseded stop scope.") }
         }
         if let down {
-            guard command == .down, assignmentGeneration > 1, down.previousOperationUUID != operationUUID,
+            guard command == .down || command == .stop, assignmentGeneration > 1, down.previousOperationUUID != operationUUID,
                   down.assignmentUUID != down.previousAssignmentUUID,
                   down.scheduleSHA256.wholeMatch(of: /[0-9a-f]{64}/) != nil else {
                 throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent cluster teardown scope.")

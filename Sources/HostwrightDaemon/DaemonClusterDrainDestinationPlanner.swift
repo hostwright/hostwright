@@ -19,7 +19,8 @@ enum DaemonClusterDrainDestinationPlanner {
     static func plan(
         manifest: HostwrightManifest, entry: ClusterInitialUpJournal.Entry, placement: ClusterPlacementMap,
         admitted: [ClusterReplicaPlacement], nodes: [SchedulerNode],
-        otherProjects: [ClusterInitialUpJournal.PlacementUsage], reservations: [SchedulerReservationRecord]
+        otherProjects: [ClusterInitialUpJournal.PlacementUsage], reservations: [SchedulerReservationRecord],
+        runReservations: [UUID: ResourceVector] = [:]
     ) throws -> (moves: [Move], held: [Held]) {
         guard !admitted.isEmpty else { return ([], []) }
         let pending = Set(admitted)
@@ -71,7 +72,7 @@ enum DaemonClusterDrainDestinationPlanner {
         let reservationsByNode = Dictionary(grouping: reservations, by: \.nodeID)
         let candidates = try nodes.compactMap { node -> SchedulerNode? in
             let previous = reservationsByNode[node.nodeID, default: []]
-            let reserved = try previous.map(\.resources).reduce(ResourceVector.zero) { try $0.adding($1) }
+            let reserved = try previous.map(\.resources).reduce(runReservations[node.nodeID, default: .zero]) { try $0.adding($1) }
             guard reserved == node.allocation else { throw SchedulerAdmissionError.staleInput(field: "drain-capacity-reservations") }
             // An exact project and workload reservation already contributes to the measured allocation.
             let charges = try Dictionary(grouping: previous) {

@@ -42,6 +42,7 @@ enum ClusterWorkerJoinCommand {
         case .clusterSecretPolicy(let options): return try options.run(environment: environment)
         case .clusterProjectStatus(let options): return try options.run(environment: environment)
         case .clusterReplicaLogs(let options): return try options.run(environment: environment)
+        case .clusterReplicaExec(let options): return try options.run(environment: environment)
         case .clusterWorkerEvents(let options): return try options.run(environment: environment)
         case .nodeStatus(let action, let output):
             return try NodeStatusCommand.run(action, output: output, environment: environment)

@@ -103,6 +103,9 @@ public enum CLIControlAuthorizationScopeResolver {
             }
             return try resolve(options)
         }
+        if case .clusterReplicaExec(let options) = command {
+            return try environment.clusterReplicaExecScope?(options) ?? .init(projectIdentifier: nil, resourceIdentifier: nil)
+        }
         if case .clusterProjectStatus(let options) = command {
             return CLIControlAuthorizationScope(projectIdentifier: options.project.uuidString.lowercased(), resourceIdentifier: nil)
         }

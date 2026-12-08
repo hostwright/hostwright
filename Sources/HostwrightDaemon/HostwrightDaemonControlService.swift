@@ -481,7 +481,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
           environment: peerEnvironment
         ) {
           return try PersistentControlPreparedRequest(
-            request: prepared.request,
+            request: prepared.request, retainsTerminalResponse: prepared.route.operation != ClusterReplicaExecOptions.operation,
             execution: { _, _ in
               if let refusal = try workerFence?.refusal(request: prepared.request, route: prepared.route) { return refusal }
               return try CLIControlCommandExecutor.execute(prepared: prepared)

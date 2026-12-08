@@ -406,7 +406,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
 }
 
 extension ClusterAssignedReadinessCollection {
-    private struct ReplicaSample {
+    struct ReplicaSample {
         let observation: ClusterReplicaObservation
         let instance: ClusterNativeReplicaInstance?
         let ownership: RuntimeInventoryOwnershipEvidence?
@@ -428,7 +428,7 @@ extension ClusterAssignedReadinessCollection {
         return try await sampleWorkerReplicas(targets, assignment: assignment, journal: journal, authority: authority).map(\.observation)
     }
 
-    private func sampleWorkerReplicas(
+    func sampleWorkerReplicas(
         _ targets: [ClusterDependencyTarget], assignment: ClusterAcceptedAssignment, journal: ClusterWorkerAssignmentJournal,
         authority: ClusterWorkerAssignmentAuthority
     ) async throws -> [ReplicaSample] {
@@ -634,6 +634,22 @@ extension ClusterAssignedReadinessCollection {
         _ target: ClusterDependencyTarget, assignment: ClusterAcceptedAssignment, lineLimit: Int,
         observe: () async throws -> [ReplicaSample], requireCurrent: () throws -> Void
     ) async throws -> ClusterReplicaLogRead {
+        let tail = try await withVerifiedReplica(target, assignment: assignment, observe: observe, requireCurrent: requireCurrent) {
+            adapter, _, service in
+            let result = try await adapter.logs(for: service, tail: lineLimit)
+            guard result.identity == service.identity, (1...lineLimit).contains(result.lineLimit) else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            return try ClusterReplicaLogTail(lineLimit: result.lineLimit, raw: result.text)
+        }
+        return tail.map(ClusterReplicaLogRead.tail) ?? .exactRedactionUnavailable
+    }
+
+    func withVerifiedReplica<Result>(
+        _ target: ClusterDependencyTarget, assignment: ClusterAcceptedAssignment,
+        observe: () async throws -> [ReplicaSample], requireCurrent: () throws -> Void,
+        perform: (any RuntimeAdapter, RuntimeInventoryContainer, ObservedRuntimeService) async throws -> Result
+    ) async throws -> Result? {
         let placement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: target.projectUUID)
         let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
         guard let projectName = manifest.project, let replica = placement.replicas.first(where: {
@@ -643,7 +659,7 @@ extension ClusterAssignedReadinessCollection {
             throw ClusterAssignmentStateError.invalidBinding
         }
         try requireCurrent()
-        guard service.secretEnv.isEmpty else { return .exactRedactionUnavailable }
+        guard service.secretEnv.isEmpty else { return nil }
         let samples = try await observe()
         guard let sample = samples.first, let observed = sample.observation.observation, let instance = sample.instance,
               let verifiedOwnership = sample.ownership else {
@@ -672,10 +688,8 @@ extension ClusterAssignedReadinessCollection {
                   identity: identity, resourceIdentifier: owner.resourceIdentifier) else { throw ClusterAssignmentStateError.staleAssignment }
         try Task.checkCancellation()
         try requireCurrent()
-        let result = try await adapter.logs(
-            for: ObservedRuntimeService(identity: identity, resourceIdentifier: owner.resourceIdentifier, ownership: native.ownership),
-            tail: lineLimit
-        )
+        let result = try await perform(adapter, native, .init(identity: identity,
+            resourceIdentifier: owner.resourceIdentifier, ownership: native.ownership))
         try Task.checkCancellation()
         let after = try await passiveInventory(adapter, provider: provider)
         let currentOwners = try store.ownership.clusterContainers(projectUUID: target.projectUUID, nodeUUID: target.nodeUUID)
@@ -687,11 +701,11 @@ extension ClusterAssignedReadinessCollection {
               try OwnershipAuthorityMetadata.decode(from: currentOwner.metadataJSONRedacted)?.deletionTimestamp == nil,
               let current = Self.ownedContainer(in: after, owner: currentOwner, provider: provider, promoted: nil,
                   authorizedFence: verifiedOwnership.fencingToken),
-              current.ownership == native.ownership, ClusterNativeReplicaInstance(current) == instance,
-              result.identity == identity,
-              (1...lineLimit).contains(result.lineLimit) else { throw ClusterAssignmentStateError.staleAssignment }
+              current.ownership == native.ownership, ClusterNativeReplicaInstance(current) == instance else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
         try requireCurrent()
-        return .tail(try ClusterReplicaLogTail(lineLimit: result.lineLimit, raw: result.text))
+        return result
     }
 
     func passiveInventory(_ adapter: any RuntimeAdapter, provider: RuntimeProviderID) async throws -> RuntimeInventory {

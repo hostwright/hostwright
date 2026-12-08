@@ -162,6 +162,15 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         return try liveFence(caller, route: route, mutating: false, project: project, resource: placement, denial: denial).validate
     }
 
+    func replicaExecFence(
+        _ options: ClusterReplicaExecOptions, project: UUID, placement: UUID, caller: ClusterLifecycleCaller
+    ) throws -> @Sendable () throws -> Void {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Replica exec requires execute permission on the exact project and placement.")
+        guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == ClusterReplicaExecOptions.operation,
+              case .clusterReplicaExec(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        return try liveFence(caller, route: route, mutating: true, project: project, resource: placement, denial: denial).validate
+    }
+
     func projectStatusFence(_ options: ClusterProjectStatusOptions, caller: ClusterLifecycleCaller) throws -> @Sendable () throws -> Void {
         let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster project status requires current access to the exact project.")
         guard let route = try CLIControlRoute.validate(request: caller.request), route.operation == ClusterProjectStatusOptions.operation,

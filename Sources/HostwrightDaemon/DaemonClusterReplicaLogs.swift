@@ -8,7 +8,7 @@ import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
 
-struct DaemonClusterReplicaLogAudit: Sendable {
+struct DaemonClusterReplicaAudit: Sendable {
     enum Phase: String {
         case issued, accepted, succeeded, refused, failed
 
@@ -24,23 +24,33 @@ struct DaemonClusterReplicaLogAudit: Sendable {
     private let request: String
     private let target: String
     private let planRef: String
-    private let digest: String
+    let digest: String
+    private let verb: String
 
     init(_ query: ClusterWorkerReplicaLogsQuery) throws {
-        guard query.target.targets.count == 1, let replica = query.target.targets.first else {
+        try self.init(query, target: query.target, verb: "logs")
+    }
+
+    init(_ query: ClusterWorkerReplicaExecQuery) throws {
+        try self.init(query, target: query.target, verb: "exec")
+    }
+
+    private init(_ query: some Encodable, target selection: ClusterWorkerReadinessCollection, verb: String) throws {
+        guard selection.targets.count == 1, let replica = selection.targets.first else {
             throw ClusterAssignmentStateError.invalidBinding
         }
-        operation = query.target.operationUUID.uuidString.lowercased()
-        request = query.target.requestUUID.uuidString.lowercased()
+        self.verb = verb
+        operation = selection.operationUUID.uuidString.lowercased()
+        request = selection.requestUUID.uuidString.lowercased()
         target = "cluster.node.\(replica.nodeUUID.uuidString.lowercased()).placement.\(replica.placementID.uuidString.lowercased())"
-        planRef = "sha256:\(query.target.binding.nodePlanSHA256)"
+        planRef = "sha256:\(selection.binding.nodePlanSHA256)"
         digest = "sha256:" + SHA256.hash(data: try ControlPlaneCanonicalJSON.encode(query)).map { String(format: "%02x", $0) }.joined()
     }
 
     func record(_ phase: Phase, subject: String, using audit: any ControlSecurityAuditRecording) throws {
         try audit.record(ControlSecurityAuditEvent(subjectID: subject, requestID: request, target: target, action: .operation,
-            outcome: phase.rawValue, reasonCode: "cluster.logs.\(phase.rawValue)", planRef: planRef,
-            operationRef: operation, payloadDigest: digest, deduplicationKey: "cluster:logs:\(request):\(phase.rawValue)"))
+            outcome: phase.rawValue, reasonCode: "cluster.\(verb).\(phase.rawValue)", planRef: planRef,
+            operationRef: operation, payloadDigest: digest, deduplicationKey: "cluster:\(verb):\(request):\(phase.rawValue)"))
     }
 }
 
@@ -84,13 +94,13 @@ struct DaemonClusterReplicaLogs: Sendable {
     }
 
     func scope(_ options: ClusterReplicaLogOptions) throws -> CLIControlAuthorizationScope {
-        let selected = try select(options)
+        let selected = try select(project: options.project, service: options.service, replica: options.replica)
         return .init(projectIdentifier: selected.target.projectUUID.uuidString.lowercased(),
                      resourceIdentifier: selected.target.placementID.uuidString.lowercased())
     }
 
     func read(_ options: ClusterReplicaLogOptions, caller: ClusterLifecycleCaller) async throws -> CLIRunResult {
-        let selected = try select(options)
+        let selected = try select(project: options.project, service: options.service, replica: options.replica)
         let target = selected.target
         let authorize = try authorization.replicaLogsFence(options, project: target.projectUUID, placement: target.placementID, caller: caller)
         try authorize()
@@ -99,7 +109,7 @@ struct DaemonClusterReplicaLogs: Sendable {
         }
         let query = ClusterWorkerReplicaLogsQuery(target: .init(targetNodeUUID: target.nodeUUID,
             operationUUID: selected.assignment.operation, binding: selected.assignment.binding, targets: [target]), lineLimit: options.tail)
-        let entry = try DaemonClusterReplicaLogAudit(query)
+        let entry = try DaemonClusterReplicaAudit(query)
         let subject = caller.actor.identifier
         let requireBinding: @Sendable () throws -> Void = {
             try Task.checkCancellation()
@@ -143,7 +153,7 @@ struct DaemonClusterReplicaLogs: Sendable {
     }
 
     private func readWorker(
-        _ query: ClusterWorkerReplicaLogsQuery, selected: Selection, entry: DaemonClusterReplicaLogAudit,
+        _ query: ClusterWorkerReplicaLogsQuery, selected: Selection, entry: DaemonClusterReplicaAudit,
         subject: String, requireBinding: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterReplicaLogRead {
         let link = try dispatch.currentLink(node: selected.target.nodeUUID, authority: selected.authority)
@@ -174,13 +184,13 @@ struct DaemonClusterReplicaLogs: Sendable {
 
     }
 
-    private func select(_ options: ClusterReplicaLogOptions) throws -> Selection {
+    private func select(project identifier: String, service: String, replica index: Int) throws -> Selection {
         let unavailable = HostwrightDiagnostic(code: .daemonUnavailable, message: "No current cluster assignment matched the requested replica.")
         let project: UUID
-        if let uuid = UUID(uuidString: options.project) {
+        if let uuid = UUID(uuidString: identifier) {
             project = uuid
         } else {
-            let stateID = "project-\(options.project)"
+            let stateID = "project-\(identifier)"
             var identifier = HostwrightResourceUUID.legacy(kind: "project", identifier: stateID)
             do { identifier = try store.desiredStates.loadProject(id: stateID).resourceUUID }
             catch StateStoreError.notFound {}
@@ -190,7 +200,7 @@ struct DaemonClusterReplicaLogs: Sendable {
         guard let authority = try dispatch.repository.controlAuthority(),
               let status = try journal.projectStatus(project: project, authority: authority) else { throw unavailable }
         let placements = try ClusterSupersededStopPlan.placementMap(status.inputs, project: project)
-        guard let replica = placements.replicas.first(where: { $0.serviceName == options.service && $0.replicaIndex == options.replica }),
+        guard let replica = placements.replicas.first(where: { $0.serviceName == service && $0.replicaIndex == index }),
               let assignment = status.nodes[replica.nodeUUID],
               let placement = UUID(uuidString: replica.placementID(projectUUID: project)) else { throw unavailable }
         let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: replica.nodeUUID, placementID: placement,
@@ -203,7 +213,7 @@ struct DaemonClusterReplicaLogs: Sendable {
         collector: ClusterAssignedReadinessCollection, audit: any ControlSecurityAuditRecording, authorize: () throws -> Void
     ) async throws -> ClusterReplicaLogRead {
         guard let replica = query.target.targets.first else { throw ClusterEnrolledLinkError.invalidHandshake }
-        let entry = try DaemonClusterReplicaLogAudit(query)
+        let entry = try DaemonClusterReplicaAudit(query)
         let subject = authority.controlNodeUUID.uuidString.lowercased()
         try authorize()
         try entry.record(.accepted, subject: subject, using: audit)
@@ -219,5 +229,76 @@ struct DaemonClusterReplicaLogs: Sendable {
             throw error
         }
         return read
+    }
+}
+
+extension DaemonClusterReplicaLogs {
+    private struct ExecPage: Encodable {
+        let projectUUID: UUID
+        let placementID: UUID
+        let nodeUUID: UUID
+        let operationUUID: UUID
+        let requestUUID: UUID
+        let exitCode: Int32
+        let standardOutput: String
+        let standardError: String
+        let truncated: Bool
+    }
+
+    func scope(_ options: ClusterReplicaExecOptions) throws -> CLIControlAuthorizationScope {
+        let selected = try select(project: options.project, service: options.service, replica: options.replica)
+        return .init(projectIdentifier: selected.target.projectUUID.uuidString.lowercased(),
+                     resourceIdentifier: selected.target.placementID.uuidString.lowercased())
+    }
+
+    func execute(_ options: ClusterReplicaExecOptions, caller: ClusterLifecycleCaller) async throws -> CLIRunResult {
+        let selected = try select(project: options.project, service: options.service, replica: options.replica)
+        let target = selected.target
+        let authorize = try authorization.replicaExecFence(options, project: target.projectUUID, placement: target.placementID, caller: caller)
+        try authorize()
+        guard target.nodeUUID != selected.authority.controlNodeUUID, ["up", "start"].contains(selected.status.operationKind),
+              selected.assignment.outcome == .executed else {
+            throw HostwrightDiagnostic(code: .daemonUnavailable, message: "This replica has no verified current worker assignment.")
+        }
+        let link = try dispatch.currentLink(node: target.nodeUUID, authority: selected.authority)
+        let requireWorker: @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            try authorize()
+            guard try journal.projectStatus(project: target.projectUUID, authority: selected.authority) == selected.status else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            try dispatch.repository.requireActiveWorker(target.nodeUUID, authority: selected.authority,
+                presentedLeaf: .server(link.session.worker.certificateSHA256))
+        }
+        let requireLink: @Sendable () throws -> Void = {
+            try requireWorker()
+            guard dispatch.links.areCurrent([link]) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        }
+        let query = ClusterWorkerReplicaExecQuery(target: .init(targetNodeUUID: target.nodeUUID,
+            operationUUID: selected.assignment.operation, binding: selected.assignment.binding, targets: [target]), arguments: options.arguments)
+        let entry = try DaemonClusterReplicaAudit(query)
+        let subject = caller.actor.identifier
+        try requireLink()
+        try entry.record(.issued, subject: subject, using: audit)
+        let result: RuntimeReplicaExecResult
+        do {
+            result = try await link.session.executeReplicaCommand(query, authorize: requireLink)
+            guard try dispatch.links.recordIfCurrent(link, requiring: [link], {
+                try requireWorker()
+                try entry.record(result.exitCode == 0 ? .succeeded : .failed, subject: subject, using: audit)
+            }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+            try requireLink()
+        } catch {
+            try entry.record(.failed, subject: subject, using: audit)
+            throw error
+        }
+        if options.output == .json {
+            let page = ExecPage(projectUUID: target.projectUUID, placementID: target.placementID, nodeUUID: target.nodeUUID,
+                operationUUID: selected.assignment.operation, requestUUID: query.target.requestUUID, exitCode: result.exitCode,
+                standardOutput: result.standardOutput, standardError: result.standardError, truncated: result.truncated)
+            return .init(standardOutput: String(decoding: try ControlPlaneCanonicalJSON.encode(page), as: UTF8.self) + "\n", exitCode: result.exitCode)
+        }
+        return .init(standardOutput: result.standardOutput, standardError: result.standardError + (result.truncated ? "\nOutput truncated.\n" : ""),
+            exitCode: result.exitCode)
     }
 }

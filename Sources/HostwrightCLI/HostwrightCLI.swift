@@ -414,7 +414,7 @@ public enum HostwrightCLI {
             )
         case .help:
             return CLIRunResult(standardOutput: helpText)
-        case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus, .nodeDrainPreview, .clusterSecretPolicy, .clusterWorkerEvents, .clusterProjectStatus, .clusterReplicaLogs:
+        case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus, .nodeDrainPreview, .clusterSecretPolicy, .clusterWorkerEvents, .clusterProjectStatus, .clusterReplicaLogs, .clusterReplicaExec:
             return try ClusterWorkerJoinCommand.run(command, environment: environment)
         case .clusterInit, .clusterRecoveryStatus, .clusterRecoveryChange:
             return try ClusterRecoveryStatusCommand.run(command, environment: environment)
@@ -679,7 +679,7 @@ public enum HostwrightCLI {
       hostwright restart [path] [--cluster|--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
       hostwright rm [path] [--cluster|--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
       hostwright update [path] [--service <name>] [--state-db <path>] (--dry-run|--confirm-plan <hash>) [--runtime-provider auto|apple-cli|containerization] [--timeout <seconds>] [--parallelism <1-32>] [--json|--output text|json]
-      hostwright exec <service> [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--tty|--no-tty] [--no-stdin] [--json|--output text|json] -- <command> [args...]
+    \(ClusterReplicaExecOptions.helpLines)
       hostwright attach <service> [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--tty|--no-tty] [--no-stdin] [--output text]
       hostwright copy (<absolute-host-path> <service:/absolute/container/path>|<service:/absolute/container/path> <absolute-host-path>) [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--json|--output text|json]
       hostwright export <service> <absolute-destination-path> [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--json|--output text|json]

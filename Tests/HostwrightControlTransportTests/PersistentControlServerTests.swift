@@ -475,6 +475,14 @@ final class PersistentControlServerTests: XCTestCase {
   }
 
   func testAuthenticatedMutationPersistsBeforeReplyAndIdempotentReplaySkipsHandler() throws {
+    try assertMutationReplay(retainsTerminalResponse: true)
+  }
+
+  func testAuthenticatedMutationCanReturnEphemeralOutputWithoutReplayingIt() throws {
+    try assertMutationReplay(retainsTerminalResponse: false)
+  }
+
+  private func assertMutationReplay(retainsTerminalResponse: Bool) throws {
     let root = try temporaryDirectory()
     defer { try? FileManager.default.removeItem(at: root) }
     let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite").path)
@@ -527,6 +535,9 @@ final class PersistentControlServerTests: XCTestCase {
       daemonGeneration: 1,
       socketIdentity: ControlSocketIdentity(device: 31, inode: 37),
       mutatingOperations: ["service.start"],
+      requestPreparer: { _, request in
+        try PersistentControlPreparedRequest(request: request, retainsTerminalResponse: retainsTerminalResponse)
+      },
       auditRecorder: TestControlAuditRecorder(),
       authorizer: allowingTestControlRequestAuthorizer,
       admissionEvaluator: allowingTestControlAdmissionEvaluator,
@@ -537,7 +548,8 @@ final class PersistentControlServerTests: XCTestCase {
         return ControlResponseEnvelope(
           requestID: request.requestID,
           status: .completed,
-          reasonCode: .completed
+          reasonCode: .completed,
+          result: .object(["output": .string("ephemeral fixture output")])
         )
       }
     )
@@ -569,13 +581,16 @@ final class PersistentControlServerTests: XCTestCase {
     try writeRequest(requestData, descriptor: pair.client)
     let first = try readResponse(descriptor: pair.client)
     XCTAssertEqual(first.status, .completed)
+    XCTAssertEqual(first.result, .object(["output": .string("ephemeral fixture output")]))
     XCTAssertTrue(first.operationRef?.hasPrefix("unary:") == true)
     XCTAssertEqual(try repository.load("mutation-one")?.status, .completed)
+    XCTAssertEqual(try repository.load("mutation-one")?.responseCanonicalJSON != nil, retainsTerminalResponse)
 
     try writeRequest(requestData, descriptor: pair.client)
     let replay = try readResponse(descriptor: pair.client)
     XCTAssertEqual(replay.status, .completed)
     XCTAssertEqual(replay.operationRef, first.operationRef)
+    XCTAssertEqual(replay.result, retainsTerminalResponse ? first.result : nil)
     XCTAssertEqual(invocations.value, 1)
     XCTAssertEqual(
       try repository.load(subjectID: "control-test-subject", idempotencyKey: "idem-one")?.status,

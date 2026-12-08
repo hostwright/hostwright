@@ -208,6 +208,20 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
 
     func recordedActions() throws -> [Action] { try load().actions }
 
+    func recordReplicaExec(service: ObservedRuntimeService, instance: UUID, arguments: [String]) throws -> RuntimeReplicaExecResult {
+        try Task.checkCancellation()
+        guard arguments == ["/bin/true"] else {
+            throw RuntimeInteractiveError.capabilityUnavailable(operation: .exec, reason: "The recording rehearsal supports only /bin/true.")
+        }
+        var state = try load()
+        guard let resource = state.resources[service.resourceIdentifier], resource.identity == service.identity,
+              resource.ownership == service.ownership, resource.runtimeInstanceUUID == instance,
+              resource.lifecycle == .running else { throw Self.missingResource }
+        state.actions.append(.init(kind: "exec", service: resource.service, resource: service.resourceIdentifier))
+        try save(state)
+        return .init(exitCode: 0, standardOutput: "", standardError: "", truncated: false)
+    }
+
     func execute(_ action: PlannedRuntimeAction, confirmation: RuntimeMutationConfirmation?) async throws -> RuntimeEvent {
         let event = RuntimeEvent(
             identity: action.identity,

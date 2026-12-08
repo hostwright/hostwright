@@ -279,6 +279,16 @@ the exact request UUID and digest. The controller checks the operator's access
 before sending the query and before releasing the tail. The worker checks its
 enrolled link during the native read. Log text stays out of the audit.
 
+Run `hostwright exec <service> --cluster --project <name-or-uuid> --replica 0
+--json -- /bin/true` from the control Mac to execute a command in an enrolled
+worker replica using the Apple `container` CLI provider. The command requires
+execute permission for the selected project and placement. It runs without
+stdin or a TTY, with a 15-second process timeout and at most 32 KiB of combined
+redacted output. The daemon refuses a replica with declared secrets or an
+unverified current assignment. Both daemons record the request and assignment
+UUIDs and request digest. Command arguments and output stay out of the audit,
+and a completed response is delivered only to the original request.
+
 ## Inspect named-volume placement
 
 `hostwright explain placement <service>` includes the recorded volume owner

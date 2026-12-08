@@ -414,6 +414,10 @@ package enum ClusterEnrolledHeartbeat {
         ClusterWorkerReplicaLogsQuery, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
     ) async throws -> ClusterReplicaLogRead
 
+    package typealias ReplicaExecHandler = @Sendable (
+        ClusterWorkerReplicaExecQuery, ClusterSessionHandoff, @escaping @Sendable () throws -> Void
+    ) async throws -> RuntimeReplicaExecResult
+
     package static let capacityHeaderBytes = 17
     private static let capacityRequest = Data([2])
     private static let versionedCapacityRequest = Data([6])
@@ -538,6 +542,7 @@ package enum ClusterEnrolledHeartbeat {
         collectReadiness: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterDependencyFact])? = nil,
         observeReplicas: (@Sendable (ClusterWorkerReadinessCollection, ClusterSessionHandoff) async throws -> [ClusterReplicaObservation])? = nil,
         readReplicaLogs: ReplicaLogsHandler? = nil,
+        executeReplica: ReplicaExecHandler? = nil,
         collectEvents: (@Sendable (ClusterWorkerEventsQuery, ClusterSessionHandoff, UUID) async throws -> ClusterWorkerEventsReply)? = nil,
         acceptedGeneration: (@Sendable (ClusterWorkerGenerationRequest, ClusterSessionHandoff) async throws -> ClusterWorkerAcceptedGeneration?)? = nil,
         prepareImage: (@Sendable (ClusterWorkerImagePullRequest, ClusterSessionHandoff, @escaping @Sendable () throws -> Void)
@@ -571,6 +576,13 @@ package enum ClusterEnrolledHeartbeat {
                         do {
                             let marker = try await withQUICTimeout(timeout) {
                                 try await stream.receiveFrame(maximumPayloadBytes: capacityHeaderBytes)
+                            }
+                            if marker == ClusterWorkerReplicaExecWire.marker {
+                                guard purpose == .heartbeat, let executeReplica else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                                try await withQUICTimeout(ClusterWorkerReplicaExecWire.timeout) {
+                                    try await ClusterWorkerReplicaExecWire.serve(on: stream, link: link, session: session, handler: executeReplica)
+                                }
+                                return
                             }
                             let deadline: Duration = switch marker {
                             case ClusterWorkerExecuteSliceWire.marker, ClusterWorkerRollingUpdateExecuteWire.marker: .seconds(300)

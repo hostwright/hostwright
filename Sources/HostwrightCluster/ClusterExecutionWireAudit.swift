@@ -15,7 +15,7 @@ package struct ClusterExecutionWireAudit: Sendable {
         self.side = side
     }
 
-    package struct Request {
+    package struct Request: Sendable {
         package enum Scope: String { case assignment, link, planning, readiness, relay, rollout, rotation, secret, status }
 
         let scope: Scope
@@ -49,19 +49,28 @@ package struct ClusterExecutionWireAudit: Sendable {
             deduplicationKey: "cluster:\(request.scope.rawValue):\(side.rawValue):\(operation):\(node):\(attempt):\(outcome)"))
     }
 
+    package static func recordTerminal(_ write: @escaping @Sendable () throws -> Void) async throws {
+        // An unstructured task inherits the state fence but can finish the audit write after caller cancellation.
+        try await Task { try write() }.value
+    }
+
     package static func run<Result>(
         _ audit: ClusterExecutionWireAudit?, request: Request, beginning: String, perform: () async throws -> Result, outcome: (Result) -> String
     ) async throws -> Result {
         guard let audit else { return try await perform() }
+        try Task.checkCancellation()
         try audit.record(request, outcome: beginning)
         let result: Result
         do {
             result = try await perform()
         } catch {
-            try audit.record(request, outcome: "unconfirmed")
+            try await recordTerminal { try audit.record(request, outcome: "unconfirmed") }
+            try Task.checkCancellation()
             throw error
         }
-        try audit.record(request, outcome: outcome(result))
+        let terminalOutcome = outcome(result)
+        try await recordTerminal { try audit.record(request, outcome: terminalOutcome) }
+        try Task.checkCancellation()
         return result
     }
 }

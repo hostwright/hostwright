@@ -1,10 +1,13 @@
 import Foundation
+import HostwrightCluster
+import HostwrightControlPlane
 import HostwrightDaemonCore
 import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
 import HostwrightState
+import Synchronization
 
 package struct ClusterWorkerExitedRestart: Sendable {
     private struct Replica {
@@ -13,14 +16,24 @@ package struct ClusterWorkerExitedRestart: Sendable {
         let native: RuntimeInventoryContainer
     }
 
+    private struct RestartAuditPayload: Encodable {
+        let binding: ClusterAssignmentBinding
+        let resourceUUID: String
+        let resourceGeneration: Int
+        let fencingToken: String
+        let expectedExitedInstance: RuntimeExitedInstance
+    }
+
     private let store: SQLiteStateStore
     private let environment: CLIEnvironment
     private let journal: ClusterWorkerAssignmentJournal
     private let admission: ClusterWorkerRestartAdmission
+    private let auditRecorder: (any ControlSecurityAuditRecording)?
 
-    package init(store: SQLiteStateStore, environment: CLIEnvironment) {
+    package init(store: SQLiteStateStore, environment: CLIEnvironment, auditRecorder: (any ControlSecurityAuditRecording)? = nil) {
         self.store = store
         self.environment = environment
+        self.auditRecorder = auditRecorder
         journal = ClusterWorkerAssignmentJournal(store: store)
         admission = ClusterWorkerRestartAdmission(store: store)
     }
@@ -129,22 +142,53 @@ package struct ClusterWorkerExitedRestart: Sendable {
         else { return false }
         try Task.checkCancellation()
         try requireOrdinaryMode()
-        guard try admission.claim(scope) else { return false }
+        guard try admission.isClaimPending(scope) else { return false }
+        guard let request = UUID(uuidString: operation) else { throw ClusterAssignmentStateError.invalidBinding }
+        let audit = auditRecorder.map {
+            ClusterExecutionWireAudit(recorder: $0, subject: assignment.nodeUUID.uuidString.lowercased(), side: .worker)
+        }
+        let owner = replica.owner
+        let payload = RestartAuditPayload(binding: assignment.binding, resourceUUID: owner.resourceUUID,
+            resourceGeneration: owner.resourceGeneration, fencingToken: owner.fencingToken, expectedExitedInstance: exit)
+        let auditRequest = ClusterExecutionWireAudit.Request(scope: .assignment, operation: assignment.clusterOperationUUID,
+            request: request, worker: assignment.nodeUUID, planSHA256: assignment.binding.nodePlanSHA256,
+            command: "offline-restart", payload: try ControlPlaneCanonicalJSON.encode(payload))
+        try await ClusterExecutionWireAudit.run(audit, request: auditRequest, beginning: "accepted") {
+            try Task.checkCancellation()
+            try requireOrdinaryMode()
+            try await startAdmitted(replica, using: runtime, scope: scope, plan: plan, exit: exit,
+                operation: operation, node: assignment.nodeUUID, requireOrdinaryMode: requireOrdinaryMode)
+        } outcome: { _ in "restarted" }
+        return true
+    }
 
+    private func startAdmitted(
+        _ replica: Replica, using runtime: any RuntimeAdapter, scope: ClusterWorkerRestartAdmission.Scope,
+        plan: LifecyclePlan, exit: RuntimeExitedInstance, operation: String, node: UUID,
+        requireOrdinaryMode: @escaping @Sendable () throws -> Void
+    ) async throws {
         let owner = replica.owner
         let context = RuntimeMutationContext(
             providerID: plan.providerID, capabilitySHA256: plan.capabilitySHA256, operationID: operation,
             resourceUUID: owner.resourceUUID, resourceGeneration: owner.resourceGeneration,
             projectResourceUUID: plan.projectResourceUUID, projectGeneration: owner.projectGeneration,
-            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken, clusterNodeUUID: assignment.nodeUUID
+            providerGeneration: owner.providerGeneration, fencingToken: owner.fencingToken, clusterNodeUUID: node
         )
+        let claimed = Mutex(false)
         do {
             try await RuntimeActivationAuthority.$validator.withValue({
                 try Task.checkCancellation()
                 try requireOrdinaryMode()
-                try admission.requireClaimed(scope)
+                // The helper client calls this after the adapter has refreshed exact ownership evidence.
+                try claimed.withLock { alreadyClaimed in
+                    if alreadyClaimed {
+                        try admission.requireClaimed(scope)
+                        return
+                    }
+                    guard try admission.claim(scope) else { throw ClusterAssignmentStateError.invalidAuthority }
+                    alreadyClaimed = true
+                }
             }) {
-                try RuntimeActivationAuthority.validate()
                 _ = try await runtime.execute(
                     PlannedRuntimeAction(
                         kind: .start, identity: replica.desired.identity, resourceIdentifier: owner.resourceIdentifier,
@@ -158,6 +202,7 @@ package struct ClusterWorkerExitedRestart: Sendable {
             }
         } catch {
             try Task.checkCancellation()
+            guard claimed.withLock({ $0 }) else { throw error }
             let evidence = try? await runtime.inventory()
             try Task.checkCancellation()
             guard let expected = exit.restartSuccessorID(resourceUUID: owner.resourceUUID, operationID: operation),
@@ -167,10 +212,11 @@ package struct ClusterWorkerExitedRestart: Sendable {
                   restarted.native.runtimeID == expected, restarted.native.lifecycle == .running else {
                 throw error
             }
-            try requireOrdinaryMode()
-            try admission.requireClaimed(scope)
         }
-        return true
+        try Task.checkCancellation()
+        try requireOrdinaryMode()
+        guard claimed.withLock({ $0 }) else { throw ClusterAssignmentStateError.invalidAuthority }
+        try admission.requireClaimed(scope)
     }
 
     private func reserveBudget(

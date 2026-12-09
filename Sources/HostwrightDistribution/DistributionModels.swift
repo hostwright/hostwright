@@ -1147,67 +1147,6 @@ public enum DistributionUninstallDataPolicy: String, Codable, Equatable, Sendabl
     case remove
 }
 
-public struct DistributionStateSnapshotRecord: Codable, Equatable, Sendable {
-    public let schemaVersion: Int
-    public let kind: String
-    public let databasePath: String
-    public let snapshotRelativePath: String
-    public let databaseSHA256: String
-    public let databaseBytes: UInt64
-    public let stateSchemaVersion: Int
-    public let ownerSnapshotPath: String?
-    public let ownerUID: UInt32?
-
-    public init(
-        schemaVersion: Int = 1,
-        databasePath: String,
-        snapshotRelativePath: String,
-        databaseSHA256: String,
-        databaseBytes: UInt64,
-        stateSchemaVersion: Int,
-        ownerSnapshotPath: String? = nil,
-        ownerUID: UInt32? = nil
-    ) {
-        self.schemaVersion = schemaVersion
-        self.kind = "distributionStateSnapshot"
-        self.databasePath = databasePath
-        self.snapshotRelativePath = snapshotRelativePath
-        self.databaseSHA256 = databaseSHA256
-        self.databaseBytes = databaseBytes
-        self.stateSchemaVersion = stateSchemaVersion
-        self.ownerSnapshotPath = ownerSnapshotPath
-        self.ownerUID = ownerUID
-    }
-
-    public func validate(transactionRelativePath: String) throws {
-        let normalizedDatabase = try HostwrightLocalPathResolver.normalizedAbsolutePath(
-            databasePath,
-            role: "distribution state database"
-        )
-        if let ownerSnapshotPath {
-            let normalized = try HostwrightLocalPathResolver.normalizedAbsolutePath(ownerSnapshotPath, role: "owner snapshot")
-            let snapshot = URL(fileURLWithPath: ownerSnapshotPath)
-            guard normalized == ownerSnapshotPath, ownerUID != nil, ownerUID != 0,
-                  snapshot.lastPathComponent == "state.sqlite",
-                  snapshot.deletingLastPathComponent().lastPathComponent == URL(fileURLWithPath: transactionRelativePath).lastPathComponent else {
-                throw DistributionError.lifecycleFailed("owner snapshot does not match its root operation journal")
-            }
-        } else if ownerUID != nil { throw DistributionError.lifecycleFailed("owner snapshot binding is incomplete") }
-        let expectedPrefix = transactionRelativePath + "/state/"
-        guard schemaVersion == 1,
-              kind == "distributionStateSnapshot",
-              normalizedDatabase == databasePath,
-              DistributionPathPolicy.isSafeRelativePath(snapshotRelativePath),
-              snapshotRelativePath.hasPrefix(expectedPrefix),
-              snapshotRelativePath == expectedPrefix + "state.sqlite",
-              databaseSHA256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
-              databaseBytes > 0,
-              (0...HostwrightContractVersions.stateSchema).contains(stateSchemaVersion) else {
-            throw DistributionError.lifecycleFailed("state snapshot record is invalid or not transaction-bound")
-        }
-    }
-}
-
 public struct DistributionLifecycleJournal: Codable, Equatable, Sendable {
     public let schemaVersion: Int
     public let kind: String
@@ -1226,6 +1165,7 @@ public struct DistributionLifecycleJournal: Codable, Equatable, Sendable {
     public let priorStatus: DistributionInstallationStatus?
     public let packageReceiptCleanup: Bool?
     public let ownerStateDescriptorSHA256: String?
+    private(set) var migrationRecovery: DistributionMigrationRecovery?
 
     public init(
         schemaVersion: Int = 1,
@@ -1262,6 +1202,7 @@ public struct DistributionLifecycleJournal: Codable, Equatable, Sendable {
         self.priorStatus = priorStatus
         self.packageReceiptCleanup = packageReceiptCleanup
         self.ownerStateDescriptorSHA256 = ownerStateDescriptorSHA256
+        self.migrationRecovery = nil
     }
 
     public func replacing(
@@ -1269,7 +1210,7 @@ public struct DistributionLifecycleJournal: Codable, Equatable, Sendable {
         stateSnapshot: DistributionStateSnapshotRecord? = nil,
         ownerStateDescriptorSHA256: String? = nil
     ) -> DistributionLifecycleJournal {
-        DistributionLifecycleJournal(
+        var next = DistributionLifecycleJournal(
             operationID: operationID,
             operation: operation,
             checkpoint: checkpoint,
@@ -1286,6 +1227,12 @@ public struct DistributionLifecycleJournal: Codable, Equatable, Sendable {
             packageReceiptCleanup: packageReceiptCleanup,
             ownerStateDescriptorSHA256: ownerStateDescriptorSHA256 ?? self.ownerStateDescriptorSHA256
         )
+        next.migrationRecovery = migrationRecovery
+        return next
+    }
+
+    mutating func recordMigrationRecovery(_ receipt: DistributionMigrationRecovery?) {
+        migrationRecovery = receipt
     }
 
     public func validate() throws {
@@ -1317,6 +1264,12 @@ public struct DistributionLifecycleJournal: Codable, Equatable, Sendable {
         try fromManifest?.validate()
         try toManifest?.validate()
         try stateSnapshot?.validate(transactionRelativePath: transactionRelativePath)
+        if let migrationRecovery {
+            guard let stateSnapshot, operation == .upgrade || operation == .repair else {
+                throw DistributionError.lifecycleFailed("migration recovery is not bound to an upgrade snapshot")
+            }
+            try migrationRecovery.validate(snapshotSHA256: stateSnapshot.databaseSHA256, schema: stateSnapshot.stateSchemaVersion)
+        }
         if stateSnapshot?.ownerSnapshotPath != nil, ownerStateDescriptorSHA256 == nil {
             throw DistributionError.lifecycleFailed("owner snapshot has no paired root descriptor binding")
         }

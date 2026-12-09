@@ -335,11 +335,12 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
     return result.0
   }
 
-  public func verify() -> AuditVerificationReport {
+  public func verify() -> AuditVerificationReport { verify(compatibleMigrationSchema: false) }
+  package func verify(compatibleMigrationSchema: Bool) -> AuditVerificationReport {
     lock.lock()
     defer { lock.unlock() }
     do {
-      return try verifyLocked()
+      return try verifyLocked(compatibleMigrationSchema: compatibleMigrationSchema)
     } catch {
       return AuditVerificationReport(
         health: .tampered,
@@ -681,10 +682,9 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
     )
   }
 
-  private func verifyLocked() throws -> AuditVerificationReport {
-    let externalHead = try keyStore.loadHead()
-    let configuredKey = try keyStore.configuredActiveKey()
-    return try store.withValidatedConnection(readOnly: true) { connection in
+  private func verifyLocked(compatibleMigrationSchema: Bool = false) throws -> AuditVerificationReport {
+    let externalHead = try keyStore.loadHead(), configuredKey = try keyStore.configuredActiveKey()
+    let verifyDatabase: (SQLiteConnection) throws -> AuditVerificationReport = { connection in
       let keys = try Self.loadKeys(connection)
       let segments = try Self.loadSegments(connection)
       let records = try Self.loadRecords(connection)
@@ -738,11 +738,11 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
         activeKeyID: keys.first(where: { $0.status == "active" })?.keyID,
         databaseHead: databaseHead,
         externalHead: externalHead,
-        findings: findings
-      )
+        findings: findings)
     }
+    return try compatibleMigrationSchema ? store.withCompatibleAuditConnection(verifyDatabase)
+      : store.withValidatedConnection(readOnly: true, verifyDatabase)
   }
-
   private func assertExternalHeadAligned() throws {
     let report = try verifyLocked()
     guard report.health == .healthy else { throw AuditTrailError.anchorMismatch }

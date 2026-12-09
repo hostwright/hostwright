@@ -321,3 +321,27 @@ enum ClusterWorkerPlanSliceWire {
         value.wholeMatch(of: /[0-9a-f]{64}/) != nil
     }
 }
+
+extension ClusterEnrolledHeartbeat.ControlSession {
+    package func planSlice(
+        _ request: ClusterWorkerPlanSliceRequest, timeout: Duration,
+        recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
+        authorize: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> String {
+        guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        return try await withQUICTimeout(timeout) {
+            let requireCurrent: @Sendable () throws -> Void = {
+                try requireUnfenced()
+                try authorize()
+            }
+            let audit = recorder.flatMap { recorder in
+                subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+            }
+            return try await ClusterWorkerPlanSliceWire.send(request, audit: audit, authorize: requireCurrent) {
+                try await openOperationStream($0, operation: request.operationUUID, priority: .control, authorize: requireCurrent)
+            }
+        }
+    }
+}

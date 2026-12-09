@@ -236,6 +236,15 @@ public struct SQLiteStateStore: StateStore {
         }
     }
 
+    func withCompatibleAuditConnection<T>(_ body: (SQLiteConnection) throws -> T) throws -> T {
+        try withConnection(createIfNeeded: false, readOnly: true) { connection in
+            guard try MigrationRunner().compatibleSchemaVersion(on: connection) >= 19 else {
+                throw AuditTrailError.chainCorrupt("state schema predates the audit ledger")
+            }
+            return try body(connection)
+        }
+    }
+
     private func preflightExistingDatabaseForWrite(
         expectedIdentity: FileIdentity?,
         requireLatestSchema: Bool

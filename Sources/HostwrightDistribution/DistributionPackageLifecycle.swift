@@ -2,74 +2,19 @@ import Darwin
 import Foundation
 import HostwrightCore
 
-public enum DistributionPackageVersion {
-    public static func make(from semanticVersion: String) throws -> String {
-        _ = try DistributionSemanticVersion(parsing: semanticVersion)
-        let withoutBuild = semanticVersion.split(separator: "+", maxSplits: 1).first.map(String.init)
-            ?? semanticVersion
-        let components = withoutBuild.split(separator: "-", maxSplits: 1).map(String.init)
-        let core = components[0]
-        guard components.count == 2 else { return core == "0.0.2" ? core + ".2000" : core }
-        let prerelease = components[1]
-        if prerelease == "dev" { return core + ".0" }
-        let identifiers = prerelease.split(separator: ".", omittingEmptySubsequences: false)
-        guard identifiers.count == 2,
-              let qualification = identifiers.last,
-              !qualification.isEmpty,
-              qualification.allSatisfy(\.isNumber),
-              qualification == "0" || !qualification.hasPrefix("0") else {
-            throw DistributionError.invalidArguments(
-                "Installer package versions support stable semantic versions, dev.N, or v0.0.2 rc.1 through rc.99."
-            )
-        }
-        if core == "0.0.2", identifiers[0] == "rc",
-           let number = Int(qualification), (1...99).contains(number) {
-            return core + ".\(1000 + number)"
-        }
-        guard identifiers[0] == "dev",
-              core != "0.0.2" || (Int(qualification).map { (0..<1000).contains($0) } ?? false) else {
-            throw DistributionError.invalidArguments(
-                "The release channel or qualification number is outside the supported package version range."
-            )
-        }
-        return core + "." + qualification
-    }
-
-    public static func isValid(_ value: String) -> Bool {
-        let parts = value.split(separator: ".", omittingEmptySubsequences: false)
-        return parts.count >= 3 && parts.allSatisfy { part in
-            !part.isEmpty && part.allSatisfy(\.isNumber)
-                && (part == "0" || !part.hasPrefix("0"))
-        }
-    }
-
-    public static func compare(_ lhs: String, _ rhs: String) -> ComparisonResult {
-        guard isValid(lhs), isValid(rhs) else { return .orderedSame }
-        let left = lhs.split(separator: ".").map(String.init)
-        let right = rhs.split(separator: ".").map(String.init)
-        for index in 0..<max(left.count, right.count) {
-            let l = index < left.count ? left[index] : "0"
-            let r = index < right.count ? right[index] : "0"
-            if l.count != r.count { return l.count < r.count ? .orderedAscending : .orderedDescending }
-            if l != r { return l < r ? .orderedAscending : .orderedDescending }
-        }
-        return .orderedSame
-    }
-}
-
 public enum DistributionDesktopBundleVersion {
     public static func make(from semanticVersion: String) throws -> String {
         let packageVersion = try DistributionPackageVersion.make(from: semanticVersion)
-        let version = semanticVersion.split(separator: "+", maxSplits: 1)[0]
-        if version == "0.0.2" { return "2.2.0" }
-        if version == "0.0.2-dev" { return "2.0.0" }
-        if version.hasPrefix("0.0.2-rc.") {
-            return "2.1." + version.dropFirst("0.0.2-rc.".count)
+        let components = packageVersion.split(separator: ".")
+        // Keep the published three-component desktop ordering for the 0.0.Z release series.
+        guard components.count == 4, components[0] == "0", components[1] == "0",
+              components[2] != "0", components[2] != "1", let channelVersion = Int(components[3]) else {
+            return packageVersion
         }
-        if version.hasPrefix("0.0.2-dev.") {
-            return "2.0." + version.dropFirst("0.0.2-dev.".count)
-        }
-        return packageVersion
+        let line = components[2]
+        if channelVersion < 1000 { return "\(line).0.\(channelVersion)" }
+        if channelVersion < 2000 { return "\(line).1.\(channelVersion - 1000)" }
+        return "\(line).2.0"
     }
 }
 
@@ -381,13 +326,22 @@ public struct DistributionPackageLifecycle: Sendable {
             inspection: inspection,
             manifest: verified.manifest
         )
-        try requireValidPriorReceipt(
+        let completed = try requireValidPriorReceipt(
+            prefix: prefix,
             inspection: inspection,
             operation: operation,
             candidateManifest: verified.manifest,
             targetReceipt: receipt,
             cancellation: cancellation
         )
+        if let completed {
+            return DistributionPackageApplyResult(
+                operation: .repair,
+                receipt: receipt,
+                signerTeamIdentifier: verified.teamIdentifier,
+                status: completed
+            )
+        }
         let origin = DistributionPackageOrigin(
             packageIdentifier: receipt.identifier,
             packageVersion: receipt.version,
@@ -438,7 +392,8 @@ public struct DistributionPackageLifecycle: Sendable {
             inspection: inspection,
             manifest: manifest
         )
-        try requireValidPriorReceipt(
+        _ = try requireValidPriorReceipt(
+            prefix: prefix,
             inspection: inspection,
             operation: operation,
             candidateManifest: manifest,
@@ -528,12 +483,13 @@ public struct DistributionPackageLifecycle: Sendable {
     }
 
     private func requireValidPriorReceipt(
+        prefix: URL,
         inspection: DistributionLifecycleInspection,
         operation: DistributionLifecycleOperation,
         candidateManifest: DistributionArtifactManifest,
         targetReceipt: DistributionPackageReceipt,
         cancellation: SecureSubprocessCancellation
-    ) throws {
+    ) throws -> DistributionInstallationStatus? {
         let observed = try receiptController.receipt(
             identifier: targetReceipt.identifier,
             cancellation: cancellation
@@ -542,17 +498,17 @@ public struct DistributionPackageLifecycle: Sendable {
             guard observed == nil else {
                 throw DistributionError.installOwnershipMismatch("package receipt")
             }
-            return
+            return nil
         }
         guard let origin = status.packageOrigin else {
             guard observed == nil else {
                 throw DistributionError.installOwnershipMismatch("package receipt")
             }
-            return
+            return nil
         }
         if observed?.identifier == origin.packageIdentifier,
            observed?.version == origin.mostRecentPackageReceiptVersion {
-            return
+            return nil
         }
         let candidateInstallManifest = DistributionInstallManifest(
             artifact: candidateManifest,
@@ -566,6 +522,7 @@ public struct DistributionPackageLifecycle: Sendable {
               origin.mostRecentPackageReceiptVersion == targetReceipt.version else {
             throw DistributionError.installOwnershipMismatch("package receipt")
         }
+        return try lifecycle.verifyCompletedPackageRetry(prefix: prefix, status: status, observedReceipt: observed)
     }
 
     private func requireElevatedAuthority() throws {

@@ -149,7 +149,7 @@ enum DaemonClusterHeartbeats {
         let recorded = try links.recordIfCurrent(worker) {
             try Task.checkCancellation()
             try acceptReport(observation.report, from: worker, roster: roster)
-            sampleHeartbeat(observation, from: worker, events: events, sampleAt: sampleAt)
+            publishHeartbeat(worker.session.sampleAcceptedHeartbeat(observation, at: sampleAt), from: worker, events: events)
         }
         guard recorded else { throw ClusterEnrolledLinkError.unauthorizedPeer }
     }
@@ -160,11 +160,13 @@ enum DaemonClusterHeartbeats {
         sampleAt: ContinuousClock.Instant? = nil
     ) async throws -> ClusterNodeCapacityReport {
         let observation = try await worker.session.readMeasuredCompatibleCapacity(timeout: timeout)
+        var initialSample: ClusterEnrolledHeartbeat.ControlSession.HeartbeatSample?
         try links.register(worker, repository: repository) {
             try acceptReport(observation.report, from: worker, roster: roster)
+            initialSample = worker.session.sampleAcceptedHeartbeat(observation, at: sampleAt)
         }
         guard links.recordIfCurrent(worker, {
-            sampleHeartbeat(observation, from: worker, events: events, sampleAt: sampleAt)
+            publishHeartbeat(initialSample, from: worker, events: events)
         }) else { throw ClusterEnrolledLinkError.unauthorizedPeer }
         return observation.report
     }
@@ -180,11 +182,10 @@ enum DaemonClusterHeartbeats {
         ), authority: authority, clusterOperationUUID: worker.session.clusterOperationUUID)
     }
 
-    private static func sampleHeartbeat(
-        _ observation: ClusterEnrolledHeartbeat.ControlSession.CapacityObservation, from worker: DaemonClusterControlLinks.Link,
-        events: EventLedger, sampleAt: ContinuousClock.Instant?
+    private static func publishHeartbeat(
+        _ sample: ClusterEnrolledHeartbeat.ControlSession.HeartbeatSample?, from worker: DaemonClusterControlLinks.Link, events: EventLedger
     ) {
-        guard let sample = worker.session.sampleAcceptedHeartbeat(observation, at: sampleAt) else { return }
+        guard let sample else { return }
         let measurement = ClusterLinkMeasurement(
             roundTripMilliseconds: sample.roundTripMilliseconds, bytesTransferred: sample.bytesTransferred,
             openStreams: sample.openStreams, heartbeatAgeMilliseconds: sample.heartbeatAgeMilliseconds

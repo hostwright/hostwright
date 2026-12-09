@@ -8,6 +8,21 @@ The supported target is local workload lifecycle, CPU/memory admission, narrow C
 
 Development modules for deferred features do not establish product support. Unsupported requests must fail before effects.
 
+## v0.0.3 cluster development scope
+
+`multi-host.cluster` is experimental. Native multi-Mac support requires
+signed physical evidence for the declared runtime provider, topology and
+scenario. [Capability matrix](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#capability-matrix-the-definition-of-complete) · [Qualification scope](cluster-operations.md#qualification-scope)
+
+| Area | Operator limits |
+| --- | --- |
+| Control | One Mac owns cluster authority. Workers can retain running assignments while control is unavailable. Loss of the CA requires re-enrollment. [Recovery](cluster.md#back-up-the-control-store) |
+| Placement | Named volumes remain node-local. Host-bound inputs constrain eligible nodes. Autoscaling, automatic preemption and volume migration are outside the v0.0.3 scope. [Placement](cluster.md#inspect-named-volume-placement) |
+| Networking | Cross-Mac service routing is TCP. UDP stays local. Worker-to-worker relay uses a third control node for physical qualification. [Service path](cluster-operations.md#check-the-service-path) |
+| Version skew | Status and retained observations can continue. Workload operations, secrets and cross-Mac service streams require the matching release. [Upgrades](cluster-operations.md#handle-version-skew) |
+
+[Cluster setup](cluster.md) · [Operations runbook](cluster-operations.md) · [Security boundaries](security-safety.md#cluster-boundary)
+
 ## Parser Limitation
 
 Manifest v3 accepts the documented [YAML subset](manifest.md), including resource requests and limits. Unknown fields, unsupported YAML features, future versions, and unsafe paths are rejected. Migration preview converts supported v1/v2 input without modifying its source.

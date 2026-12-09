@@ -38,12 +38,13 @@ package struct ClusterControlCertificate: Equatable, Sendable {
     }
 }
 
-package enum ClusterIdentityBootstrapError: Error, Equatable, CustomStringConvertible, Sendable {
+package enum ClusterIdentityBootstrapError: Equatable, CustomStringConvertible, Sendable, StateTransactionPreservedError {
     case workerMembership
     case recoveryHold
     case unboundCredentials
     case credentialsUnavailable
     case invalidCredential
+    case conflictingStandaloneReplica(project: String, service: String, index: Int)
 
     package var description: String {
         switch self {
@@ -52,6 +53,8 @@ package enum ClusterIdentityBootstrapError: Error, Equatable, CustomStringConver
         case .unboundCredentials: "Cluster credentials already exist without a matching state reservation."
         case .credentialsUnavailable: "The existing control identity requires its original Keychain credentials."
         case .invalidCredential: "The Keychain credentials do not match the durable control identity."
+        case let .conflictingStandaloneReplica(project, service, index):
+            "More than one ownership record claims standalone replica \(project)/\(service)[\(index)]."
         }
     }
 }
@@ -154,6 +157,7 @@ package struct ClusterControlIdentityRepository: Sendable {
                         .int64(certificate.generation)
                     ]
                 )
+                try ClusterStandaloneAdoption.adopt(nodeUUID: nodeUUID, on: connection)
             }
             return ClusterControlIdentity(certificate, created: true)
         }

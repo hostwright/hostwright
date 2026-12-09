@@ -65,6 +65,15 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
 
+        func requireOperationalWorker() throws {
+            try admission.state.withLock { state in
+                guard !state.fenced else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+                if state.lastAcceptedHeartbeat != nil, state.measuredWorkerRelease != HostwrightIdentity.version {
+                    throw ClusterNodeSessionError.versionSkew
+                }
+            }
+        }
+
         func requireSecretWorker() throws {
             try admission.state.withLock { state in
                 guard !state.fenced else { throw ClusterEnrolledLinkError.unauthorizedPeer }
@@ -166,28 +175,6 @@ package enum ClusterEnrolledHeartbeat {
 
         private func milliseconds(_ duration: Duration) -> UInt64? {
             UInt64(exactly: (duration / .milliseconds(1)).rounded(.down))
-        }
-
-        package func planSlice(
-            _ request: ClusterWorkerPlanSliceRequest, timeout: Duration,
-            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
-            authorize: @escaping @Sendable () throws -> Void = {}
-        ) async throws -> String {
-            guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
-                throw ClusterEnrolledLinkError.unauthorizedPeer
-            }
-            return try await withQUICTimeout(timeout) {
-                let requireCurrent: @Sendable () throws -> Void = {
-                    try requireUnfenced()
-                    try authorize()
-                }
-                let audit = recorder.flatMap { recorder in
-                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
-                }
-                return try await ClusterWorkerPlanSliceWire.send(request, audit: audit, authorize: requireCurrent) {
-                    try await openOperationStream($0, operation: request.operationUUID, priority: .control, authorize: requireCurrent)
-                }
-            }
         }
 
         package func deliverReadiness(
@@ -306,14 +293,24 @@ package enum ClusterEnrolledHeartbeat {
             _ selector: ClusterOperationSelector, operation: UUID, priority: ClusterLinkStreamPriority = .bulk,
             authorizeReply: (@Sendable () throws -> Void)? = nil, authorize: @escaping @Sendable () throws -> Void
         ) async throws -> ClusterOperationSelector.Opened {
-            let requireReply: @Sendable () throws -> Void = {
-                try requireUnfenced()
-                try (authorizeReply ?? authorize)()
+            let requireWorker: @Sendable () throws -> Void = {
+                if selector.requiresMatchingRelease {
+                    try requireOperationalWorker()
+                } else {
+                    try requireUnfenced()
+                }
             }
-            return try await link.openOperationStream(selector, operation: operation, priority: priority, authorizeReply: requireReply) {
-                try requireUnfenced()
+            let requireSend: @Sendable () throws -> Void = {
+                try requireWorker()
                 try authorize()
             }
+            let requireReply: @Sendable () throws -> Void = {
+                try requireWorker()
+                try (authorizeReply ?? authorize)()
+            }
+            try requireSend()
+            return try await link.openOperationStream(selector, operation: operation, priority: priority,
+                                                      authorizeReply: requireReply, authorize: requireSend)
         }
 
         package func prepareRotation(

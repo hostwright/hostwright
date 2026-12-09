@@ -343,6 +343,33 @@ Gate 10 does not inspect source repositories, run a build, establish a remote bu
 
 Legacy `"host:container"` mappings still canonicalize to `127.0.0.1` TCP publication by default. Structured Phase 07 networking adds explicit localhost/LAN/public policy, certificates, peer identity, and exact cleanup. Broad binds remain blocked unless the requested exposure policy, interface, CIDR, authentication mode, provider capability, and confirmation path all match the qualified contract.
 
+## Cluster Boundary
+
+One control daemon owns authority and its local SQLite state. Operator
+commands use the authenticated local control socket and are scoped by role,
+project or node. The enrolled nodes communicate over mutually authenticated
+QUIC. Authority, node identity, certificate generation and membership epoch
+bind the link. The cluster CA key stays in the control account's Keychain.
+[Enrollment](cluster.md#enroll-a-worker) · [Cluster threat model](../design/cluster-threat-model.md)
+
+The reviewed plan and current assignment bind worker actions. A mismatched
+release can exchange authenticated status and retained events. Assignment,
+secret delivery and service traffic require the matching release. Workers
+keep an eligible running assignment during loss of control contact.
+[Upgrade and recovery](cluster-operations.md#handle-version-skew)
+
+Review the worker and project grant before delivering a secret. The project
+rule takes precedence over the worker-wide rule. The worker installs values
+under the exact assignment and generation. Evidence contains redacted
+metadata. Reset removes the bound values before removing worker credentials.
+[Secret policy](cluster.md#authorize-worker-secret-delivery) · [Worker reset](cluster.md#revoke-a-worker)
+
+A delegated image decision is bound to the worker assignment and exact image
+digest. Service gateways and ingress routes are scoped to their project and
+current ready endpoints. The worker validates the source and service tuple
+before opening a target connection. Live streams close when their registered
+link is fenced. [Delegated image trust](cluster.md#delegate-image-verification) · [Service path](cluster-operations.md#check-the-service-path)
+
 ## Accelerator Boundary
 
 Apple GPU, ANE, Metal, Core ML, MLX, PyTorch MPS, host-native accelerator helpers, host accelerator device exposure, and accelerator-aware scheduling are not implemented in current core scope.

@@ -376,100 +376,6 @@ public enum DaemonLifecycleError: Error, Equatable, CustomStringConvertible, Sen
     }
 }
 
-private func isCanonicalLifecycleUUID(_ value: String) -> Bool {
-    guard let identifier = UUID(uuidString: value) else { return false }
-    return identifier.uuidString.lowercased() == value
-}
-
-private struct DaemonLifecycleOwnershipRecord: Codable, Equatable {
-    let schemaVersion: Int
-    let kind: String
-    let installationID: String
-    let generation: Int
-    let label: String
-    let domain: String
-    let propertyListPath: String
-    let propertyListSHA256: String
-    let daemonExecutablePath: String
-    let configPath: String
-    let desiredLoaded: Bool
-    let disabled: Bool
-    let updatedAt: String
-
-    init(
-        installationID: String,
-        generation: Int,
-        layout: DaemonLifecycleLayout,
-        propertyListSHA256: String,
-        daemonExecutablePath: String,
-        configPath: String,
-        desiredLoaded: Bool,
-        disabled: Bool,
-        updatedAt: String
-    ) {
-        self.schemaVersion = 1
-        self.kind = "daemonLifecycleOwnership"
-        self.installationID = installationID
-        self.generation = generation
-        self.label = layout.label
-        self.domain = layout.domain
-        self.propertyListPath = layout.propertyListPath
-        self.propertyListSHA256 = propertyListSHA256
-        self.daemonExecutablePath = daemonExecutablePath
-        self.configPath = configPath
-        self.desiredLoaded = desiredLoaded
-        self.disabled = disabled
-        self.updatedAt = updatedAt
-    }
-
-    func validate(layout: DaemonLifecycleLayout) throws {
-        guard schemaVersion == 1,
-              kind == "daemonLifecycleOwnership",
-              isCanonicalLifecycleUUID(installationID),
-              generation > 0,
-              label == layout.label,
-              domain == layout.domain,
-              propertyListPath == layout.propertyListPath,
-              propertyListSHA256.range(of: "^[a-f0-9]{64}$", options: .regularExpression) != nil,
-              daemonExecutablePath == (try? HostwrightLocalPathResolver.normalizedAbsolutePath(
-                daemonExecutablePath,
-                role: "managed daemon executable"
-              )),
-              configPath == (try? HostwrightLocalPathResolver.normalizedAbsolutePath(
-                configPath,
-                role: "managed daemon configuration"
-              )),
-              ISO8601DateFormatter().date(from: updatedAt) != nil,
-              !(disabled && desiredLoaded) else {
-            throw DaemonLifecycleError.conflict("the ownership record is invalid")
-        }
-    }
-
-    func replacing(
-        desiredLoaded: Bool? = nil,
-        disabled: Bool? = nil,
-        updatedAt: String
-    ) -> Self {
-        Self(
-            installationID: installationID,
-            generation: generation,
-            layout: DaemonLifecycleLayout(
-                homeDirectory: URL(fileURLWithPath: propertyListPath)
-                    .deletingLastPathComponent()
-                    .deletingLastPathComponent()
-                    .deletingLastPathComponent().path,
-                userID: UInt32(domain.split(separator: "/").last.flatMap { UInt32($0) } ?? geteuid())
-            ),
-            propertyListSHA256: propertyListSHA256,
-            daemonExecutablePath: daemonExecutablePath,
-            configPath: configPath,
-            desiredLoaded: desiredLoaded ?? self.desiredLoaded,
-            disabled: disabled ?? self.disabled,
-            updatedAt: updatedAt
-        )
-    }
-}
-
 private struct DaemonLifecycleRollbackRecord: Codable, Equatable {
     let schemaVersion: Int
     let kind: String
@@ -607,7 +513,14 @@ private enum DaemonLifecycleRecordShape {
 
     private static func isOwnership(_ dictionary: [String: Any]?) -> Bool {
         guard let dictionary else { return false }
-        return Set(dictionary.keys) == ownershipKeys
+        let keys = Set(dictionary.keys)
+        if keys == ownershipKeys { return true }
+        guard keys == ownershipKeys.union(["workerListener"]),
+              let listener = dictionary["workerListener"] as? [String: Any] else { return false }
+        let listenerKeys: Set<String> = ["interface", "address", "port", "allowedPeerCIDRs"]
+        let actual = Set(listener.keys)
+        return actual == listenerKeys || (actual == listenerKeys.union(["clusterSecretDeliveryEnabled"])
+            && listener["clusterSecretDeliveryEnabled"] as? Bool == true)
     }
 }
 
@@ -762,6 +675,7 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         _ operation: DaemonLifecycleOperation,
         daemonExecutablePath: String? = nil,
         configPath: String? = nil,
+        workerListener: DaemonWorkerListenerConfiguration? = nil,
         verifiedTransition: ((DaemonLifecycleStatus) throws -> Void)? = nil
     ) throws -> DaemonLifecycleResult {
         var controller = self
@@ -769,16 +683,21 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         return try controller.performOperation(
             operation,
             daemonExecutablePath: daemonExecutablePath,
-            configPath: configPath
+            configPath: configPath,
+            workerListener: workerListener
         )
     }
 
     private func performOperation(
         _ operation: DaemonLifecycleOperation,
         daemonExecutablePath: String?,
-        configPath: String?
+        configPath: String?,
+        workerListener: DaemonWorkerListenerConfiguration?
     ) throws -> DaemonLifecycleResult {
         try requireNotCancelled()
+        guard operation == .install || workerListener == nil else {
+            throw DaemonLifecycleError.invalidRequest("worker listener settings require a new installation")
+        }
         if operation != .install,
            operation != .upgrade,
            (daemonExecutablePath != nil || configPath != nil) {
@@ -817,7 +736,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
                         daemonExecutablePath,
                         role: "install daemon executable"
                     ),
-                    configPath: requireValue(configPath, role: "install configuration")
+                    configPath: requireValue(configPath, role: "install configuration"),
+                    workerListener: workerListener
                 )
             }
         case .upgrade:
@@ -922,7 +842,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
 
     private func install(
         daemonExecutablePath: String,
-        configPath: String
+        configPath: String,
+        workerListener: DaemonWorkerListenerConfiguration?
     ) throws -> DaemonLifecycleResult {
         try validateLayout()
         guard try readJournal() == nil else { throw DaemonLifecycleError.recoveryRequired }
@@ -935,7 +856,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         try ensureNoExternalServiceOrDaemon(managedExecutablePath: nil)
         let (specification, propertyListData) = try validatedSpecification(
             daemonExecutablePath: daemonExecutablePath,
-            configPath: configPath
+            configPath: configPath,
+            workerListener: workerListener
         )
         let identifier = dependencies.operationID().lowercased()
         guard isCanonicalLifecycleUUID(identifier) else {
@@ -950,7 +872,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
             configPath: specification.configPath,
             desiredLoaded: true,
             disabled: false,
-            updatedAt: dependencies.timestamp()
+            updatedAt: dependencies.timestamp(),
+            workerListener: specification.workerListener
         )
         return try transition(
             operation: .install,
@@ -970,7 +893,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         )
         let (specification, propertyListData) = try validatedSpecification(
             daemonExecutablePath: daemonExecutablePath,
-            configPath: configPath
+            configPath: configPath,
+            workerListener: current.workerListener
         )
         guard specification.daemonExecutablePath != current.daemonExecutablePath
                 || specification.configPath != current.configPath else {
@@ -987,7 +911,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
             configPath: specification.configPath,
             desiredLoaded: current.desiredLoaded,
             disabled: current.disabled,
-            updatedAt: dependencies.timestamp()
+            updatedAt: dependencies.timestamp(),
+            workerListener: specification.workerListener
         )
         let priorData = try requireCurrentPropertyList(current)
         let journal = try beginJournal(
@@ -1048,7 +973,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         let propertyListData = try DaemonLaunchAgentSpecification(
             layout: layout,
             daemonExecutablePath: current.daemonExecutablePath,
-            configPath: current.configPath
+            configPath: current.configPath,
+            workerListener: current.workerListener
         ).propertyListData()
         guard sha256(propertyListData) == current.propertyListSHA256 else {
             throw DaemonLifecycleError.conflict(
@@ -1425,14 +1351,16 @@ public struct DaemonLifecycleController: @unchecked Sendable {
 
     private func validatedSpecification(
         daemonExecutablePath: String,
-        configPath: String
+        configPath: String,
+        workerListener: DaemonWorkerListenerConfiguration?
     ) throws -> (DaemonLaunchAgentSpecification, Data) {
         let requested: DaemonLaunchAgentSpecification
         do {
             requested = try DaemonLaunchAgentSpecification(
                 layout: layout,
                 daemonExecutablePath: daemonExecutablePath,
-                configPath: configPath
+                configPath: configPath,
+                workerListener: workerListener
             )
         } catch {
             throw DaemonLifecycleError.invalidRequest(String(describing: error))
@@ -1460,7 +1388,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
             let specification = try DaemonLaunchAgentSpecification(
                 layout: layout,
                 daemonExecutablePath: executableIdentity.path,
-                configPath: canonicalConfigPath
+                configPath: canonicalConfigPath,
+                workerListener: workerListener
             )
             let propertyListData = try specification.propertyListData()
             return (specification, propertyListData)
@@ -1492,6 +1421,8 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         _ data: Data,
         record: DaemonLifecycleOwnershipRecord
     ) throws {
+        let specification = try DaemonLaunchAgentSpecification(layout: layout, daemonExecutablePath: record.daemonExecutablePath,
+                                                                configPath: record.configPath, workerListener: record.workerListener)
         guard data.count <= 1_048_576,
               let object = try PropertyListSerialization.propertyList(
                 from: data,
@@ -1510,12 +1441,7 @@ public struct DaemonLifecycleController: @unchecked Sendable {
                 "StandardErrorPath"
               ]),
               object["Label"] as? String == layout.label,
-              object["ProgramArguments"] as? [String] == [
-                record.daemonExecutablePath,
-                "--service",
-                "--config",
-                record.configPath
-              ],
+              object["ProgramArguments"] as? [String] == specification.programArguments,
               object["RunAtLoad"] as? Bool == true,
               object["KeepAlive"] as? Bool == true,
               object["ThrottleInterval"] as? Int == 10,
@@ -1831,6 +1757,7 @@ public struct DaemonLifecycleController: @unchecked Sendable {
             guard let before = journal.before,
                   let target = journal.target,
                   target.installationID == before.installationID,
+                  target.workerListener == before.workerListener,
                   target.generation == before.generation + 1 else {
                 throw DaemonLifecycleError.conflict(
                     "the upgrade journal is not the exact next generation"
@@ -1840,6 +1767,7 @@ public struct DaemonLifecycleController: @unchecked Sendable {
             guard let before = journal.before,
                   let target = journal.target,
                   target.installationID == before.installationID,
+                  target.workerListener == before.workerListener,
                   target.generation == before.generation - 1 else {
                 throw DaemonLifecycleError.conflict(
                     "the rollback journal is not the exact prior generation"
@@ -1888,6 +1816,7 @@ public struct DaemonLifecycleController: @unchecked Sendable {
         guard let before = journal.before,
               let target = journal.target,
               target.installationID == before.installationID,
+              target.workerListener == before.workerListener,
               target.generation == before.generation else {
             throw DaemonLifecycleError.conflict(
                 "the lifecycle journal changed generation without upgrade or rollback"

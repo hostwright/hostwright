@@ -40,6 +40,8 @@ struct DistributionOwnerStateOperationJournal: Codable, Equatable, Sendable {
     let descriptor: DistributionOwnerStateSessionDescriptor
     let snapshot: StateUpgradeSnapshot?
     let checkpoint: String
+    var migrationRecovery: DistributionMigrationRecovery? = nil
+    var restoredMigrationRevision: StateUpgradeRevision? = nil
 }
 
 struct DistributionOwnerStateSessionCommand: Codable, Sendable {
@@ -308,7 +310,7 @@ public enum DistributionOwnerStateSessionService {
                     let previous: DistributionOwnerStateOperationJournal = try readPrivateJSON(journalPath, owner: uid)
                     guard start.recovering, previous.schemaVersion == 1,
                           previous.descriptor == descriptor, previous.descriptorSHA256 == (try descriptor.digest),
-                          ["ready", "snapshotted", "migrated", "restored", "committed"].contains(previous.checkpoint) else {
+                          ["ready", "snapshotted", "migration-prepared", "migrated", "restored", "committed"].contains(previous.checkpoint) else {
                         throw DistributionError.lifecycleFailed("owner operation journal conflicts with root descriptor")
                     }
                     if let snapshot = previous.snapshot { try validateSnapshot(snapshot, configuration: configuration, installation: installation); try service.verify(snapshot) }
@@ -320,7 +322,7 @@ public enum DistributionOwnerStateSessionService {
                     try validateCompensationReceipt(receipt, descriptor: descriptor, journal: journal, service: service)
                 }
                 try DistributionOwnerStateSessionClient.writeFrame(DistributionOwnerStateSessionReply(sequence: 0, success: true,
-                    snapshot: journal.snapshot, revision: try service.verifiedRevision(), head: try keys.loadHead()),
+                    snapshot: journal.snapshot, head: try keys.loadHead()),
                     descriptor: STDOUT_FILENO, cancellation: cancellation)
                 var sequence = 0
                 while sequence < 100 {
@@ -342,41 +344,64 @@ public enum DistributionOwnerStateSessionService {
                         case "verify", "verify-restore":
                             guard let snapshot = command.snapshot else { throw DistributionError.lifecycleFailed("verify snapshot missing") }
                             try validateSnapshot(snapshot, configuration: configuration, installation: installation)
-                            try service.verify(snapshot)
                             if command.action == "verify-restore" {
-                                guard snapshot.stateSchemaVersion != 18 else {
-                                    throw DistributionError.lifecycleFailed("pre-audit bearer snapshots require an explicit compatible restore strategy")
-                                }
-                                if snapshot.stateSchemaVersion < 19, try store.schemaVersion() >= 19 {
+                                let currentVersion = try service.verifyRollbackSnapshotCompatibility(snapshot)
+                                if snapshot.stateSchemaVersion < 19, currentVersion >= 19 {
                                     guard try keys.loadHead() == nil, try keys.configuredActiveKey() == nil,
                                           !(try store.controlIdentities.hasEstablishedIdentityAuthority()) else {
                                         throw DistributionError.lifecycleFailed("legacy rollback requires durable external audit/security ledger before payload mutation")
                                     }
                                 }
+                            } else {
+                                try service.verify(snapshot)
                             }
                         case "revision": reply.revision = try service.verifiedRevision()
                         case "migrate":
-                            guard journal.snapshot != nil else { throw DistributionError.lifecycleFailed("migration requires paired snapshot") }
-                            _ = try service.migrateToLatest()
+                            guard let snapshot = journal.snapshot else {
+                                throw DistributionError.lifecycleFailed("migration requires paired snapshot")
+                            }
+                            try DistributionMigrationRecovery.migrate(
+                                service: service, snapshot: snapshot, operationID: descriptor.operationID,
+                                recordBeforePublish: { recovery in
+                                    journal = DistributionOwnerStateOperationJournal(schemaVersion: 1, descriptorSHA256: try descriptor.digest,
+                                        descriptor: descriptor, snapshot: snapshot, checkpoint: "migration-prepared", migrationRecovery: recovery)
+                                    try writePrivateJSON(journal, to: journalPath, owner: uid)
+                                }, keyStore: { keys }
+                            )
                             journal = DistributionOwnerStateOperationJournal(schemaVersion: 1, descriptorSHA256: try descriptor.digest,
-                                descriptor: descriptor, snapshot: journal.snapshot, checkpoint: "migrated")
+                                descriptor: descriptor, snapshot: snapshot, checkpoint: "migrated", migrationRecovery: journal.migrationRecovery)
                             try writePrivateJSON(journal, to: journalPath, owner: uid)
-                        case "restore":
+                        case "restore", "compensate":
                             guard let snapshot = command.snapshot else { throw DistributionError.lifecycleFailed("restore snapshot missing") }
                             try validateSnapshot(snapshot, configuration: configuration, installation: installation)
-                            _ = try service.restoreVerifiedSnapshotPreservingAudit(snapshot, operationID: descriptor.operationID,
-                                keyStore: keys, approvedInstalledCodeIdentities: command.approvedIdentities,
-                                expectedCurrentInstalledCodeIdentities: command.currentIdentities)
+                            if command.action == "compensate" {
+                                guard snapshot == journal.snapshot else {
+                                    throw DistributionError.lifecycleFailed("migration recovery requires the exact owner snapshot")
+                                }
+                                if let recovery = journal.migrationRecovery {
+                                    try recovery.restore(service: service, snapshot: snapshot, operationID: descriptor.operationID,
+                                                         keys: keys, restoredRevision: journal.restoredMigrationRevision)
+                                } else {
+                                    try DistributionMigrationRecovery.recoverUnpublishedMigration(service: service, snapshot: snapshot, keys: keys)
+                                }
+                            } else {
+                                _ = try service.restoreVerifiedSnapshotPreservingAudit(snapshot, operationID: descriptor.operationID,
+                                    keyStore: keys, approvedInstalledCodeIdentities: command.approvedIdentities,
+                                    expectedCurrentInstalledCodeIdentities: command.currentIdentities)
+                            }
                             journal = DistributionOwnerStateOperationJournal(schemaVersion: 1, descriptorSHA256: try descriptor.digest,
-                                descriptor: descriptor, snapshot: journal.snapshot, checkpoint: "restored")
+                                descriptor: descriptor, snapshot: journal.snapshot, checkpoint: "restored",
+                                migrationRecovery: journal.migrationRecovery, restoredMigrationRevision: journal.restoredMigrationRevision)
                             try writePrivateJSON(journal, to: journalPath, owner: uid)
                         case "commit", "prepare-prior":
                             try verifyAudit(store: store, keys: keys)
                             guard let revision = try service.verifiedRevision() else { throw DistributionError.lifecycleFailed("owner commit state missing") }
                             reply.receipt = try DistributionInstalledLifecycle().refreshOwnerSessionReceipt(
                                 descriptor: descriptor, revision: revision, prior: command.action == "prepare-prior")
+                            let restored = command.action == "prepare-prior" && journal.migrationRecovery != nil ? revision : nil
                             journal = DistributionOwnerStateOperationJournal(schemaVersion: 1, descriptorSHA256: try descriptor.digest,
-                                descriptor: descriptor, snapshot: journal.snapshot, checkpoint: "committed")
+                                descriptor: descriptor, snapshot: journal.snapshot, checkpoint: "committed",
+                                migrationRecovery: journal.migrationRecovery, restoredMigrationRevision: restored)
                             try writePrivateJSON(journal, to: journalPath, owner: uid)
                         case "close":
                             try DistributionOwnerStateSessionClient.writeFrame(reply, descriptor: STDOUT_FILENO, cancellation: cancellation)
@@ -438,7 +463,7 @@ public enum DistributionOwnerStateSessionService {
             return
         }
         let before = try keys.loadHead()
-        guard TamperEvidentAuditTrail(store: store, keyStore: keys).verify().health == .healthy,
+        guard TamperEvidentAuditTrail(store: store, keyStore: keys).verify(compatibleMigrationSchema: true).health == .healthy,
               try keys.loadHead() == before else { throw DistributionError.lifecycleFailed("owner audit/Keychain authority is unhealthy") }
     }
 
@@ -487,11 +512,18 @@ public enum DistributionOwnerStateSessionService {
         return try JSONDecoder().decode(T.self, from: data)
     }
 
-    private static func writePrivateJSON<T: Encodable>(_ value: T, to url: URL, owner: uid_t) throws {
+    static func writePrivateJSON<T: Encodable>(_ value: T, to url: URL, owner: uid_t) throws {
         let temporary = url.deletingLastPathComponent().appendingPathComponent(".owner-journal-v1.json.next")
-        if FileManager.default.fileExists(atPath: temporary.path) {
-            let _: DistributionOwnerStateOperationJournal = try readPrivateJSON(temporary, owner: owner)
+        var staged = stat()
+        if lstat(temporary.path, &staged) == 0 {
+            guard staged.st_uid == owner, staged.st_mode & S_IFMT == S_IFREG,
+                  staged.st_mode & 0o777 == 0o600, staged.st_nlink == 1, staged.st_size <= 1_048_576 else {
+                throw DistributionError.lifecycleFailed("owner journal staging file is unsafe")
+            }
+            try HostwrightLocalFilesystemPolicy.validateNoAccessGrantingACL(atPath: temporary.path, role: "owner journal stage")
             guard unlink(temporary.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        } else if errno != ENOENT {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         let fd = open(temporary.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode_t(0o600))
         guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
@@ -505,5 +537,27 @@ public enum DistributionOwnerStateSessionService {
         guard directory >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         defer { close(directory) }
         guard fsync(directory) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+    }
+}
+
+extension StateUpgradeService {
+    @discardableResult
+    func verifyRollbackSnapshotCompatibility(_ snapshot: StateUpgradeSnapshot) throws -> Int {
+        try verify(snapshot)
+        guard snapshot.stateSchemaVersion != 18 else {
+            throw StateMaintenanceError.recoveryFailed(
+                "pre-audit identity snapshots cannot safely invalidate bearer sessions during rollback"
+            )
+        }
+        let currentVersion = try store.schemaVersion()
+        if snapshot.stateSchemaVersion >= 19 {
+            guard snapshot.stateSchemaVersion == MigrationRunner.latestSchemaVersion,
+                  currentVersion < 18 || currentVersion == snapshot.stateSchemaVersion else {
+                throw StateMaintenanceError.recoveryFailed(
+                    "audit-continuous rollback requires compatible current-schema state"
+                )
+            }
+        }
+        return currentVersion
     }
 }

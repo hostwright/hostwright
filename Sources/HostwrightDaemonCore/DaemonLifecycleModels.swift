@@ -68,11 +68,13 @@ public struct DaemonLaunchAgentSpecification: Equatable, Sendable {
     public let layout: DaemonLifecycleLayout
     public let daemonExecutablePath: String
     public let configPath: String
+    public let workerListener: DaemonWorkerListenerConfiguration?
 
     public init(
         layout: DaemonLifecycleLayout,
         daemonExecutablePath: String,
-        configPath: String
+        configPath: String,
+        workerListener: DaemonWorkerListenerConfiguration? = nil
     ) throws {
         self.layout = layout
         self.daemonExecutablePath = try HostwrightLocalPathResolver.normalizedAbsolutePath(
@@ -83,17 +85,17 @@ public struct DaemonLaunchAgentSpecification: Equatable, Sendable {
             configPath,
             role: "managed daemon configuration"
         )
+        self.workerListener = workerListener
+    }
+
+    var programArguments: [String] {
+        [daemonExecutablePath, "--service", "--config", configPath] + (workerListener?.daemonArguments ?? [])
     }
 
     public func propertyListData() throws -> Data {
         let propertyList: [String: Any] = [
             "Label": layout.label,
-            "ProgramArguments": [
-                daemonExecutablePath,
-                "--service",
-                "--config",
-                configPath
-            ],
+            "ProgramArguments": programArguments,
             "RunAtLoad": true,
             "KeepAlive": true,
             "ThrottleInterval": 10,

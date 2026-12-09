@@ -585,6 +585,10 @@ public struct TrustedReleaseVerificationCommandOutput: Codable, Equatable, Senda
     public let kind: String
     public let status: HostwrightEvidenceStatus
     public let packageVersion: String
+    public let packageReceiptVersion: String
+    public let controlCLISHA256: String?
+    public let daemonSHA256: String?
+    public let networkHelperSHA256: String?
     public let releaseTag: String
     public let sourceCommit: String
     public let signerTeamIdentifier: String
@@ -596,11 +600,15 @@ public struct TrustedReleaseVerificationCommandOutput: Codable, Equatable, Senda
     public let verificationCommandCount: Int
     public let cleanup: HostwrightEvidenceCleanup
 
-    public init(result: TrustedReleaseVerificationResult) {
+    public init(result: TrustedReleaseVerificationResult) throws {
         self.schemaVersion = 1
         self.kind = "trustedReleaseVerification"
         self.status = .passed
         self.packageVersion = result.manifest.packageVersion
+        self.packageReceiptVersion = try DistributionPackageVersion.make(from: result.manifest.packageVersion)
+        self.controlCLISHA256 = result.manifest.payloadFiles.first { $0.path == "bin/hostwright" }?.sha256
+        self.daemonSHA256 = result.manifest.payloadFiles.first { $0.path == "bin/hostwrightd" }?.sha256
+        self.networkHelperSHA256 = result.manifest.payloadFiles.first { $0.path == "bin/hostwright-network-helper" }?.sha256
         self.releaseTag = result.manifest.releaseTag
         self.sourceCommit = result.manifest.sourceCommit
         self.signerTeamIdentifier = result.manifest.applicationSigner.teamIdentifier

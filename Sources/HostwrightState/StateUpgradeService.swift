@@ -254,6 +254,10 @@ public struct StateUpgradeService: Sendable {
     }
 
     public func verifiedRevision() throws -> StateUpgradeRevision? {
+        try verifiedRevision(removeSQLiteSidecars: false)
+    }
+
+    package func verifiedRevision(removeSQLiteSidecars: Bool) throws -> StateUpgradeRevision? {
         try store.configuration.prepareStateAccessFoundation()
         return try StateAccessCoordinator(configuration: store.configuration).withLock(.exclusive) {
             guard StateMaintenanceFileSupport.exists(store.path) else {
@@ -267,7 +271,7 @@ public struct StateUpgradeService: Sendable {
             }
             let version: Int
             do {
-                version = try checkpointCurrentState(removeSQLiteSidecars: false)
+                version = try checkpointCurrentState(removeSQLiteSidecars: removeSQLiteSidecars)
             } catch {
                 throw StateMaintenanceError.recoveryFailed(
                     "state revision checkpoint failed: \(String(describing: error))"
@@ -378,21 +382,7 @@ public struct StateUpgradeService: Sendable {
                 }
             }
             let parent = (store.path as NSString).deletingLastPathComponent
-            let stagingPath = URL(fileURLWithPath: parent, isDirectory: true)
-                .appendingPathComponent(
-                    ".hostwright-state-upgrade-restore-\(operationID).sqlite"
-                )
-                .path
-            for suffix in ["-journal", "-wal", "-shm"]
-                where StateMaintenanceFileSupport.exists(stagingPath + suffix) {
-                throw StateMaintenanceError.recoveryFailed(
-                    "state restore staging path has an unmanaged SQLite sidecar \(suffix)"
-                )
-            }
-            if StateMaintenanceFileSupport.exists(stagingPath) {
-                try StateMaintenanceFileSupport.unlinkSensitiveFile(stagingPath)
-                try StateMaintenanceFileSupport.synchronizeDirectory(parent)
-            }
+            let stagingPath = try clearSnapshotPublicationStage(operationID: operationID)
             if currentExists,
                (try? inspectSnapshotFile(store.path, expected: snapshot)) != nil {
                 return snapshot.stateSchemaVersion
@@ -467,6 +457,30 @@ public struct StateUpgradeService: Sendable {
                 throw validationError
             }
         }
+    }
+
+    @discardableResult
+    package func clearSnapshotPublicationStage(operationID: String) throws -> String {
+        guard let identifier = UUID(uuidString: operationID),
+              identifier.uuidString.lowercased() == operationID else {
+            throw StateMaintenanceError.recoveryFailed(
+                "state restore operation identifier must be a canonical UUID"
+            )
+        }
+        let parent = (store.path as NSString).deletingLastPathComponent
+        let stagingPath = URL(fileURLWithPath: parent, isDirectory: true)
+            .appendingPathComponent(".hostwright-state-upgrade-restore-\(operationID).sqlite").path
+        for suffix in ["-journal", "-wal", "-shm"]
+            where StateMaintenanceFileSupport.exists(stagingPath + suffix) {
+            throw StateMaintenanceError.recoveryFailed(
+                "state restore staging path has an unmanaged SQLite sidecar \(suffix)"
+            )
+        }
+        if StateMaintenanceFileSupport.exists(stagingPath) {
+            try StateMaintenanceFileSupport.unlinkSensitiveFile(stagingPath)
+            try StateMaintenanceFileSupport.synchronizeDirectory(parent)
+        }
+        return stagingPath
     }
 
     /// Restores application state while retaining the current, externally anchored audit history.
@@ -834,69 +848,6 @@ public struct StateUpgradeService: Sendable {
             )
         }
         _ = try inspectSnapshotFile(snapshot.snapshotPath, expected: snapshot)
-    }
-
-    private func inspectSnapshot(_ snapshotPath: String) throws -> StateUpgradeSnapshot {
-        let fingerprint = try StateMaintenanceFileSupport.fingerprint(snapshotPath)
-        let version = try compatibleVersionAndIntegrity(snapshotPath)
-        return StateUpgradeSnapshot(
-            databasePath: store.path,
-            snapshotPath: snapshotPath,
-            databaseSHA256: fingerprint.sha256,
-            databaseBytes: fingerprint.bytes,
-            stateSchemaVersion: version
-        )
-    }
-
-    private func inspectSnapshotFile(
-        _ path: String,
-        expected: StateUpgradeSnapshot
-    ) throws -> StateUpgradeSnapshot {
-        for suffix in ["-journal", "-wal", "-shm"] where StateMaintenanceFileSupport.exists(path + suffix) {
-            throw StateMaintenanceError.recoveryFailed(
-                "state upgrade snapshot at \(path) has forbidden SQLite sidecar \(suffix)"
-            )
-        }
-        let fingerprint = try StateMaintenanceFileSupport.fingerprint(path)
-        guard fingerprint.sha256 == expected.databaseSHA256,
-              fingerprint.bytes == expected.databaseBytes else {
-            throw StateMaintenanceError.recoveryFailed(
-                "state upgrade snapshot digest or size no longer matches its record"
-            )
-        }
-        let version = try compatibleVersionAndIntegrity(path)
-        guard version == expected.stateSchemaVersion else {
-            throw StateMaintenanceError.recoveryFailed(
-                "state upgrade snapshot schema no longer matches its record"
-            )
-        }
-        return StateUpgradeSnapshot(
-            databasePath: expected.databasePath,
-            snapshotPath: path,
-            databaseSHA256: fingerprint.sha256,
-            databaseBytes: fingerprint.bytes,
-            stateSchemaVersion: version
-        )
-    }
-
-    private func compatibleVersionAndIntegrity(_ path: String) throws -> Int {
-        let connection = try SQLiteConnection(
-            path: path,
-            createIfNeeded: false,
-            readOnly: true,
-            profile: .nonMutatingInspection
-        )
-        defer { try? connection.close() }
-        let integrity = try connection.query("PRAGMA integrity_check(100)")
-            .compactMap { $0.first ?? nil }
-        guard integrity == ["ok"], try connection.query("PRAGMA foreign_key_check").isEmpty else {
-            throw StateMaintenanceError.recoveryFailed(
-                "state upgrade snapshot failed SQLite integrity or foreign-key verification"
-            )
-        }
-        let version = try MigrationRunner().compatibleSchemaVersion(on: connection)
-        try connection.close()
-        return version
     }
 
     private func checkpointCurrentState(removeSQLiteSidecars: Bool = true) throws -> Int {

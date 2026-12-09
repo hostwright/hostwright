@@ -726,6 +726,332 @@ final class DistributionDurableLifecycleTests: XCTestCase {
         }
     }
 
+    func testOwnerJournalReplacesAnInterruptedStagingWrite() throws {
+        try withTemporaryRoot { root in
+            let operation = root.appendingPathComponent("owner-operation")
+            try DistributionFileSystem.createExclusiveDirectory(operation)
+            let journal = operation.appendingPathComponent("owner-journal-v1.json")
+            let staged = operation.appendingPathComponent(".owner-journal-v1.json.next")
+            try DistributionFileSystem.writeNewFile(Data("{".utf8), to: staged, mode: 0o600)
+
+            try DistributionOwnerStateSessionService.writePrivateJSON(["checkpoint": "migration-prepared"],
+                                                                      to: journal, owner: geteuid())
+
+            XCTAssertEqual(try DistributionJSON.decode([String: String].self, from: journal),
+                           ["checkpoint": "migration-prepared"])
+            XCTAssertFalse(DistributionFileSystem.entryExists(staged))
+        }
+    }
+
+    func testAuditedMigrationSavesRecoveryBeforeChangingTheDatabase() throws {
+        try withTemporaryRoot { root in
+            enum Interrupted: Error { case afterReceipt }
+            let databaseDirectory = root.appendingPathComponent("database", isDirectory: true)
+            try DistributionFileSystem.createExclusiveDirectory(databaseDirectory)
+            let store = SQLiteStateStore(path: databaseDirectory.appendingPathComponent("state.sqlite").path)
+            let runner = MigrationRunner()
+            try runner.apply(to: store, throughVersion: 24)
+            let service = StateUpgradeService(store: store)
+            let original = try XCTUnwrap(service.verifiedRevision())
+            let snapshot = try service.createVerifiedSnapshot(at: databaseDirectory.appendingPathComponent("prior.sqlite").path)
+            let keys = InMemoryAuditSigningKeyStore()
+            let operationID = UUID().uuidString.lowercased()
+            var receipt: Data?
+            XCTAssertThrowsError(try DistributionMigrationRecovery.migrate(service: service, snapshot: snapshot,
+                operationID: operationID,
+                recordBeforePublish: { recovery in
+                    XCTAssertEqual(try service.verifiedRevision(), original)
+                    receipt = try JSONEncoder().encode(recovery)
+                    throw Interrupted.afterReceipt
+                }, keyStore: { keys })) { error in
+                    XCTAssertTrue(error is Interrupted, String(describing: error))
+                }
+            XCTAssertEqual(try service.verifiedRevision(), original)
+            let recovery = try JSONDecoder().decode(DistributionMigrationRecovery.self, from: XCTUnwrap(receipt))
+            try recovery.restore(service: service, snapshot: snapshot,
+                                 operationID: operationID, keys: keys)
+            XCTAssertEqual(try service.verifiedRevision(), original)
+
+            let interruptedService = StateUpgradeService(store: store, testInterruption: .afterRestorePublishedAndVerified)
+            receipt = nil
+            XCTAssertThrowsError(try DistributionMigrationRecovery.migrate(service: interruptedService, snapshot: snapshot,
+                operationID: operationID, recordBeforePublish: { recovery in
+                    receipt = try JSONEncoder().encode(recovery)
+                }, keyStore: { keys })) { error in
+                    XCTAssertEqual(error as? StateUpgradeTestInterruption, .afterRestorePublishedAndVerified)
+                }
+            let published = try JSONDecoder().decode(DistributionMigrationRecovery.self, from: XCTUnwrap(receipt))
+            let publicationStage = databaseDirectory.appendingPathComponent(".hostwright-state-upgrade-restore-\(operationID).sqlite")
+            XCTAssertTrue(DistributionFileSystem.entryExists(publicationStage))
+            XCTAssertEqual(try service.verifiedRevision(), published.migratedRevision)
+            try published.restore(service: service, snapshot: snapshot, operationID: operationID, keys: keys)
+            XCTAssertFalse(DistributionFileSystem.entryExists(publicationStage))
+            XCTAssertEqual(try service.verifiedRevision()?.stateSchemaVersion, original.stateSchemaVersion)
+        }
+    }
+
+    func testStablePackageUpgradesToExactNextReleaseCandidate() throws {
+        try exerciseStablePackageUpgrade(fromLegacySchema: false)
+    }
+
+    func testStablePackageUpgradesToExactRehearsalBuildAndAdoptsState() throws {
+        try exerciseStablePackageUpgrade(
+            fromLegacySchema: true, candidateVersion: "0.0.3-dev.1", targetReceipt: "0.0.3.1"
+        )
+    }
+
+    func testStablePackageUpgradesAndAdoptsExistingStandaloneProject() throws {
+        try exerciseStablePackageUpgrade(fromLegacySchema: true)
+    }
+
+    func testInterruptedAuditedSchemaPackageUpgradeBeforeReceiptRecoversOriginalGeneration() throws {
+        try exerciseStablePackageUpgrade(fromLegacySchema: true, interruptAt: .stateMigrating)
+    }
+
+    func testInterruptedAuditedSchemaPackageUpgradeRecoversOriginalGeneration() throws {
+        try exerciseStablePackageUpgrade(fromLegacySchema: true, interruptAt: .stateMigrated)
+    }
+
+    func testInterruptedAuditedSchemaPackageUpgradeRefusesToDiscardNewState() throws {
+        try exerciseStablePackageUpgrade(fromLegacySchema: true, interruptAt: .stateMigrated, advanceState: true)
+    }
+
+    func testPackageReceiptRecoveryRequiresTheExactPriorReceiptAndPreservesRollback() throws {
+        try exerciseStablePackageUpgrade(fromLegacySchema: false, retryBeforeReceipt: true)
+    }
+
+    private func exerciseStablePackageUpgrade(
+        fromLegacySchema: Bool, interruptAt: DistributionLifecycleCheckpoint? = nil, advanceState: Bool = false,
+        retryBeforeReceipt: Bool = false, candidateVersion: String = "0.0.3-rc.1",
+        targetReceipt: String = "0.0.3.1001"
+    ) throws {
+        try withTemporaryRoot { root in
+            let prefix = root.appendingPathComponent("stable-upgrade-prefix", isDirectory: true)
+            let staging = root.appendingPathComponent("InstallerPayload", isDirectory: true)
+            let candidateStaging = root.appendingPathComponent("CandidatePayload", isDirectory: true)
+            _ = try writeUnsignedPackagePayload(at: staging, version: "0.0.2", commit: baselineCommit)
+            let candidate = try writeUnsignedPackagePayload(at: candidateStaging, version: candidateVersion, commit: candidateCommit)
+            try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: false)
+            let receipt = try makePackageReceiptFixture(root: root)
+            let auditKeys = InMemoryAuditSigningKeyStore()
+            let managedService = DistributionManagedLaunchdServiceConfiguration(
+                domain: "gui/\(geteuid())", label: "dev.hostwright.tests.\(UUID().uuidString.lowercased())",
+                propertyListURL: root.appendingPathComponent("isolated-launch-agent.plist")
+            )
+            let lifecycle = DistributionInstalledLifecycle(packageReceiptController: receipt.controller,
+                managedService: managedService, rollbackAuditKeyStore: { _ in auditKeys },
+                rollbackCodeIdentity: { _ in throw DistributionError.lifecycleFailed("unsigned lifecycle fixture") })
+            let package = DistributionPackageLifecycle(
+                receiptController: receipt.controller, lifecycle: lifecycle,
+                expectedPrefix: prefix, expectedStagingRoot: staging,
+                expectedOwnerUID: geteuid(), effectiveUserID: 0, verifyExecutableSignatures: false
+            )
+            let identifier = DistributionLayout.packageIdentifier
+            let baselineReceipt = "0.0.2.2000"
+            let unequalCandidateReceipt = targetReceipt == "0.0.3.1" ? "0.0.3.1001" : "0.0.3.1"
+            let installed = try package.apply(stagedRoot: staging, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: baselineReceipt, teamIdentifier: "TESTTEAM01")
+            XCTAssertEqual(installed.operation, .install)
+            XCTAssertEqual(installed.status.installedManifest.packageVersion, "0.0.2")
+            try Data(baselineReceipt.utf8).write(to: receipt.marker, options: .withoutOverwriting)
+            let unrelated = prefix.appendingPathComponent("unmanaged.txt")
+            let unrelatedBytes = Data("leave this file intact".utf8)
+            try unrelatedBytes.write(to: unrelated, options: .withoutOverwriting)
+
+            let exactCandidate = try writePackageCandidateManifest(candidate, name: "next-rc-candidate", root: root)
+            let unchanged = try regularFileTreeContents(in: prefix)
+            XCTAssertThrowsError(try package.preflight(candidateManifest: exactCandidate, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: unequalCandidateReceipt)) { error in
+                XCTAssertEqual(error as? DistributionError,
+                    .invalidArtifact("candidate manifest version does not match the requested package version"))
+            }
+            let preview = try package.preflight(candidateManifest: exactCandidate, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: targetReceipt)
+            XCTAssertEqual(preview.operation, .upgrade)
+            XCTAssertEqual(preview.receipt.version, targetReceipt)
+            XCTAssertEqual(preview.artifactID, candidate.artifactID)
+            XCTAssertEqual(preview.sourceCommit, candidateCommit)
+            XCTAssertEqual(try regularFileTreeContents(in: prefix), unchanged)
+
+            try FileManager.default.removeItem(at: staging)
+            try FileManager.default.moveItem(at: candidateStaging, to: staging)
+            XCTAssertThrowsError(try package.apply(stagedRoot: staging, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: unequalCandidateReceipt, teamIdentifier: "TESTTEAM01")) { error in
+                XCTAssertEqual(error as? DistributionError,
+                    .invalidArtifact("package receipt version does not match the staged manifest"))
+            }
+            XCTAssertEqual(try regularFileTreeContents(in: prefix), unchanged)
+            let directory = root.appendingPathComponent("v002-owner-state")
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                attributes: [.posixPermissions: 0o700])
+            let database = directory.appendingPathComponent("state.sqlite").path
+            let store = SQLiteStateStore(path: database)
+            let migrations = MigrationRunner()
+            let startingSchema = fromLegacySchema ? 24 : MigrationRunner.latestSchemaVersion
+            try migrations.apply(to: store, throughVersion: startingSchema)
+            let events = EventLedger(store: store)
+            func event(_ id: String) -> EventRecord {
+                EventRecord(id: id, timestamp: DistributionTimestamp.string(Date()), severity: .info,
+                    type: "distribution.test.event", source: "distribution-tests", projectID: nil,
+                    serviceName: nil, runtimeAdapter: nil, message: id, payloadJSONRedacted: "{}")
+            }
+            let priorEvent = event("before-package-upgrade")
+            let owner = OwnershipRecord(id: "v002-standalone-web", resourceIdentifier: "hostwright-demo-web",
+                resourceType: "container", projectID: "project-demo", serviceName: "web", runtimeAdapter: "AppleContainerCLIAdapter",
+                createdAt: priorEvent.timestamp, observedAt: priorEvent.timestamp, cleanupEligible: true, metadataJSONRedacted: "{}")
+            let projectID = try XCTUnwrap(owner.projectResourceUUID)
+            let projectUUID = try XCTUnwrap(UUID(uuidString: projectID))
+            try store.withConnection { connection in
+                try connection.run("""
+                    INSERT INTO projects (id, name, manifest_hash, created_at, updated_at, resource_uuid)
+                    VALUES ('project-demo', 'demo', ?, ?, ?, ?)
+                    """, bindings: [.text(String(repeating: "a", count: 64)), .text(owner.createdAt), .text(owner.createdAt), .text(projectID)])
+                try OwnershipRepository.insert(owner, on: connection)
+                try EventLedger.insert(priorEvent, on: connection)
+            }
+            _ = try lifecycle.prepareStateBinding(prefix: prefix, configuration: store.configuration)
+            XCTAssertEqual(try migrations.compatibleSchemaVersion(in: store), startingSchema)
+            if let interruptAt {
+                let originalRevision = try StateUpgradeService(store: store).verifiedRevision()
+                let interruptedLifecycle = DistributionInstalledLifecycle(packageReceiptController: receipt.controller,
+                    managedService: managedService, rollbackAuditKeyStore: { _ in auditKeys },
+                    rollbackCodeIdentity: { _ in throw DistributionError.lifecycleFailed("unsigned lifecycle fixture") },
+                    interruptAfter: interruptAt, interruptAfterCompensationRestoreCount: 1)
+                let interruptedPackage = DistributionPackageLifecycle(
+                    receiptController: receipt.controller, lifecycle: interruptedLifecycle,
+                    expectedPrefix: prefix, expectedStagingRoot: staging,
+                    expectedOwnerUID: geteuid(), effectiveUserID: 0, verifyExecutableSignatures: false
+                )
+                XCTAssertThrowsError(try interruptedPackage.apply(stagedRoot: staging, prefix: prefix,
+                    packageIdentifier: identifier, packageVersion: targetReceipt, teamIdentifier: "TESTTEAM01"))
+                let pending = try XCTUnwrap(lifecycle.inspect(prefix: prefix).pendingOperation)
+                XCTAssertEqual(pending.checkpoint, interruptAt)
+                if interruptAt == .stateMigrating {
+                    let staged = prefix.appendingPathComponent(".hostwright-lifecycle/transactions/\(pending.operationID)/state/migration-stage")
+                    try DistributionFileSystem.createExclusiveDirectory(staged)
+                    try DistributionFileSystem.writeNewFile(Data(), to: staged.appendingPathComponent("state.sqlite-wal"), mode: 0o600)
+                    let result = try lifecycle.recover(prefix: prefix)
+                    XCTAssertEqual(result.action, .restoredPriorGeneration)
+                    XCTAssertEqual(result.status?.installedManifest.sourceCommit, baselineCommit)
+                    XCTAssertEqual(try StateUpgradeService(store: store).verifiedRevision(), originalRevision)
+                    XCTAssertFalse(DistributionFileSystem.entryExists(staged))
+                    XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+                    return
+                }
+                XCTAssertEqual(try migrations.compatibleSchemaVersion(in: store), MigrationRunner.latestSchemaVersion)
+                XCTAssertTrue(try events.loadAll().contains(priorEvent))
+                if advanceState {
+                    let later = event("after-interrupted-package-upgrade")
+                    try events.append([later])
+                    XCTAssertThrowsError(try lifecycle.recover(prefix: prefix)) { error in
+                        XCTAssertTrue(String(describing: error).contains("migrated state changed after the interrupted upgrade"))
+                    }
+                    XCTAssertEqual(try migrations.compatibleSchemaVersion(in: store), MigrationRunner.latestSchemaVersion)
+                    XCTAssertTrue(try events.loadAll().contains(later))
+                    XCTAssertEqual(try lifecycle.inspect(prefix: prefix).pendingOperation?.checkpoint, .stateMigrated)
+                    return
+                }
+                XCTAssertThrowsError(try interruptedLifecycle.recover(prefix: prefix))
+                XCTAssertEqual(try migrations.compatibleSchemaVersion(in: store), startingSchema)
+                let result = try lifecycle.recover(prefix: prefix)
+                XCTAssertEqual(result.action, .restoredPriorGeneration)
+                XCTAssertEqual(result.status?.installedManifest.sourceCommit, baselineCommit)
+                XCTAssertEqual(try migrations.compatibleSchemaVersion(in: store), startingSchema)
+                XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+                return
+            }
+            let upgraded = try package.apply(stagedRoot: staging, prefix: prefix,
+                packageIdentifier: identifier, packageVersion: targetReceipt, teamIdentifier: "TESTTEAM01")
+            XCTAssertEqual(upgraded.operation, .upgrade)
+            XCTAssertEqual(upgraded.status.installationID, installed.status.installationID)
+            XCTAssertEqual(upgraded.status.generation, installed.status.generation + 1)
+            XCTAssertEqual(upgraded.status.installedManifest.packageVersion, candidateVersion)
+            XCTAssertEqual(upgraded.status.installedManifest.sourceCommit, candidateCommit)
+            XCTAssertEqual(upgraded.status.packageVersion, targetReceipt)
+            XCTAssertNotNil(upgraded.status.rollbackOperationID)
+            XCTAssertEqual(upgraded.status.stateDatabasePath, database)
+            if retryBeforeReceipt {
+                let unchanged = try regularFileTreeContents(in: prefix)
+                for unrelatedReceipt in ["0.0.1.1", "0.0.4.2000"] {
+                    try Data(unrelatedReceipt.utf8).write(to: receipt.marker, options: .atomic)
+                    XCTAssertThrowsError(try package.preflight(candidateManifest: exactCandidate, prefix: prefix,
+                        packageIdentifier: identifier, packageVersion: targetReceipt)) { error in
+                            XCTAssertEqual(error as? DistributionError, .installOwnershipMismatch("package receipt"))
+                        }
+                }
+                XCTAssertEqual(try regularFileTreeContents(in: prefix), unchanged)
+                try Data(baselineReceipt.utf8).write(to: receipt.marker, options: .atomic)
+                for _ in 0..<2 {
+                    let retry = try package.apply(stagedRoot: staging, prefix: prefix,
+                        packageIdentifier: identifier, packageVersion: targetReceipt, teamIdentifier: "TESTTEAM01")
+                    XCTAssertEqual(retry.operation, .repair)
+                    XCTAssertEqual(retry.status, upgraded.status)
+                    XCTAssertEqual(try regularFileTreeContents(in: prefix), unchanged)
+                }
+                try Data(targetReceipt.utf8).write(to: receipt.marker, options: .atomic)
+                XCTAssertEqual(try lifecycle.inspect(prefix: prefix).status, upgraded.status)
+                return
+            }
+            XCTAssertEqual(try migrations.compatibleSchemaVersion(in: store), MigrationRunner.latestSchemaVersion)
+            XCTAssertTrue(try events.loadAll().contains(priorEvent))
+            let identity = try ClusterControlIdentityRepository(store: store).initialize(
+                productVersion: upgraded.status.installedManifest.packageVersion, hasPersistedCredentials: { false },
+                recover: { _, _ in nil }, create: { cluster, node in
+                    try ClusterControlCertificate(clusterUUID: cluster, nodeUUID: node, generation: 1, authorityDER: Data([1, 2, 3]))
+                }
+            )
+            let reopened = SQLiteStateStore(configuration: store.configuration)
+            let adopted = try XCTUnwrap(reopened.ownership.clusterContainers(projectUUID: projectUUID,
+                nodeUUID: identity.controlNodeUUID).first)
+            XCTAssertTrue(identity.created)
+            XCTAssertEqual(adopted.resourceUUID, owner.resourceUUID)
+            XCTAssertEqual(adopted.resourceIdentifier, owner.resourceIdentifier)
+            XCTAssertEqual(adopted.fencingToken, owner.fencingToken)
+            XCTAssertEqual(adopted.clusterPlacement?.epoch, 1)
+            XCTAssertEqual(try reopened.desiredStates.loadProject(id: "project-demo").resourceUUID, projectID)
+            let candidateEvent = event("after-package-upgrade")
+            try events.append([candidateEvent])
+            XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+
+            try Data(targetReceipt.utf8).write(to: receipt.marker, options: .atomic)
+            let previousMask = umask(0o077)
+            defer { _ = umask(previousMask) }
+            if fromLegacySchema {
+                let refusesBeforeIntent = DistributionInstalledLifecycle(packageReceiptController: receipt.controller,
+                    managedService: managedService, rollbackAuditKeyStore: { _ in auditKeys },
+                    rollbackCodeIdentity: { _ in throw DistributionError.lifecycleFailed("unsigned lifecycle fixture") },
+                    interruptAfter: .intentRecorded)
+                let filesBeforeRollback = try regularFileTreeContents(in: prefix)
+                XCTAssertThrowsError(try refusesBeforeIntent.rollback(prefix: prefix)) { error in
+                    XCTAssertTrue(String(describing: error).contains(
+                        "audit-continuous rollback requires compatible current-schema state"), "\(error)")
+                }
+                XCTAssertEqual(try regularFileTreeContents(in: prefix), filesBeforeRollback)
+                let current = try XCTUnwrap(lifecycle.inspect(prefix: prefix).status)
+                XCTAssertEqual(current, upgraded.status)
+                XCTAssertEqual(try migrations.compatibleSchemaVersion(in: reopened), MigrationRunner.latestSchemaVersion)
+                XCTAssertEqual(try reopened.ownership.clusterContainers(projectUUID: projectUUID,
+                    nodeUUID: identity.controlNodeUUID), [adopted])
+                XCTAssertTrue(try events.loadAll().contains(candidateEvent))
+                XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+                return
+            }
+            let rolledBack = try lifecycle.rollback(prefix: prefix)
+            XCTAssertEqual(rolledBack.installedManifest.packageVersion, "0.0.2")
+            XCTAssertEqual(rolledBack.installedManifest.sourceCommit, baselineCommit)
+            XCTAssertEqual(rolledBack.packageVersion, baselineReceipt)
+            XCTAssertEqual(rolledBack.mostRecentPackageReceiptVersion, targetReceipt)
+            XCTAssertEqual(rolledBack.stateDatabasePath, database)
+            XCTAssertEqual(try migrations.compatibleSchemaVersion(in: reopened), startingSchema)
+            let restoredEvents = try reopened.events.loadAll()
+            XCTAssertTrue(restoredEvents.contains(priorEvent))
+            XCTAssertFalse(restoredEvents.contains(candidateEvent))
+            XCTAssertEqual(try reopened.ownership.loadAll(), [owner])
+            XCTAssertNil(try ClusterNodeRepository(store: reopened).localControlIdentity())
+            XCTAssertEqual(try Data(contentsOf: unrelated), unrelatedBytes)
+        }
+    }
+
     func testPackageUninstallPersistsReceiptCleanupAndRecoverRetriesExactly() throws {
         try withTemporaryRoot { root in
             let baseline = try makeVerifiedArtifact(
@@ -1318,6 +1644,53 @@ final class DistributionDurableLifecycleTests: XCTestCase {
                 XCTAssertEqual(try lifecycle.inspect(prefix: prefix).readiness, .ready)
                 _ = try lifecycle.uninstall(prefix: prefix, dataPolicy: .preserve)
                 XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: prefix.path), [])
+            }
+        }
+    }
+
+    func testStatusCanVerifyInstalledPayloadAndRejectChangedDaemon() throws {
+        try withTemporaryRoot { root in
+            let prefix = root.appendingPathComponent("verified-prefix", isDirectory: true)
+            try FileManager.default.createDirectory(at: prefix, withIntermediateDirectories: false)
+            let lifecycle = DistributionInstalledLifecycle()
+            XCTAssertNil(try lifecycle.inspect(prefix: prefix, verifyPayload: true).payloadVerified)
+
+            // Seed the exact on-disk inspection inputs without assembling or signing a distribution.
+            let files = try DistributionLayout.payloadModes.keys.sorted().map { path in
+                let url = prefix.appendingPathComponent(path)
+                try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                let bytes = Data("hostwright test payload: \(path)".utf8)
+                let mode = try XCTUnwrap(DistributionLayout.payloadModes[path])
+                try DistributionFileSystem.writeNewFile(bytes, to: url, mode: mode)
+                return DistributionFileRecord(path: path, sha256: DistributionHash.sha256(data: bytes),
+                                              sizeBytes: bytes.count, mode: mode)
+            }
+            let version = "0.0.1"
+            let manifest = DistributionInstallManifest(schemaVersion: 4,
+                artifactID: "hostwright-\(version)-macos-arm64-\(baselineCommit.prefix(12))",
+                sourceCommit: baselineCommit, packageVersion: version, files: files, createdDirectories: [])
+            let metadata = prefix.appendingPathComponent(DistributionLayout.lifecycleDirectoryName, isDirectory: true)
+            try DistributionFileSystem.createExclusiveDirectory(metadata)
+            try DistributionFileSystem.createExclusiveDirectory(
+                metadata.appendingPathComponent(DistributionLayout.lifecycleTransactionsDirectoryName, isDirectory: true)
+            )
+            let status = DistributionInstallationStatus(installationID: UUID().uuidString.lowercased(), generation: 1,
+                prefix: prefix.path, installedManifest: manifest, stateDatabasePath: nil, service: .notInstalled,
+                rollbackOperationID: nil, updatedAt: DistributionTimestamp.string(Date()))
+            try DistributionFileSystem.writeNewFile(try DistributionJSON.encode(manifest),
+                to: prefix.appendingPathComponent(DistributionLayout.installManifestFileName), mode: 0o644)
+            try DistributionFileSystem.writeNewFile(try DistributionJSON.encode(status),
+                to: metadata.appendingPathComponent(DistributionLayout.lifecycleStatusFileName), mode: 0o600)
+            XCTAssertEqual(try lifecycle.inspect(prefix: prefix, verifyPayload: true).payloadVerified, true)
+
+            let daemon = prefix.appendingPathComponent("bin/hostwrightd")
+            let writer = try FileHandle(forWritingTo: daemon)
+            try writer.seekToEnd()
+            try writer.write(contentsOf: Data("# a different daemon build".utf8))
+            try writer.close()
+            XCTAssertNil(try lifecycle.inspect(prefix: prefix).payloadVerified)
+            XCTAssertThrowsError(try lifecycle.inspect(prefix: prefix, verifyPayload: true)) {
+                XCTAssertEqual($0 as? DistributionError, .installOwnershipMismatch("bin/hostwrightd"))
             }
         }
     }
@@ -3236,40 +3609,7 @@ final class DistributionDurableLifecycleTests: XCTestCase {
         observationalDaemon: Bool = false
     ) throws -> VerifiedDistributionArtifact {
         let fixture = root.appendingPathComponent("fixture-\(name)", isDirectory: true)
-        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
-        let source = fixture.appendingPathComponent("main.swift")
-        let binary = fixture.appendingPathComponent("hostwright-fixture")
-        let daemonHelp = observationalDaemon
-            ? "hostwrightd --foreground --config <hostwright.yaml>\nThis phase observes, plans, and records daemon loop attempts only.\nIt does not install a launch agent and does not perform unattended runtime mutation."
-            : "hostwrightd --foreground --config <hostwright.yaml>\nhostwrightd --service --config <absolute-hostwright.yaml>\nMutations require exact provider capability, ownership, plan confirmation, and durable fencing."
-        let program = """
-        import Foundation
-        let arguments = Array(CommandLine.arguments.dropFirst())
-        if arguments.contains("--version") {
-            print("\(version)")
-        } else if arguments.contains("--help") {
-            print(\(String(reflecting: daemonHelp)))
-        } else if arguments.count == 3,
-                  arguments[0] == "--foreground",
-                  arguments[1] == "--config" {
-            try Data("\(version)\\n".utf8).write(
-                to: URL(fileURLWithPath: arguments[2] + ".running-version"),
-                options: .atomic
-            )
-            while true {
-                Thread.sleep(forTimeInterval: 0.1)
-            }
-        } else {
-            print("fixture")
-        }
-        """ + "\n"
-        try Data(program.utf8).write(to: source, options: .withoutOverwriting)
-        let compile = Process()
-        compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
-        compile.arguments = ["swiftc", source.path, "-o", binary.path]
-        try compile.run()
-        compile.waitUntilExit()
-        XCTAssertEqual(compile.terminationStatus, 0)
+        let binary = try compileLifecycleFixture(in: fixture, version: version, observationalDaemon: observationalDaemon)
 
         let repository = repositoryRoot()
         let output = root.appendingPathComponent(name, isDirectory: true)
@@ -3315,6 +3655,44 @@ final class DistributionDurableLifecycleTests: XCTestCase {
                 isDirectory: true
             )
         )
+    }
+
+    private func compileLifecycleFixture(in fixture: URL, version: String, observationalDaemon: Bool = false) throws -> URL {
+        try FileManager.default.createDirectory(at: fixture, withIntermediateDirectories: false)
+        let source = fixture.appendingPathComponent("main.swift")
+        let binary = fixture.appendingPathComponent("hostwright-fixture")
+        let daemonHelp = observationalDaemon
+            ? "hostwrightd --foreground --config <hostwright.yaml>\nThis phase observes, plans, and records daemon loop attempts only.\nIt does not install a launch agent and does not perform unattended runtime mutation."
+            : "hostwrightd --foreground --config <hostwright.yaml>\nhostwrightd --service --config <absolute-hostwright.yaml>\nMutations require exact provider capability, ownership, plan confirmation, and durable fencing."
+        let program = """
+        import Foundation
+        let arguments = Array(CommandLine.arguments.dropFirst())
+        if arguments.contains("--version") {
+            print("\(version)")
+        } else if arguments.contains("--help") {
+            print(\(String(reflecting: daemonHelp)))
+        } else if arguments.count == 3,
+                  arguments[0] == "--foreground",
+                  arguments[1] == "--config" {
+            try Data("\(version)\\n".utf8).write(
+                to: URL(fileURLWithPath: arguments[2] + ".running-version"),
+                options: .atomic
+            )
+            while true {
+                Thread.sleep(forTimeInterval: 0.1)
+            }
+        } else {
+            print("fixture")
+        }
+        """ + "\n"
+        try Data(program.utf8).write(to: source, options: .withoutOverwriting)
+        let compile = Process()
+        compile.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        compile.arguments = ["swiftc", source.path, "-o", binary.path]
+        try compile.run()
+        compile.waitUntilExit()
+        XCTAssertEqual(compile.terminationStatus, 0)
+        return binary
     }
 
     private func storageHelperFixture(
@@ -3364,6 +3742,38 @@ final class DistributionDurableLifecycleTests: XCTestCase {
         compile.waitUntilExit()
         XCTAssertEqual(compile.terminationStatus, 0)
         return binary
+    }
+
+    private func writeUnsignedPackagePayload(
+        at staging: URL, version: String, commit: String
+    ) throws -> DistributionArtifactManifest {
+        try DistributionFileSystem.createExclusiveDirectory(staging)
+        let root = staging.deletingLastPathComponent()
+        let binary = try compileLifecycleFixture(in: root.appendingPathComponent("fixture-\(staging.lastPathComponent)"), version: version)
+        let helpers = [
+            "bin/hostwright-network-helper": try contractHelperFixture(root: root, name: "hostwright-network-helper", version: "network-helper-protocol-v1"),
+            "bin/hostwright-network-provider-worker": try contractHelperFixture(root: root, name: "hostwright-network-provider-worker", version: "network-provider-spi-v1"),
+            "bin/hostwright-storage-helper": try storageHelperFixture(root: root, version: LocalStorageProviderContract.providerVersion)
+        ]
+        let files = try DistributionLayout.payloadModes.keys.sorted().map { path in
+            let url = staging.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let mode = try XCTUnwrap(DistributionLayout.payloadModes[path])
+            if DistributionLayout.shippedBinaryPaths.contains(path) {
+                try DistributionFileSystem.copyRegularFile(from: helpers[path] ?? binary, to: url, mode: mode)
+            } else {
+                try DistributionFileSystem.writeNewFile(Data("Unsigned package test payload \(version): \(path)\n".utf8),
+                                                       to: url, mode: mode)
+            }
+            return DistributionFileRecord(path: path, sha256: try DistributionHash.sha256(fileURL: url),
+                                          sizeBytes: try DistributionFileSystem.size(of: url), mode: mode)
+        }
+        let manifest = DistributionArtifactManifest(artifactID: "hostwright-\(version)-macos-arm64-\(commit.prefix(12))",
+            packageVersion: version, sourceCommit: commit, sourceDirty: true, architecture: "arm64",
+            createdAt: DistributionTimestamp.string(Date()), files: files)
+        try DistributionFileSystem.writeNewFile(try DistributionJSON.encode(manifest),
+            to: staging.appendingPathComponent(DistributionLayout.manifestFileName), mode: 0o644)
+        return manifest
     }
 
     private func makePackageStaging(

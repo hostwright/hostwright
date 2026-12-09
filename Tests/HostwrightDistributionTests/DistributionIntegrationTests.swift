@@ -1,12 +1,56 @@
+import CryptoKit
 import Darwin
 import Foundation
 import HostwrightCore
 @testable import HostwrightDistribution
+import HostwrightState
 import XCTest
 
 final class DistributionIntegrationTests: XCTestCase {
     private let baselineCommit = String(repeating: "a", count: 40)
     private let candidateCommit = String(repeating: "b", count: 40)
+
+    func testVerifyAuditExportChecksTheSignatureOffline() throws {
+        try withTemporaryRoot { root in
+            let tool = builtProductsDirectory().appendingPathComponent("hostwright-dist")
+            let store = SQLiteStateStore(path: root.appendingPathComponent("audit.sqlite").path)
+            try store.migrate()
+            let trail = TamperEvidentAuditTrail(store: store, keyStore: InMemoryAuditSigningKeyStore())
+            _ = try trail.append(.init(subjectID: "owner", requestID: "audit-proof", target: "cluster",
+                                      action: .operation, outcome: "accepted", reasonCode: "accepted",
+                                      payloadDigest: "sha256:" + String(repeating: "a", count: 64)))
+            let bytes = try trail.exportVerified()
+            let input = root.appendingPathComponent("audit.json")
+            try bytes.write(to: input)
+            let verified = try runExecutable(tool, arguments: ["verify-audit-export", "--input", input.path])
+            XCTAssertEqual(verified.status, 0, verified.error)
+            let report = try JSONDecoder().decode(AuditVerificationReport.self, from: Data(verified.output.utf8))
+            XCTAssertEqual(report.health, .healthy)
+            XCTAssertEqual(report.recordCount, 1)
+            XCTAssertEqual(report.databaseHead, trail.verify().databaseHead)
+
+            let export = try JSONDecoder().decode(AuditExportBundle.self, from: bytes)
+            let signature = try XCTUnwrap(export.segments.first?.seal.p256Signature)
+            let changed = try P256.Signing.PrivateKey().signature(for: Data("unrelated message".utf8))
+                .derRepresentation.base64EncodedString()
+            let canonical = try XCTUnwrap(String(data: bytes, encoding: .utf8))
+            let tampered = canonical.replacingOccurrences(of: signature, with: changed)
+            XCTAssertNotEqual(tampered, canonical)
+            try Data(tampered.utf8).write(to: input)
+            let refused = try runExecutable(tool, arguments: ["verify-audit-export", "--input", input.path])
+            XCTAssertNotEqual(refused.status, 0)
+            XCTAssertTrue(refused.output.isEmpty)
+            XCTAssertTrue(refused.error.contains("signed-chain verification failed"))
+
+            try bytes.write(to: input)
+            let symlink = root.appendingPathComponent("audit-link.json")
+            try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: input)
+            let linked = try runExecutable(tool, arguments: ["verify-audit-export", "--input", symlink.path])
+            XCTAssertNotEqual(linked.status, 0)
+            XCTAssertTrue(linked.output.isEmpty)
+            XCTAssertTrue(linked.error.contains("readable regular file"))
+        }
+    }
 
     func testPackageRemoveCLIRefusesBeforeInspectingOrMutatingPrefix() throws {
         try withTemporaryRoot { root in

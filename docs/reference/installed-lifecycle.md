@@ -69,7 +69,9 @@ hostwright-dist package-uninstall --prefix /usr/local --data-policy preserve --o
 
 `package-apply` is the package `postinstall` entrypoint, not a general artifact installer. A package-owned generation must continue through the package lifecycle rather than a generic archive upgrade or uninstall. `package-uninstall` supports only `--data-policy preserve`: it re-verifies lifecycle ownership, the exact receipt, and the staged payload before removing the package-owned generation. After the uninstall commits, it forgets only `dev.hostwright.cli` and removes only the verified staging payload. If that final receipt/staging cleanup is interrupted, durable package-origin state records it and `hostwright-dist recover --prefix /usr/local --output json` retries the exact cleanup. Package remove-data planning and uninstall fail before state or package mutation because the system-wide package cannot safely infer or search for a per-user state database.
 
-`--state-db` is optional and has no implicit default in `hostwright-dist`. Once recorded, the normalized absolute path is bound to the installation and cannot be changed during upgrade or repair. A present database must be a compatible Hostwright database. Install verifies compatibility without migrating it. Upgrade and repair create a verified transaction-bound snapshot before migrating it to the latest supported schema. Verified rollback restores the exact pre-upgrade snapshot when one exists. Rollback is refused before mutation if current state-database presence no longer matches the verified rollback record.
+If Installer retries after Hostwright has published the exact candidate but before Installer records its receipt, package preflight verifies the current payload and any remaining receipt against the recorded prior package. A successful retry returns the existing generation and leaves its rollback available. Installer can then finish recording the candidate receipt.
+
+`--state-db` is optional and has no implicit default in `hostwright-dist`. Once recorded, the normalized absolute path is bound to the installation and cannot be changed during upgrade or repair. A present database must be a compatible Hostwright database. Install verifies compatibility without migrating it. Upgrade and repair create a verified transaction-bound snapshot before migrating it to the latest supported schema. Verified rollback restores application state from the retained pre-upgrade snapshot while preserving audit continuity. Hostwright refuses rollback before replacing any payload if the current state-database presence differs from the record or the snapshot schema is incompatible.
 
 ## Version Rules
 
@@ -83,6 +85,8 @@ Hostwright parses exact semantic versions before mutation. After taking the pref
 | `rollback` | A successful upgrade must have retained one verified immediately prior generation. No artifact argument is accepted. |
 
 A lower candidate is refused as a downgrade. Reusing the installed version with a different source commit is also refused. `rollback` is not an arbitrary downgrade escape: its payload, manifest, state snapshot, source generation, and authorization record must all match the current installed generation.
+
+On the `0.0.x` release series starting with v0.0.2, the Apple Installer version appends the channel number to the product version core. A numbered development build uses `N`, a release candidate uses `1000 + N`, and a stable release uses `2000`. The desktop build version uses `Z.0.N`, `Z.1.N`, or `Z.2.0`, respectively. The v0.0.2 stable package retains receipt `0.0.2.2000`. Package preflight and apply verify the selected candidate’s exact numeric version against its manifest.
 
 ## Durable Flow
 
@@ -114,6 +118,12 @@ hostwright-dist recover --prefix <path> --output json
 ```
 
 Recovery either finalizes an already committed `status-published` generation, finalizes a committed uninstall with action `completed-uninstall`, completes a recorded package-receipt/staging cleanup, restores the exact prior generation, removes an interrupted initial install, or reports `no-action`. A durable `compensation-published` marker lets recovery verify and finish cleanup when interruption occurs after the prior generation was restored and its transaction was removed. Do not delete or edit lifecycle metadata or transaction files to clear a failure.
+
+For an interrupted upgrade or repair of an audited database, recovery can
+restore the prior schema after migration when the journal has a verified
+migration receipt and both the database revision and external audit authority
+still match. If the receipt is missing or the state advanced, retain the
+pending journal and both generations for recovery.
 
 ## Repair And Legacy Adoption
 
@@ -209,9 +219,14 @@ continuous and the external Keychain head is never rewound. New release A sessio
 be established by the active native OS owner. Existing bearer sessions are revoked;
 credential-bearing peers retain their proof requirement and become revoked. The native
 owner must issue a fresh peer subject with a new credential. This is not an exact byte rollback
-of the audit tables: release B activity remains in the audit trail. Nonempty audit state
-requires compatible current-schema snapshots. Pre-audit snapshots can be restored only
-when no audit records, configured signing key or external head would be lost. Tampered
+of the audit tables. Release B activity remains in the audit trail. An audit-enabled
+snapshot must use the current schema even if its audit tables are empty. When an upgrade
+migrates an older audit-enabled schema, the installer verifies a private migrated copy
+and records the exact prior and migrated revisions in its recovery journal before
+switching the live database. Recovery verifies the external audit head and signing key
+and refuses to overwrite changes made after migration. Pre-audit snapshots can be
+restored only when no audit records,
+configured signing key or external head would be lost. Tampered
 current audit data refuses restoration; rollback does not rehabilitate arbitrary retired
 code hashes. Interrupted lifecycle recovery uses the same owner/configuration fence and
 audit-preserving restoration.

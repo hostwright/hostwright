@@ -1276,7 +1276,8 @@ final class TrustedReleaseTests: XCTestCase {
     }
 
     func testStructuredReleaseOutputsAndRetentionPolicyAreStable() throws {
-        let report = makeReport()
+        let helperDigest = String(repeating: "7", count: 64)
+        let report = makeReport(manifest: makeManifest(payloadDigests: ["bin/hostwright-network-helper": helperDigest]))
         XCTAssertNoThrow(try report.retentionPolicy.validate())
         XCTAssertEqual(report.retentionPolicy.workflowBundleDays, 90)
         XCTAssertEqual(report.retentionPolicy.publishedReleaseAssets, "indefinite")
@@ -1290,7 +1291,7 @@ final class TrustedReleaseTests: XCTestCase {
             status: .succeeded,
             exactResourceIdentifiers: ["/tmp/hostwright-dist-release-verification"]
         )
-        let verification = TrustedReleaseVerificationCommandOutput(
+        let verification = try TrustedReleaseVerificationCommandOutput(
             result: TrustedReleaseVerificationResult(
                 manifest: report.manifest,
                 commands: [HostwrightEvidenceCommand(command: "verify", exitCode: 0, durationMilliseconds: 1)],
@@ -1316,7 +1317,14 @@ final class TrustedReleaseTests: XCTestCase {
         XCTAssertEqual(releaseJSON["sourceCommit"] as? String, report.manifest.sourceCommit)
         XCTAssertNotNil(releaseJSON["retentionPolicy"] as? [String: Any])
         XCTAssertEqual(verificationJSON["kind"] as? String, "trustedReleaseVerification")
+        XCTAssertEqual(verificationJSON["packageReceiptVersion"] as? String,
+                       try DistributionPackageVersion.make(from: report.manifest.packageVersion))
         XCTAssertEqual(verificationJSON["verificationCommandCount"] as? Int, 1)
+        let cli = try XCTUnwrap(report.manifest.payloadFiles.first { $0.path == "bin/hostwright" })
+        XCTAssertEqual(verificationJSON["controlCLISHA256"] as? String, cli.sha256)
+        let daemon = try XCTUnwrap(report.manifest.payloadFiles.first { $0.path == "bin/hostwrightd" })
+        XCTAssertEqual(verificationJSON["daemonSHA256"] as? String, daemon.sha256)
+        XCTAssertEqual(verificationJSON["networkHelperSHA256"] as? String, helperDigest)
         XCTAssertEqual(formulaJSON["kind"] as? String, "homebrewFormula")
         let formulaArchive = try XCTUnwrap(formulaJSON["archive"] as? [String: Any])
         XCTAssertEqual(formulaArchive["sha256"] as? String, report.manifest.archive.sha256)
@@ -1670,7 +1678,8 @@ final class TrustedReleaseTests: XCTestCase {
 
     private func makeManifest(
         schemaVersion: Int = 4,
-        payloadModes: [String: Int] = DistributionLayout.payloadModes
+        payloadModes: [String: Int] = DistributionLayout.payloadModes,
+        payloadDigests: [String: String] = [:]
     ) -> TrustedReleaseManifest {
         let version = "0.0.2-dev"
         let commit = String(repeating: "a", count: 40)
@@ -1712,7 +1721,7 @@ final class TrustedReleaseTests: XCTestCase {
             payloadFiles: payloadModes.keys.sorted().map {
                 DistributionFileRecord(
                     path: $0,
-                    sha256: digest,
+                    sha256: payloadDigests[$0] ?? digest,
                     sizeBytes: 1,
                     mode: payloadModes[$0]!
                 )
@@ -1823,8 +1832,7 @@ final class TrustedReleaseTests: XCTestCase {
         )
     }
 
-    private func makeReport() -> TrustedReleaseReport {
-        let manifest = makeManifest()
+    private func makeReport(manifest: TrustedReleaseManifest) -> TrustedReleaseReport {
         let descriptor = { (name: String) in
             DistributionArtifactDescriptor(
                 fileName: name,

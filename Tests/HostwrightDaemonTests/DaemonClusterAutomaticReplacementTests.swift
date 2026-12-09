@@ -327,6 +327,18 @@ final class DaemonClusterAutomaticReplacementTests: XCTestCase {
         )
         try journal.record(operation: previousOperation, project: project, node: source.workerID,
                            outcome: .init(status: .executed), authority: authority)
+        let olderRelease = HostwrightIdentity.version == "0.0.1" ? "0.0.2" : "0.0.1"
+        _ = try await source.ingestMeasurement(from: sourceStore, into: roster, capacityReport: {
+            let current = try ClusterControlCapacitySampler(store: sourceStore).measure(nodeID: source.workerID)
+            return try .init(capacity: current.capacity, pressure: current.pressure, productVersion: olderRelease)
+        })
+        try policy.setEnabled(true, authority: authority, subject: "operator", generation: generation)
+        let afterGrace = Date().addingTimeInterval(180)
+        XCTAssertEqual(try roster.load(nameOrUUID: source.workerID.uuidString, now: afterGrace)?.condition, "VersionSkew")
+        let assigned = try XCTUnwrap(journal.load(project: project))
+        XCTAssertNil(try journal.replacementLoss(assigned, source: source.workerID, authority: authority, now: afterGrace))
+        try policy.setEnabled(false, authority: authority, subject: "operator", generation: generation)
+
         let archived = UUID()
         let historicalPlacement = ClusterPlacementMap(projectUUID: project, replicas: [
             .init(serviceName: "web", replicaIndex: 0, nodeUUID: destination.workerID, epoch: 1), protected

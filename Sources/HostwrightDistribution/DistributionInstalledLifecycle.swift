@@ -47,32 +47,6 @@ public struct DistributionOwnerStateReceipt: Codable, Equatable, Sendable {
     public let receiptPath: String
 }
 
-public enum DistributionLifecycleReadiness: String, Codable, Equatable, Sendable {
-    case notInstalled = "not-installed"
-    case ready
-    case recoveryRequired = "recovery-required"
-}
-
-public struct DistributionLifecycleInspection: Codable, Equatable, Sendable {
-    public let schemaVersion: Int
-    public let kind: String
-    public let readiness: DistributionLifecycleReadiness
-    public let status: DistributionInstallationStatus?
-    public let pendingOperation: DistributionLifecycleJournal?
-
-    public init(
-        readiness: DistributionLifecycleReadiness,
-        status: DistributionInstallationStatus?,
-        pendingOperation: DistributionLifecycleJournal?
-    ) {
-        self.schemaVersion = 1
-        self.kind = "distributionLifecycleInspection"
-        self.readiness = readiness
-        self.status = status
-        self.pendingOperation = pendingOperation
-    }
-}
-
 public enum DistributionRecoveryAction: String, Codable, Equatable, Sendable {
     case noAction = "no-action"
     case completedPublishedGeneration = "completed-published-generation"
@@ -231,74 +205,6 @@ public enum DistributionLifecycleInterruption: Error, Equatable, Sendable {
     case afterPublishedTransactionCleanup
 }
 
-private struct DistributionRollbackRecord: Codable, Equatable {
-    let schemaVersion: Int
-    let kind: String
-    let operationID: String
-    let priorGeneration: Int
-    let priorManifest: DistributionInstallManifest
-    let installedManifest: DistributionInstallManifest
-    let backupRelativePath: String
-    let stateSnapshot: DistributionStateSnapshotRecord?
-    let serviceBefore: DistributionManagedServiceState
-    let priorPackageOrigin: DistributionPackageOrigin?
-    let createdAt: String
-
-    init(
-        operationID: String,
-        priorGeneration: Int,
-        priorManifest: DistributionInstallManifest,
-        installedManifest: DistributionInstallManifest,
-        backupRelativePath: String,
-        stateSnapshot: DistributionStateSnapshotRecord?,
-        serviceBefore: DistributionManagedServiceState,
-        priorPackageOrigin: DistributionPackageOrigin? = nil,
-        createdAt: String
-    ) {
-        self.schemaVersion = 1
-        self.kind = "distributionRollbackRecord"
-        self.operationID = operationID
-        self.priorGeneration = priorGeneration
-        self.priorManifest = priorManifest
-        self.installedManifest = installedManifest
-        self.backupRelativePath = backupRelativePath
-        self.stateSnapshot = stateSnapshot
-        self.serviceBefore = serviceBefore
-        self.priorPackageOrigin = priorPackageOrigin
-        self.createdAt = createdAt
-    }
-
-    func validate() throws {
-        let transaction = "\(DistributionLayout.lifecycleDirectoryName)/\(DistributionLayout.lifecycleTransactionsDirectoryName)/\(operationID)"
-        guard schemaVersion == 1,
-              kind == "distributionRollbackRecord",
-              DistributionLifecycleJournal.isCanonicalUUID(operationID),
-              priorGeneration > 0,
-              backupRelativePath == transaction + "/backup",
-              ISO8601DateFormatter().date(from: createdAt) != nil,
-              try DistributionVersionTransition.classify(
-                installedVersion: priorManifest.packageVersion,
-                installedCommit: priorManifest.sourceCommit,
-                candidateVersion: installedManifest.packageVersion,
-                candidateCommit: installedManifest.sourceCommit
-              ) == .upgrade else {
-            throw DistributionError.lifecycleFailed("rollback record is invalid")
-        }
-        try priorManifest.validate()
-        try installedManifest.validate()
-        try stateSnapshot?.validate(transactionRelativePath: transaction)
-        try priorPackageOrigin?.validate()
-        if let priorPackageOrigin {
-            guard try DistributionPackageVersion.make(from: priorManifest.packageVersion)
-                == priorPackageOrigin.packageVersion else {
-                throw DistributionError.lifecycleFailed(
-                    "rollback package origin is not bound to the prior manifest"
-                )
-            }
-        }
-    }
-}
-
 private struct DistributionPayloadBackupFile: Codable, Equatable {
     let path: String
     let sha256: String
@@ -369,6 +275,8 @@ public struct DistributionInstalledLifecycle: Sendable {
     private let runner: DistributionProcessRunner
     private let packageReceiptController: DistributionPackageReceiptController
     private let managedService: DistributionManagedLaunchdServiceConfiguration
+    private let rollbackAuditKeyStore: @Sendable (String) throws -> any AuditSigningKeyStoring
+    private let rollbackCodeIdentity: @Sendable (String) throws -> CodeIdentity
     private let interruptAfter: DistributionLifecycleCheckpoint?
     private let cancelAfter: DistributionLifecycleCheckpoint?
     private let interruptAfterStatusWrite: Bool
@@ -379,23 +287,19 @@ public struct DistributionInstalledLifecycle: Sendable {
     private let interruptAfterPublishedTransactionCleanup: Bool
 
     public init(runner: DistributionProcessRunner = DistributionProcessRunner()) {
-        self.runner = runner
-        self.packageReceiptController = DistributionPackageReceiptController(runner: runner)
-        self.managedService = .currentUserHomebrew()
-        self.interruptAfter = nil
-        self.cancelAfter = nil
-        self.interruptAfterStatusWrite = false
-        self.interruptAfterCanonicalStageWriteFor = nil
-        self.interruptAfterUninstallTransactionsRemoved = false
-        self.interruptAfterCompensationRestoreCount = nil
-        self.interruptAfterCompensationTransactionRemoved = false
-        self.interruptAfterPublishedTransactionCleanup = false
+        self.init(runner: runner, packageReceiptController: nil)
     }
 
     init(
         runner: DistributionProcessRunner = DistributionProcessRunner(),
         packageReceiptController: DistributionPackageReceiptController? = nil,
         managedService: DistributionManagedLaunchdServiceConfiguration = .currentUserHomebrew(),
+        rollbackAuditKeyStore: @escaping @Sendable (String) throws -> any AuditSigningKeyStoring = { path in
+            try MacOSAuditSigningKeyStore(service: MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: path))
+        },
+        rollbackCodeIdentity: @escaping @Sendable (String) throws -> CodeIdentity = {
+            try DarwinCurrentControlCodeIdentity.inspect(executablePath: $0)
+        },
         interruptAfter: DistributionLifecycleCheckpoint? = nil,
         cancelAfter: DistributionLifecycleCheckpoint? = nil,
         interruptAfterStatusWrite: Bool = false,
@@ -409,6 +313,8 @@ public struct DistributionInstalledLifecycle: Sendable {
         self.packageReceiptController = packageReceiptController
             ?? DistributionPackageReceiptController(runner: runner)
         self.managedService = managedService
+        self.rollbackAuditKeyStore = rollbackAuditKeyStore
+        self.rollbackCodeIdentity = rollbackCodeIdentity
         self.interruptAfter = interruptAfter
         self.cancelAfter = cancelAfter
         self.interruptAfterStatusWrite = interruptAfterStatusWrite
@@ -960,7 +866,7 @@ public struct DistributionInstalledLifecycle: Sendable {
         return paths.compactMap { path, identifiers in
             guard let file = manifest.files.first(where: { $0.path == path }),
                   (try? fileMatches(file, at: root.appendingPathComponent(path))) == true,
-                  let identity = try? DarwinCurrentControlCodeIdentity.inspect(executablePath: root.appendingPathComponent(path).path),
+                  let identity = try? rollbackCodeIdentity(root.appendingPathComponent(path).path),
                   identity.validationMode == .installedRequirement,
                   identifiers.contains(identity.signingIdentifier),
                   (try? fileMatches(file, at: root.appendingPathComponent(path))) == true else { return nil }
@@ -1301,17 +1207,30 @@ public struct DistributionInstalledLifecycle: Sendable {
         )
     }
 
-    public func inspect(prefix: URL) throws -> DistributionLifecycleInspection {
-        try inspect(prefix: prefix, verifyPackageReceipt: true)
+    public func inspect(prefix: URL, verifyPayload: Bool = false) throws -> DistributionLifecycleInspection {
+        try inspect(prefix: prefix, verifyPackageReceipt: true, verifyPayload: verifyPayload)
     }
 
     func inspectForPackageApply(prefix: URL) throws -> DistributionLifecycleInspection {
         try inspect(prefix: prefix, verifyPackageReceipt: false)
     }
 
+    func verifyCompletedPackageRetry(
+        prefix: URL, status: DistributionInstallationStatus, observedReceipt: DistributionPackageReceipt?
+    ) throws -> DistributionInstallationStatus {
+        let result = try inspect(prefix: prefix, verifyPackageReceipt: false, verifyPayload: true,
+                                 packageRetry: (status, observedReceipt))
+        guard result.readiness == .ready else {
+            throw DistributionError.installOwnershipMismatch("package receipt")
+        }
+        return status
+    }
+
     private func inspect(
         prefix: URL,
-        verifyPackageReceipt: Bool
+        verifyPackageReceipt: Bool,
+        verifyPayload: Bool = false,
+        packageRetry: (expected: DistributionInstallationStatus, observed: DistributionPackageReceipt?)? = nil
     ) throws -> DistributionLifecycleInspection {
         try validatePrefix(prefix)
         let root = lifecycleRoot(prefix)
@@ -1377,7 +1296,30 @@ public struct DistributionInstalledLifecycle: Sendable {
                 throw DistributionError.installOwnershipMismatch("package receipt")
             }
         }
-        return DistributionLifecycleInspection(readiness: .ready, status: status, pendingOperation: nil)
+        if let packageRetry {
+            guard status == packageRetry.expected else {
+                throw DistributionError.installOwnershipMismatch("package receipt")
+            }
+            if let receipt = packageRetry.observed {
+                guard let id = status.rollbackOperationID,
+                      let rollback = try loadOptional(DistributionRollbackRecord.self, from: transactionURL(prefix, operationID: id)
+                        .appendingPathComponent(DistributionLayout.lifecycleRollbackFileName)) else {
+                    throw DistributionError.installOwnershipMismatch("package receipt")
+                }
+                try rollback.validate()
+                guard rollback.operationID == id, rollback.priorGeneration == status.generation - 1,
+                      rollback.installedManifest == installedManifest,
+                      let prior = rollback.priorPackageOrigin, !prior.pendingReceiptCleanup,
+                      receipt.identifier == prior.packageIdentifier, receipt.version == prior.mostRecentPackageReceiptVersion else {
+                    throw DistributionError.installOwnershipMismatch("package receipt")
+                }
+            }
+        }
+        if verifyPayload {
+            try verifyOwnedFiles(installedManifest, prefix: prefix, cancellation: cancellation)
+        }
+        return DistributionLifecycleInspection(readiness: .ready, status: status, pendingOperation: nil,
+            payloadVerified: verifyPayload ? true : nil)
     }
 
     public func recover(
@@ -1541,12 +1483,6 @@ public struct DistributionInstalledLifecycle: Sendable {
                 databaseBytes: snapshot.databaseBytes,
                 stateSchemaVersion: snapshot.stateSchemaVersion
             )
-            if geteuid() != 0 {
-                try withStateLifecycleBoundary("verify the rollback state snapshot") {
-                    try StateUpgradeService(store: lifecycleStore(path: snapshot.databasePath, prefix: prefix))
-                        .verify(targetSnapshot!)
-                }
-            }
         } else {
             targetSnapshot = nil
         }
@@ -2116,6 +2052,10 @@ public struct DistributionInstalledLifecycle: Sendable {
                     "rollback refused because current state presence no longer matches the verified rollback record"
                 )
             }
+            if geteuid() != 0, let targetStateSnapshot {
+                try StateUpgradeService(store: lifecycleStore(path: stateDatabasePath, prefix: prefix))
+                    .verifyRollbackSnapshotCompatibility(targetStateSnapshot)
+            }
         }
         let selectedPackageOrigin = packageOrigin
             ?? (operation == .repair ? existingStatus?.packageOrigin : nil)
@@ -2323,12 +2263,19 @@ public struct DistributionInstalledLifecycle: Sendable {
                     _ = try stateService.restoreVerifiedSnapshotPreservingAudit(
                         targetStateSnapshot,
                         operationID: operationID,
-                        keyStore: MacOSAuditSigningKeyStore(service: MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: stateDatabasePath)),
+                        keyStore: rollbackAuditKeyStore(stateDatabasePath),
                         approvedInstalledCodeIdentities: verifiedNativeRollbackIdentities(root: prefix, manifest: toManifest),
                         expectedCurrentInstalledCodeIdentities: fromManifest.map { verifiedNativeRollbackIdentities(root: transaction.appendingPathComponent("backup"), manifest: $0) } ?? []
                     )
                 } else if DistributionFileSystem.entryExists(URL(fileURLWithPath: stateDatabasePath)) {
-                    _ = try stateService.migrateToLatest()
+                    let snapshot = journal.stateSnapshot?.snapshot(prefix: prefix)
+                    try DistributionMigrationRecovery.migrate(
+                        service: stateService, snapshot: snapshot, operationID: operationID,
+                        recordBeforePublish: { recovery in
+                            journal.recordMigrationRecovery(recovery)
+                            try writeJournal(journal, prefix: prefix)
+                        }, keyStore: { try rollbackAuditKeyStore(stateDatabasePath) }
+                    )
                 }
             }
             journal = journal.replacing(checkpoint: .stateMigrated)
@@ -2459,30 +2406,38 @@ public struct DistributionInstalledLifecycle: Sendable {
         }
         var restoredPayloadFiles = 0
         if checkpointMayHaveChangedState(journal.checkpoint), let snapshot = journal.stateSnapshot {
-            let stateSnapshot = StateUpgradeSnapshot(
-                databasePath: snapshot.databasePath,
-                snapshotPath: snapshot.ownerSnapshotPath ?? prefix.appendingPathComponent(snapshot.snapshotRelativePath).path,
-                databaseSHA256: snapshot.databaseSHA256,
-                databaseBytes: snapshot.databaseBytes,
-                stateSchemaVersion: snapshot.stateSchemaVersion
-            )
+            let stateSnapshot = snapshot.snapshot(prefix: prefix)
             if let ownerSession = activeRootOwnerSession(prefix) {
                 guard snapshot.ownerUID == ownerSession.descriptor.receipt.binding.ownerUID else {
                     throw DistributionError.lifecycleFailed("compensation owner snapshot binding differs")
                 }
-                _ = try ownerSession.command("restore", snapshot: stateSnapshot,
+                let command = (journal.operation == .upgrade || journal.operation == .repair)
+                    && (19..<MigrationRunner.latestSchemaVersion).contains(snapshot.stateSchemaVersion) ? "compensate" : "restore"
+                _ = try ownerSession.command(command, snapshot: stateSnapshot,
                     approved: journal.fromManifest.map { verifiedNativeRollbackIdentities(root: transaction.appendingPathComponent("backup"), manifest: $0) } ?? [],
                     current: journal.toManifest.map { verifiedNativeRollbackIdentities(root: prefix, manifest: $0) } ?? [], recovery: true)
             } else {
-            _ = try StateUpgradeService(store: lifecycleStore(path: snapshot.databasePath, prefix: prefix))
-                .restoreVerifiedSnapshotPreservingAudit(
-                    stateSnapshot,
-                    operationID: journal.operationID,
-                    keyStore: MacOSAuditSigningKeyStore(service: MacOSAuditSigningKeyStore.serviceName(stateDatabasePath: snapshot.databasePath)),
-                    approvedInstalledCodeIdentities: journal.fromManifest.map { verifiedNativeRollbackIdentities(root: transaction.appendingPathComponent("backup"), manifest: $0) } ?? [],
-                    expectedCurrentInstalledCodeIdentities: journal.toManifest.map { verifiedNativeRollbackIdentities(root: prefix, manifest: $0) } ?? [],
-                    allowAbsentCurrentStateForUninstallRecovery: journal.operation == .uninstall
-                )
+                let service = try StateUpgradeService(store: lifecycleStore(path: snapshot.databasePath, prefix: prefix))
+                let keys = try rollbackAuditKeyStore(snapshot.databasePath)
+                if let recovery = journal.migrationRecovery {
+                    try recovery.restore(service: service, snapshot: stateSnapshot, operationID: journal.operationID, keys: keys)
+                } else if (journal.operation == .upgrade || journal.operation == .repair),
+                          (19..<MigrationRunner.latestSchemaVersion).contains(stateSnapshot.stateSchemaVersion) {
+                    try DistributionMigrationRecovery.recoverUnpublishedMigration(service: service, snapshot: stateSnapshot, keys: keys)
+                } else {
+                    _ = try service.restoreVerifiedSnapshotPreservingAudit(
+                        stateSnapshot,
+                        operationID: journal.operationID,
+                        keyStore: keys,
+                        approvedInstalledCodeIdentities: journal.fromManifest.map {
+                            verifiedNativeRollbackIdentities(root: transaction.appendingPathComponent("backup"), manifest: $0)
+                        } ?? [],
+                        expectedCurrentInstalledCodeIdentities: journal.toManifest.map {
+                            verifiedNativeRollbackIdentities(root: prefix, manifest: $0)
+                        } ?? [],
+                        allowAbsentCurrentStateForUninstallRecovery: journal.operation == .uninstall
+                    )
+                }
             }
         }
         if checkpointMayHavePublished(journal.checkpoint) {

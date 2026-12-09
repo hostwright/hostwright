@@ -27,7 +27,7 @@ enum ClusterInitCommand {
             switch error {
             case .workerMembership, .recoveryHold:
                 code = .daemonDenied
-            case .unboundCredentials, .credentialsUnavailable, .invalidCredential:
+            case .unboundCredentials, .credentialsUnavailable, .invalidCredential, .conflictingStandaloneReplica:
                 code = .daemonConflict
             }
             throw HostwrightDiagnostic(code: code, message: error.description)

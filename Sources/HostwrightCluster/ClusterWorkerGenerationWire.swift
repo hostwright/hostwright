@@ -125,7 +125,7 @@ extension ClusterEnrolledHeartbeat.ControlSession {
         }
         return try await withQUICTimeout(timeout) {
             let requireCurrent: @Sendable () throws -> Void = {
-                try requireUnfenced()
+                try requireOperationalWorker()
                 try authorize()
             }
             let audit = recorder.flatMap { recorder in

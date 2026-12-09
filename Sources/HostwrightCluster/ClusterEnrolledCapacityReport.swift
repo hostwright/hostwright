@@ -15,8 +15,9 @@ extension ClusterEnrolledHeartbeat {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         let capacity = try await sample()
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
+        let release = versioned ? capacity.productVersion ?? HostwrightIdentity.version : nil
         let report = try ClusterNodeCapacityReport(
-            capacity: capacity.capacity, pressure: capacity.pressure, productVersion: versioned ? HostwrightIdentity.version : nil
+            capacity: capacity.capacity, pressure: capacity.pressure, productVersion: release
         )
         let bytes = try ControlPlaneCanonicalJSON.encode(report)
         try await stream.sendFrame(header + bytes, maximumPayloadBytes: maximumReportBytes)

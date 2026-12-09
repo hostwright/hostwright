@@ -36,6 +36,18 @@ enum ClusterOperationSelector: UInt8, CaseIterable, Sendable {
         let authorizeReply: @Sendable () throws -> Void
     }
 
+    var requiresMatchingRelease: Bool {
+        switch self {
+        case .replicaObservation, .workerRotation, .workerRemoval, .runRemovalProof, .restoreInventory:
+            false
+        case .imagePreparation, .workerService, .serviceRelay, .runPreview, .runExecution,
+             .planSlice, .planOffer, .executeSlice, .readinessDelivery, .readinessCollection,
+             .acceptedGeneration, .gatewayReadiness, .rolloutPlan, .rolloutPreparation,
+             .rolloutExecution, .replicaLogs, .replicaExec, .secretStage, .secretInstall:
+            true
+        }
+    }
+
     var legacy: Data {
         switch self {
         case .imagePreparation: Data([52])

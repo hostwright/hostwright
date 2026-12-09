@@ -9,6 +9,8 @@ same installation. For a private foreground setup, use the same
 cluster protocol v1, and the current SQLite schema. The `multi-host.cluster`
 entry is experimental and lists the evidence required for qualification.
 
+[Operations runbook](cluster-operations.md) · [Cluster security boundary](security-safety.md#cluster-boundary) · [Qualification limits](limitations.md#v003-cluster-development-scope)
+
 ## Initialize a control node
 
 Enroll the local CLI identity using the authenticated daemon bootstrap command.
@@ -52,6 +54,15 @@ Mac's address or trusted subnet.
 ```bash
 hostwright daemon bootstrap-identities --json
 hostwrightd --foreground --role worker \
+  --cluster-bind-interface en0 --cluster-bind-address 192.0.2.20 \
+  --cluster-bind-port 8443 --cluster-allow-peer 192.0.2.10/32
+```
+
+To run a worker as a managed current-user LaunchAgent, install it with the same listener settings.
+
+```bash
+hostwright daemon install --role worker \
+  --daemon-executable "$HOSTWRIGHTD_PATH" --config "$HOSTWRIGHT_CONFIG_PATH" \
   --cluster-bind-interface en0 --cluster-bind-address 192.0.2.20 \
   --cluster-bind-port 8443 --cluster-allow-peer 192.0.2.10/32
 ```
@@ -159,18 +170,26 @@ manifest again to advance the remaining replicas.
 
 ## Upgrade the control Mac and workers
 
-1. Upgrade the control Mac using the [verified installer](install.md). Preserve
+1. Record the current roster and check for in-flight cluster operations before
+   scheduling the upgrade. Plan for an interruption of cross-Mac service
+   traffic while the releases differ.
+2. Upgrade the control Mac using the [verified installer](install.md). Preserve
    its role, state, and cluster credentials.
-2. Upgrade workers one at a time to the same release. Preserve their state and
-   enrollment. If macOS asks for Local Network access, allow it for the verified
-   installation.
-3. Run `hostwright node show <name-or-uuid> --json` from the control Mac.
+3. Upgrade workers one at a time to the same release. Preserve their state and
+   enrollment. If macOS asks for Local Network access on either role, allow
+   it for the verified installation in that Mac's user session.
+4. Run `hostwright node show <name-or-uuid> --json` from the control Mac.
    Check `node.capacity.productVersion` and wait for `node.condition` to be
-   `Ready` before placing workloads on that worker.
+   `Ready` before placing workloads on that worker. Verify cross-Mac service
+   traffic before upgrading the next worker.
 
 A mismatched or legacy worker can still report capacity. Its roster condition
-is `VersionSkew`, and placement excludes it until a fresh heartbeat reports the
-control release.
+is `VersionSkew`. Existing workloads keep running locally while the worker
+daemon restarts. Re-placement excludes `VersionSkew` from its outage
+conditions. The link can carry retained events and scoped replica status
+when the worker supports those requests. Placement, assignment requests,
+remote image preparation, live replica logs, and service streams require
+matching releases. Placement also requires a fresh authenticated heartbeat.
 
 ## Worker sleep and wake
 
@@ -193,18 +212,19 @@ same assignment and placement. Use the same signed build on both nodes and
 retain the ordered captures with the tested artifact digest.
 
 If the control Mac is temporarily unreachable, an enrolled worker with current
-credentials can use a verified, persisted assignment to restart a stateless
-replica on the Containerization provider after the helper proves its init
-process exited. Its restart policy
-and budget still apply. The worker holds replicas that require a remote
-dependency, mounted data, or secrets until the control path can reconcile
-them. It also skips replicas with an opened disruption permit for that
-resource. A verified drain that retains the replica preserves its original
-instance fence and restart history. If the restart reply is lost, the worker
-requires inventory evidence of the exact replacement instance before treating
-the attempt as successful. A consumed restart permission stays fenced for
-that exit. The worker can continue checking independent replicas after a
-budget change or operator hold for the earlier attempt.
+credentials can restart an eligible replica from its verified local assignment.
+The native Containerization helper must report the exact exited instance under
+the assignment's ownership fence. The service's restart policy and budget
+still apply. If a start reply is lost, the worker requires inventory evidence
+of the expected successor before treating the attempt as successful.
+
+The worker leaves running replicas in place. It holds an exited replica if it
+uses mounted data or secrets, depends on a remote service, or has an open
+disruption permit. Cluster Up with the Apple container CLI supports eligible
+mounted workloads, but that provider cannot prove the exact init exit needed
+for offline restart. Restore the link and reconcile the assignment before
+attempting recovery of a held replica. A verified drain that retains a replica
+preserves its original instance fence and restart history.
 
 ## Start and stop replicas across the control Mac and workers
 

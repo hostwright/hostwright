@@ -34,6 +34,7 @@ struct DaemonLifecycleCommandRunner {
                     operation,
                     daemonExecutablePath: options.daemonExecutablePath,
                     configPath: options.configPath,
+                    workerListener: options.workerListener,
                     verifiedTransition: refreshIdentity ? { _ in
                         try controlIdentityBootstrap(true)
                     } : nil

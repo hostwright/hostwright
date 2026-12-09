@@ -622,6 +622,56 @@ final class DaemonLifecycleContractTests: XCTestCase {
         }
     }
 
+    func testWorkerLaunchAgentKeepsItsListenerOnUpgradeRollbackAndRepair() throws {
+        try withLifecycleFixture { fixture in
+            let upgradedDaemon = fixture.root.appendingPathComponent("bin-v2/hostwrightd").path
+            try makeExecutable(at: upgradedDaemon, marker: 2)
+            let system = ScriptedDaemonLifecycleSystem(layout: fixture.layout)
+            let controller = DaemonLifecycleController(layout: fixture.layout, dependencies: system.dependencies)
+            let listener = try DaemonWorkerListenerConfiguration(interface: "en0", address: "192.0.2.42", port: 8443,
+                                                                 allowedPeerCIDRs: ["192.0.2.10/32", "192.0.2.11/32"],
+                                                                 clusterSecretDeliveryEnabled: true)
+            func checkLaunch(executable: String) throws -> Data {
+                let data = try Data(contentsOf: URL(fileURLWithPath: fixture.layout.propertyListPath))
+                let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any])
+                let arguments = try XCTUnwrap(plist["ProgramArguments"] as? [String])
+                XCTAssertEqual(arguments.first, executable)
+                guard case let .run(configuration) = try DaemonCommand.parse(arguments: Array(arguments.dropFirst()),
+                    homeDirectory: fixture.layout.homeDirectory, environment: [:]) else {
+                    throw DaemonLifecycleError.invalidRequest("Expected an installed worker daemon command")
+                }
+                XCTAssertEqual(configuration.mode, .managedService)
+                XCTAssertEqual(configuration.role, .worker)
+                XCTAssertTrue(configuration.clusterSecretDeliveryEnabled)
+                XCTAssertEqual(configuration.clusterListenerPolicy?.interface, listener.interface)
+                XCTAssertEqual(configuration.clusterListenerPolicy?.address, listener.address)
+                XCTAssertEqual(configuration.clusterListenerPolicy?.port, listener.port)
+                XCTAssertEqual(configuration.clusterListenerPolicy?.allowedPeerCIDRs, listener.allowedPeerCIDRs)
+                return data
+            }
+
+            _ = try controller.perform(.install, daemonExecutablePath: fixture.daemonPath, configPath: fixture.configPath,
+                                       workerListener: listener)
+            let original = try checkLaunch(executable: fixture.daemonPath)
+            let interrupted = DaemonLifecycleController(
+                layout: fixture.layout, dependencies: system.dependencies, cancelAfter: .propertyListPublished
+            )
+            XCTAssertThrowsError(try interrupted.perform(.upgrade, daemonExecutablePath: upgradedDaemon,
+                                                         configPath: fixture.configPath)) { error in
+                XCTAssertEqual(error as? DaemonLifecycleError, .cancelled)
+            }
+            XCTAssertEqual(try controller.perform(.repair).reasonCode, .recovered)
+            _ = try checkLaunch(executable: upgradedDaemon)
+            _ = try controller.perform(.rollback)
+            XCTAssertEqual(try checkLaunch(executable: fixture.daemonPath), original)
+            _ = try controller.perform(.stop)
+            try FileManager.default.removeItem(atPath: fixture.layout.propertyListPath)
+            _ = try controller.perform(.repair)
+            XCTAssertEqual(try checkLaunch(executable: fixture.daemonPath), original)
+            XCTAssertEqual(try controller.perform(.validate).reasonCode, .validated)
+        }
+    }
+
     func testCancellationLeavesRepairableJournalAndRepairCompletesForward() throws {
         try withLifecycleFixture { fixture in
             let system = ScriptedDaemonLifecycleSystem(layout: fixture.layout)

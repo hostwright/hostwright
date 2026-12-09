@@ -217,6 +217,36 @@ final class DaemonLifecycleCLITests: XCTestCase {
         )
     }
 
+    func testWorkerInstallRequiresCanonicalListenerSettings() throws {
+        let inputs = ["--daemon-executable", "/opt/hostwright/bin/hostwrightd", "--config", "/Users/example/hostwright.yaml"]
+        let binding = ["--cluster-bind-interface", "en0", "--cluster-bind-address", "192.0.2.42",
+                       "--cluster-bind-port", "8443", "--cluster-allow-peer", "192.0.2.10/32"]
+        let install = ["daemon", "install"] + inputs
+        guard case let .daemon(options) = try CLICommand.parse(arguments: install + ["--role", "worker"] + binding) else {
+            return XCTFail("Expected a managed daemon installation")
+        }
+        XCTAssertEqual(options.workerListener, try DaemonWorkerListenerConfiguration(interface: "en0", address: "192.0.2.42",
+                                                                                       port: 8443, allowedPeerCIDRs: ["192.0.2.10/32"]))
+        let defaultListener = try XCTUnwrap(options.workerListener)
+        let encoded = try JSONEncoder().encode(defaultListener)
+        let record = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        XCTAssertNil(record["clusterSecretDeliveryEnabled"])
+        XCTAssertEqual(try JSONDecoder().decode(DaemonWorkerListenerConfiguration.self, from: encoded), defaultListener)
+        let enabled = ["--cluster-secret-delivery"]
+        guard case let .daemon(configured) = try CLICommand.parse(arguments: install + ["--role", "worker"] + binding + enabled) else {
+            return XCTFail("Expected a managed worker with secret delivery enabled")
+        }
+        XCTAssertEqual(configured.workerListener?.clusterSecretDeliveryEnabled, true)
+        XCTAssertThrowsError(try CLICommand.parse(arguments: install + enabled))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: install + ["--role", "worker"] + binding + enabled + enabled))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: ["daemon", "upgrade"] + inputs + enabled))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: install + ["--role", "worker"]))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: install + binding))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: install + ["--role", "worker"] + binding + ["--cluster-bind-port", "8444"]))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: install + ["--role", "worker"] + binding.dropLast() + ["192.0.2.10/24"]))
+        XCTAssertThrowsError(try CLICommand.parse(arguments: ["daemon", "upgrade"] + inputs + ["--role", "worker"] + binding))
+    }
+
     func testStatusRendersVersionedTextAndJSON() throws {
         let requestedHome = FileManager.default.temporaryDirectory.appendingPathComponent(
             "hostwright-phase08-daemon-cli-\(UUID().uuidString)",

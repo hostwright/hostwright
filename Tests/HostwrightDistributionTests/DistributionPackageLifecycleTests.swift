@@ -16,9 +16,27 @@ final class DistributionPackageLifecycleTests: XCTestCase {
     }
 
     func testReleasePackageChannelsRejectAmbiguousOrOutOfRangeIdentifiers() {
-        for value in ["0.0.2-rc.0", "0.0.2-rc.01", "0.0.2-rc.100", "0.0.2-rc", "0.0.2-dev.1000", "0.0.2-dev.1001", "0.0.2-beta.1", "0.0.3-rc.1"] {
+        for value in ["0.0.2-rc.0", "0.0.2-rc.01", "0.0.2-rc.100", "0.0.2-rc", "0.0.2-dev.1000", "0.0.2-dev.1001", "0.0.2-beta.1", "0.0.3-rc.100", "0.0.1-rc.1"] {
             XCTAssertThrowsError(try DistributionPackageVersion.make(from: value), value)
         }
+    }
+
+    func testNextReleaseLineKeepsChannelOrderAndUpgradesFromThePreviousStable() throws {
+        let versions = ["0.0.2", "0.0.3-dev.1", "0.0.3-dev.999", "0.0.3-rc.1", "0.0.3-rc.99", "0.0.3"]
+        let packages = try versions.map(DistributionPackageVersion.make(from:))
+        XCTAssertEqual(packages, ["0.0.2.2000", "0.0.3.1", "0.0.3.999", "0.0.3.1001", "0.0.3.1099", "0.0.3.2000"])
+        let bundles = try versions.map(DistributionDesktopBundleVersion.make(from:))
+        XCTAssertEqual(bundles, ["2.2.0", "3.0.1", "3.0.999", "3.1.1", "3.1.99", "3.2.0"])
+        for ordered in [packages, bundles] {
+            for (earlier, later) in zip(ordered, ordered.dropFirst()) {
+                XCTAssertEqual(DistributionPackageVersion.compare(earlier, later), .orderedAscending, "\(earlier) < \(later)")
+            }
+        }
+        XCTAssertThrowsError(try DistributionPackageVersion.make(from: "0.0.3-dev.1000"))
+        XCTAssertEqual(try DistributionPackageVersion.make(from: "0.1.0"), "0.1.0")
+        XCTAssertEqual(try DistributionDesktopBundleVersion.make(from: "0.1.0"), "0.1.0")
+        XCTAssertFalse(DistributionPackageVersion.isValid("0.0.٣.1001"))
+        XCTAssertThrowsError(try DistributionPackageVersion.make(from: "0.0.٣-rc.1"))
     }
 
     func testDesktopBuildVersionsUseThreeComponentsAndPreserveChannelOrder() throws {

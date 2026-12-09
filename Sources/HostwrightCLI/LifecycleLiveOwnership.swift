@@ -521,7 +521,11 @@ extension LifecycleLiveEffects {
            let observedOwnership,
            exactOwnership(observedOwnership, node: node, plan: context.plan, binding: binding),
            observedOwnership.fencingToken == context.fencingToken {
-            try await state.setBinding(LifecycleResourceBinding(record: current, identity: binding.identity, providerID: context.plan.providerID))
+            if context.direction == .forward, context.plan.clusterScope?.down != nil {
+                try await state.setBinding(LifecycleResourceBinding(
+                    record: current, identity: binding.identity, providerID: context.plan.providerID
+                ))
+            }
             return
         }
         guard try store.ownership.advanceFencingToken(

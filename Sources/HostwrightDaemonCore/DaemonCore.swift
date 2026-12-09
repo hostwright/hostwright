@@ -187,12 +187,19 @@ public struct DaemonLoopRunner {
         var failedIterations = 0
         var consecutiveFailures = 0
         var deferredStateContentionFailures = 0
+        var wakeEventPending = false
 
         while !shutdownToken.isShutdownRequested {
             if let maxIterations = configuration.maxIterations, iterations >= maxIterations {
                 break
             }
 
+            if wakeEventPending {
+                wakeEventPending = try !recordLifecycleEventIfStateAvailable(
+                    store: store, type: "daemon.sleep_wake_resumed", severity: .info,
+                    message: "hostwrightd resumed loop scheduling after system sleep/wake."
+                )
+            }
             iterations += 1
             let result: IterationResult
             do {
@@ -252,17 +259,10 @@ public struct DaemonLoopRunner {
 
             let wakeReason = try await clock.sleep(seconds: delay)
             switch wakeReason {
-            case .scheduled:
-                break
-            case .configurationChanged:
+            case .scheduled, .configurationChanged:
                 break
             case .systemWake:
-                try recordLifecycleEvent(
-                    store: store,
-                    type: "daemon.sleep_wake_resumed",
-                    severity: .info,
-                    message: "hostwrightd resumed loop scheduling after system sleep/wake."
-                )
+                wakeEventPending = true
             case .shutdownRequested:
                 shutdownToken.requestShutdown()
             }

@@ -41,6 +41,23 @@ final class DaemonSystemWakeTests: XCTestCase {
         XCTAssertEqual(resumed, .scheduled)
     }
 
+    func testSuspensionAfterTheLastExaminedSampleIsReportedOnTheNextPass() async throws {
+        let start = (elapsed: ContinuousClock.now, running: SuspendingClock.now)
+        var reads = 0
+        let clock = SystemDaemonClock(shutdownToken: DaemonShutdownToken(), sampleClocks: {
+            reads += 1
+            return (start.elapsed.advanced(by: reads >= 3 ? .seconds(12) : .zero), start.running)
+        }, sleepTick: {
+            XCTFail("The completed cadence and the next wake should both return immediately.")
+            throw CancellationError()
+        })
+
+        let scheduled = try await clock.sleep(seconds: 0)
+        XCTAssertEqual(scheduled, .scheduled)
+        let wake = try await clock.sleep(seconds: 5)
+        XCTAssertEqual(wake, .systemWake)
+    }
+
     func testShutdownTakesPriorityOverWakeDuringTick() async throws {
         let start = (elapsed: ContinuousClock.now, running: SuspendingClock.now)
         let shutdown = DaemonShutdownToken()

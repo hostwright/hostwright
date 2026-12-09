@@ -104,8 +104,10 @@ package struct ClusterWorkerRestartAdmission: Sendable {
     package func isClaimPending(_ scope: Scope) throws -> Bool {
         try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
+                // A consumed permission is terminal for this exit even if its historical budget state has changed.
+                guard try Self.claimIsPending(permissionBindings(scope), on: connection) else { return false }
                 try requireAdmitted(scope, on: connection)
-                return try Self.claimIsPending(permissionBindings(scope), on: connection)
+                return true
             }
         }
     }

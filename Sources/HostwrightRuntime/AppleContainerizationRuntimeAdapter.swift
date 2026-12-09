@@ -50,6 +50,10 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         try await translate { try await client.observe() }
     }
 
+    package func inventory(expectedCapabilitySHA256: String) async throws -> RuntimeInventory {
+        try await translate { try await client.observe(expectedCapabilitySHA256: expectedCapabilitySHA256) }
+    }
+
     package func probeExec(_ probe: ContainerizationHelperExecProbeRequest, expectedCapabilitySHA256: String) async throws -> Int32 {
         try await translate { try await client.probeExec(probe, expectedCapabilitySHA256: expectedCapabilitySHA256) }
     }

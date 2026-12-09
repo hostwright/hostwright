@@ -1,6 +1,22 @@
 import Foundation
 
 extension ContainerizationHelperClient {
+    package func observe(expectedCapabilitySHA256: String?) async throws -> RuntimeInventory {
+        let snapshot = try await requireSnapshot()
+        let capability = snapshot.canonicalSHA256
+        guard expectedCapabilitySHA256 == nil || expectedCapabilitySHA256 == capability else {
+            throw ContainerizationHelperClientError.invalidResponse
+        }
+        let result: ContainerizationHelperObservation = try await request(
+            operation: .observe,
+            capabilityDigest: capability,
+            mutationContext: nil,
+            idempotencyKey: "observe/\(UUID().uuidString.lowercased())",
+            payload: ContainerizationHelperObservePayload(includeResourceUsage: true)
+        )
+        return try inventory(result)
+    }
+
     package func observePassive(expectedCapabilitySHA256: String) async throws -> RuntimeInventory {
         let current = try await requireSnapshot()
         guard current.canonicalSHA256 == expectedCapabilitySHA256 else { throw ContainerizationHelperClientError.invalidResponse }

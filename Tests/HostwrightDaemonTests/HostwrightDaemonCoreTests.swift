@@ -2258,6 +2258,14 @@ final class HostwrightDaemonCoreTests: XCTestCase {
     }
 
     func testSleepWakeResumeEventIsPersisted() async throws {
+        try await assertSleepWakeResumeEvent(contended: false)
+    }
+
+    func testSleepWakeResumeEventRetriesAfterStateAccessContention() async throws {
+        try await assertSleepWakeResumeEvent(contended: true)
+    }
+
+    private func assertSleepWakeResumeEvent(contended: Bool) async throws {
         try await withTemporaryDirectory { directory in
             let databasePath = directory.appendingPathComponent("state.sqlite").path
             let reservations = try seedDaemonSchedulerAuthority(
@@ -2265,7 +2273,20 @@ final class HostwrightDaemonCoreTests: XCTestCase {
                 manifestText: Self.singleServiceManifest
             )
             XCTAssertEqual(reservations.map(\.status), [.committed])
-            let clock = ManualDaemonClock(wakeReasons: [.systemWake])
+            let store = SQLiteStateStore(path: databasePath)
+            try store.configuration.prepareStateAccessFoundation()
+            let lockPath = try store.configuration.maintenancePaths().accessLockPath
+            let descriptor = open(lockPath, O_RDWR | O_NOFOLLOW | O_CLOEXEC)
+            guard descriptor >= 0 else { throw POSIXError(.EIO) }
+            defer {
+                _ = flock(descriptor, LOCK_UN)
+                close(descriptor)
+            }
+            let clock = ManualDaemonClock(wakeReasons: [.systemWake]) { sleepCount in
+                guard contended else { return }
+                let operation = sleepCount == 1 ? LOCK_EX | LOCK_NB : LOCK_UN
+                guard flock(descriptor, operation) == 0 else { throw POSIXError(.EIO) }
+            }
             let ids = DeterministicIDs()
             let runner = DaemonLoopRunner(
                 configuration: DaemonConfiguration(
@@ -2274,7 +2295,7 @@ final class HostwrightDaemonCoreTests: XCTestCase {
                     cadenceSeconds: 5,
                     jitterSeconds: 0,
                     maxBackoffSeconds: 30,
-                    maxIterations: 2
+                    maxIterations: contended ? 3 : 2
                 ),
                 runtimeAdapter: CountingRuntimeAdapter(observedServices: [Self.observedService()]),
                 reconciliationDriver: ScriptedDaemonReconciliationDriver(),
@@ -2286,10 +2307,11 @@ final class HostwrightDaemonCoreTests: XCTestCase {
 
             let summary = try await runner.run()
 
-            XCTAssertEqual(summary.iterations, 2)
-            XCTAssertEqual(clock.sleepDurations, [5])
-            let events = try SQLiteStateStore(path: databasePath).events.loadAll()
-            XCTAssertTrue(events.contains { $0.type == "daemon.sleep_wake_resumed" })
+            XCTAssertEqual(summary.successfulIterations, 2)
+            XCTAssertEqual(summary.failedIterations, contended ? 1 : 0)
+            XCTAssertEqual(clock.sleepDurations, contended ? [5, 5] : [5])
+            let events = try store.events.loadAll()
+            XCTAssertEqual(events.filter { $0.type == "daemon.sleep_wake_resumed" }.count, 1)
         }
     }
 
@@ -2396,58 +2418,6 @@ private func setEveryoneReadACL(on path: String) throws {
     defer { acl_free(UnsafeMutableRawPointer(accessControlList)) }
     guard acl_set_file(path, ACL_TYPE_EXTENDED, accessControlList) == 0 else {
         throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-    }
-}
-
-private final class ManualDaemonClock: DaemonClock {
-    var timestamps: [String]
-    var sleepDurations: [Int] = []
-    var wakeReasons: [DaemonWakeReason]
-
-    init(
-        timestamps: [String] = (0..<100).map { String(format: "2026-07-07T00:00:%02dZ", $0) },
-        wakeReasons: [DaemonWakeReason] = []
-    ) {
-        self.timestamps = timestamps
-        self.wakeReasons = wakeReasons
-    }
-
-    func timestamp() -> String {
-        if timestamps.isEmpty {
-            return "2026-07-07T00:00:00Z"
-        }
-        return timestamps.removeFirst()
-    }
-
-    func sleep(seconds: Int) async throws -> DaemonWakeReason {
-        sleepDurations.append(seconds)
-        if wakeReasons.isEmpty {
-            return .scheduled
-        }
-        return wakeReasons.removeFirst()
-    }
-}
-
-private final class HookedDaemonClock: DaemonClock {
-    private let onFirstSleep: () -> Void
-    private var firstSleepPending = true
-    private(set) var sleepDurations: [Int] = []
-
-    init(onFirstSleep: @escaping () -> Void) {
-        self.onFirstSleep = onFirstSleep
-    }
-
-    func timestamp() -> String {
-        "2026-07-07T00:00:00Z"
-    }
-
-    func sleep(seconds: Int) async throws -> DaemonWakeReason {
-        sleepDurations.append(seconds)
-        if firstSleepPending {
-            firstSleepPending = false
-            onFirstSleep()
-        }
-        return .scheduled
     }
 }
 

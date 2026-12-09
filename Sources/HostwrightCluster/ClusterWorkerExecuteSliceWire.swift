@@ -79,7 +79,7 @@ enum ClusterWorkerExecuteSliceWire {
                   reply.result.waitingPlacementID == nil || reply.result.status == .interrupted else {
                 throw ClusterEnrolledLinkError.invalidHandshake
             }
-            try opened.authorize()
+            try opened.authorizeReply()
             return reply.result
         } outcome: { $0.status.rawValue }
     }
@@ -124,5 +124,30 @@ enum ClusterWorkerExecuteSliceWire {
             maximumPayloadBytes: maximumResponseBytes
         )
         try await stream.finishSending()
+    }
+}
+
+extension ClusterEnrolledHeartbeat.ControlSession {
+    package func executeSlice(
+        _ request: ClusterWorkerPlanSliceRequest, confirmation: String, timeout: Duration,
+        recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
+        authorizeReply: (@Sendable () throws -> Void)? = nil, authorize: @escaping @Sendable () throws -> Void = {}
+    ) async throws -> ClusterWorkerExecuteSliceResult {
+        guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        return try await withQUICTimeout(timeout) {
+            let requireCurrent: @Sendable () throws -> Void = {
+                try requireUnfenced()
+                try authorize()
+            }
+            let audit = recorder.flatMap { recorder in
+                subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
+            }
+            return try await ClusterWorkerExecuteSliceWire.send(request, confirmation: confirmation, audit: audit, authorize: requireCurrent) {
+                try await openOperationStream(.executeSlice, operation: request.operationUUID, priority: .control,
+                                              authorizeReply: authorizeReply, authorize: requireCurrent)
+            }
+        }
     }
 }

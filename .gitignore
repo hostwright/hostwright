@@ -17,12 +17,6 @@ __pycache__/
 *.keychain
 *.keychain-db
 
-# Local-only project material
-site/
-.claude/
-hostwright_naming_convention/
-DIAGRAM_BRIEF.md
-
 # Local files in the repository root
 /*.docx
 /*.pdf

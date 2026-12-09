@@ -4,6 +4,7 @@ import HostwrightCommandTransport
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightPolicy
+import HostwrightRuntime
 import HostwrightState
 
 struct DaemonClusterInitialUpAuthorization: Sendable {
@@ -15,7 +16,7 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
 
     func capture(
         _ caller: ClusterLifecycleCaller?, subject: String, project: UUID, digest: String,
-        timeoutSeconds: Int, parallelism: Int, command: LifecycleCommandKind = .up
+        timeoutSeconds: Int, parallelism: Int, command: LifecycleCommandKind = .up, runtimeProvider: RuntimeProviderSelection = .automatic
     ) throws -> ClusterInitialUpJournal.RecoveryAuthorization {
         guard let caller, caller.actor.identifier == subject else { throw Self.denied }
         let now = Date()
@@ -30,7 +31,7 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         guard try ControlPlaneCanonicalJSON.encode(request).count <= 12_288 else { throw Self.denied }
         let saved = ClusterInitialUpJournal.RecoveryAuthorization(request: request, identityGeneration: identity.generation)
         _ = try require(saved, identity: identity, project: project, digest: digest,
-                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now, command: command)
+                        timeoutSeconds: timeoutSeconds, parallelism: parallelism, now: now, command: command, runtimeProvider: runtimeProvider)
         return saved
     }
 
@@ -48,12 +49,13 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
         let now = Date()
         return try require(saved, identity: activeIdentity(entry.options.subject, now: now), project: entry.projectUUID,
                            digest: entry.planSHA256, timeoutSeconds: entry.options.timeoutSeconds,
-                           parallelism: entry.options.parallelism, now: now)
+                           parallelism: entry.options.parallelism, now: now, runtimeProvider: entry.options.runtimeProvider ?? .automatic)
     }
 
     private func require(
         _ saved: ClusterInitialUpJournal.RecoveryAuthorization, identity: ControlPeerIdentityRecord, project: UUID,
-        digest: String, timeoutSeconds: Int, parallelism: Int, now: Date, command: LifecycleCommandKind = .up
+        digest: String, timeoutSeconds: Int, parallelism: Int, now: Date, command: LifecycleCommandKind = .up,
+        runtimeProvider: RuntimeProviderSelection = .automatic
     ) throws -> LifecycleCLIOptions {
         let request = saved.request
         try request.validate()
@@ -63,7 +65,7 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
               route.authorizationScope.projectIdentifier == projectID, route.authorizationScope.resourceIdentifier == nil,
               case .lifecycle(let options) = try CLICommand.parse(arguments: route.arguments),
               options.command == command, options.cluster, !options.dryRun, options.confirmationPlanSHA256 == digest,
-              options.serviceNames.isEmpty, options.stateDatabasePath == nil, options.runtimeProvider == .automatic,
+              options.serviceNames.isEmpty, options.stateDatabasePath == nil, options.runtimeProvider == runtimeProvider,
               options.workloadProfileID == nil, options.workloadProfileSHA256 == nil,
               options.timeoutSeconds == timeoutSeconds, options.parallelism == parallelism else { throw Self.denied }
         let subject = LocalSubject(identifier: identity.subjectID, userID: identity.userID,
@@ -113,6 +115,25 @@ struct DaemonClusterInitialUpAuthorization: Sendable {
 
     func runFence(_ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?) throws -> OperatorFence {
         try retainedLifecycleFence(options, command: .run, project: project, caller: caller)
+    }
+
+    func scaleDownFence(_ options: LifecycleCLIOptions, project: UUID, caller: ClusterLifecycleCaller?) throws -> OperatorFence {
+        let denial = HostwrightDiagnostic(code: .daemonDenied, message: "Cluster scale-down requires current access to the exact project.")
+        guard let caller, let route = try CLIControlRoute.validate(request: caller.request), route.operation == "up",
+              case .lifecycle(let scoped) = try CLICommand.parse(arguments: route.arguments), scoped == options else { throw denial }
+        let up = try liveFence(caller, route: route, mutating: true, project: project, resource: nil, denial: denial)
+        let confirmation = options.confirmationPlanSHA256.map { ["--confirm-plan", $0] } ?? ["--dry-run"]
+        let removalRoute = try CLIControlRoute.classify(arguments: ["rm", options.manifestPath, "--cluster"] + confirmation)
+            .withAuthorizationScope(.init(projectIdentifier: project.uuidString.lowercased(), resourceIdentifier: nil))
+        let removalRequest = ControlRequestEnvelope(apiVersion: caller.request.apiVersion, protocolRevision: caller.request.protocolRevision,
+            requestID: caller.request.requestID, operation: removalRoute.operation, timeoutMilliseconds: caller.request.timeoutMilliseconds,
+            body: removalRoute.requestBody())
+        let removal = try liveFence(.init(request: removalRequest, actor: caller.actor), route: removalRoute, mutating: !options.dryRun,
+                                    project: project, resource: nil, denial: denial)
+        return (up.subject, up.generation, {
+            try up.validate()
+            try removal.validate()
+        })
     }
 
     private func retainedLifecycleFence(

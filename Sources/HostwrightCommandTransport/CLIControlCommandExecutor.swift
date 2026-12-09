@@ -248,6 +248,15 @@ public enum CLIControlCommandExecutor {
         workingDirectory: String?
     ) throws -> CLIEnvironment {
         switch command {
+        case .lifecycle(let options) where options.manifestSHA256 != nil:
+            return try snapshottingTextFiles(
+                [options.manifestPath],
+                environment: environment,
+                validateManifest: true,
+                workingDirectory: workingDirectory,
+                maximumUTF8Bytes: ManifestParser.maximumUTF8Bytes,
+                manifestSHA256: options.manifestSHA256
+            )
         case .explainPlacement(let options):
             return try snapshottingTextFiles(
                 [options.manifestPath],
@@ -304,13 +313,20 @@ public enum CLIControlCommandExecutor {
         environment: CLIEnvironment,
         validateManifest: Bool,
         workingDirectory: String?,
-        maximumUTF8Bytes: Int? = nil
+        maximumUTF8Bytes: Int? = nil,
+        manifestSHA256: String? = nil
     ) throws -> CLIEnvironment {
         var snapshots: [String: String] = [:]
         var snapshotFailures: [String: ManifestParseError] = [:]
         for path in paths {
             let identity = canonicalInputIdentity(path, workingDirectory: workingDirectory)
             guard snapshots[identity] == nil else { continue }
+            if let manifestSHA256, let maximumUTF8Bytes {
+                let text = try environment.approvedManifest(path: path, maximumBytes: maximumUTF8Bytes, sha256: manifestSHA256)
+                _ = try ManifestValidator.validated(text)
+                snapshots[identity] = text
+                continue
+            }
             do {
                 let text = if let maximumUTF8Bytes {
                     try environment.readBoundedTextFile(path, maximumUTF8Bytes)
@@ -369,6 +385,15 @@ public enum CLIControlCommandExecutor {
                 return text
             }
             return try originalBoundedRead(candidate, maximumBytes)
+        }
+        if let manifestSHA256 {
+            snapshot.readPinnedManifest = { candidate, limit, digest in
+                let identity = canonicalInputIdentity(candidate, workingDirectory: workingDirectory)
+                guard digest == manifestSHA256, let text = snapshots[identity], text.utf8.count <= limit else {
+                    throw HostwrightDiagnostic(code: .manifestValidationFailed, message: "Pinned manifest input differs from its authorization snapshot.")
+                }
+                return text
+            }
         }
         return snapshot
     }

@@ -1,4 +1,5 @@
 #if HOSTWRIGHT_TEST_RUNTIME
+import CryptoKit
 import Foundation
 import HostwrightCLI
 import HostwrightCluster
@@ -10,6 +11,7 @@ import HostwrightObservability
 import HostwrightPolicy
 import HostwrightReconciler
 import HostwrightScheduler
+import HostwrightSecrets
 import Synchronization
 @testable import HostwrightDaemon
 @testable import HostwrightState
@@ -22,6 +24,10 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
 
     func testConfirmedMixedUpKeepsBindMountOnControlAndReplaysExactly() async throws {
         try await runMixedLifecycle(dependent: false, removalMode: .explicit)
+    }
+
+    func testConfirmedMixedUpKeepsFileSecretsOnControlWithoutAWorkerGrant() async throws {
+        try await runMixedLifecycle(dependent: false, fileSecret: true)
     }
 
     func testConfirmedClusterRemovalWaitsForVerifiedRemoteDependencyAbsence() async throws {
@@ -56,7 +62,8 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
 
     private func runMixedLifecycle(
         dependent: Bool, removalMode: RemovalMode? = nil, stopOnly: Bool = false, startWorker: Bool = false,
-        startControl: Bool = false, startCluster: Bool = false, restartCluster: Bool = false
+        startControl: Bool = false, startCluster: Bool = false, restartCluster: Bool = false,
+        fileSecret: Bool = false
     ) async throws {
         let root = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("hw-recorded-mixed-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -117,6 +124,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         func environment(for node: HostwrightTestRuntimeCommand.Node, store: SQLiteStateStore, nodeID: UUID) -> CLIEnvironment {
             var environment = node.environment
             environment.clusterWorkerResetRuntimeMode = .isolatedRecording
+            environment.secretResolver = { hostwrightDefaultSecretResolver(store: UnavailableKeychainSecretStore()) }
             let sampler = ClusterControlCapacitySampler(store: store)
             environment.lifecycleScheduler = LifecycleSchedulerContext(subjectID: subject) {
                 let now = Date()
@@ -138,8 +146,20 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         let workerReadAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
         let controller = DaemonClusterLifecycleCommand(store: controlStore, links: links,
             controlEnvironment: { _ in controlEnvironment }, placementPressureProbe: probe)
-        let bind = root.appendingPathComponent("control/data", isDirectory: true)
-        try FileManager.default.createDirectory(at: bind, withIntermediateDirectories: false)
+        let controlResource: String
+        if fileSecret {
+            let secret = root.appendingPathComponent("control/local-secret").resolvingSymlinksInPath()
+            XCTAssertTrue(FileManager.default.createFile(atPath: secret.path, contents: Data(UUID().uuidString.utf8),
+                attributes: [.posixPermissions: 0o600]))
+            controlResource = "    secretEnv: {TOKEN: 'local-file://\(secret.path)'}"
+        } else {
+            let bind = root.appendingPathComponent("control/data", isDirectory: true)
+            try FileManager.default.createDirectory(at: bind, withIntermediateDirectories: false)
+            controlResource = """
+                    volumes:
+                      - {type: bind, source: ./data, target: /data, readOnly: true}
+                """
+        }
         let dependency = dependent ? "\n    dependsOn: {web: started}" : ""
         let manifest = stateless + "\n" + """
                 scheduling:
@@ -151,9 +171,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 resources:
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
-                volumes:
-                  - {type: bind, source: ./data, target: /data, readOnly: true}
-            """ + dependency
+            """ + "\n" + controlResource + dependency
         enum LostWorkerReceipt: Error { case interrupted }
         let loseWorkerReceipt = Mutex(true)
         let changeLeafOnDispatch = Mutex<ClusterWorkerPlanSliceRequest.Command?>(nil)
@@ -192,7 +210,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             let projectUUID: UUID
             let placement: ClusterPlacementMap
         }
-        let recordObservability = removalMode == nil && !stopOnly && !restartCluster
+        let recordObservability = removalMode == nil && !stopOnly && !restartCluster && !fileSecret
         try await fixture.withTransport(workerStore: workerStore, recordLinkEvents: recordObservability, planSlice: { request, handoff in
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
             do {
@@ -330,6 +348,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             XCTAssertEqual(remote.map(\.service), ["web", "web"])
             XCTAssertEqual(local.map(\.kind), ["create", "start"])
             XCTAssertEqual(remote.map(\.kind), ["create", "start"])
+            if fileSecret { return }
 
             let workerID = fixture.workerID
             if removalMode != nil {
@@ -635,12 +654,20 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             let downCommand = DaemonClusterDownCommand(store: controlStore,
                 dispatch: .init(repository: .init(store: controlStore), links: links), authorization: nil,
                 controlEnvironment: { _ in controlEnvironment })
+            let manifestPin = SHA256.hash(data: Data(manifest.utf8)).map { String(format: "%02x", $0) }.joined()
             let downPreview = try await downCommand.run(.init(command: .down, manifestPath: path, dryRun: true, cluster: true,
-                timeoutSeconds: 30, parallelism: 1, output: .json), text: manifest, subject: subject, caller: nil)
+                timeoutSeconds: 30, parallelism: 1, output: .json, manifestSHA256: manifestPin), text: manifest, subject: subject, caller: nil)
             struct DownPreview: Decodable { let clusterPlanSHA256: String; let operationUUID: UUID }
             let down = try JSONDecoder().decode(DownPreview.self, from: Data(downPreview.standardOutput.utf8))
             let downResult = try await downCommand.run(.init(command: .down, manifestPath: path, confirmationPlanSHA256: down.clusterPlanSHA256,
-                dryRun: false, cluster: true, timeoutSeconds: 30, parallelism: 1, output: .json), text: manifest, subject: subject, caller: nil)
+                dryRun: false, cluster: true, timeoutSeconds: 30, parallelism: 1, output: .json, manifestSHA256: manifestPin),
+                text: manifest, subject: subject, caller: nil)
+            struct DownReceipt: Decodable { let retryArguments: [String] }
+            let downReceipt = try JSONDecoder().decode(DownReceipt.self, from: Data(downResult.standardOutput.utf8))
+            guard case .lifecycle(let retryDown) = try CLICommand.parse(arguments: downReceipt.retryArguments) else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            XCTAssertEqual(retryDown.manifestSHA256, manifestPin)
             let localAfterDown = try await control.runtime.recordedActions().map(\.kind)
             let remoteAfterDown = try await worker.runtime.recordedActions().map(\.kind)
             XCTAssertEqual(downResult.exitCode, 0, downResult.standardOutput + downResult.standardError
@@ -673,7 +700,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             XCTAssertEqual(stopped.nextWave, schedule.waves.count)
             let actor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: peer.codeDirectoryHash)
             func remove(_ command: DaemonClusterLifecycleCommand, confirmation: String?) async throws -> CLIRunResult {
-                let args = ["rm", path, "--cluster", "--timeout", "30", "--parallelism", "1", "--output", "json"]
+                let args = ["rm", path, "--cluster", "--timeout", "30", "--parallelism", "1", "--output", "json", "--manifest-sha256", manifestPin]
                     + (confirmation.map { ["--confirm-plan", $0] } ?? ["--dry-run"])
                 let route = try CLIControlRoute.classify(arguments: args)
                     .withAuthorizationScope(.init(projectIdentifier: preview.projectUUID.uuidString.lowercased(), resourceIdentifier: nil))
@@ -778,7 +805,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             XCTAssertEqual(workerAbsence.map(\.state), [.removed])
             XCTAssertEqual(savedRemoval.completedNodes, Set([authority.controlNodeUUID, workerID]))
             let terminalReplay = try await execute(removalController(), confirmation: confirmation)
-            XCTAssertEqual(terminalReplay.exitCode, 0)
+            try verifyRemovalReceipts([previewResult, first, replayed, terminalReplay], down: stopped.entry, cleanup: cleanup, manifestPin: manifestPin)
             let localAfterRemoval = try await control.runtime.recordedActions()
             XCTAssertEqual(localAfterRemoval.map(\.kind), ["create", "start", "stop", "remove"])
             XCTAssertTrue(try controlStore.ownership.clusterContainers(projectUUID: preview.projectUUID,

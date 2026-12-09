@@ -50,7 +50,7 @@ private struct PlacementCoordinate: Hashable {
 }
 
 struct StoredPlacementMap: Decodable {
-    struct Replica: Decodable, Equatable {
+    struct Replica: Decodable, Hashable {
         let nodeUUID: UUID
         let epoch: Int64
         let serviceName: String

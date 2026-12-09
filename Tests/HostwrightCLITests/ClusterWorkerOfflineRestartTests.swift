@@ -7,6 +7,8 @@ import HostwrightManifest
 import HostwrightObservability
 import HostwrightReconciler
 import HostwrightRuntime
+import HostwrightSecrets
+import HostwrightStorage
 import Synchronization
 @testable import HostwrightState
 @testable import HostwrightCLI
@@ -606,6 +608,111 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testScaleDownRetiresOnlyTheConfirmedWorkerReplicaAndItsSecretAfterReopen() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, foreignOwnershipMatches: true, scaleDownReplicas: true)
+            XCTAssertTrue(try fixture.wait { try await offline.reconcile() })
+            let store = fixture.store
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            let prior = try XCTUnwrap(journal.current(project: offline.project))
+            let original = try ManifestValidator.validated(prior.inputs.canonicalManifest)
+            let map = try ClusterSupersededStopPlan.placementMap(prior.inputs, project: offline.project)
+            var desired = original
+            let service = try XCTUnwrap(desired.services.firstIndex { $0.name == "steady" })
+            desired.services[service].replicas = 1
+            let reduced = try XCTUnwrap(map.scaleDown(from: original, to: desired, controlNodeUUID: prior.controlNodeUUID))
+            let retiring = try XCTUnwrap(map.replicas.first { $0.serviceName == "steady" && $0.replicaIndex == 1 })
+            let retained = try XCTUnwrap(reduced.replicas.first { $0.serviceName == "steady" })
+            let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: offline.project, generation: 2, fencingToken: UUID(),
+                inputs: .init(canonicalManifest: ManifestCanonicalEncoder.encode(desired),
+                              canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(reduced), as: UTF8.self)))
+            func binding(_ replica: ClusterReplicaPlacement) throws -> ClusterSecretBindingScope {
+                try .init(assignmentUUID: prior.binding.assignmentUUID, projectUUID: offline.project, nodeUUID: prior.nodeUUID,
+                          workloadUUID: XCTUnwrap(UUID(uuidString: replica.placementID(projectUUID: offline.project))), generation: 1,
+                          serviceName: replica.serviceName, name: "TOKEN")
+            }
+            let retiredSecret = try binding(retiring)
+            let retainedSecret = try binding(retained)
+            let secrets = ClusterSecretBindingRepository(store: store)
+            for scope in [retiredSecret, retainedSecret] {
+                XCTAssertEqual(try secrets.reserve(scope, for: prior, authority: offline.authority, requireLiveSession: {}), .reserved)
+                try secrets.markInstalled(scope, for: prior, authority: offline.authority, requireLiveSession: {})
+            }
+            let removed = Mutex<[UUID]>([])
+            var configured = offline.environment
+            let storageRoot = URL(fileURLWithPath: store.path).deletingLastPathComponent().appendingPathComponent("storage")
+            let secretStore = UnavailableKeychainSecretStore()
+            let storage = try LocalStorageProvider(rootURL: storageRoot,
+                backupKeyResolver: StorageBackupSecretStoreKeyResolver(store: secretStore), backupRemoteSecretStore: secretStore)
+            configured.storageProvider = { storage }
+            configured.storageProviderRootURL = { storageRoot }
+            configured.clusterWorkerSecretStorage = .init(read: { _, _ in throw ClusterSecretBindingError.missing },
+                create: { _, _, _ in throw ClusterSecretBindingError.invalidScope }, delete: { _, item in removed.withLock { $0.append(item) } })
+            let environment = configured
+            let worker = ClusterWorkerSupersededStop(store: store, environment: environment)
+            let operation = UUID()
+            let plan = try fixture.wait {
+                try await worker.preview(offer, operation: operation, predecessor: prior.binding, previousOperation: prior.clusterOperationUUID,
+                                         timeoutSeconds: 30, authority: offline.authority, retiresLocalPlacements: true)
+            }
+            XCTAssertEqual(plan.nodes.filter { $0.action == .stop }.map(\.resourceUUID), [retiredSecret.workloadUUID.canonical])
+            let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
+            let before = try fixture.wait { try await runtime.inventory() }
+            for expected: LifecycleSagaExecutionStatus in [.interrupted, .succeeded, .alreadySucceeded] {
+                let reopened = ClusterWorkerSupersededStop(store: SQLiteStateStore(configuration: store.configuration), environment: environment)
+                let result = try fixture.wait {
+                    try await reopened.execute(offer, operation: operation, predecessor: prior.binding, previousOperation: prior.clusterOperationUUID,
+                                               timeoutSeconds: 30, confirmation: plan.planSHA256, authority: offline.authority,
+                                               retiresLocalPlacements: true, requireLiveSession: {})
+                }
+                XCTAssertEqual(result.status, expected)
+            }
+            let after = try fixture.wait { try await runtime.inventory() }
+            XCTAssertEqual(after.containers, before.containers.filter { $0.ownership?.resourceUUID != retiredSecret.workloadUUID.canonical })
+            XCTAssertEqual(try fixture.wait { await offline.helper.deleted() }, [retiredSecret.workloadUUID.canonical])
+            XCTAssertEqual(removed.withLock { $0 }, [retiredSecret.bindingUUID])
+            let current = try XCTUnwrap(journal.current(project: offline.project))
+            XCTAssertEqual(current.binding.generation, 2)
+            XCTAssertEqual(try journal.verifiedStopOwnershipSource(current, authority: offline.authority), prior)
+
+            let graph = try ClusterReplicaActionGraph(manifest: desired, placements: reduced, controlNodeUUID: prior.controlNodeUUID)
+            let schedule = try graph.downReplicaSchedule()
+            let scheduleHash = try schedule.sha256()
+            let downOperation = UUID()
+            let downOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: offline.project,
+                generation: 3, fencingToken: UUID(), inputs: current.inputs)
+            let generations = [current.nodeUUID: downOffer.generation]
+            let planner = ClusterWorkerLifecyclePlanning(environment: environment)
+            let manifestPath = fixture.manifestPath
+            let previewOptions = LifecycleCLIOptions(command: .down, manifestPath: manifestPath, stateDatabasePath: store.path,
+                dryRun: true, cluster: true, runtimeProvider: .containerization, timeoutSeconds: 30, parallelism: 4)
+            let downPlan = try planner.previewDown(options: previewOptions, offer: downOffer, operationUUID: downOperation,
+                assignmentGenerations: generations, predecessor: current.binding, previousOperation: operation,
+                scheduleSHA256: scheduleHash, authority: offline.authority)
+            let confirmedDown = LifecycleCLIOptions(command: .down, manifestPath: manifestPath, stateDatabasePath: store.path,
+                confirmationPlanSHA256: downPlan.planSHA256, dryRun: false, cluster: true, runtimeProvider: .containerization,
+                timeoutSeconds: 30, parallelism: 4)
+            let result = try fixture.wait {
+                await offline.helper.allowOrdinaryDown()
+                var result: LifecycleSagaExecutionResult?
+                for wave in schedule.waves.indices {
+                    result = try await planner.executeDownOffer(options: confirmedDown, offer: downOffer, operationUUID: downOperation,
+                        assignmentGenerations: generations, previousOperation: operation, scheduleSHA256: scheduleHash,
+                        wave: .init(predecessor: current.binding, index: wave), authority: offline.authority, requireLiveSession: {})
+                }
+                return try XCTUnwrap(result)
+            }
+            let stops = try fixture.wait { await offline.helper.stops() }
+            let steps = try store.operationGroupSteps.load(groupID: result.groupID)
+            let stopped = try fixture.wait { try await runtime.inventory() }
+            XCTAssertEqual(result.status, .succeeded,
+                "\(result.checkpoint) \(result.recoveryHintRedacted) Native stops: \(stops.map(\.payload.resourceIdentifier))"
+                + " State: \(stopped.containers.map { ($0.name, $0.lifecycle) }) Steps: \(steps.map { ($0.stepKey, $0.status, $0.lastErrorRedacted) })")
+            XCTAssertEqual(removed.withLock { $0 }, [retiredSecret.bindingUUID, retainedSecret.bindingUUID])
+            XCTAssertEqual(Set(stopped.containers.map(\.lifecycle)), [.stopped])
+        }
+    }
+
     func testLostOfflineRestartReplyCannotVerifyAnUnrelatedRunningInstance() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, startReply: .lostWithDifferentInstance)
@@ -648,7 +755,7 @@ private struct OfflineRestartFixture: Sendable {
     init(
         fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received,
         withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false, foreignOwnershipMatches: Bool = false,
-        steadyServicePort: Bool = false, afterStart: @escaping @Sendable () -> Void = {}
+        steadyServicePort: Bool = false, scaleDownReplicas: Bool = false, afterStart: @escaping @Sendable () -> Void = {}
     ) throws {
         let store = fixture.store
         let node = UUID()
@@ -686,6 +793,9 @@ private struct OfflineRestartFixture: Sendable {
             certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version, expiresAt: expiry
         )
         var source = Self.manifest
+        if scaleDownReplicas {
+            source += "\n    replicas: 2\n    secretEnv: {TOKEN: 'keychain://fixture/scale-down'}\n"
+        }
         if steadyServicePort {
             source += """
 
@@ -701,13 +811,13 @@ private struct OfflineRestartFixture: Sendable {
         let manifest = try ManifestValidator.validated(source)
         let canonical = try ManifestCanonicalEncoder.encode(manifest)
         let remote = UUID()
-        let placementMap = ClusterPlacementMap(projectUUID: project, replicas: manifest.services.map {
-            let owner: UUID = switch $0.name {
+        let placementMap = ClusterPlacementMap(projectUUID: project, replicas: manifest.services.flatMap { service in
+            let owner: UUID = switch service.name {
             case "remote": remote
             case "client": control
             default: node
             }
-            return ClusterReplicaPlacement(serviceName: $0.name, replicaIndex: 0, nodeUUID: owner, epoch: 1)
+            return (0..<service.replicas).map { ClusterReplicaPlacement(serviceName: service.name, replicaIndex: $0, nodeUUID: owner, epoch: 1) }
         })
         let localReplicas = placementMap.replicas.filter { $0.nodeUUID == node }
         var generations = withRemoteDependency ? [node: Int64(1), remote: 1] : [node: Int64(1)]
@@ -722,15 +832,17 @@ private struct OfflineRestartFixture: Sendable {
             for: input, assignmentGenerations: generations, mode: .up,
             namedVolumeSources: { _, _ in ["data": "/private/tmp/hostwright-offline-restart-volume"] }
         ).scope
-        let capability = OfflineRestartHelper.capability
+        let capability = OfflineRestartHelper.capability(qualified: scaleDownReplicas)
         let nodes = try localReplicas.map { replica in
             let placementID = replica.placementID(projectUUID: project)
             let placement = try ClusterOwnershipPlacement(
                 nodeUUID: node, placementID: XCTUnwrap(UUID(uuidString: placementID)), epoch: replica.epoch
             )
-            let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: replica.serviceName)
+            let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: replica.serviceName,
+                instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)")
+            let key = "start-\(replica.serviceName)" + (identity.instanceName.map { "-\($0)" } ?? "")
             return try LifecyclePlanNode(
-                key: "start-\(replica.serviceName)", action: .start, serviceName: identity.displayName,
+                key: key, action: .start, serviceName: identity.displayName,
                 resourceIdentifier: RuntimeManagedResourceIdentity.resourceIdentifier(for: identity),
                 resourceUUID: placementID, resourceGeneration: 1, fencingToken: fence.canonical, clusterPlacement: placement
             )
@@ -783,11 +895,14 @@ private struct OfflineRestartFixture: Sendable {
             try store.ownership.upsert(owner)
             return OfflineRestartHelper.Replica(
                 owner: owner, foreignFence: service == "foreign" && !foreignOwnershipMatches ? UUID().canonical : nil,
-                instanceID: UUID().canonical, startOperationID: UUID().canonical, exitCode: service == "steady" && !steadyExited ? nil : 17
+                instanceID: UUID().canonical, startOperationID: UUID().canonical,
+                exitCode: (service == "steady" && !steadyExited) || (scaleDownReplicas && service != "api") ? nil : 17,
+                replicaIndex: placement.replicaIndex
             )
         }
         let api = try XCTUnwrap(replicas.first { $0.owner.serviceName == "api" })
-        let helper = OfflineRestartHelper(replicas: replicas, startReply: startReply, loseStopReply: loseStopReply, afterStart: afterStart)
+        let helper = OfflineRestartHelper(replicas: replicas, startReply: startReply, loseStopReply: loseStopReply,
+                                          snapshot: capability, afterStart: afterStart)
         let inertRoot = URL(fileURLWithPath: "/private/tmp/hw-\(UUID().uuidString.prefix(8))", isDirectory: true)
         let client = ContainerizationHelperClient(
             configuration: try ContainerizationHelperClientConfiguration(
@@ -800,6 +915,7 @@ private struct OfflineRestartFixture: Sendable {
         )
         let runtime = AppleContainerizationRuntimeAdapter(client: client)
         var environment = try fixture.localSchedulerEnvironment(nodeID: node)
+        environment.runtimeProviderProbes = { [.available(capability)] }
         environment.runtimeAdapterForProvider = { provider in
             guard provider == .appleContainerization else { throw RuntimeProviderSelectionError.providerUnavailable(provider) }
             return runtime
@@ -885,6 +1001,7 @@ private actor OfflineRestartHelper {
         let instanceID: String
         let startOperationID: String
         let exitCode: Int32?
+        let replicaIndex: Int
 
         var exit: RuntimeExitedInstance? {
             guard let exitCode else { return nil }
@@ -901,17 +1018,24 @@ private actor OfflineRestartHelper {
     private var stoppedFences: [String: String] = [:]
     private var requestedStarts: [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] = []
     private var replacementInstances: [String: String] = [:]
+    private let initialCapability: RuntimeCapabilitySnapshot
     private var regularInventoryRequests = 0
     private var failingInventoryRequest: Int?
+    private var removedResources: [String] = []
+    private var ordinaryDownAllowed = false
 
-    init(replicas: [Replica], startReply: StartReply, loseStopReply: Bool, afterStart: @escaping @Sendable () -> Void) {
+    init(replicas: [Replica], startReply: StartReply, loseStopReply: Bool, snapshot: RuntimeCapabilitySnapshot,
+         afterStart: @escaping @Sendable () -> Void) {
         self.replicas = replicas
         self.startReply = startReply
         self.loseStopReply = loseStopReply
         self.afterStart = afterStart
+        self.initialCapability = snapshot
     }
 
     func stops() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStops }
+
+    func allowOrdinaryDown() { ordinaryDownAllowed = true }
 
     func replaceNativeInstance(for resource: String) {
         stoppedFences.removeValue(forKey: resource)
@@ -924,6 +1048,7 @@ private actor OfflineRestartHelper {
     }
 
     func starts() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStarts }
+    func deleted() -> [String] { removedResources }
     func regularObservations() -> Int { regularInventoryRequests }
     func failInventoryRequest(_ number: Int) { failingInventoryRequest = number }
 
@@ -932,7 +1057,7 @@ private actor OfflineRestartHelper {
         switch try JSONDecoder().decode(Route.self, from: bytes).operation {
         case .negotiate:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: bytes)
-            return try response(request, result: Self.capability)
+            return try response(request, result: initialCapability)
         case .observe:
             regularInventoryRequests += 1
             if regularInventoryRequests == failingInventoryRequest {
@@ -970,35 +1095,50 @@ private actor OfflineRestartHelper {
                   replica.exit == nil || replacementInstances[replica.owner.resourceUUID] != nil,
                   replica.foreignFence == nil, stoppedFences[replica.owner.resourceUUID] == nil,
                   request.payload.expectedOwnership?.fencingToken == replica.owner.fencingToken,
-                  request.payload.stopWitness == .init(runtimeInstanceID: replacementInstances[replica.owner.resourceUUID] ?? replica.instanceID,
-                                                       sourceFencingToken: replica.owner.fencingToken)
-            else { throw ContainerizationHelperClientError.invalidResponse }
+                  (ordinaryDownAllowed && request.payload.stopWitness == nil ||
+                   request.payload.stopWitness == .init(runtimeInstanceID: replacementInstances[replica.owner.resourceUUID] ?? replica.instanceID,
+                                                       sourceFencingToken: replica.owner.fencingToken))
+            else {
+                if ordinaryDownAllowed { XCTFail("The fixture refused a native Down stop for \(request.payload.resourceIdentifier).") }
+                throw ContainerizationHelperClientError.invalidResponse
+            }
             stoppedFences[replica.owner.resourceUUID] = fence
             if loseStopReply { throw ContainerizationHelperClientError.truncatedResponse }
             return try response(request, result: ContainerizationHelperMutationResult(
                 resourceIdentifier: replica.owner.resourceIdentifier, lifecycle: .stopped, verified: true
             ))
+        case .deleteExact:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperInstancePayload.self, from: bytes)
+            let resource = request.payload.expectedOwnership.resourceUUID
+            guard !removedResources.contains(resource),
+                  let instance = try inventory().containers.first(where: { $0.ownership?.resourceUUID == resource }),
+                  instance.name == request.payload.resourceIdentifier, instance.lifecycle == .stopped,
+                  UUID(uuidString: instance.runtimeID) == request.payload.runtimeInstanceUUID,
+                  instance.ownership == request.payload.expectedOwnership else { throw ContainerizationHelperClientError.invalidResponse }
+            removedResources.append(resource)
+            throw ContainerizationHelperClientError.truncatedResponse
         default:
             throw ContainerizationHelperClientError.invalidResponse
         }
     }
 
     private func inventory() throws -> RuntimeInventory {
-        let containers = try replicas.map { replica in
+        let containers = try replicas.filter { !removedResources.contains($0.owner.resourceUUID) }.map { replica in
             let owner = replica.owner
             let service = try XCTUnwrap(owner.serviceName)
             let replaced = replacementInstances[owner.resourceUUID]
             let exit = replaced == nil ? replica.exit : nil
             let stopped = stoppedFences[owner.resourceUUID]
             let context = RuntimeMutationContext(
-                providerID: .appleContainerization, capabilitySHA256: Self.capability.canonicalSHA256,
+                providerID: .appleContainerization, capabilitySHA256: initialCapability.canonicalSHA256,
                 operationID: replica.startOperationID, resourceUUID: owner.resourceUUID,
                 resourceGeneration: owner.resourceGeneration, projectResourceUUID: try XCTUnwrap(owner.projectResourceUUID),
                 projectGeneration: owner.projectGeneration, providerGeneration: owner.providerGeneration,
                 fencingToken: stopped ?? replica.foreignFence ?? owner.fencingToken
             )
             let labels = try RuntimeManagedResourceIdentity.labels(
-                for: RuntimeServiceIdentity(projectName: "demo", serviceName: service),
+                for: RuntimeServiceIdentity(projectName: "demo", serviceName: service,
+                    instanceName: replica.replicaIndex == 0 ? nil : "replica-\(replica.replicaIndex)"),
                 resourceIdentifier: owner.resourceIdentifier, context: context
             )
             return RuntimeInventoryContainer(
@@ -1030,8 +1170,8 @@ private actor OfflineRestartHelper {
         return ContainerizationHelperTransportResponse(frame: try ContainerizationHelperFraming.frame(bytes), peerProcessID: 7)
     }
 
-    static let capability: RuntimeCapabilitySnapshot = {
-        let qualified: Set<RuntimeProviderFeature> = [
+    static func capability(qualified: Bool) -> RuntimeCapabilitySnapshot {
+        let supported: Set<RuntimeProviderFeature> = [
             .observation, .lifecycle, .processControl, .images, .timeouts, .cancellation, .errors, .cleanup
         ]
         return RuntimeCapabilitySnapshot(
@@ -1046,12 +1186,13 @@ private actor OfflineRestartHelper {
             ),
             host: RuntimeProviderHostPlatform(macOSVersion: .init(major: 26), macOSBuild: "test", architecture: .arm64),
             features: RuntimeProviderFeature.knownValues.map {
-                qualified.contains($0)
-                    ? RuntimeProviderFeatureStatus(feature: $0, state: .experimental, reason: .qualificationIncomplete)
+                supported.contains($0)
+                    ? RuntimeProviderFeatureStatus(feature: $0, state: qualified ? .available : .experimental,
+                        reason: qualified ? .implemented : .qualificationIncomplete)
                     : RuntimeProviderFeatureStatus(feature: $0, state: .unavailable, reason: .notImplemented)
             }
         )
-    }()
+    }
 }
 
 private extension UUID {

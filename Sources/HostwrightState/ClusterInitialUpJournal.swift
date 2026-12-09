@@ -2,6 +2,7 @@ import Foundation
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightObservability
+import HostwrightRuntime
 
 package struct ClusterInitialUpJournal: Sendable {
     package struct Options: Codable, Equatable, Sendable {
@@ -18,11 +19,12 @@ package struct ClusterInitialUpJournal: Sendable {
         package let delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]?
         package let controlManifestPath: String?
         package let sourceManifestPath: String?
+        package let runtimeProvider: RuntimeProviderSelection?
 
         package init(
             authority: ClusterWorkerRemovalAuthority, subject: String, timeoutSeconds: Int, parallelism: Int,
             recoveryAuthorization: RecoveryAuthorization? = nil, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil,
-            controlManifestPath: String? = nil, sourceManifestPath: String? = nil
+            controlManifestPath: String? = nil, sourceManifestPath: String? = nil, runtimeProvider: RuntimeProviderSelection? = nil
         ) {
             initialUpVersion = 1
             clusterUUID = authority.clusterUUID
@@ -37,6 +39,7 @@ package struct ClusterInitialUpJournal: Sendable {
             self.delegatedImageTrust = delegatedImageTrust
             self.controlManifestPath = controlManifestPath
             self.sourceManifestPath = sourceManifestPath
+            self.runtimeProvider = runtimeProvider
         }
 
         package func matches(_ authority: ClusterWorkerRemovalAuthority) -> Bool {
@@ -258,6 +261,12 @@ package struct ClusterInitialUpJournal: Sendable {
             WHERE lower(json_extract(start.authority_options, '$.clusterUUID')) = ?
                 AND COALESCE(json_extract(start.authority_options, '$.initialUpVersion'), 1) != 2
                 AND placement.node_uuid IN (SELECT value FROM json_each(?))
+                AND (json_type(start.authority_options, '$.scaleDown') IS NULL OR (
+                    json_extract(start.authority_options, '$.initialUpVersion') = 1 AND EXISTS (
+                        SELECT 1 FROM json_each(start.placement_map_json, '$.replicas') AS replica
+                        WHERE lower(json_extract(replica.value, '$.nodeUUID')) = placement.node_uuid
+                    )
+                ))
                 AND NOT EXISTS (
                     SELECT 1 FROM cluster_superseded_stops AS drain
                     WHERE drain.project_uuid = start.project_uuid AND drain.source_node_uuid = placement.node_uuid
@@ -303,7 +312,7 @@ package struct ClusterInitialUpJournal: Sendable {
     }
 
     static func hasUnsettledReplicaDisruptions(project: UUID, on connection: SQLiteConnection) throws -> Bool {
-        if try hasUnfinishedDrain(project: project, on: connection) { return true }
+        if try hasUnfinishedDrain(project: project, on: connection) || hasPendingScaleDown(project: project, on: connection) { return true }
         return !(try connection.query("""
             SELECT 1 FROM cluster_disruption_permits permits
             JOIN cluster_operation_groups operations USING (cluster_operation_uuid)
@@ -403,7 +412,7 @@ package struct ClusterInitialUpJournal: Sendable {
                 }
                 if existing == outcome || existing.status == .executed { return }
                 if node == authority.controlNodeUUID && outcome.status == .executed {
-                    try Self.requireVerifiedControlUp(operation: operation, project: project, node: node, on: connection)
+                    try Self.requireVerifiedControlSaga("up", operation: operation, project: project, node: node, on: connection)
                 }
                 outcomes[nodeID] = outcome
                 try connection.run("""
@@ -420,8 +429,8 @@ package struct ClusterInitialUpJournal: Sendable {
         }
     }
 
-    private static func requireVerifiedControlUp(
-        operation: UUID, project: UUID, node: UUID, on connection: SQLiteConnection
+    static func requireVerifiedControlSaga(
+        _ command: String, operation: UUID, project: UUID, node: UUID, on connection: SQLiteConnection
     ) throws {
         let receipt = try connection.query("""
             SELECT 1
@@ -433,23 +442,37 @@ package struct ClusterInitialUpJournal: Sendable {
                 AND saga.plan_hash = assignment.node_plan_sha256
                 AND saga.fencing_token = assignment.fencing_token
             WHERE assignment.cluster_operation_uuid = ? AND assignment.project_uuid = ? AND assignment.node_uuid = ?
-                AND saga.group_kind = 'lifecycle-v1' AND saga.planned_action_type = 'up'
+                AND saga.group_kind = 'lifecycle-v1' AND saga.planned_action_type = ?
                 AND saga.status = 'succeeded' AND saga.checkpoint = 'verified'
                 AND saga.lock_owner IS NULL AND saga.lock_expires_at IS NULL
-            """, bindings: [key(operation), key(project), key(node)])
+            """, bindings: [key(operation), key(project), key(node), .text(command)])
         guard receipt == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
     }
 
     static func load(project: UUID, on connection: SQLiteConnection) throws -> Entry? {
         let rows = try connection.query("""
             SELECT cluster_operation_uuid, cluster_plan_sha256, canonical_manifest, placement_map_json,
-                execution_options_json, node_outcomes_json
+                execution_options_json, node_outcomes_json, json_type(execution_options_json, '$.scaleDown')
             FROM cluster_operation_groups WHERE project_uuid = ? AND direction = 'start' AND lifecycle_command = 'up'
                 AND json_extract(execution_options_json, '$.initialUpVersion') = 1
             LIMIT 2
             """, bindings: [key(project)])
         guard let row = rows.first else { return nil }
-        guard rows.count == 1, let operation = uuid(row[0]), let hash = row[1], let manifest = row[2],
+        guard rows.count == 1 else { throw ClusterAssignmentStateError.invalidBinding }
+        let entry = try readUpEntry(project: project, row: row, on: connection)
+        guard row[6] != nil else { return entry }
+        guard row[6] == "object", entry.outcomes.values.allSatisfy({ $0.status == .executed }) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let retained = try scaleDownPlacementNodes(entry.inputs, project: project)
+        guard retained.isSubset(of: Set(entry.assignments.keys)) else { throw ClusterAssignmentStateError.invalidBinding }
+        return Entry(operationUUID: entry.operationUUID, projectUUID: project, planSHA256: entry.planSHA256,
+                     inputs: entry.inputs, options: entry.options, assignments: entry.assignments.filter { retained.contains($0.key) },
+                     outcomes: entry.outcomes.filter { retained.contains($0.key) })
+    }
+
+    static func readUpEntry(project: UUID, row: [String?], on connection: SQLiteConnection) throws -> Entry {
+        guard let operation = uuid(row[0]), let hash = row[1], let manifest = row[2],
               let placement = row[3], let optionsJSON = row[4], let outcomesJSON = row[5] else {
             throw ClusterAssignmentStateError.invalidBinding
         }

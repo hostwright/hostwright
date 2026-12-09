@@ -5,6 +5,7 @@ import HostwrightControlPlane
 import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
+import HostwrightRuntime
 import HostwrightState
 
 struct DaemonClusterWorkerLifecycleDispatch: Sendable {
@@ -62,13 +63,14 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     func preview(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID,
         command: ClusterWorkerPlanSliceRequest.Command, timeoutSeconds: Int, parallelism: Int,
-        subject: String? = nil,
+        subject: String? = nil, runtimeProvider: RuntimeProviderSelection? = nil,
         planControl: ((ClusterWorkerPlanSliceRequest, ClusterWorkerRemovalAuthority) throws -> LifecyclePlan)? = nil
     ) async throws -> Preview {
         guard let authority = try repository.controlAuthority() else { throw DispatchError.controlUnavailable }
         let (requests, graph, manifest) = try prepare(
             offers: offers, operationUUID: operationUUID, command: command,
-            timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority, includesControl: planControl != nil
+            timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority, includesControl: planControl != nil,
+            runtimeProvider: runtimeProvider
         )
         if command == .up {
             do {
@@ -81,7 +83,12 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         for request in requests {
             if request.targetNodeUUID == authority.controlNodeUUID {
                 guard let planControl, let offer = request.offer else { throw DispatchError.invalidOffers }
-                let local = try planControl(request, authority)
+                let local: LifecyclePlan
+                do {
+                    local = try planControl(request, authority)
+                } catch RuntimeProviderSelectionError.providerUnavailable, RuntimeProviderSelectionError.noCompatibleProvider {
+                    throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .providerUnavailable)
+                }
                 let gates = try graph.lifecycleGates(for: request.targetNodeUUID, projectUUID: offer.projectUUID,
                     generations: request.assignmentGenerations, direction: .start)
                 let expectedScope = ClusterLifecyclePlanScope(
@@ -126,7 +133,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
     }
 
     func requireSecretPolicies(_ preview: Preview, permitsSecretDelivery: Bool) throws {
-        for request in preview.requests {
+        for request in preview.requests where request.targetNodeUUID != preview.authority.controlNodeUUID {
             guard let target = try DaemonClusterSecretDelivery.target(for: request) else { continue }
             guard permitsSecretDelivery, let secretDelivery else {
                 throw HostwrightDiagnostic(code: .secretDenied, message: "Secret delivery requires an authorized confirmed assignment.")
@@ -516,7 +523,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
         commitment: ClusterPlanCommitment, expectedClusterSHA256: String, clusterUUID: UUID, membershipEpoch: Int64,
         authoritySHA256: String, authorityGeneration: Int64, delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil,
-        includesControl: Bool = false
+        includesControl: Bool = false, runtimeProvider: RuntimeProviderSelection? = nil
     ) throws -> Preview {
         try commitment.requireConfirmation(expectedClusterSHA256)
         guard let authority = try repository.controlAuthority(), authority.clusterUUID == clusterUUID,
@@ -525,18 +532,20 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         return try restore(offers: offers, operationUUID: operationUUID, timeoutSeconds: timeoutSeconds,
                            parallelism: parallelism, nodePlans: commitment.nodePlans,
                            expectedClusterSHA256: expectedClusterSHA256, authority: authority, delegatedImageTrust: delegatedImageTrust,
-                           includesControl: includesControl)
+                           includesControl: includesControl, runtimeProvider: runtimeProvider)
     }
 
     func restore(
         offers: [UUID: ClusterAssignmentOffer], operationUUID: UUID, timeoutSeconds: Int, parallelism: Int,
         nodePlans: [ClusterNodePlanReference], expectedClusterSHA256: String, authority: ClusterWorkerRemovalAuthority,
-        delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [], includesControl: Bool = false
+        delegatedImageTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [],
+        includesControl: Bool = false, runtimeProvider: RuntimeProviderSelection? = nil
     ) throws -> Preview {
         let (requests, graph, _) = try prepare(
             offers: offers, operationUUID: operationUUID, command: .up,
             timeoutSeconds: timeoutSeconds, parallelism: parallelism, authority: authority,
-            restoredTrust: delegatedImageTrust ?? [:], externallyVerified: externallyVerified, includesControl: includesControl
+            restoredTrust: delegatedImageTrust ?? [:], externallyVerified: externallyVerified, includesControl: includesControl,
+            runtimeProvider: runtimeProvider
         )
         let edges = graph.dependencies.filter { $0.dependent.nodeUUID != $0.prerequisite.nodeUUID }
         let commitment = try ClusterPlanCommitment(nodePlans: nodePlans, crossNodeDependencyEdges: Array(edges))
@@ -633,7 +642,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         timeoutSeconds: Int, parallelism: Int, authority: ClusterWorkerRemovalAuthority,
         restoredTrust: [String: ClusterDelegatedImageTrustBundle]? = nil, externallyVerified: Set<UUID> = [],
         includesControl: Bool = false,
-        isolatedSource: (node: UUID, generation: Int64)? = nil
+        isolatedSource: (node: UUID, generation: Int64)? = nil, runtimeProvider: RuntimeProviderSelection? = nil
     ) throws -> ([ClusterWorkerPlanSliceRequest], ClusterReplicaActionGraph, HostwrightManifest) {
         guard (1...ClusterPlanCommitment.maximumNodes).contains(offers.count),
               let first = offers.values.first,
@@ -694,7 +703,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
             return try ClusterWorkerPlanSliceRequest(
                 targetNodeUUID: node, operationUUID: operationUUID, offer: offer, command: command,
                 timeoutSeconds: timeoutSeconds, parallelism: parallelism, assignmentGenerations: generations, imageTrust: delegated[node.uuidString.lowercased()],
-                endpointSlice: endpointServices.isEmpty ? nil : .init(projectUUID: graph.projectUUID, nodeUUID: node, services: endpointServices)
+                endpointSlice: endpointServices.isEmpty ? nil : .init(projectUUID: graph.projectUUID, nodeUUID: node, services: endpointServices),
+                runtimeProvider: runtimeProvider
             )
         }
         return (slices, graph, manifest)

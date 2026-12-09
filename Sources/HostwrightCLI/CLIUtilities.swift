@@ -232,26 +232,6 @@ func hostwrightReadManifestText(path: String, environment: CLIEnvironment) throw
     }
 }
 
-func hostwrightReadBoundedManifestText(
-    path: String,
-    maximumBytes: Int,
-    environment: CLIEnvironment
-) throws -> String {
-    do {
-        return try environment.readBoundedTextFile(path, maximumBytes)
-    } catch let error as ManifestParseError {
-        throw error
-    } catch {
-        throw ManifestParseError.failed([
-            ManifestIssue(
-                code: .manifestFileIOFailed,
-                message: "Manifest file could not be read safely.",
-                path: "$"
-            ),
-        ])
-    }
-}
-
 func hostwrightReadLocalText(path: String, role: String, environment: CLIEnvironment) throws -> String {
     do {
         return try environment.readTextFile(path)

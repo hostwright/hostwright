@@ -99,13 +99,10 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             let assignment = try journal.requireControlAssignment(binding: binding, operation: operation, authority: authority,
                                                                    forRolloutBudget: forRolloutBudget)
             let (group, plan) = try readinessPlan(assignment)
-            let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
-            guard plan.command == .up, scope.down == nil, scope.supersededStop == nil else {
-                throw ClusterAssignmentStateError.invalidBinding
-            }
+            let retained = try retainedControlEvidence(plan: plan, assignment: assignment, journal: journal, authority: authority)
             let facts = ClusterDependencyFactRepository(store: store)
             let rollouts = ClusterDisruptionPermitRepository(store: store)
-            return try await collectNative(targets, assignment: assignment, group: group, currentPlan: plan, retained: nil,
+            return try await collectNative(targets, assignment: assignment, group: group, currentPlan: plan, retained: retained,
                 allowRecordingInventory: allowRecordingInventory, promotion: { target in
                     try rollouts.promotedControlCandidate(for: target, operation: operation, authority: authority, now: Date())
                 }, record: { target, observation, observedAt in
@@ -192,7 +189,8 @@ package struct ClusterAssignedReadinessCollection: Sendable {
         record: (ClusterDependencyTarget, Observation, Date) throws -> ClusterDependencyFact
     ) async throws -> [ClusterDependencyFact] {
         let binding = assignment.binding
-        let controlFences = [binding.fencingToken, controlPredecessorFence].compactMap { $0?.uuidString.lowercased() }
+        let controlFences = [binding.fencingToken, controlPredecessorFence, retained?.plan.clusterScope?.fencingToken]
+            .compactMap { $0?.uuidString.lowercased() }
         let plan = retained?.plan ?? currentPlan
         let evidenceGroup = retained?.group ?? group
         let placements = try JSONDecoder().decode(
@@ -287,52 +285,6 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             facts.append(try record(target, observation, observation.recheckedAt ?? observedAt))
         }
         return facts
-    }
-
-    private struct RetainedEvidence {
-        let group: OperationGroupRecord
-        let plan: LifecyclePlan
-        let ownedPlacements: [UUID?: [LifecyclePlanNode]]
-
-        func matches(_ owner: OwnershipRecord) -> Bool {
-            guard let placement = owner.clusterPlacement else { return false }
-            return ownedPlacements[placement.placementID, default: []].contains { node in
-                node.clusterPlacement == placement && node.resourceUUID == owner.resourceUUID &&
-                    node.resourceIdentifier == owner.resourceIdentifier && node.resourceGeneration == owner.resourceGeneration &&
-                    node.fencingToken == owner.fencingToken
-            }
-        }
-    }
-
-    private func retainedReadinessEvidence(
-        currentPlan: LifecyclePlan, group: OperationGroupRecord, assignment: ClusterAcceptedAssignment,
-        journal: ClusterWorkerAssignmentJournal, authority: ClusterWorkerAssignmentAuthority
-    ) throws -> RetainedEvidence? {
-        guard currentPlan.clusterScope?.supersededStop != nil else { return nil }
-        guard currentPlan.command == .stop, group.groupKind == "lifecycle-v1", group.plannedActionType == "stop", group.status == .succeeded,
-              group.checkpoint == "verified", group.lockOwner == nil, group.lockExpiresAt == nil else {
-            throw ClusterAssignmentStateError.staleAssignment
-        }
-        let source = try journal.verifiedStopOwnershipSource(assignment, authority: authority)
-        guard let up = try store.operationGroups.latest(groupIdempotencyKey: source.binding.nodePlanSHA256),
-              up.groupKind == "lifecycle-v1", up.plannedActionType == "up", up.status == .succeeded,
-              up.checkpoint == "verified", up.lockOwner == nil, up.lockExpiresAt == nil,
-              up.operationID == source.clusterOperationUUID.uuidString.lowercased(), up.planHash == source.binding.nodePlanSHA256,
-              up.fencingToken == source.binding.fencingToken.uuidString.lowercased() else {
-            throw ClusterAssignmentStateError.staleAssignment
-        }
-        let plan = try LifecyclePersistedIntentCodec.decode(up.intentJSONRedacted)
-        guard plan.command == .up else { throw ClusterAssignmentStateError.invalidBinding }
-        _ = try ClusterAssignedLifecycleAuthority(assignment: source, session: authority, store: store, plan: plan)
-        let original = try ClusterSupersededStopPlan.placementMap(source.inputs, project: source.binding.projectUUID)
-        let replacement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: assignment.binding.projectUUID)
-        let retained = Set(original.replicas).intersection(replacement.replicas).filter { $0.nodeUUID == assignment.nodeUUID }
-        let placements = Set(retained.map { $0.placementID(projectUUID: assignment.binding.projectUUID) })
-        let nodes = plan.nodes.filter { node in
-            (node.action == .create || node.action == .start) &&
-                node.clusterPlacement.map { placements.contains($0.placementID.uuidString.lowercased()) } == true
-        }
-        return RetainedEvidence(group: up, plan: plan, ownedPlacements: Dictionary(grouping: nodes) { $0.clusterPlacement?.placementID })
     }
 
     private struct Observation {
@@ -482,16 +434,18 @@ extension ClusterAssignedReadinessCollection {
             controlNodeUUID: authority.controlNodeUUID, clusterOperationUUID: selected.operation)
         let (group, plan) = try verifiedReplicaPlan(assignment)
         let scope = try ClusterAssignedLifecycleAuthority.requireScope(plan, assignment: assignment)
-        guard scope.supersededStop == nil else { throw ClusterAssignmentStateError.invalidBinding }
+        let retained = try expected.operationKind == "up"
+            ? retainedControlEvidence(plan: plan, assignment: assignment, journal: journal, authority: authority) : nil
+        guard scope.supersededStop == nil || retained != nil else { throw ClusterAssignmentStateError.invalidBinding }
         let predecessorFence: UUID?
         switch (expected.operationKind, plan.command, scope.down) {
-        case ("up", .up, nil): predecessorFence = nil
+        case ("up", _, nil): predecessorFence = nil
         case ("start", .start, nil):
             guard scope.start?.assignmentUUID == binding.assignmentUUID else { throw ClusterAssignmentStateError.invalidBinding }
             predecessorFence = nil
         case ("down", .down, let down?), ("stop", .stop, let down?):
             guard down.assignmentUUID == binding.assignmentUUID,
-                  let running = try journal.stoppedPredecessorForStatus(project: binding.projectUUID, operation: selected.operation, authority: authority),
+                  let running = try journal.stoppedPredecessorForStatus(project: binding.projectUUID, operation: assignment.clusterOperationUUID, authority: authority),
                   running.operationUUID == down.previousOperationUUID,
                   let prior = running.assignments[authority.controlNodeUUID], prior.assignmentUUID == down.previousAssignmentUUID else {
                 throw ClusterAssignmentStateError.staleAssignment
@@ -500,9 +454,10 @@ extension ClusterAssignedReadinessCollection {
         default: throw ClusterAssignmentStateError.invalidBinding
         }
         let rollouts = ClusterDisruptionPermitRepository(store: store)
-        let observations = try await observeNativeReplicas(targets, assignment: assignment, plan: plan, groupID: group.id, retained: nil,
-                                                            predecessorFence: predecessorFence, runsReadinessProbes: runsReadinessProbes) { target in
-            try rollouts.promotedControlCandidate(for: target, operation: selected.operation, authority: authority, now: Date())
+        let observations = try await observeNativeReplicas(targets, assignment: assignment, plan: retained?.plan ?? plan,
+            groupID: retained?.group.id ?? group.id, retained: retained, predecessorFence: predecessorFence,
+            runsReadinessProbes: runsReadinessProbes) { target in
+            try retained == nil ? rollouts.promotedControlCandidate(for: target, operation: selected.operation, authority: authority, now: Date()) : nil
         }
         try authorize()
         guard try journal.projectStatus(project: binding.projectUUID, authority: authority) == expected else {

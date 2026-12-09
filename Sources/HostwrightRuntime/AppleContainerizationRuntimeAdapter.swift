@@ -65,8 +65,14 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
     }
 
     public func observe(desiredState: DesiredRuntimeState) async throws -> ObservedRuntimeState {
+        try await observe(desiredState: desiredState, fromAuthoritativeInventory: inventory())
+    }
+
+    package func observe(
+        desiredState: DesiredRuntimeState, fromAuthoritativeInventory inventory: RuntimeInventory
+    ) async throws -> ObservedRuntimeState {
+        guard inventory.authority == .appleContainerizationRuntimeList else { throw RuntimeInventoryError.invalidAuthority }
         let snapshot = try await capabilitySnapshot()
-        let inventory = try await self.inventory()
         return ObservedRuntimeState(
             projectName: desiredState.projectName,
             services: try observedServices(inventory, desiredState: desiredState),

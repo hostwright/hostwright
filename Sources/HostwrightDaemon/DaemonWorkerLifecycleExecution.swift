@@ -38,7 +38,8 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             result = try await ClusterWorkerSupersededStop(store: store, environment: environment).execute(
                 offer, operation: request.operationUUID, predecessor: stop.predecessor, previousOperation: stop.previousOperationUUID,
                 timeoutSeconds: request.timeoutSeconds, confirmation: confirmation, authority: authority,
-                retainsLocalPlacements: stop.retainsLocalPlacements == true, requireLiveSession: requireLiveSession
+                retainsLocalPlacements: stop.retainsLocalPlacements == true, retiresLocalPlacements: stop.retiresLocalPlacements == true,
+                requireLiveSession: requireLiveSession
             )
         } else {
             result = try await executeOrdinary(request, options: options, confirmation: confirmation,

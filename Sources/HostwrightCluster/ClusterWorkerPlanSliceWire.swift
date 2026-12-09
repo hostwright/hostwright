@@ -2,6 +2,7 @@ import Foundation
 import HostwrightControlPlane
 import HostwrightCore
 import HostwrightObservability
+import HostwrightRuntime
 import HostwrightState
 
 package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
@@ -25,11 +26,14 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         package let predecessor: ClusterAssignmentBinding
         package let previousOperationUUID: UUID
         package let retainsLocalPlacements: Bool?
+        package let retiresLocalPlacements: Bool?
 
-        package init(predecessor: ClusterAssignmentBinding, previousOperationUUID: UUID, retainsLocalPlacements: Bool = false) {
+        package init(predecessor: ClusterAssignmentBinding, previousOperationUUID: UUID, retainsLocalPlacements: Bool = false,
+                     retiresLocalPlacements: Bool = false) {
             self.predecessor = predecessor
             self.previousOperationUUID = previousOperationUUID
             self.retainsLocalPlacements = retainsLocalPlacements ? true : nil
+            self.retiresLocalPlacements = retiresLocalPlacements ? true : nil
         }
     }
 
@@ -77,6 +81,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
     package let removal: Removal?
     package let start: Start?
     package let endpointSlice: ClusterServiceEndpointSlice?
+    package let runtimeProvider: RuntimeProviderSelection?
     private let generations: [Generation]
 
     package init(
@@ -85,7 +90,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         parallelism: Int, assignmentGenerations: [UUID: Int64], controlRelease: String = HostwrightIdentity.version, down: Down? = nil,
         imageTrust: ClusterDelegatedImageTrustBundle? = nil,
         supersededStop: SupersededStop? = nil, removal: Removal? = nil, start: Start? = nil,
-        endpointSlice: ClusterServiceEndpointSlice? = nil
+        endpointSlice: ClusterServiceEndpointSlice? = nil, runtimeProvider: RuntimeProviderSelection? = nil
     ) throws {
         self.requestUUID = requestUUID
         self.targetNodeUUID = targetNodeUUID
@@ -102,6 +107,7 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         self.removal = removal
         self.start = start
         self.endpointSlice = endpointSlice
+        self.runtimeProvider = runtimeProvider
         generations = assignmentGenerations.map { Generation(nodeUUID: $0.key, generation: $0.value) }
             .sorted { $0.nodeUUID.uuidString < $1.nodeUUID.uuidString }
         try validate()
@@ -132,12 +138,20 @@ package struct ClusterWorkerPlanSliceRequest: Codable, Equatable, Sendable {
         guard validTeardown, (command == .remove) == (removal != nil), (command == .start) == (start != nil) else {
             throw ClusterEnrolledLinkError.invalidHandshake
         }
+        if let runtimeProvider {
+            guard command == .up, offer != nil, runtimeProvider.explicitProviderID != nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+        }
         if let stop = supersededStop {
             let previous = stop.predecessor
-            guard stop.retainsLocalPlacements != false, let offer, offer.projectUUID == previous.projectUUID, offer.generation > previous.generation,
+            guard stop.retainsLocalPlacements != false, stop.retiresLocalPlacements != false,
+                  stop.retainsLocalPlacements == nil || stop.retiresLocalPlacements == nil,
+                  let offer, offer.projectUUID == previous.projectUUID, offer.generation > previous.generation,
                   offer.assignmentUUID != previous.assignmentUUID, offer.fencingToken != previous.fencingToken,
                   operationUUID != stop.previousOperationUUID, parallelism == 1, generations.count == 1,
-                  offer.inputs.manifestSHA256 == previous.manifestSHA256, offer.inputs.placementMapSHA256 != previous.placementMapSHA256
+                  (offer.inputs.manifestSHA256 != previous.manifestSHA256) == (stop.retiresLocalPlacements == true),
+                  offer.inputs.placementMapSHA256 != previous.placementMapSHA256
             else { throw ClusterEnrolledLinkError.invalidHandshake }
         }
         if let imageTrust {

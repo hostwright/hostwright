@@ -17,7 +17,7 @@ package struct ClusterWorkerSupersededStop: Sendable {
 
     package func preview(
         _ offer: ClusterAssignmentOffer, operation: UUID, predecessor: ClusterAssignmentBinding, previousOperation: UUID,
-        timeoutSeconds: Int, authority: ClusterWorkerAssignmentAuthority, retainsLocalPlacements: Bool = false
+        timeoutSeconds: Int, authority: ClusterWorkerAssignmentAuthority, retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool = false
     ) async throws -> LifecyclePlan {
         guard try hostwrightStateStoreConfiguration(explicitPath: nil, environment: environment).databasePath == store.path,
               let source = try journal.current(project: predecessor.projectUUID),
@@ -25,6 +25,18 @@ package struct ClusterWorkerSupersededStop: Sendable {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let ownerSource = try journal.verifiedStopOwnershipSource(source, authority: authority)
+        try journal.requireCurrent(source, authority: authority)
+        let input = try journal.preview(offer, operationUUID: operation, authority: authority) { $0 }
+        let plan = try await compile(source: source, replacement: input, ownerSource: ownerSource, timeoutSeconds: timeoutSeconds,
+            retainsLocalPlacements: retainsLocalPlacements, retiresLocalPlacements: retiresLocalPlacements)
+        try journal.requireCurrent(source, authority: authority)
+        return plan
+    }
+
+    func compile(
+        source: ClusterAcceptedAssignment, replacement: ClusterAssignmentPlanningInput, ownerSource: ClusterAcceptedAssignment,
+        timeoutSeconds: Int, retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool
+    ) async throws -> LifecyclePlan {
         let owned = ownerSource.binding
         guard let group = try store.operationGroups.latest(groupIdempotencyKey: owned.nodePlanSHA256),
               group.groupKind == "lifecycle-v1", group.plannedActionType == "up", group.status == .succeeded, group.checkpoint == "verified",
@@ -33,26 +45,28 @@ package struct ClusterWorkerSupersededStop: Sendable {
               group.fencingToken == owned.fencingToken.uuidString.lowercased() else {
             throw ClusterAssignmentStateError.staleAssignment
         }
-        try journal.requireCurrent(source, authority: authority)
-        let input = try journal.preview(offer, operationUUID: operation, authority: authority) { $0 }
         let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
         let capability = try await runtime.capabilitySnapshot()
         let inventory = try await ClusterWorkerStopEffects.inventory(from: runtime, expectedCapabilitySHA256: capability.canonicalSHA256,
-                                                                      retainsLocalPlacements: retainsLocalPlacements)
-        let owners = try store.ownership.clusterContainers(projectUUID: predecessor.projectUUID, nodeUUID: source.nodeUUID)
+                                                                      retainsLocalPlacements: retainsLocalPlacements || retiresLocalPlacements)
+        let owners = try store.ownership.clusterContainers(projectUUID: source.binding.projectUUID, nodeUUID: source.nodeUUID)
         let plan = try ClusterSupersededStopPlan.compile(
-            source: source, replacement: input, ownerSource: ownerSource, sourcePlan: LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted),
+            source: source, replacement: replacement, ownerSource: ownerSource, sourcePlan: LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted),
             owners: owners, inventory: inventory, capability: capability, timeoutSeconds: timeoutSeconds,
-            retainsLocalPlacements: retainsLocalPlacements
+            retainsLocalPlacements: retainsLocalPlacements, retiresLocalPlacements: retiresLocalPlacements
         )
-        try journal.requireCurrent(source, authority: authority)
+        if retiresLocalPlacements {
+            for node in plan.nodes where node.action == .stop {
+                try ClusterWorkerStopEffects.requireRetirementDependentsReleased(node, project: plan.projectResourceUUID, store: store)
+            }
+        }
         return plan
     }
 
     package func execute(
         _ offer: ClusterAssignmentOffer, operation: UUID, predecessor: ClusterAssignmentBinding, previousOperation: UUID,
         timeoutSeconds: Int, confirmation: String, authority: ClusterWorkerAssignmentAuthority,
-        retainsLocalPlacements: Bool = false,
+        retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool = false,
         requireLiveSession: @escaping @Sendable () throws -> Void
     ) async throws -> LifecycleSagaExecutionResult {
         let inherited = RuntimeActivationAuthority.validator
@@ -71,26 +85,29 @@ package struct ClusterWorkerSupersededStop: Sendable {
             plan = try LifecyclePersistedIntentCodec.decode(saved.intentJSONRedacted)
         } else {
             plan = try await preview(offer, operation: operation, predecessor: predecessor, previousOperation: previousOperation,
-                                     timeoutSeconds: timeoutSeconds, authority: authority, retainsLocalPlacements: retainsLocalPlacements)
+                                     timeoutSeconds: timeoutSeconds, authority: authority, retainsLocalPlacements: retainsLocalPlacements,
+                                     retiresLocalPlacements: retiresLocalPlacements)
         }
         guard plan.planSHA256 == confirmation, let scope = plan.clusterScope, scope.operationUUID == operation,
               let stop = scope.supersededStop, stop.assignmentUUID == offer.assignmentUUID,
               stop.predecessor == predecessor.assignmentUUID, stop.predecessorOperation == previousOperation,
               stop.predecessorFence == predecessor.fencingToken, (stop.retainsLocalPlacements == true) == retainsLocalPlacements,
+              (stop.retiresLocalPlacements == true) == retiresLocalPlacements,
               plan.nodes.allSatisfy({ $0.timeoutSeconds == timeoutSeconds }) else {
             throw ClusterPlanCommitmentError.confirmationMismatch
         }
         let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
         _ = try journal.acceptSupersededStop(
             binding, replacing: predecessor, previousOperation: previousOperation, inputs: offer.inputs,
-            operationUUID: operation, authority: authority, intent: intent, requireLiveSession: validate
+            operationUUID: operation, authority: authority, intent: intent, retiresLocalPlacements: retiresLocalPlacements, requireLiveSession: validate
         )
         guard let assignment = try journal.current(project: offer.projectUUID), assignment.binding == binding else {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let source = try journal.predecessorForSupersededStop(successor: assignment, authority: authority)
         let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
-        let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment, source: source) {
+        let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment, source: source,
+                                                secretStorage: environment.clusterWorkerSecretStorage, retireControlOwnership: nil) {
             try validate()
             try journal.requireCurrent(assignment, authority: authority)
         }
@@ -100,7 +117,8 @@ package struct ClusterWorkerSupersededStop: Sendable {
         )
         if result.status == .alreadySucceeded {
             try await journal.withCurrent(binding, operationUUID: operation, authority: authority) { _ in
-                try await effects.verifyStopped(plan)
+                if retiresLocalPlacements { try await effects.verifyRetired(plan) }
+                else { try await effects.verifyStopped(plan) }
             }
         }
         try validate()

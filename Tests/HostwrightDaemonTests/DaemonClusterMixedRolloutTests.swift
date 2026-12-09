@@ -14,7 +14,7 @@ import XCTest
 
 final class DaemonClusterMixedRolloutTests: XCTestCase {
     func testTwoConfirmedWavesAcrossControllerAndEnrolledWorker() async throws {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hwmix-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("hwmix-\(UUID().uuidString.prefix(8))", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
         let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
@@ -198,6 +198,130 @@ final class DaemonClusterMixedRolloutTests: XCTestCase {
         }
     }
 
+    func testMixedScaleDownResumesLostControllerDeleteWithoutRetiringWorker() async throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent("hwr-\(UUID().uuidString.prefix(8))", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let workerStore = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try store.migrate()
+        try workerStore.migrate()
+        let worker = try MeasuredWorkerLink(controlStore: store)
+        let authority = worker.authority
+        let workerAuthority = try worker.installMembership(in: workerStore)
+        let control = authority.controlNodeUUID
+        let roster = ClusterNodeRepository(store: store)
+        _ = try await worker.ingestMeasurement(from: workerStore, into: roster, pressureProbe: NominalWorkerPressure())
+        try ClusterControlCapacitySampler(store: store).sample()
+        let project = try XCTUnwrap(UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-mixed-rollout")))
+        let operation = UUID()
+        let source = try ManifestValidator.validated("""
+            version: 3
+            project: mixed-rollout
+            services:
+              web:
+                image: local/web:v1
+                replicas: 2
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+            """)
+        var desired = source
+        desired.services[0].replicas = 1
+        let canonical = try ManifestCanonicalEncoder.encode(desired)
+        let path = root.appendingPathComponent("hostwright.yaml")
+        try canonical.write(to: path, atomically: true, encoding: .utf8)
+        let placements = [worker.workerID, control].enumerated().map {
+            ClusterReplicaPlacement(serviceName: "web", replicaIndex: $0.offset, nodeUUID: $0.element, epoch: 1)
+        }
+        let map = ClusterPlacementMap(projectUUID: project, replicas: placements)
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(source),
+            canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(map), as: UTF8.self))
+        let local = try await seed(store: store, directory: root.appendingPathComponent("c"), source: source, map: map, inputs: inputs,
+            replica: placements[1], operation: operation, authority: authority, retirementOnly: true)
+        let remote = try await seed(store: workerStore, directory: root.appendingPathComponent("w"), source: source, map: map, inputs: inputs,
+            replica: placements[0], operation: operation, authority: authority)
+        _ = try ClusterWorkerAssignmentJournal(store: workerStore).accept(remote.binding, inputs: inputs, operationUUID: operation,
+            authority: workerAuthority)
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let code = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "mixed-retirement-fixture",
+            codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        let actor = LocalSubject(identifier: "operator", userID: 501, codeIdentityHash: code.codeDirectoryHash)
+        try store.controlIdentities.bootstrap(.init(subjectID: actor.identifier, userID: actor.userID, codeIdentity: code,
+            declaredBySubjectID: actor.identifier, declaredAt: timestamp, updatedAt: timestamp))
+        try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: actor.identifier, timestamp: timestamp)
+        let pins = try Dictionary(uniqueKeysWithValues: [control, worker.workerID].map { node in
+            let row = try XCTUnwrap(roster.load(nameOrUUID: node.uuidString))
+            return (node, ClusterNodeRepository.PlacementPin(name: row.name, metadataDigest: try XCTUnwrap(row.placementMetadataDigest()),
+                report: try XCTUnwrap(row.capacity)))
+        })
+        let journal = ClusterInitialUpJournal(store: store)
+        _ = try journal.begin(operation: operation, project: project, planSHA256: authority.authoritySHA256, inputs: inputs,
+            options: .init(authority: authority, subject: actor.identifier, timeoutSeconds: 30, parallelism: 1, controlManifestPath: path.path),
+            assignments: [control: local.binding, worker.workerID: remote.binding], placementPins: pins, authority: authority)
+        for node in [control, worker.workerID] {
+            try journal.record(operation: operation, project: project, node: node, outcome: .init(status: .executed), authority: authority)
+        }
+        let workerExecution = DaemonWorkerLifecycleExecution(store: workerStore, environment: remote.environment)
+        let auditKey = InMemoryAuditSigningKeyStore()
+        try await worker.withTransport(workerStore: workerStore, planSlice: { request, _ in
+            let stop = try XCTUnwrap(request.supersededStop)
+            return try await ClusterWorkerSupersededStop(store: workerStore, environment: remote.environment).preview(
+                XCTUnwrap(request.offer), operation: request.operationUUID, predecessor: stop.predecessor,
+                previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: workerAuthority,
+                retiresLocalPlacements: true).planSHA256
+        }, executeSlice: { request, digest, _, requireLive in
+            try await workerExecution.execute(request, confirmation: digest, options: .init(command: .stop, dryRun: false), authority: workerAuthority,
+                requireLiveSession: requireLive)
+        }, workerExecutionAudit: TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())) { session, _, _, _ in
+            let links = DaemonClusterControlLinks()
+            let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: worker.workerID, address: "127.0.0.1:4431",
+                serverSHA256: session.worker.certificateSHA256), authority: authority, session: session)
+            try links.register(link, repository: ClusterWorkerRemovalRepository(store: store))
+            defer { links.discard(link) }
+            func run(_ phase: [String], state: SQLiteStateStore) async throws -> CLIRunResult {
+                let arguments = ["up", path.path, "--cluster", "--json"] + phase
+                guard case .lifecycle(let options) = try CLICommand.parse(arguments: arguments) else {
+                    throw ClusterAssignmentStateError.invalidBinding
+                }
+                let route = try CLIControlRoute.classify(arguments: arguments).withAuthorizationScope(
+                    .init(projectIdentifier: project.uuidString.lowercased(), resourceIdentifier: nil))
+                let request = ControlRequestEnvelope(requestID: UUID().uuidString, operation: route.operation,
+                    timeoutMilliseconds: 30_000, body: route.requestBody())
+                let auth = DaemonClusterInitialUpAuthorization(store: state, rbac: RBACAuthorizationEngine(repository: state.rbac),
+                    admission: AdmissionPolicyEngine(repository: state.admission))
+                return try await DaemonClusterLifecycleCommand(store: state, links: links, authorization: auth,
+                    controlEnvironment: { _ in local.environment }, auditRecorder: TamperEvidentAuditTrail(store: state, keyStore: auditKey))
+                    .run(options, text: canonical, subject: actor.identifier, caller: .init(request: request, actor: actor))
+            }
+            let preview = try await run(["--dry-run"], state: store)
+            XCTAssertEqual(preview.exitCode, 0)
+            let output = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(preview.standardOutput.utf8)) as? [String: Any])
+            let confirmation = try XCTUnwrap(output["clusterPlanSHA256"] as? String)
+            let lost = try await run(["--confirm-plan", confirmation], state: store)
+            XCTAssertEqual(lost.exitCode, CLIExitCode.partialFailure.rawValue, lost.standardOutput + lost.standardError)
+            let firstDeletes = await local.probe.deletes()
+            XCTAssertEqual(firstDeletes, [local.predecessor])
+            XCTAssertEqual(try journal.load(project: project)?.operationUUID, operation)
+            let reopened = SQLiteStateStore(configuration: store.configuration)
+            for _ in 0..<2 {
+                let result = try await run(["--confirm-plan", confirmation], state: reopened)
+                XCTAssertEqual(result.exitCode, 0, result.standardOutput + result.standardError)
+            }
+            let current = try XCTUnwrap(ClusterInitialUpJournal(store: reopened).load(project: project))
+            XCTAssertEqual(Set(current.assignments.keys), [worker.workerID])
+            XCTAssertEqual(current.assignments[worker.workerID]?.generation, 2)
+            let deletes = await local.probe.deletes()
+            let workerStops = await remote.probe.stops()
+            XCTAssertEqual(deletes, [local.predecessor])
+            XCTAssertTrue(workerStops.isEmpty)
+            XCTAssertTrue(try reopened.ownership.clusterContainers(projectUUID: project, nodeUUID: control).isEmpty)
+            let runtime = try remote.environment.runtimeAdapterForProvider(.appleContainerization)
+            let inventory = try await runtime.inventory()
+            XCTAssertEqual(inventory.containers.map(\.runtimeID), [remote.predecessor.uuidString.lowercased()])
+        }
+    }
+
     private struct Node {
         let binding: ClusterAssignmentBinding
         let environment: CLIEnvironment
@@ -207,7 +331,7 @@ final class DaemonClusterMixedRolloutTests: XCTestCase {
 
     private func seed(
         store: SQLiteStateStore, directory: URL, source: HostwrightManifest, map: ClusterPlacementMap, inputs: ClusterAssignmentRecoveryInputs,
-        replica: ClusterReplicaPlacement, operation: UUID, authority: ClusterWorkerRemovalAuthority
+        replica: ClusterReplicaPlacement, operation: UUID, authority: ClusterWorkerRemovalAuthority, retirementOnly: Bool = false
     ) async throws -> Node {
         let project = map.projectUUID
         let projectID = "project-mixed-rollout"
@@ -263,12 +387,15 @@ final class DaemonClusterMixedRolloutTests: XCTestCase {
             runtimeDirectoryURL: directory.appendingPathComponent("runtime", isDirectory: true))
         let tag = try await planning.localImageEvidence(for: "local/web:v2")
         let locked = try await planning.localImageEvidence(for: "local/web@\(tag.descriptorDigest)")
-        let probe = RolloutNativeStopProbe(container: native, snapshot: capability, evidence: locked, tagEvidence: tag)
+        let probe = RolloutNativeStopProbe(container: native, snapshot: capability, evidence: locked, tagEvidence: tag, retirementOnly: retirementOnly)
         let transport = ContainerizationHelperClientTransport { frame, _, _, _ in try await probe.exchange(frame) }
         let launcher = ContainerizationHelperProcessLauncher { _ in throw ClusterAssignmentStateError.invalidAuthority }
         let adapter = AppleContainerizationRuntimeAdapter(client: .init(configuration: helperConfig, launcher: launcher, transport: transport))
         var environment = CLIEnvironment.live
         environment.runtimeAdapterForProvider = { _ in adapter }
+        environment.localPathResolution = { _ in
+            try HostwrightLocalPathResolver.resolve(explicitStateDatabasePath: store.path, homeDirectory: directory.path, environment: [:])
+        }
         return .init(binding: binding, environment: environment, probe: probe, predecessor: instance)
     }
 }

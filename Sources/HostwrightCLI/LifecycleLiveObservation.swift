@@ -35,6 +35,9 @@ extension LifecycleLiveEffects {
                 return .noEffect(LifecycleNodeVerification(observationSHA256: nil, summaryRedacted: summary))
             }
             var desired = await state.desiredStateSnapshot()
+            let nativeTeardown = context.direction == .forward && context.plan.clusterScope?.down != nil
+                ? adapter as? AppleContainerizationRuntimeAdapter : nil
+            let teardownInventory = try await nativeTeardown?.inventory()
             if node.action == .create {
                 let identity = await state.identity(
                     for: node,
@@ -81,8 +84,15 @@ extension LifecycleLiveEffects {
                     desired, node: node, context: context
                 )
             }
-            let inventory = try await adapter.inventory()
-            let observed = try await adapter.observe(desiredState: desired)
+            let inventory: RuntimeInventory
+            let observed: ObservedRuntimeState
+            if let nativeTeardown, let teardownInventory {
+                inventory = teardownInventory
+                observed = try await nativeTeardown.observe(desiredState: desired, fromAuthoritativeInventory: inventory)
+            } else {
+                inventory = try await adapter.inventory()
+                observed = try await adapter.observe(desiredState: desired)
+            }
             guard observed.adapterMetadata?.providerID == context.plan.providerID,
                   observed.capabilitySHA256 == context.plan.capabilitySHA256 else {
                 return .ambiguous(
@@ -329,7 +339,8 @@ extension LifecycleLiveEffects {
             resourceUUID: node.resourceUUID,
             resourceIdentifier: node.resourceIdentifier
         ) else { return desired }
-        let records = try store.ownership.loadAll().filter {
+        let ownershipRecords = try store.ownership.loadAll()
+        let records = ownershipRecords.filter {
             ($0.resourceUUID == node.resourceUUID || $0.resourceIdentifier == node.resourceIdentifier) &&
                 RuntimeProviderBinding.stableID(for: $0.runtimeAdapter) == context.plan.providerID
         }
@@ -368,42 +379,85 @@ extension LifecycleLiveEffects {
         }
         let authority = try OwnershipAuthorityMetadata.decode(from: current.metadataJSONRedacted)
         try authority?.validate(for: current)
-        if current.fencingToken == binding.currentFencingToken,
-           current.fencingToken != context.fencingToken {
-            return desired
+        let targetHint: RuntimeOwnedResourceHint
+        if current.fencingToken == binding.currentFencingToken, current.fencingToken != context.fencingToken {
+            targetHint = hint
+        } else {
+            guard current.fencingToken == context.fencingToken,
+                  let authority,
+                  authority.controllerID == OwnershipAuthorityRecord.lifecycleController,
+                  authority.operationGroupID == group.id,
+                  authority.leaseOwner == owner,
+                  authority.leaseExpiresAt == expiry,
+                  ((node.action == .delete || node.action == .retire) &&
+                      authority.deletionTimestamp != nil && Set(authority.finalizers.map(\.state)) == [.releasing]) ||
+                    (node.action != .delete && node.action != .retire &&
+                        authority.deletionTimestamp == nil && Set(authority.finalizers.map(\.state)) == [.active]) else {
+                throw StateStoreError.invalidRecord(
+                    "SDK postcondition observation requires the exact bound lifecycle mutation authority."
+                )
+            }
+            if binding.currentFencingToken == context.fencingToken {
+                targetHint = hint
+            } else {
+                guard authority.handoffGeneration > 0 else {
+                    throw StateStoreError.invalidRecord("SDK observation fence handoff is not authenticated.")
+                }
+                targetHint = Self.observationHint(hint, ownership: binding.ownershipEvidence, fence: context.fencingToken)
+            }
         }
-        guard current.fencingToken == context.fencingToken,
-              let authority,
-              authority.controllerID == OwnershipAuthorityRecord.lifecycleController,
-              authority.operationGroupID == group.id,
-              authority.leaseOwner == owner,
-              authority.leaseExpiresAt == expiry,
-              ((node.action == .delete || node.action == .retire) &&
-                  authority.deletionTimestamp != nil && Set(authority.finalizers.map(\.state)) == [.releasing]) ||
-                (node.action != .delete && node.action != .retire &&
-                    authority.deletionTimestamp == nil && Set(authority.finalizers.map(\.state)) == [.active]) else {
-            throw StateStoreError.invalidRecord(
-                "SDK postcondition observation requires the exact bound lifecycle mutation authority."
-            )
-        }
-        guard binding.currentFencingToken != context.fencingToken else { return desired }
-        guard authority.handoffGeneration > 0 else {
-            throw StateStoreError.invalidRecord("SDK observation fence handoff is not authenticated.")
-        }
-        let authorized = RuntimeOwnedResourceHint(
-            resourceIdentifier: hint.resourceIdentifier, identity: hint.identity,
-            identityVersion: hint.identityVersion, ownership: hint.ownership,
-            authorizedAlternateOwnership: RuntimeInventoryOwnershipEvidence(
-                resourceUUID: node.resourceUUID, projectUUID: context.plan.projectResourceUUID,
-                resourceGeneration: node.resourceGeneration, projectGeneration: context.plan.projectGeneration,
-                providerID: context.plan.providerID, providerGeneration: context.plan.providerGeneration,
-                fencingToken: context.fencingToken
-            )
-        )
+
+        let siblingHints = try parallelTeardownHints(desired.ownedResourceHints, target: hint, records: ownershipRecords,
+            context: context, group: group)
         return DesiredRuntimeState(
-            projectName: desired.projectName, networks: desired.networks, services: desired.services,
-            ownedResourceHints: desired.ownedResourceHints.map { $0 == hint ? authorized : $0 }
+            projectName: desired.projectName,
+            networks: desired.networks,
+            services: desired.services,
+            ownedResourceHints: siblingHints.map { $0 == hint ? targetHint : $0 }
         )
+    }
+
+    private func parallelTeardownHints(
+        _ hints: [RuntimeOwnedResourceHint], target: RuntimeOwnedResourceHint, records: [OwnershipRecord],
+        context: LifecycleSagaContext, group: OperationGroupRecord
+    ) throws -> [RuntimeOwnedResourceHint] {
+        guard context.direction == .forward, let scope = context.plan.clusterScope, scope.down != nil,
+              let leaseExpiry = group.lockExpiresAt else { return hints }
+        let stops = Dictionary(grouping: context.plan.nodes.filter { $0.action == .stop }, by: \.resourceUUID)
+        let owners = Dictionary(grouping: records, by: \.resourceUUID)
+        let now = Date(timeIntervalSince1970: Double(nowMilliseconds()) / 1_000)
+        let formatter = ISO8601DateFormatter()
+        return try hints.map { hint in
+            guard hint != target, let expected = hint.ownership, expected.fencingToken != context.fencingToken,
+                  let nodes = stops[expected.resourceUUID], nodes.count == 1, let stop = nodes.first,
+                  let matching = owners[stop.resourceUUID], matching.count == 1, let current = matching.first,
+                  let placement = stop.clusterPlacement, placement.nodeUUID == scope.nodeUUID, current.clusterPlacement == placement,
+                  stop.resourceIdentifier == hint.resourceIdentifier, current.resourceIdentifier == hint.resourceIdentifier,
+                  current.projectID == context.plan.projectID, current.projectResourceUUID == expected.projectUUID,
+                  current.projectGeneration == expected.projectGeneration, current.resourceGeneration == expected.resourceGeneration,
+                  current.providerGeneration == expected.providerGeneration, current.identityVersion == hint.identityVersion,
+                  current.serviceName == hint.identity.serviceName, current.resourceType == "container", current.cleanupEligible,
+                  expected.providerID == context.plan.providerID, RuntimeProviderBinding.stableID(for: current.runtimeAdapter) == expected.providerID,
+                  current.fencingToken == context.fencingToken,
+                  let authority = try OwnershipAuthorityMetadata.decode(from: current.metadataJSONRedacted),
+                  authority.controllerID == OwnershipAuthorityRecord.lifecycleController, authority.operationGroupID == group.id,
+                  authority.leaseOwner == context.leaseOwner, let expiry = authority.leaseExpiresAt, expiry <= leaseExpiry,
+                  let expiresAt = formatter.date(from: expiry), expiresAt > now,
+                  authority.deletionTimestamp == nil, Set(authority.finalizers.map(\.state)) == [.active],
+                  authority.handoffGeneration > 0 else { return hint }
+            try authority.validate(for: current)
+            return Self.observationHint(hint, ownership: expected, fence: context.fencingToken)
+        }
+    }
+
+    private static func observationHint(
+        _ hint: RuntimeOwnedResourceHint, ownership: RuntimeInventoryOwnershipEvidence, fence: String
+    ) -> RuntimeOwnedResourceHint {
+        RuntimeOwnedResourceHint(resourceIdentifier: hint.resourceIdentifier, identity: hint.identity, identityVersion: hint.identityVersion,
+            ownership: ownership, authorizedAlternateOwnership: RuntimeInventoryOwnershipEvidence(
+                resourceUUID: ownership.resourceUUID, projectUUID: ownership.projectUUID, resourceGeneration: ownership.resourceGeneration,
+                projectGeneration: ownership.projectGeneration, providerID: ownership.providerID, providerGeneration: ownership.providerGeneration,
+                fencingToken: fence))
     }
 
     private func recoveredSpecialEvidence(

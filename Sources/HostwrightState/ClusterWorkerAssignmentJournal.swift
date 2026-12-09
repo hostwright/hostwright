@@ -107,13 +107,15 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
     package func acceptSupersededStop(
         _ binding: ClusterAssignmentBinding, replacing previous: ClusterAssignmentBinding, previousOperation: UUID,
         inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,
-        intent: OperationGroupRecord, requireLiveSession: () throws -> Void
+        intent: OperationGroupRecord, retiresLocalPlacements: Bool = false, requireLiveSession: () throws -> Void
     ) throws -> Admission {
         guard previous.projectUUID == binding.projectUUID, binding.generation > previous.generation,
               binding.assignmentUUID != previous.assignmentUUID, binding.fencingToken != previous.fencingToken,
-              binding.manifestSHA256 == previous.manifestSHA256, binding.placementMapSHA256 != previous.placementMapSHA256,
+              (binding.manifestSHA256 != previous.manifestSHA256) == retiresLocalPlacements,
+              binding.placementMapSHA256 != previous.placementMapSHA256,
               operationUUID != previousOperation else { throw ClusterAssignmentStateError.invalidBinding }
-        let stop = SupersededStop(predecessor: previous, operation: previousOperation, groupID: intent.id)
+        let stop = SupersededStop(predecessor: previous, operation: previousOperation, groupID: intent.id,
+                                  retiresLocalPlacements: retiresLocalPlacements ? true : nil)
         return try accept(binding, inputs: inputs, operationUUID: operationUUID, authority: authority, intent: intent,
                           predecessor: (previous, previousOperation), imageTrust: nil, stop: stop, requireLiveSession: requireLiveSession)
     }
@@ -122,6 +124,11 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         let predecessor: ClusterAssignmentBinding
         let operation: UUID
         let groupID: String
+        let retiresLocalPlacements: Bool?
+
+        func matchesManifest(_ before: ClusterAssignmentRecoveryInputs, _ after: ClusterAssignmentRecoveryInputs) -> Bool {
+            (before.canonicalManifest != after.canonicalManifest) == (retiresLocalPlacements == true)
+        }
 
         func encode() throws -> String {
             let encoder = JSONEncoder()
@@ -167,7 +174,7 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
                         guard current == predecessor.binding || current == binding,
                               let prior = try load(predecessor.binding, on: connection),
                               prior.clusterOperationUUID == predecessor.operation,
-                              stop == nil ? prior.inputs == inputs : prior.inputs.canonicalManifest == inputs.canonicalManifest else {
+                              stop?.matchesManifest(prior.inputs, inputs) ?? (prior.inputs == inputs) else {
                             throw ClusterAssignmentStateError.staleAssignment
                         }
                         try prior.requireStored(latest: current == predecessor.binding, on: connection)
@@ -418,20 +425,41 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         _ previous: ClusterAssignmentBinding, operationUUID: UUID, successor: ClusterAcceptedAssignment,
         authority: ClusterWorkerAssignmentAuthority, kind: ClusterInitialUpJournal.TeardownKind = .down
     ) throws -> ClusterAcceptedAssignment {
-        guard previous.projectUUID == successor.binding.projectUUID, previous.generation < Int64.max,
-              successor.binding.generation == previous.generation + 1 else { throw ClusterAssignmentStateError.invalidBinding }
-        return try store.withValidatedConnection(readOnly: true) { connection in
+        try store.withValidatedConnection(readOnly: true) { connection in
             try connection.transaction {
                 try authority.require(on: connection)
-                try successor.requireCurrent(on: connection)
-                guard let prior = try load(previous, on: connection), prior.clusterOperationUUID == operationUUID,
-                      prior.inputs == successor.inputs else { throw ClusterAssignmentStateError.staleAssignment }
-                try prior.requireStored(latest: false, on: connection)
-                guard try Self.predecessorIntents(for: successor, command: kind.rawValue, on: connection).count == 1,
-                      try Self.stopMarker(for: successor.binding, on: connection) == nil else { throw ClusterAssignmentStateError.staleAssignment }
-                return prior
+                return try downPredecessor(previous, operationUUID: operationUUID, successor: successor, kind: kind, on: connection)
             }
         }
+    }
+
+    package func endedAssignmentLineage(
+        _ previous: ClusterAssignmentBinding, operationUUID: UUID, successor: ClusterAcceptedAssignment,
+        authority: ClusterWorkerAssignmentAuthority, kind: ClusterInitialUpJournal.TeardownKind
+    ) throws -> [ClusterAcceptedAssignment] {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                try authority.require(on: connection)
+                let predecessor = try downPredecessor(previous, operationUUID: operationUUID, successor: successor, kind: kind, on: connection)
+                try Self.requireTeardownReceipt(successor.binding, operation: successor.clusterOperationUUID, kind: kind, on: connection)
+                return try verifiedStopLineage(from: predecessor, on: connection)
+            }
+        }
+    }
+
+    private func downPredecessor(
+        _ previous: ClusterAssignmentBinding, operationUUID: UUID, successor: ClusterAcceptedAssignment,
+        kind: ClusterInitialUpJournal.TeardownKind, on connection: SQLiteConnection
+    ) throws -> ClusterAcceptedAssignment {
+        guard previous.projectUUID == successor.binding.projectUUID, previous.generation < Int64.max,
+              successor.binding.generation == previous.generation + 1 else { throw ClusterAssignmentStateError.invalidBinding }
+        try successor.requireCurrent(on: connection)
+        guard let prior = try load(previous, on: connection), prior.clusterOperationUUID == operationUUID,
+              prior.inputs == successor.inputs else { throw ClusterAssignmentStateError.staleAssignment }
+        try prior.requireStored(latest: false, on: connection)
+        guard try Self.predecessorIntents(for: successor, command: kind.rawValue, on: connection).count == 1,
+              try Self.stopMarker(for: successor.binding, on: connection) == nil else { throw ClusterAssignmentStateError.staleAssignment }
+        return prior
     }
 
     package func predecessorForSupersededStop(
@@ -520,7 +548,7 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
               prior.binding.projectUUID == successor.binding.projectUUID,
               prior.binding.generation < successor.binding.generation,
               prior.binding.fencingToken != successor.binding.fencingToken,
-              prior.inputs.canonicalManifest == successor.inputs.canonicalManifest else {
+              stop.matchesManifest(prior.inputs, successor.inputs) else {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let intents = try Self.predecessorIntents(for: successor, command: "stop", on: connection)
@@ -534,6 +562,34 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
             "SELECT superseded_stop_plan_json FROM cluster_assignment_recovery_inputs WHERE assignment_uuid = ?",
             bindings: [.text(binding.assignmentUUID.uuidString.lowercased())]
         ).first?.first ?? nil
+    }
+
+    package func completeScaleDownOwnershipRetirement(
+        _ owner: OwnershipRecord, assignment: ClusterAcceptedAssignment, group: String, requireLiveSession: () throws -> Void
+    ) throws {
+        guard let placement = owner.clusterPlacement, placement.nodeUUID == assignment.nodeUUID,
+              owner.projectResourceUUID == assignment.binding.projectUUID.uuidString.lowercased() else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        try store.withValidatedConnection { connection in
+            try connection.transaction {
+                try assignment.requireCurrent(on: connection)
+                guard let encoded = try Self.stopMarker(for: assignment.binding, on: connection),
+                      let stop = try? JSONDecoder().decode(SupersededStop.self, from: Data(encoded.utf8)),
+                      stop.retiresLocalPlacements == true, stop.groupID == group,
+                      try ClusterOwnershipPlacement.containers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID, on: connection)
+                          .contains(owner) else { throw ClusterAssignmentStateError.staleAssignment }
+                try requireLiveSession()
+                try connection.run("""
+                    DELETE FROM ownership_records
+                    WHERE id = ? AND resource_uuid = ? AND fencing_token = ? AND node_uuid = ? AND placement_id = ? AND placement_epoch = ?
+                    """, bindings: [.text(owner.id), .text(owner.resourceUUID), .text(owner.fencingToken),
+                                     .text(placement.nodeUUID.uuidString.lowercased()), .text(placement.placementID.uuidString.lowercased()),
+                                     .int64(placement.epoch)])
+                guard try connection.query("SELECT changes()") == [["1"]] else { throw ClusterAssignmentStateError.staleAssignment }
+                try requireLiveSession()
+            }
+        }
     }
 
     package func withCurrent<Result>(

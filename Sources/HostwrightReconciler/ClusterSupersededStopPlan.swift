@@ -39,7 +39,7 @@ package enum ClusterSupersededStopPlan {
     package static func compile(
         source: ClusterAcceptedAssignment, replacement: ClusterAssignmentPlanningInput, ownerSource: ClusterAcceptedAssignment, sourcePlan: LifecyclePlan,
         owners: [OwnershipRecord], inventory: RuntimeInventory, capability: RuntimeCapabilitySnapshot, timeoutSeconds: Int,
-        retainsLocalPlacements: Bool = false
+        retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool = false
     ) throws -> LifecyclePlan {
         let prior = source.binding
         let owned = ownerSource.binding
@@ -47,13 +47,14 @@ package enum ClusterSupersededStopPlan {
               replacement.controlNodeUUID == source.controlNodeUUID,
               replacement.generation > prior.generation, replacement.operationUUID != source.clusterOperationUUID,
               replacement.fencingToken != prior.fencingToken, replacement.assignmentUUID != prior.assignmentUUID,
-              replacement.inputs.canonicalManifest == source.inputs.canonicalManifest,
+              (replacement.inputs.canonicalManifest != source.inputs.canonicalManifest) == retiresLocalPlacements,
+              !retiresLocalPlacements || !retainsLocalPlacements,
               owned.projectUUID == prior.projectUUID, owned.generation <= prior.generation,
               ownerSource.nodeUUID == source.nodeUUID, ownerSource.controlNodeUUID == source.controlNodeUUID,
-              ownerSource.inputs.canonicalManifest == source.inputs.canonicalManifest,
+              ownerSource.inputs.canonicalManifest == source.inputs.canonicalManifest || retiresLocalPlacements,
               sourcePlan.command == .up, sourcePlan.planSHA256 == owned.nodePlanSHA256,
               sourcePlan.projectResourceUUID == prior.projectUUID.uuidString.lowercased(),
-              sourcePlan.manifestSHA256 == prior.manifestSHA256, sourcePlan.providerID == .appleContainerization,
+              sourcePlan.manifestSHA256 == owned.manifestSHA256, sourcePlan.providerID == .appleContainerization,
               sourcePlan.clusterScope?.nodeUUID == source.nodeUUID,
               sourcePlan.clusterScope?.assignmentGeneration == owned.generation,
               sourcePlan.clusterScope?.fencingToken == owned.fencingToken,
@@ -65,9 +66,15 @@ package enum ClusterSupersededStopPlan {
         let old = try placementMap(source.inputs, project: prior.projectUUID)
         let new = try placementMap(replacement.inputs, project: prior.projectUUID)
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: old, controlNodeUUID: source.controlNodeUUID)
-        let action: LifecyclePlanAction = retainsLocalPlacements ? .verify : .stop
+        let retained = Set(new.replicas)
         let targets: [ClusterReplicaPlacement]
-        if retainsLocalPlacements {
+        if retiresLocalPlacements {
+            let desired = try ManifestValidator.validated(replacement.inputs.canonicalManifest)
+            guard try old.scaleDown(from: manifest, to: desired, controlNodeUUID: source.controlNodeUUID) == new else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            targets = old.replicas.filter { $0.nodeUUID == source.nodeUUID }
+        } else if retainsLocalPlacements {
             try new.validate(manifest: manifest, nodeUUID: source.nodeUUID, controlNodeUUID: source.controlNodeUUID)
             let local = old.replicas.filter { $0.nodeUUID == source.nodeUUID }
             guard !local.isEmpty, local == new.replicas.filter({ $0.nodeUUID == source.nodeUUID }) else {
@@ -77,7 +84,11 @@ package enum ClusterSupersededStopPlan {
         } else {
             targets = try old.supersededLocalReplicas(replacedBy: new, manifest: manifest, source: source.nodeUUID, control: source.controlNodeUUID)
         }
-        let keys = Dictionary(uniqueKeysWithValues: targets.map { ($0, "\(action.rawValue)-\($0.placementID(projectUUID: prior.projectUUID))") })
+        func action(for replica: ClusterReplicaPlacement) -> LifecyclePlanAction {
+            retainsLocalPlacements || (retiresLocalPlacements && retained.contains(replica)) ? .verify : .stop
+        }
+        let keys = Dictionary(uniqueKeysWithValues: targets.map { ($0, "\(action(for: $0).rawValue)-\($0.placementID(projectUUID: prior.projectUUID))") })
+        let retainedKeys = retiresLocalPlacements ? targets.filter { retained.contains($0) }.compactMap { keys[$0] } : []
         let dependents = Dictionary(grouping: graph.dependencies, by: \.prerequisite)
         let sourceFence = owned.fencingToken.uuidString.lowercased()
         let newFence = replacement.fencingToken.uuidString.lowercased()
@@ -85,6 +96,7 @@ package enum ClusterSupersededStopPlan {
         let original = ownerSource == source ? Set(old.replicas) : Set(try placementMap(ownerSource.inputs, project: prior.projectUUID).replicas)
 
         let nodes = try targets.map { replica in
+            let action = action(for: replica)
             guard original.contains(replica), let placementID = UUID(uuidString: replica.placementID(projectUUID: prior.projectUUID)),
                   let matches = byPlacement[placementID], matches.count == 1, let owner = matches.first,
                   owner.clusterPlacement?.nodeUUID == source.nodeUUID, owner.clusterPlacement?.epoch == replica.epoch,
@@ -109,6 +121,7 @@ package enum ClusterSupersededStopPlan {
             )
             guard candidates.count == 1, let native = candidates.first, native.name == owner.resourceIdentifier,
                   native.ownership == expected, [.running, .stopped, .exited, .created].contains(native.lifecycle),
+                  !retiresLocalPlacements || action != .verify || native.lifecycle == .running,
                   RuntimeManagedResourceIdentity.labelsMatch(
                       Dictionary(uniqueKeysWithValues: native.labels.map { ($0.key, $0.value) }),
                       identity: identity, resourceIdentifier: owner.resourceIdentifier
@@ -117,9 +130,9 @@ package enum ClusterSupersededStopPlan {
             return try LifecyclePlanNode(
                 key: key, action: action, serviceName: identity.displayName, resourceIdentifier: owner.resourceIdentifier,
                 resourceUUID: owner.resourceUUID, resourceGeneration: owner.resourceGeneration, fencingToken: newFence,
-                dependencies: retainsLocalPlacements ? [] : dependents[replica, default: []].compactMap { keys[$0.dependent] },
+                dependencies: action == .verify ? [] : Array(Set(retainedKeys + dependents[replica, default: []].compactMap { keys[$0.dependent] })).sorted(),
                 preconditions: LifecyclePlanNode.stopConditions(resource: owner.resourceIdentifier, witness: witness),
-                postconditions: [.init(kind: retainsLocalPlacements ? "retained-instance" : "stopped-instance",
+                postconditions: [.init(kind: action == .verify ? "retained-instance" : "stopped-instance",
                                        subject: owner.resourceIdentifier, expectedValue: native.runtimeID)],
                 timeoutSeconds: timeoutSeconds, clusterPlacement: owner.clusterPlacement
             )
@@ -131,13 +144,13 @@ package enum ClusterSupersededStopPlan {
             supersededStop: .init(assignmentUUID: replacement.assignmentUUID, predecessor: prior.assignmentUUID,
                                   predecessorOperation: source.clusterOperationUUID, predecessorFence: prior.fencingToken,
                                   retainedOwnershipFence: ownerSource == source ? nil : owned.fencingToken,
-                                  retainsLocalPlacements: retainsLocalPlacements)
+                                  retainsLocalPlacements: retainsLocalPlacements, retiresLocalPlacements: retiresLocalPlacements)
         )
         return try LifecyclePlan(
             command: .stop, projectID: sourcePlan.projectID, projectName: sourcePlan.projectName,
             projectResourceUUID: sourcePlan.projectResourceUUID, projectGeneration: sourcePlan.projectGeneration,
             providerID: sourcePlan.providerID, providerGeneration: sourcePlan.providerGeneration,
-            manifestSHA256: sourcePlan.manifestSHA256, observationSHA256: inventory.semanticSHA256,
+            manifestSHA256: replacement.inputs.manifestSHA256, observationSHA256: inventory.semanticSHA256,
             capabilitySHA256: capability.canonicalSHA256, nodes: nodes, clusterScope: scope
         )
     }

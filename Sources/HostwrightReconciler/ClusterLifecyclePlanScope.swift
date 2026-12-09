@@ -20,15 +20,17 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         package let predecessorFence: UUID
         package let retainedOwnershipFence: UUID?
         package let retainsLocalPlacements: Bool?
+        package let retiresLocalPlacements: Bool?
 
         package init(assignmentUUID: UUID, predecessor: UUID, predecessorOperation: UUID, predecessorFence: UUID,
-                     retainedOwnershipFence: UUID? = nil, retainsLocalPlacements: Bool = false) {
+                     retainedOwnershipFence: UUID? = nil, retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool = false) {
             self.assignmentUUID = assignmentUUID
             self.predecessor = predecessor
             self.predecessorOperation = predecessorOperation
             self.predecessorFence = predecessorFence
             self.retainedOwnershipFence = retainedOwnershipFence
             self.retainsLocalPlacements = retainsLocalPlacements ? true : nil
+            self.retiresLocalPlacements = retiresLocalPlacements ? true : nil
         }
     }
 
@@ -106,12 +108,14 @@ public struct ClusterLifecyclePlanScope: Codable, Equatable, Sendable {
         if let stop = supersededStop {
             let ownershipFence = stop.retainedOwnershipFence ?? stop.predecessorFence
             let expectedAction: LifecyclePlanAction = stop.retainsLocalPlacements == true ? .verify : .stop
+            let allowedActions: Set<LifecyclePlanAction> = stop.retiresLocalPlacements == true ? [.stop, .verify] : [expectedAction]
             guard command == .stop, assignmentGeneration > 1, down == nil, remoteGates.isEmpty, !nodes.isEmpty,
-                  stop.retainsLocalPlacements != false,
+                  stop.retainsLocalPlacements != false, stop.retiresLocalPlacements != false,
+                  stop.retainsLocalPlacements == nil || stop.retiresLocalPlacements == nil,
                   stop.predecessor != stop.assignmentUUID, stop.predecessorOperation != operationUUID,
                   stop.predecessorFence != fencingToken, ownershipFence != fencingToken,
                   try nodes.allSatisfy({ node in
-                      try node.action == expectedAction && node.supersededStopWitness().sourceFencingToken == ownershipFence.uuidString.lowercased()
+                      try allowedActions.contains(node.action) && node.supersededStopWitness().sourceFencingToken == ownershipFence.uuidString.lowercased()
                   })
             else { throw LifecyclePlanError.invalidField("Lifecycle plan contains inconsistent superseded stop scope.") }
         }

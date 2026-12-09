@@ -20,6 +20,10 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         try await exerciseExactReplicaRead(onControl: true, hasWorkerDependency: true)
     }
 
+    func testControllerScaleDownReadsRetainedReplicaWithOriginalOwnershipFence() async throws {
+        try await exerciseExactReplicaRead(onControl: true, controlScaleDown: true)
+    }
+
     func testAppleCLIReadsNamedReplicaAndWithholdsLogsIfContainerTimestampsChange() async throws {
         try await exerciseExactReplicaRead(onControl: true, usesConfiguredName: true)
     }
@@ -92,7 +96,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
 
     private func exerciseExactReplicaRead(onControl: Bool, usesConfiguredName: Bool = false, down: DownInventory? = nil,
                                          hasWorkerDependency: Bool = false, recording: Bool = false,
-                                         hasReadinessProbe: Bool = false, hasRelaySource: Bool = false) async throws {
+                                         hasReadinessProbe: Bool = false, hasRelaySource: Bool = false, controlScaleDown: Bool = false) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-inventory-replica-\(UUID())")
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer { try? FileManager.default.removeItem(at: root) }
@@ -148,15 +152,17 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
                   readiness:
                     exec: ["/bin/check-ready"]
             """
-        let manifest = try ManifestValidator.validated(baseManifest + relayConfiguration + (hasReadinessProbe ? "\n" + probeManifest : "")
+        let scaleConfiguration = controlScaleDown ? "\n    replicas: 2" : ""
+        let manifest = try ManifestValidator.validated(baseManifest + scaleConfiguration + relayConfiguration + (hasReadinessProbe ? "\n" + probeManifest : "")
             + (dependency == nil ? "" : "\n" + dependencyManifest))
         let placement = ClusterReplicaPlacement(serviceName: "web", replicaIndex: 0, nodeUUID: nodeID, epoch: 1)
         let placementID = try XCTUnwrap(UUID(uuidString: placement.placementID(projectUUID: project)))
         let dependencyPlacement = dependency.map { ClusterReplicaPlacement(serviceName: "db", replicaIndex: 0, nodeUUID: $0.workerID, epoch: 1) }
         let relayPlacement = relaySource.map { ClusterReplicaPlacement(serviceName: "web", replicaIndex: 1, nodeUUID: $0, epoch: 1) }
-        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement] + [dependencyPlacement, relayPlacement].compactMap { $0 })
+        let retiring = controlScaleDown ? ClusterReplicaPlacement(serviceName: "web", replicaIndex: 1, nodeUUID: nodeID, epoch: 1) : nil
+        let map = ClusterPlacementMap(projectUUID: project, replicas: [placement] + [dependencyPlacement, relayPlacement, retiring].compactMap { $0 })
         let graph = try ClusterReplicaActionGraph(manifest: manifest, placements: map, controlNodeUUID: control?.controlNodeUUID ?? nodeID)
-        let generations = Dictionary(uniqueKeysWithValues: map.replicas.map { ($0.nodeUUID, Int64(1)) })
+        let generations = Dictionary(uniqueKeysWithValues: Set(map.replicas.map(\.nodeUUID)).map { ($0, Int64(1)) })
         let gates = try graph.lifecycleGates(for: nodeID, projectUUID: project, generations: generations, direction: .start)
         if dependency != nil { XCTAssertEqual(gates.count, 1) }
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
@@ -307,6 +313,14 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         }
         let reader = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter })
 
+        if controlScaleDown {
+            let retained = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(ManifestValidator.validated(baseManifest)),
+                canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(ClusterPlacementMap(projectUUID: project,
+                    replicas: [placement])), as: UTF8.self))
+            try await exerciseControlScaleDown(store: store, authority: XCTUnwrap(control), original: plan, retained: retained,
+                target: target, instance: originalInstance, resource: resource, reader: reader)
+            return
+        }
         let controlStatus = try control.flatMap { try journal.projectStatus(project: project, authority: $0) }
         let samples: [ClusterReplicaObservation]
         if let worker {
@@ -504,6 +518,79 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         } catch let error as ClusterAssignmentStateError {
             XCTAssertEqual(error, .staleAssignment)
         }
+    }
+
+    private func exerciseControlScaleDown(
+        store: SQLiteStateStore, authority: ClusterWorkerRemovalAuthority, original: LifecyclePlan,
+        retained: ClusterAssignmentRecoveryInputs, target: ClusterDependencyTarget, instance: UUID, resource: UUID,
+        reader: ClusterAssignedReadinessCollection
+    ) async throws {
+        let journal = ClusterInitialUpJournal(store: store)
+        let node = authority.controlNodeUUID
+        let startingStatus = try XCTUnwrap(journal.projectStatus(project: target.projectUUID, authority: authority))
+        let previous = try XCTUnwrap(journal.load(project: target.projectUUID))
+        let source = try XCTUnwrap(previous.assignments[node])
+        let path = try XCTUnwrap(previous.options.controlManifestPath)
+        let operation = UUID()
+        let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: target.projectUUID, generation: 2,
+            fencingToken: UUID(), inputs: retained)
+        let originalNode = try XCTUnwrap(original.nodes.first)
+        let identifier = try XCTUnwrap(originalNode.resourceIdentifier)
+        let verify = try LifecyclePlanNode(key: "verify-retained-web", action: .verify, serviceName: "web",
+            resourceIdentifier: identifier, resourceUUID: originalNode.resourceUUID, resourceGeneration: originalNode.resourceGeneration,
+            fencingToken: offer.fencingToken.uuidString.lowercased(),
+            preconditions: [.init(kind: "runtime-instance", subject: identifier, expectedValue: instance.uuidString.lowercased()),
+                .init(kind: "source-fence", subject: identifier, expectedValue: source.fencingToken.uuidString.lowercased())],
+            clusterPlacement: originalNode.clusterPlacement)
+        let stop = try LifecyclePlan(command: .stop, projectID: original.projectID, projectName: original.projectName,
+            projectResourceUUID: original.projectResourceUUID, projectGeneration: original.projectGeneration, providerID: original.providerID,
+            providerGeneration: original.providerGeneration, manifestSHA256: retained.manifestSHA256,
+            observationSHA256: original.observationSHA256, capabilitySHA256: original.capabilitySHA256, nodes: [verify],
+            clusterScope: .init(nodeUUID: node, assignmentGeneration: offer.generation, placementMapSHA256: retained.placementMapSHA256,
+                fencingToken: offer.fencingToken, operationUUID: operation, remoteGates: [],
+                supersededStop: .init(assignmentUUID: offer.assignmentUUID, predecessor: source.assignmentUUID,
+                    predecessorOperation: previous.operationUUID, predecessorFence: source.fencingToken, retiresLocalPlacements: true)))
+        let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(stop)
+        let binding = try offer.confirmed(nodePlanSHA256: stop.planSHA256)
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        let code = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-scale-down-observation",
+            codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        try store.controlIdentities.bootstrap(.init(subjectID: "operator", userID: 501, codeIdentity: code,
+            declaredBySubjectID: "operator", declaredAt: timestamp, updatedAt: timestamp))
+        let options = ClusterInitialUpJournal.Options(authority: authority, subject: "operator", timeoutSeconds: 30,
+            parallelism: 1, controlManifestPath: path, sourceManifestPath: path)
+        let confirmation = String(repeating: "f", count: 64)
+        _ = try journal.reserveScaleDown(operation: operation, previous: previous, planSHA256: confirmation, inputs: retained,
+            options: options, assignments: [node: binding], authority: authority, operatorGeneration: 1)
+        try journal.stageControlScaleDownIntent(intent, binding: binding, operation: operation, confirmation: confirmation,
+            predecessor: source, manifestPath: path, authority: authority)
+        _ = try store.operationGroups.resumeInterrupted(groupID: intent.id, expectedFencingToken: intent.fencingToken,
+            lockOwner: "replica-reader-fixture", lockExpiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(60)),
+            updatedAt: timestamp)
+        try store.operationGroups.finish(groupID: intent.id, status: .succeeded, checkpoint: "verified",
+            manualRecoveryHintRedacted: "", updatedAt: timestamp, metadataJSONRedacted: "{}")
+        _ = try journal.recordScaleDownReceipt(project: target.projectUUID, confirmation: confirmation, operation: operation,
+            node: node, binding: binding, leaf: nil, authority: authority)
+        let expected = try XCTUnwrap(journal.projectStatus(project: target.projectUUID, authority: authority))
+        let retainedTarget = try ClusterDependencyTarget(projectUUID: target.projectUUID, nodeUUID: node,
+            placementID: target.placementID, placementEpoch: target.placementEpoch, assignmentGeneration: binding.generation)
+        let samples = try await reader.observeControlReplicas([retainedTarget], expected: expected, authority: authority, authorize: {})
+        XCTAssertEqual(samples.first?.observation?.runtimeInstanceUUID, instance)
+        XCTAssertEqual(samples.first?.observation?.resourceUUID, resource)
+        let facts = try await reader.collectControlUp([retainedTarget], binding: binding, operation: operation,
+            authority: authority, authorize: {})
+        XCTAssertEqual(facts.map(\.state), [.ready])
+        do {
+            _ = try await reader.observeControlReplicas([target], expected: startingStatus, authority: authority, authorize: {})
+            XCTFail("The pre-scale-down status must not authorize current replica observations.")
+        } catch ClusterAssignmentStateError.staleAssignment {}
+        try store.withValidatedConnection {
+            try $0.run("UPDATE ownership_records SET fencing_token = ? WHERE resource_uuid = ?",
+                bindings: [.text(binding.fencingToken.uuidString.lowercased()), .text(resource.uuidString.lowercased())])
+        }
+        let refenced = try await reader.collectControlUp([retainedTarget], binding: binding, operation: operation,
+            authority: authority, authorize: {})
+        XCTAssertEqual(refenced.map(\.state), [.unavailable])
     }
 
     private func exerciseDown(

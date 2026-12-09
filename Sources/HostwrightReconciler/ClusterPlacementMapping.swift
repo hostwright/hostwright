@@ -130,6 +130,36 @@ public struct ClusterPlacementMap: Codable, Equatable, Sendable {
         _ = try volumeBindings(for: manifest)
     }
 
+    package func scaleDown(
+        from previous: HostwrightManifest, to desired: HostwrightManifest, controlNodeUUID: UUID
+    ) throws -> Self? {
+        try validate(manifest: previous, nodeUUID: controlNodeUUID, controlNodeUUID: controlNodeUUID)
+        let counts = Dictionary(uniqueKeysWithValues: previous.services.map { ($0.name, $0.replicas) })
+        let desiredServices = Dictionary(grouping: desired.services, by: \.name)
+        guard Set(desiredServices.keys) == Set(counts.keys), desiredServices.values.allSatisfy({ $0.count == 1 }) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        let desiredCounts = desiredServices.mapValues { $0[0].replicas }
+        guard desiredCounts != counts else { return nil }
+        guard desiredCounts.allSatisfy({ name, count in (1...counts[name, default: 1]).contains(count) }) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        var normalized = desired
+        for index in normalized.services.indices {
+            normalized.services[index].replicas = counts[normalized.services[index].name, default: 0]
+        }
+        guard try ManifestCanonicalEncoder.encode(normalized) == ManifestCanonicalEncoder.encode(previous) else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+
+        let retained = replicas.filter { $0.replicaIndex < desiredCounts[$0.serviceName, default: 0] }
+        let retainedNodes = Set(retained.map(\.nodeUUID))
+        let result = Self(projectUUID: projectUUID, replicas: retained,
+                          nodeMetadata: nodeMetadata?.filter { retainedNodes.contains($0.nodeUUID) })
+        try result.validate(manifest: desired, nodeUUID: controlNodeUUID, controlNodeUUID: controlNodeUUID)
+        return result
+    }
+
     private enum CodingKeys: String, CodingKey {
         case projectUUID, replicas, nodeMetadata
     }

@@ -461,7 +461,8 @@ enum DaemonClusterHeartbeats {
             }
             return LifecycleCLIOptions(
                 command: command, stateDatabasePath: store.path, confirmationPlanSHA256: confirmation,
-                dryRun: confirmation == nil, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism
+                dryRun: confirmation == nil, runtimeProvider: request.runtimeProvider ?? .automatic,
+                timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism
             )
         }
         let stageSecrets: ClusterEnrolledHeartbeat.SecretStageHandler?
@@ -529,7 +530,7 @@ enum DaemonClusterHeartbeats {
                             return try await ClusterWorkerSupersededStop(store: store, environment: execution.environment).preview(
                                 offer, operation: request.operationUUID, predecessor: stop.predecessor,
                                 previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds, authority: authority,
-                                retainsLocalPlacements: stop.retainsLocalPlacements == true
+                                retainsLocalPlacements: stop.retainsLocalPlacements == true, retiresLocalPlacements: stop.retiresLocalPlacements == true
                             ).planSHA256
                         }
                         if let down = request.down {
@@ -556,6 +557,11 @@ enum DaemonClusterHeartbeats {
                             _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                             try store.events.recordClusterPlanningRefusal(operation: request.operationUUID, worker: node, reason: .insufficientCapacity)
                             throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .insufficientCapacity)
+                        } catch RuntimeProviderSelectionError.providerUnavailable, RuntimeProviderSelectionError.noCompatibleProvider {
+                            _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
+                            try store.events.recordClusterPlanningRefusal(operation: request.operationUUID,
+                                worker: request.targetNodeUUID, reason: .providerUnavailable)
+                            throw ClusterWorkerPlanRefusal(nodeUUID: request.targetNodeUUID, reason: .providerUnavailable)
                         } catch LifecycleCommandRunnerError.invalidLocalImageEvidence, LifecycleCommandRunnerError.missingLocalImage {
                             _ = try authorizeSlice(request.targetNodeUUID, request.controlRelease, handoff)
                             try store.events.recordClusterPlanningRefusal(operation: request.operationUUID, worker: request.targetNodeUUID, reason: .imageUnavailable)

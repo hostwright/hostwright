@@ -213,6 +213,23 @@ between assigned nodes wait for fresh evidence from the exact prerequisite
 replica. If the result is incomplete, use the returned retry command to resume
 the same plan. Cross-node dependencies on legacy `health` checks are refused.
 
+To require a specific runtime, pass `--runtime-provider containerization` or
+`--runtime-provider apple-cli` on both the preview and confirmation.
+The confirmed plan pins the provider across the control Mac and workers, and
+the retry command retains the option. Omitting the option uses automatic
+provider selection.
+
+To reduce replicas in a cluster project using Containerization, change
+the replica counts and preview the changed manifest with `up --cluster
+--dry-run`. Confirm that preview with `up --cluster --confirm-plan <sha256>`.
+The operator needs both Up and removal permission for the project. Reuse
+the runtime provider selection from the original deployment. If a reply is
+lost, retry the same confirmation and manifest. The controller keeps the
+previous capacity reservation until every participating node verifies its
+assignment. Retained replicas keep their native instances. Retirement verifies
+that removed instances are absent and revokes the scoped secret bindings for
+retired worker replicas.
+
 Bind mounts, `hostAccess`, and `local-file` or `env-file` secrets restrict a
 service to the control Mac. Placement explanations show which of those
 requirements excluded a worker, even when the manifest prefers that worker.

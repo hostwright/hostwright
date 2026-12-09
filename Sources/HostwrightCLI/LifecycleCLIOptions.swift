@@ -16,6 +16,7 @@ public enum LifecycleCommandKind: String, CaseIterable, Equatable, Sendable {
 public struct LifecycleCLIOptions: Equatable, Sendable {
     public let command: LifecycleCommandKind
     public let manifestPath: String
+    public let manifestSHA256: String?
     public let serviceNames: [String]
     public let stateDatabasePath: String?
     public let confirmationPlanSHA256: String?
@@ -43,10 +44,12 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
         output: CLIOutputFormat = .text,
         operationIdempotencyKeySHA256: String? = nil,
         workloadProfileID: String? = nil,
-        workloadProfileSHA256: String? = nil
+        workloadProfileSHA256: String? = nil,
+        manifestSHA256: String? = nil
     ) {
         self.command = command
         self.manifestPath = manifestPath
+        self.manifestSHA256 = manifestSHA256
         self.serviceNames = serviceNames
         self.stateDatabasePath = stateDatabasePath
         self.confirmationPlanSHA256 = confirmationPlanSHA256
@@ -61,6 +64,10 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
         self.workloadProfileSHA256 = workloadProfileSHA256
     }
 
+    package var manifestPinArguments: [String] {
+        manifestSHA256.map { ["--manifest-sha256", $0] } ?? []
+    }
+
     func withOperationIdempotencyKeySHA256(_ key: String?) -> Self {
         Self(
             command: command, manifestPath: manifestPath, serviceNames: serviceNames,
@@ -68,7 +75,8 @@ public struct LifecycleCLIOptions: Equatable, Sendable {
             dryRun: dryRun, cluster: cluster, runtimeProvider: runtimeProvider, timeoutSeconds: timeoutSeconds,
             parallelism: parallelism, output: output,
             operationIdempotencyKeySHA256: operationIdempotencyKeySHA256 ?? key,
-            workloadProfileID: workloadProfileID, workloadProfileSHA256: workloadProfileSHA256
+            workloadProfileID: workloadProfileID, workloadProfileSHA256: workloadProfileSHA256,
+            manifestSHA256: manifestSHA256
         )
     }
 }
@@ -83,6 +91,7 @@ enum LifecycleCLIParser {
         }
 
         var manifestPath: String?
+        var manifestSHA256: String?
         var serviceNames: [String] = []
         var stateDatabasePath: String?
         var confirmationPlanSHA256: String?
@@ -128,6 +137,14 @@ enum LifecycleCLIParser {
                 }
                 cluster = true
                 index += 1
+            case "--manifest-sha256":
+                let digest = try uniqueValue(existing: manifestSHA256, arguments: arguments, index: index,
+                                             option: argument, command: rawCommand)
+                guard validSHA256(digest) else {
+                    throw CLIUsageError("--manifest-sha256 requires an exact lowercase SHA-256.")
+                }
+                manifestSHA256 = digest
+                index += 2
             case "--dry-run":
                 guard !dryRun, confirmationPlanSHA256 == nil else {
                     throw CLIUsageError("\(rawCommand) accepts exactly one of --dry-run or --confirm-plan.")
@@ -213,6 +230,9 @@ enum LifecycleCLIParser {
         guard dryRun != (confirmationPlanSHA256 != nil) else {
             throw CLIUsageError("\(rawCommand) requires exactly one of --dry-run or --confirm-plan.")
         }
+        guard manifestSHA256 == nil || cluster else {
+            throw CLIUsageError("--manifest-sha256 requires --cluster.")
+        }
         if command == .run {
             guard serviceNames.count == 1 else {
                 throw CLIUsageError("run requires exactly one --service value.")
@@ -241,7 +261,8 @@ enum LifecycleCLIParser {
             parallelism: parallelism,
             output: output,
             workloadProfileID: workloadProfileID,
-            workloadProfileSHA256: workloadProfileSHA256
+            workloadProfileSHA256: workloadProfileSHA256,
+            manifestSHA256: manifestSHA256
         )
     }
 

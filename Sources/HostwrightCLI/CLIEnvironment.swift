@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Dispatch
 import Foundation
@@ -72,6 +73,14 @@ public struct CLIEnvironment: @unchecked Sendable {
     public var fileExists: (String) -> Bool
     public var readTextFile: (String) throws -> String
     public var readBoundedTextFile: (String, Int) throws -> String
+    package var readPinnedManifest: ((String, Int, String) throws -> String)?
+
+    package func approvedManifest(path: String, maximumBytes: Int, sha256: String) throws -> String {
+        guard let readPinnedManifest else {
+            throw HostwrightDiagnostic(code: .manifestValidationFailed, message: "Pinned manifest input is unavailable.")
+        }
+        return try readPinnedManifest(path, maximumBytes, sha256)
+    }
     public var writeTextFile: (String, String) throws -> Void
     public var writeNewTextFile: (String, String) throws -> Void
     public var executablePath: (String) -> String?
@@ -136,6 +145,7 @@ public struct CLIEnvironment: @unchecked Sendable {
         fileExists: @escaping (String) -> Bool,
         readTextFile: @escaping (String) throws -> String,
         readBoundedTextFile: ((String, Int) throws -> String)? = nil,
+        readPinnedManifest: ((String, Int, String) throws -> String)? = nil,
         writeTextFile: @escaping (String, String) throws -> Void,
         writeNewTextFile: @escaping (String, String) throws -> Void = { path, text in
             try hostwrightCreateNewTextFile(path: path, text: text)
@@ -248,6 +258,7 @@ public struct CLIEnvironment: @unchecked Sendable {
             }
             return text
         }
+        self.readPinnedManifest = readPinnedManifest
         self.writeTextFile = writeTextFile
         self.writeNewTextFile = writeNewTextFile
         self.executablePath = executablePath
@@ -354,6 +365,9 @@ public struct CLIEnvironment: @unchecked Sendable {
                 path: path,
                 maximumBytes: maximumBytes
             )
+        },
+        readPinnedManifest: { path, maximumBytes, digest in
+            try hostwrightReadBoundedUTF8TextFile(path: path, maximumBytes: maximumBytes, expectedSHA256: digest)
         },
         writeTextFile: { path, text in try text.write(toFile: path, atomically: true, encoding: .utf8) },
         writeNewTextFile: { path, text in
@@ -478,6 +492,11 @@ public extension CLIEnvironment {
         scoped.readBoundedTextFile = { path, maximumBytes in
             try originalReadBoundedTextFile(resolve(path), maximumBytes)
         }
+        if let readPinnedManifest {
+            scoped.readPinnedManifest = { path, limit, digest in
+                try readPinnedManifest(resolve(path), limit, digest)
+            }
+        }
         scoped.writeTextFile = { try originalWriteTextFile(resolve($0), $1) }
         scoped.writeNewTextFile = { try originalWriteNewTextFile(resolve($0), $1) }
         scoped.executablePath = { value in
@@ -499,7 +518,8 @@ private enum CLITextFileReadError: Error {
 
 func hostwrightReadBoundedUTF8TextFile(
     path: String,
-    maximumBytes: Int
+    maximumBytes: Int,
+    expectedSHA256: String? = nil
 ) throws -> String {
     guard maximumBytes > 0, maximumBytes < Int.max else {
         throw CLITextFileReadError.invalidLimit
@@ -541,6 +561,9 @@ func hostwrightReadBoundedUTF8TextFile(
               oversizedFinal.st_ino == opened.st_ino else {
             throw CLITextFileReadError.changedDuringRead
         }
+        if expectedSHA256 != nil {
+            throw HostwrightDiagnostic(code: .manifestValidationFailed, message: "Pinned manifest exceeds the byte limit.")
+        }
         return String(repeating: "x", count: maximumBytes + 1)
     }
 
@@ -556,6 +579,13 @@ func hostwrightReadBoundedUTF8TextFile(
           final.st_ctimespec.tv_sec == opened.st_ctimespec.tv_sec,
           final.st_ctimespec.tv_nsec == opened.st_ctimespec.tv_nsec else {
         throw CLITextFileReadError.changedDuringRead
+    }
+    if let expectedSHA256 {
+        let actual = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard actual == expectedSHA256 else {
+            throw HostwrightDiagnostic(code: .manifestValidationFailed,
+                                       message: "Manifest bytes differ from the approved SHA-256.")
+        }
     }
     guard let text = String(data: data, encoding: .utf8) else {
         throw ManifestParseError.failed([

@@ -326,6 +326,84 @@ extension HostwrightStateTests {
         }
     }
 
+    func testDownAfterScaleDownRevokesRetainedSecretsFromTheirHistoricalAssignment() throws {
+        enum LostReply: Error { case deletion }
+        try withTemporaryStore { store, database in
+            let member = AssignmentMember()
+            try member.install(in: store)
+            let authority = try member.authority()
+            let project = UUID()
+            let original = try ClusterAssignmentRecoveryInputs(canonicalManifest: "project: demo\nreplicas: 2",
+                canonicalPlacementMapJSON: """
+                    {"projectUUID":"\(project.uuidString)","replicas":[
+                    {"nodeUUID":"\(member.worker.uuidString)","serviceName":"api","replicaIndex":0,"epoch":1},
+                    {"nodeUUID":"\(member.worker.uuidString)","serviceName":"api","replicaIndex":1,"epoch":1}]}
+                    """)
+            let retained = try member.assignment(project: project, generation: 2).inputs
+            func binding(_ inputs: ClusterAssignmentRecoveryInputs, generation: Int64, digest: Character) throws -> ClusterAssignmentBinding {
+                try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: generation,
+                    fencingToken: UUID(), inputs: inputs).confirmed(nodePlanSHA256: String(repeating: digest, count: 64))
+            }
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            let initial = try binding(original, generation: 1, digest: "a")
+            let initialOperation = UUID()
+            _ = try journal.accept(initial, inputs: original, operationUUID: initialOperation, authority: authority)
+            let initialAssignment = try XCTUnwrap(journal.current(project: project))
+            let scope = try ClusterSecretBindingScope(assignmentUUID: initial.assignmentUUID, projectUUID: project, nodeUUID: member.worker,
+                workloadUUID: UUID(), generation: 1, serviceName: "api", name: "TOKEN")
+            let secrets = ClusterSecretBindingRepository(store: store)
+            _ = try secrets.reserve(scope, for: initialAssignment, authority: authority, requireLiveSession: {})
+            try secrets.markInstalled(scope, for: initialAssignment, authority: authority, requireLiveSession: {})
+            let timestamp = ISO8601DateFormatter().string(from: Date())
+            func intent(_ command: String, _ binding: ClusterAssignmentBinding, _ operation: UUID) -> OperationGroupRecord {
+                .init(id: UUID().uuidString.lowercased(), operationID: operation.uuidString.lowercased(), groupKind: "lifecycle-v1",
+                    projectID: "project-demo", serviceName: nil, plannedActionType: command, status: .interrupted,
+                    groupIdempotencyKey: binding.nodePlanSHA256, planHash: binding.nodePlanSHA256, checkpoint: "intent-persisted",
+                    lockOwner: nil, lockExpiresAt: nil, rollbackAvailable: false, manualRecoveryHintRedacted: "", createdAt: timestamp,
+                    updatedAt: timestamp, metadataJSONRedacted: "{}", fencingToken: binding.fencingToken.uuidString.lowercased(),
+                    intentJSONRedacted: "{}")
+            }
+            func finish(_ intent: OperationGroupRecord) throws {
+                _ = try store.operationGroups.resumeInterrupted(groupID: intent.id, expectedFencingToken: intent.fencingToken,
+                    lockOwner: "secret-lineage-test", lockExpiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(60)),
+                    updatedAt: timestamp)
+                try store.operationGroups.finish(groupID: intent.id, status: .succeeded, checkpoint: "verified", manualRecoveryHintRedacted: "",
+                    updatedAt: timestamp, metadataJSONRedacted: "{}")
+            }
+            let scaleDown = try binding(retained, generation: 2, digest: "b")
+            let scaleDownOperation = UUID()
+            let scaleDownIntent = intent("stop", scaleDown, scaleDownOperation)
+            _ = try journal.acceptSupersededStop(scaleDown, replacing: initial, previousOperation: initialOperation, inputs: retained,
+                operationUUID: scaleDownOperation, authority: authority, intent: scaleDownIntent, retiresLocalPlacements: true, requireLiveSession: {})
+            try finish(scaleDownIntent)
+
+            let down = try binding(retained, generation: 3, digest: "c")
+            let downOperation = UUID()
+            let downIntent = intent("down", down, downOperation)
+            _ = try journal.acceptDown(down, replacing: scaleDown, previousOperation: scaleDownOperation, inputs: retained,
+                operationUUID: downOperation, authority: authority, intent: downIntent, requireLiveSession: {})
+            let current = try XCTUnwrap(journal.current(project: project))
+            func revoke(_ repository: ClusterSecretBindingRepository, remove: (UUID) throws -> Void) throws {
+                try repository.revokeCompletedTeardown(predecessor: scaleDown, previousOperation: scaleDownOperation,
+                    successor: current, authority: authority, kind: .down, requireLiveSession: {}, remove: remove)
+            }
+            XCTAssertThrowsError(try revoke(secrets) { _ in XCTFail("Unverified Down released a retained secret.") })
+            try finish(downIntent)
+            XCTAssertThrowsError(try revoke(secrets) { item in
+                XCTAssertEqual(item, scope.bindingUUID)
+                throw LostReply.deletion
+            }) { XCTAssertEqual($0 as? LostReply, .deletion) }
+            let reopened = ClusterSecretBindingRepository(store: SQLiteStateStore(path: database.path))
+            var removed: [UUID] = []
+            for _ in 0..<2 { try revoke(reopened) { removed.append($0) } }
+            XCTAssertEqual(removed, [scope.bindingUUID])
+            let events = try store.events.loadAll()
+            let revoked = events.filter { $0.type == ClusterEventKind.secretRevoked.rawValue }
+            XCTAssertEqual(revoked.count, 1)
+            XCTAssertEqual(revoked.compactMap(ClusterEventPayload.decode).first?.clusterOperationUUID, downOperation)
+        }
+    }
+
     func testWorkerResetResumesExactSecretDeletionBeforeCompleting() throws {
         try withTemporaryStore { store, database in
             let member = AssignmentMember(caDER: Data("abc".utf8))

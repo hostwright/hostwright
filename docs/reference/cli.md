@@ -624,6 +624,8 @@ The operation bodies are strict:
 
 The single-host admission path is repository-backed and fail-closed: `scheduler.apply` requires fresh daemon authority before lifecycle mutation, and `scheduler.release` requires exact owned cleanup plus authoritative absence before capacity release. The sealed scheduler qualification retains 382 replayable intentional optimization-gap diagnostics; it does not make `scheduler.optimization`, remote placement, or accelerator execution available.
 
+Cluster lifecycle commands accept `--manifest-sha256 <sha256>` on both preview and confirmation. Supply the lowercase SHA-256 of the exact UTF-8 manifest file. Hostwright verifies the bytes from its bounded file read before dispatching the lifecycle operation. The approval still requires the plan SHA-256 returned by the preview.
+
 ## `hostwright apply [path] [--state-db <path>] --confirm-plan <hash> [--team-profile <path> --approval-record <path>]`
 
 `apply` is the compatibility entry point for a confirmed `up` lifecycle plan. Generate the exact hash with `hostwright up --dry-run`; confirmed execution then uses the same durable operation DAG, schema-v8 saga, provider binding, observation, verification, retry, compensation, and recovery behavior as `up`.

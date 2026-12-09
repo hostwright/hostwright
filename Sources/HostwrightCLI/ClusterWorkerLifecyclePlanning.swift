@@ -297,7 +297,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                   group.fencingToken == binding.fencingToken.uuidString.lowercased() else { return }
             let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
             let options = LifecycleCLIOptions(command: .up, manifestPath: path, dryRun: true,
-                timeoutSeconds: entry.options.timeoutSeconds, parallelism: entry.options.parallelism)
+                runtimeProvider: entry.options.runtimeProvider ?? .automatic, timeoutSeconds: entry.options.timeoutSeconds, parallelism: entry.options.parallelism)
             let input = ClusterAssignmentPlanningInput(accepted: assignment)
             let placed = try ClusterWorkerPlacementPlanner.placement(for: input, assignmentGenerations: entry.assignments.mapValues(\.generation),
                 mode: .up, bindMountBaseDirectory: manifestBaseDirectory(for: path), namedVolumeSources: namedVolumeSources)
@@ -507,16 +507,9 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             let result = try execute(compiled: compiled, preparation: preparation, options: options, scheduler: scheduler, assignment: assignment,
                                      authority: authority, requireCurrent: requireLiveSession, downWave: wave)
             if result.status == .succeeded || result.status == .alreadySucceeded {
-                let predecessor = try journal.predecessorForDown(
-                    wave.predecessor, operationUUID: previousOperation, successor: assignment, authority: authority,
-                    kind: options.command == .stop ? .stop : .down
-                )
-                try ClusterSecretBindingRepository(store: store).revokeEndedAssignment(
-                    predecessor, replacingWith: assignment, requireAuthority: {
-                        try requireLiveSession()
-                        try authority.requireCurrent(store: store)
-                    }, remove: removeWorkerSecret
-                )
+                try ClusterSecretBindingRepository(store: store).revokeCompletedTeardown(
+                    predecessor: wave.predecessor, previousOperation: previousOperation, successor: assignment, authority: authority,
+                    kind: options.command == .stop ? .stop : .down, requireLiveSession: requireLiveSession, remove: removeWorkerSecret)
             }
             return result
         }
@@ -657,9 +650,12 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             )
             let localServices = Set(slice.replicas.map(\.serviceName))
             guard !manifest.services.contains(where: { localServices.contains($0.name) && !$0.secretEnv.isEmpty }) else { return nil }
+            guard let provider = [RuntimeProviderSelection.appleCLI, .containerization].first(where: { $0.explicitProviderID == plan.providerID }) else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
             let options = LifecycleCLIOptions(
                 command: .up, stateDatabasePath: store.path, confirmationPlanSHA256: binding.nodePlanSHA256, dryRun: false,
-                timeoutSeconds: plan.nodes.map(\.timeoutSeconds).max() ?? 60, parallelism: plan.parallelism
+                runtimeProvider: provider, timeoutSeconds: plan.nodes.map(\.timeoutSeconds).max() ?? 60, parallelism: plan.parallelism
             )
             let (compiled, preparation) = try restoreAssigned(
                 plan, options: previewOptions(options), input: ClusterAssignmentPlanningInput(accepted: assignment), slice: slice

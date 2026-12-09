@@ -130,4 +130,23 @@ extension LifecycleSagaExecutor {
             }
         }
     }
+
+    package func executeControlScaleDown(
+        plan: LifecyclePlan, assignment: ClusterAcceptedAssignment, predecessor: ClusterAcceptedAssignment,
+        groupID: String, authorize: @escaping @Sendable () throws -> Void
+    ) async throws -> LifecycleSagaExecutionResult {
+        let control = try ClusterAssignedLifecycleAuthority(controlScaleDown: assignment, predecessor: predecessor,
+            store: store, plan: plan, validateCurrent: authorize)
+        let inherited = RuntimeActivationAuthority.validator
+        return try await RuntimeActivationAuthority.$validator.withValue({
+            try inherited?()
+            try authorize()
+        }) {
+            try authorize()
+            return try await Self(copying: self, assignedAuthority: control).execute(
+                plan: plan, operationID: assignment.clusterOperationUUID.uuidString.lowercased(), groupID: groupID,
+                fencingToken: assignment.binding.fencingToken.uuidString.lowercased(), lockOwner: UUID().uuidString.lowercased()
+            )
+        }
+    }
 }

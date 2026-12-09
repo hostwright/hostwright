@@ -94,6 +94,26 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         self.controlEvidence = controlEvidence
     }
 
+    init(
+        controlScaleDown assignment: ClusterAcceptedAssignment, predecessor: ClusterAcceptedAssignment,
+        store: SQLiteStateStore, plan: LifecyclePlan, validateCurrent: @escaping @Sendable () throws -> Void
+    ) throws {
+        let scope = try Self.requireScope(plan, assignment: assignment)
+        guard assignment.nodeUUID == assignment.controlNodeUUID, predecessor.nodeUUID == assignment.nodeUUID,
+              plan.command == .stop, scope.down == nil, scope.remoteGates.isEmpty,
+              let stop = scope.supersededStop, stop.retiresLocalPlacements == true,
+              stop.assignmentUUID == assignment.binding.assignmentUUID, stop.predecessor == predecessor.binding.assignmentUUID,
+              stop.predecessorOperation == predecessor.clusterOperationUUID, stop.predecessorFence == predecessor.binding.fencingToken else {
+            throw ClusterAssignmentStateError.invalidBinding
+        }
+        self.validateCurrent = validateCurrent
+        wavePlacements = nil
+        earlierPlacements = [:]
+        facts = ClusterDependencyFactRepository(store: store)
+        factScope = nil
+        controlEvidence = nil
+    }
+
     private static func placements(in schedule: ClusterDownReplicaSchedule, wave index: Int, node: UUID) throws
         -> (current: [UUID: ClusterOwnershipPlacement], earlier: [UUID: ClusterOwnershipPlacement]) {
         guard schedule.waves.indices.contains(index) else { throw ClusterAssignmentStateError.invalidBinding }

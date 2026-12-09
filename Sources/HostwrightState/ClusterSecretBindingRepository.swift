@@ -139,6 +139,22 @@ package struct ClusterSecretBindingRepository: Sendable {
         }
     }
 
+    package func revokeCompletedTeardown(
+        predecessor: ClusterAssignmentBinding, previousOperation: UUID, successor: ClusterAcceptedAssignment,
+        authority: ClusterWorkerAssignmentAuthority, kind: ClusterInitialUpJournal.TeardownKind,
+        requireLiveSession: () throws -> Void, remove: (UUID) throws -> Void
+    ) throws {
+        try requireLiveSession()
+        let lineage = try ClusterWorkerAssignmentJournal(store: store).endedAssignmentLineage(
+            predecessor, operationUUID: previousOperation, successor: successor, authority: authority, kind: kind)
+        for assignment in lineage {
+            try revokeEndedAssignment(assignment, replacingWith: successor, requireAuthority: {
+                try requireLiveSession()
+                try authority.requireCurrent(store: store)
+            }, remove: remove)
+        }
+    }
+
     package func revokeEndedAssignment(
         _ predecessor: ClusterAcceptedAssignment, replacingWith successor: ClusterAcceptedAssignment,
         requireAuthority: () throws -> Void, remove: (UUID) throws -> Void

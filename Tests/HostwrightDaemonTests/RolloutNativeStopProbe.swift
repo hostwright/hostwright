@@ -10,6 +10,7 @@ actor RolloutNativeStopProbe {
     private let snapshot: RuntimeCapabilitySnapshot
     private let evidence: RuntimeLocalImageEvidence
     private let tagEvidence: RuntimeLocalImageEvidence?
+    private let retirementOnly: Bool
     private var lifecycle: RuntimeInventoryLifecycleState = .running
     private var stoppedRequests: [ContainerizationHelperInstancePayload] = []
     private var candidate: RuntimeInventoryContainer?
@@ -21,12 +22,13 @@ actor RolloutNativeStopProbe {
 
     init(
         container: RuntimeInventoryContainer, snapshot: RuntimeCapabilitySnapshot, evidence: RuntimeLocalImageEvidence,
-        tagEvidence: RuntimeLocalImageEvidence? = nil
+        tagEvidence: RuntimeLocalImageEvidence? = nil, retirementOnly: Bool = false
     ) {
         original = container
         self.snapshot = snapshot
         self.evidence = evidence
         self.tagEvidence = tagEvidence
+        self.retirementOnly = retirementOnly
     }
 
     func stops() -> [ContainerizationHelperInstancePayload] { stoppedRequests }
@@ -41,7 +43,8 @@ actor RolloutNativeStopProbe {
 
     func exchange(_ frame: Data) async throws -> ContainerizationHelperTransportResponse {
         let payload = try ContainerizationHelperFraming.decodeSingleFrame(frame)
-        switch try JSONDecoder().decode(Route.self, from: payload).operation {
+        let operation = try JSONDecoder().decode(Route.self, from: payload).operation
+        switch operation {
         case .negotiate:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: payload)
             return try reply(request, result: snapshot)
@@ -111,11 +114,26 @@ actor RolloutNativeStopProbe {
             XCTAssertEqual(request.payload.runtimeInstanceUUID, UUID(uuidString: original.runtimeID))
             XCTAssertEqual(request.payload.expectedOwnership, original.ownership)
             XCTAssertEqual(lifecycle, .stopped)
-            XCTAssertEqual(candidate?.lifecycle, .running)
+            if !retirementOnly { XCTAssertEqual(candidate?.lifecycle, .running) }
             try request.payload.requireMatching(XCTUnwrap(request.mutationContext))
             retiredInstances.append(request.payload.runtimeInstanceUUID)
             return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: original.name, lifecycle: .missing,
                 verified: true), loseReply: true)
+        case .stop:
+            let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperMutationPayload.self, from: payload)
+            let owner = try XCTUnwrap(original.ownership)
+            let instance = try XCTUnwrap(UUID(uuidString: original.runtimeID))
+            XCTAssertTrue(retirementOnly)
+            XCTAssertEqual(lifecycle, .running)
+            XCTAssertEqual(request.payload.resourceIdentifier, original.name)
+            XCTAssertEqual(request.payload.expectedOwnership, owner)
+            XCTAssertEqual(request.payload.stopWitness, try RuntimeStopWitness(runtimeInstanceID: original.runtimeID,
+                sourceFencingToken: owner.fencingToken))
+            XCTAssertNotEqual(request.mutationContext?.fencingToken, owner.fencingToken)
+            stoppedRequests.append(.init(resourceIdentifier: original.name, runtimeInstanceUUID: instance, expectedOwnership: owner))
+            lifecycle = .stopped
+            return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: original.name,
+                lifecycle: .stopped, verified: true))
         case .stopExact:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperInstancePayload.self, from: payload)
             XCTAssertEqual(request.payload.resourceIdentifier, original.name)
@@ -128,7 +146,7 @@ actor RolloutNativeStopProbe {
             return try reply(request, result: ContainerizationHelperMutationResult(resourceIdentifier: original.name, lifecycle: .stopped,
                 verified: true), loseReply: true)
         default:
-            XCTFail("The native stop used an unexpected helper operation.")
+            XCTFail("The native stop used unexpected helper operation \(operation).")
             throw ClusterAssignmentStateError.invalidBinding
         }
     }

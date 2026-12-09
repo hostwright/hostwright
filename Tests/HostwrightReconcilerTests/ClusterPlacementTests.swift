@@ -33,6 +33,44 @@ final class ClusterPlacementTests: XCTestCase {
         }
     }
 
+    func testScaleDownKeepsExactPlacementIDsAndDropsOnlyDepartingNodeMetadata() throws {
+        let previous = try replicatedWebManifest()
+        let local = ClusterPlacementMap.NodeMetadata(nodeUUID: control, labels: ["hostwright.io/node": "control"], taints: [])
+        let remote = ClusterPlacementMap.NodeMetadata(nodeUUID: worker, labels: ["hostwright.io/node": "worker"], taints: [])
+        let original = ClusterPlacementMap(projectUUID: project, replicas: webAssignments, nodeMetadata: [remote, local])
+
+        XCTAssertNil(try original.scaleDown(from: previous, to: previous, controlNodeUUID: control))
+        var reduced = previous
+        reduced.services[0].replicas = 2
+        let first = try XCTUnwrap(original.scaleDown(from: previous, to: reduced, controlNodeUUID: control))
+        XCTAssertEqual(first.replicas, Array(original.replicas.prefix(2)))
+        XCTAssertEqual(first.nodeMetadata, original.nodeMetadata)
+        var smallest = reduced
+        smallest.services[0].replicas = 1
+        let second = try XCTUnwrap(first.scaleDown(from: reduced, to: smallest, controlNodeUUID: control))
+        XCTAssertEqual(second.replicas, Array(original.replicas.prefix(1)))
+        XCTAssertEqual(second.nodeMetadata, [local])
+        XCTAssertEqual(second.replicas.map { $0.placementID(projectUUID: project) },
+                       original.replicas.prefix(1).map { $0.placementID(projectUUID: project) })
+    }
+
+    func testScaleDownRefusesDriftUnsupportedCountsAndIncompleteOwnershipMap() throws {
+        let previous = try replicatedWebManifest()
+        let original = ClusterPlacementMap(projectUUID: project, replicas: webAssignments)
+        for count in [0, 4] {
+            var invalid = previous
+            invalid.services[0].replicas = count
+            XCTAssertThrowsError(try original.scaleDown(from: previous, to: invalid, controlNodeUUID: control))
+        }
+        var changed = previous
+        changed.services[0].replicas = 2
+        changed.services[0].image = "local/web:different"
+        XCTAssertThrowsError(try original.scaleDown(from: previous, to: changed, controlNodeUUID: control))
+        changed.services[0].image = previous.services[0].image
+        let incomplete = ClusterPlacementMap(projectUUID: project, replicas: Array(original.replicas.dropLast()))
+        XCTAssertThrowsError(try incomplete.scaleDown(from: previous, to: changed, controlNodeUUID: control))
+    }
+
     func testWorkerPlansUseTheirAssignedGlobalReplicaIndexes() throws {
         let manifest = try replicatedWebManifest()
         let assignments = webAssignments

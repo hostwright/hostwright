@@ -19,6 +19,8 @@ final class DaemonClusterRemoveCommand: Sendable {
         let clusterPlanSHA256: String
         let operationUUID: UUID
         let projectUUID: UUID
+        let downOperationUUID: UUID
+        let downPlanSHA256: String
         let nodePlans: [ClusterNodePlanReference]
         let completedNodes: [UUID]
         let retryArguments: [String]
@@ -254,9 +256,10 @@ final class DaemonClusterRemoveCommand: Sendable {
                                          nodePlanSHA256: $0.binding.nodePlanSHA256)
         }
         let retry = ["rm", options.manifestPath, "--cluster", "--confirm-plan", digest,
-                     "--timeout", String(options.timeoutSeconds), "--parallelism", String(options.parallelism)]
+                     "--timeout", String(options.timeoutSeconds), "--parallelism", String(options.parallelism)] + options.manifestPinArguments
         let output = Output(clusterPlanSHA256: digest, operationUUID: plan.operationUUID, projectUUID: plan.projectUUID,
-            nodePlans: references, completedNodes: plan.nodes.map(\.nodeUUID).filter { completed.contains($0) }, retryArguments: retry)
+            downOperationUUID: plan.downOperationUUID, downPlanSHA256: plan.downPlanSHA256, nodePlans: references,
+            completedNodes: plan.nodes.map(\.nodeUUID).filter { completed.contains($0) }, retryArguments: retry)
         let text = if options.output == .json {
             String(decoding: try ControlPlaneCanonicalJSON.encode(output), as: UTF8.self) + "\n"
         } else {

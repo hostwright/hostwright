@@ -497,7 +497,7 @@ final class DaemonClusterDownCommand: Sendable {
 
     private func retryArguments(digest: String, options: LifecycleCLIOptions) -> [String] {
         [options.command.rawValue, options.manifestPath, "--cluster", "--confirm-plan", digest, "--timeout", String(options.timeoutSeconds),
-         "--parallelism", String(options.parallelism)]
+         "--parallelism", String(options.parallelism)] + options.manifestPinArguments
     }
 
     private func renderText(digest: String, nodes: [Output.Node], options: LifecycleCLIOptions) -> String {

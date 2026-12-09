@@ -16,6 +16,8 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     let runtime: any RuntimeAdapter
     let assignment: ClusterAcceptedAssignment
     let source: ClusterAcceptedAssignment
+    let secretStorage: ClusterWorkerSecretInstallation.Storage?
+    let retireControlOwnership: (@Sendable (OwnershipRecord, LifecycleSagaContext) throws -> Void)?
     let requireCurrent: @Sendable () throws -> Void
 
     static func inventory(
@@ -40,6 +42,9 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     func apply(node: LifecyclePlanNode, context: LifecycleSagaContext) async -> LifecycleSagaApplyOutcome {
         do {
             let target = try await read(node, plan: context.plan)
+            if node.action == .stop, context.plan.clusterScope?.supersededStop?.retiresLocalPlacements == true {
+                try Self.requireRetirementDependentsReleased(node, project: context.plan.projectResourceUUID, store: store)
+            }
             if node.action == .verify || target.container.lifecycle != .running { return .accepted }
             let witness = try node.supersededStopWitness()
             let enclosing = RuntimeActivationAuthority.validator
@@ -50,9 +55,9 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
                 try RuntimeActivationAuthority.validate()
                 _ = try await runtime.execute(
                     PlannedRuntimeAction(kind: .stop, identity: target.identity, resourceIdentifier: target.owner.resourceIdentifier,
-                                         isDestructive: true, stopWitness: witness, summary: "Stop the exact superseded worker instance."),
+                                         isDestructive: true, stopWitness: witness, summary: "Stop the exact superseded cluster instance."),
                     confirmation: RuntimeMutationConfirmation(
-                        confirmed: true, reason: "Confirmed newer worker assignment", planHash: context.plan.planSHA256,
+                        confirmed: true, reason: "Confirmed newer cluster assignment", planHash: context.plan.planSHA256,
                         manifestHash: context.plan.manifestSHA256,
                         context: RuntimeMutationContext(
                             providerID: context.plan.providerID, capabilitySHA256: context.plan.capabilitySHA256,
@@ -88,7 +93,126 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     }
 
     func finalize(context: LifecycleSagaContext) async throws {
+        if context.plan.clusterScope?.supersededStop?.retiresLocalPlacements == true {
+            try await retire(context)
+            return
+        }
         try await verifyStopped(context.plan)
+    }
+
+    func verifyRetired(_ plan: LifecyclePlan) async throws {
+        let inventory = try await retirementInventory(plan)
+        let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
+        for node in plan.nodes {
+            if node.action == .verify {
+                guard try match(node, plan: plan, inventory: inventory, owners: owners).container.lifecycle == .running else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            } else {
+                guard try retirementContainers(node, inventory: inventory).isEmpty,
+                      try retirementOwner(node, plan: plan, owners: owners) == nil else { throw ClusterAssignmentStateError.staleAssignment }
+            }
+        }
+        try requireCurrent()
+    }
+
+    private func retire(_ context: LifecycleSagaContext) async throws {
+        let plan = context.plan
+        guard let native = runtime as? AppleContainerizationRuntimeAdapter else { throw ClusterAssignmentStateError.invalidAuthority }
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        let project = assignment.binding.projectUUID
+        for node in plan.nodes where node.action == .stop {
+            let observed = try await retirementInventory(plan)
+            let owners = try store.ownership.clusterContainers(projectUUID: project, nodeUUID: assignment.nodeUUID)
+            for retained in plan.nodes where retained.action == .verify {
+                guard try match(retained, plan: plan, inventory: observed, owners: owners).container.lifecycle == .running else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            let owner = try retirementOwner(node, plan: plan, owners: owners)
+            if try !retirementContainers(node, inventory: observed).isEmpty {
+                let exact = try match(node, plan: plan, inventory: observed, owners: owners)
+                guard exact.container.lifecycle != .running, let instance = UUID(uuidString: exact.container.runtimeID),
+                      let ownership = exact.container.ownership else { throw ClusterAssignmentStateError.staleAssignment }
+                try Self.requireRetirementDependentsReleased(node, project: plan.projectResourceUUID, store: store)
+                let payload = ContainerizationHelperInstancePayload(resourceIdentifier: exact.owner.resourceIdentifier,
+                    runtimeInstanceUUID: instance, expectedOwnership: ownership)
+                let confirmation = RuntimeMutationConfirmation(confirmed: true, reason: "Confirmed cluster scale-down",
+                    planHash: plan.planSHA256, manifestHash: plan.manifestSHA256,
+                    context: RuntimeMutationContext(providerID: plan.providerID, capabilitySHA256: plan.capabilitySHA256,
+                        operationID: context.operationID, resourceUUID: ownership.resourceUUID, resourceGeneration: ownership.resourceGeneration,
+                        projectResourceUUID: ownership.projectUUID, projectGeneration: ownership.projectGeneration,
+                        providerGeneration: ownership.providerGeneration, fencingToken: ownership.fencingToken,
+                        clusterNodeUUID: assignment.nodeUUID))
+                let enclosing = RuntimeActivationAuthority.validator
+                try await RuntimeActivationAuthority.$validator.withValue({
+                    try enclosing?()
+                    try requireCurrent()
+                    try Self.requireRetirementDependentsReleased(node, project: plan.projectResourceUUID, store: store)
+                }) {
+                    try RuntimeActivationAuthority.validate()
+                    _ = try await native.deleteExactInactiveInstance(payload, identity: exact.identity, confirmation: confirmation)
+                }
+            }
+            let refreshed = try await retirementInventory(plan)
+            guard try retirementContainers(node, inventory: refreshed).isEmpty else { throw ClusterAssignmentStateError.staleAssignment }
+            try Self.requireRetirementDependentsReleased(node, project: plan.projectResourceUUID, store: store)
+            if let owner, let retireControlOwnership {
+                try requireCurrent()
+                try retireControlOwnership(owner, context)
+            } else if let owner, let service = owner.serviceName, let workload = UUID(uuidString: owner.resourceUUID) {
+                try ClusterSecretBindingRepository(store: store).revokeEndedGeneration(workload: workload, generation: owner.resourceGeneration,
+                    service: service, for: assignment, requireAuthority: requireCurrent) { binding in
+                    guard let secretStorage else { throw ClusterSecretBindingError.missing }
+                    try secretStorage.remove(binding)
+                }
+                try journal.completeScaleDownOwnershipRetirement(owner, assignment: assignment, group: context.groupID, requireLiveSession: requireCurrent)
+            }
+        }
+        try await verifyRetired(plan)
+    }
+
+    private func retirementInventory(_ plan: LifecyclePlan) async throws -> RuntimeInventory {
+        guard let stop = plan.clusterScope?.supersededStop, stop.retiresLocalPlacements == true,
+              stop.assignmentUUID == assignment.binding.assignmentUUID, stop.predecessor == source.binding.assignmentUUID else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        try requireCurrent()
+        let observed = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256, retainsLocalPlacements: true)
+        try requireCurrent()
+        guard observed.authority == .appleContainerizationRuntimeList else { throw ClusterAssignmentStateError.staleAssignment }
+        return observed
+    }
+
+    private func retirementContainers(_ node: LifecyclePlanNode, inventory: RuntimeInventory) throws -> [RuntimeInventoryContainer] {
+        let instance = try node.supersededStopWitness().runtimeInstanceID
+        return inventory.containers.filter {
+            $0.name == node.resourceIdentifier || $0.ownership?.resourceUUID == node.resourceUUID || $0.runtimeID == instance
+        }
+    }
+
+    private func retirementOwner(_ node: LifecyclePlanNode, plan: LifecyclePlan, owners: [OwnershipRecord]) throws -> OwnershipRecord? {
+        let candidates = owners.filter { $0.resourceIdentifier == node.resourceIdentifier || $0.resourceUUID == node.resourceUUID }
+        guard let owner = candidates.first else { return nil }
+        let witness = try node.supersededStopWitness()
+        guard candidates.count == 1, owner.resourceIdentifier == node.resourceIdentifier, owner.resourceUUID == node.resourceUUID,
+              owner.resourceGeneration == node.resourceGeneration, owner.clusterPlacement == node.clusterPlacement,
+              owner.projectID == plan.projectID, owner.projectResourceUUID == plan.projectResourceUUID,
+              owner.projectGeneration == plan.projectGeneration, owner.providerGeneration == plan.providerGeneration,
+              owner.identityVersion == RuntimeManagedResourceIdentity.currentVersion, owner.serviceName != nil,
+              [witness.sourceFencingToken, node.fencingToken].contains(owner.fencingToken),
+              RuntimeProviderBinding.stableID(for: owner.runtimeAdapter) == plan.providerID,
+              try OwnershipAuthorityMetadata.decode(from: owner.metadataJSONRedacted)?.deletionTimestamp == nil else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
+        return owner
+    }
+
+    static func requireRetirementDependentsReleased(_ node: LifecyclePlanNode, project: String, store: SQLiteStateStore) throws {
+        guard try !store.networkPorts.loadProject(projectUUID: project).contains(where: { $0.resourceUUID == node.resourceUUID }),
+              try store.serviceTunnels.listRecoverable(projectUUID: project).isEmpty else {
+            throw ClusterAssignmentStateError.staleAssignment
+        }
     }
 
     func verifyStopped(_ plan: LifecyclePlan) async throws {
@@ -152,7 +276,8 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     private func read(_ node: LifecyclePlanNode, plan: LifecyclePlan) async throws -> Match {
         try requireCurrent()
         let inventory = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
-                                                 retainsLocalPlacements: plan.clusterScope?.supersededStop?.retainsLocalPlacements == true)
+                                                 retainsLocalPlacements: plan.clusterScope?.supersededStop?.retainsLocalPlacements == true ||
+                                                     plan.clusterScope?.supersededStop?.retiresLocalPlacements == true)
         try requireCurrent()
         let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
         return try match(node, plan: plan, inventory: inventory, owners: owners)

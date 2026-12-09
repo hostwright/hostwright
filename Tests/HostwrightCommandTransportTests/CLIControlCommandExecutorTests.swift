@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import XCTest
 @testable import HostwrightCommandTransport
@@ -38,6 +39,47 @@ final class CLIControlCommandExecutorTests: XCTestCase {
         ))
         XCTAssertThrowsError(try CLIControlCommandExecutor.execute(prepared: prepared)) {
             XCTAssertEqual(($0 as? HostwrightDiagnostic)?.code, .controlAPIInvalid)
+        }
+    }
+
+    func testPinnedManifestUsesAuthorizedBytesAfterTheFileChanges() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("hostwright.yaml")
+        let original = """
+            version: 3
+            project: pinned
+            services:
+              api:
+                image: ghcr.io/example/api:1
+                resources:
+                  requests: {cpus: 1, memory: 512MiB}
+                  limits: {cpus: 1, memory: 512MiB}
+            """
+        let raw = Data([0xef, 0xbb, 0xbf]) + Data(original.utf8)
+        try raw.write(to: path)
+        let digest = SHA256.hash(data: raw).map { String(format: "%02x", $0) }.joined()
+        var environment = environment(logSink: LogCapture()).authorizingClusterLifecycle(as: "fixture")
+        environment.readPinnedManifest = CLIEnvironment.live.readPinnedManifest
+        environment.localPathResolution = { _ in
+            try HostwrightLocalPathResolver.resolve(homeDirectory: directory.path, environment: [:])
+        }
+        environment.runClusterLifecycle = { options, text, _, _ in
+            XCTAssertEqual(options.manifestSHA256, digest)
+            XCTAssertEqual(text, original)
+            return CLIRunResult(standardOutput: text)
+        }
+
+        let route = try CLIControlRoute.classify(arguments: ["update", path.path, "--cluster", "--dry-run", "--manifest-sha256", digest])
+            .withAuthorizationScope(projectScope("pinned"))
+        let request = request(for: route)
+        let prepared = try XCTUnwrap(CLIControlCommandExecutor.prepare(request: request, environment: environment))
+        try Data(original.replacingOccurrences(of: "project: pinned", with: "project: changed").utf8).write(to: path)
+        let response = try CLIControlCommandExecutor.execute(prepared: prepared)
+        XCTAssertEqual(try CLIControlResultContract.result(from: response).standardOutput, original)
+        XCTAssertThrowsError(try CLIControlCommandExecutor.prepare(request: request, environment: environment)) {
+            XCTAssertEqual(($0 as? HostwrightDiagnostic)?.code, .manifestValidationFailed)
         }
     }
 

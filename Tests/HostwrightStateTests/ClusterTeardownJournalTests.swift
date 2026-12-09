@@ -9,6 +9,164 @@ import HostwrightScheduler
 import XCTest
 
 final class ClusterTeardownJournalTests: XCTestCase {
+    func testScaleDownPromotesOnlyAfterExactReceiptsAndKeepsDepartedGeneration() throws {
+        try checkScaleDownReceipts(controlDeparts: false)
+    }
+
+    func testScaleDownRequiresVerifiedControllerSagaBeforePromoting() throws {
+        try checkScaleDownReceipts(controlDeparts: true)
+    }
+
+    func testScaleDownRetainedControllerResolvesOriginalVerifiedOwnership() throws {
+        try checkScaleDownReceipts(controlDeparts: false, controlStays: true)
+    }
+
+    private func checkScaleDownReceipts(controlDeparts: Bool, controlStays: Bool = false) throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-scale-down-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let database = root.appendingPathComponent("control.sqlite").path
+        let store = SQLiteStateStore(path: database)
+        try store.migrate()
+        let authority = try controlAuthority(store)
+        let subject = "scale-down-operator"
+        let code = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-scale-down-fixture",
+            codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        try store.controlIdentities.bootstrap(.init(subjectID: subject, userID: 501, codeIdentity: code,
+            declaredBySubjectID: subject, declaredAt: timestamp, updatedAt: timestamp))
+        let project = UUID(), operation = UUID()
+        let kept = controlStays ? authority.controlNodeUUID : UUID()
+        let departed = controlDeparts ? authority.controlNodeUUID : UUID()
+        let keptLeaf = String(repeating: "a", count: 64), departedLeaf = String(repeating: "b", count: 64)
+        if !controlStays { try installWorker(kept, leaf: keptLeaf, store: store) }
+        if !controlDeparts { try installWorker(departed, leaf: departedLeaf, store: store) }
+        let first: [String: Any] = ["nodeUUID": kept.uuidString, "serviceName": "api", "epoch": 1, "replicaIndex": 0]
+        let second: [String: Any] = ["nodeUUID": departed.uuidString, "serviceName": "api", "epoch": 4, "replicaIndex": 1]
+        func input(_ rows: [[String: Any]], manifest: String) throws -> ClusterAssignmentRecoveryInputs {
+            let bytes = try JSONSerialization.data(withJSONObject: ["projectUUID": project.uuidString, "replicas": rows], options: .sortedKeys)
+            return try .init(canonicalManifest: manifest, canonicalPlacementMapJSON: String(decoding: bytes, as: UTF8.self))
+        }
+        let before = try input([first, second], manifest: "project: scale-down-before")
+        let after = try input([first], manifest: "project: scale-down-after")
+        let path = root.appendingPathComponent("hostwright.yaml").path
+        let options = ClusterInitialUpJournal.Options(authority: authority, subject: subject, timeoutSeconds: 30,
+            parallelism: 1, controlManifestPath: controlStays ? path : nil, sourceManifestPath: path)
+        let previousOptions = ClusterInitialUpJournal.Options(authority: authority, subject: subject, timeoutSeconds: 30,
+            parallelism: 1, controlManifestPath: (controlDeparts || controlStays) ? path : nil, sourceManifestPath: path)
+        try installCompletedUp(project: project, nodes: [kept, departed], inputs: before, options: previousOptions, store: store)
+        let journal = ClusterInitialUpJournal(store: store)
+        let previous = try XCTUnwrap(journal.load(project: project))
+        let projectID = "project-scale-down"
+        func saga(_ command: String, binding: ClusterAssignmentBinding, operation: UUID, verified: Bool) -> OperationGroupRecord {
+            OperationGroupRecord(id: UUID().uuidString.lowercased(), operationID: operation.uuidString.lowercased(),
+                groupKind: "lifecycle-v1", projectID: projectID, serviceName: nil, plannedActionType: command,
+                status: verified ? .succeeded : .interrupted, groupIdempotencyKey: binding.nodePlanSHA256, planHash: binding.nodePlanSHA256,
+                checkpoint: verified ? "verified" : "intent-persisted", lockOwner: nil, lockExpiresAt: nil, rollbackAvailable: false,
+                manualRecoveryHintRedacted: "", createdAt: timestamp, updatedAt: timestamp, metadataJSONRedacted: "{}",
+                fencingToken: binding.fencingToken.uuidString.lowercased(), intentJSONRedacted: "{}")
+        }
+        if controlDeparts || controlStays {
+            try store.desiredStates.registerProjectForAdmission(StateProjectRecord(id: projectID, name: "scale-down",
+                manifestPath: path, manifestHash: before.manifestSHA256, createdAt: timestamp, updatedAt: timestamp,
+                resourceUUID: project.uuidString.lowercased(), manifestVersion: HostwrightContractVersions.manifest,
+                mutationProvider: RuntimeProviderID.appleContainerCLI.rawValue, providerGeneration: 1))
+            let baseline = try XCTUnwrap(previous.assignments[authority.controlNodeUUID])
+            try store.withValidatedConnection {
+                try store.operationGroups.insert(saga("up", binding: baseline, operation: previous.operationUUID, verified: true), on: $0)
+            }
+        }
+        let plan = String(repeating: "f", count: 64)
+        let successors = try previous.assignments.mapValues { _ in
+            try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 2, fencingToken: UUID(), inputs: after)
+                .confirmed(nodePlanSHA256: plan)
+        }
+        func reserve(_ journal: ClusterInitialUpJournal, operation: UUID, digest: String) throws -> ClusterInitialUpJournal.ScaleDown {
+            try journal.reserveScaleDown(operation: operation, previous: previous, planSHA256: digest, inputs: after,
+                                         options: options, assignments: successors, authority: authority, operatorGeneration: 1)
+        }
+        let pending = try reserve(journal, operation: operation, digest: plan)
+        XCTAssertFalse(pending.completed)
+        XCTAssertEqual(try journal.load(project: project), previous)
+        XCTAssertTrue(try journal.hasUnsettledDisruptions(project: project))
+        XCTAssertEqual(try journal.placementUsage(on: [kept, departed], authority: authority).map(\.inputs), [before])
+        XCTAssertThrowsError(try reserve(journal, operation: UUID(), digest: String(repeating: "d", count: 64)))
+
+        let reopened = ClusterInitialUpJournal(store: SQLiteStateStore(path: database))
+        XCTAssertEqual(try reopened.loadScaleDown(project: project, confirmation: plan, authority: authority), pending)
+        XCTAssertEqual(try reserve(reopened, operation: operation, digest: plan), pending)
+        func record(_ node: UUID, leaf: String?, operation: UUID) throws -> ClusterInitialUpJournal.ScaleDown {
+            try reopened.recordScaleDownReceipt(project: project, confirmation: plan, operation: operation, node: node,
+                binding: XCTUnwrap(successors[node]), leaf: leaf, authority: authority)
+        }
+        let firstNode = controlStays ? departed : kept
+        let firstLeaf = controlStays ? departedLeaf : keptLeaf
+        let lastNode = controlStays ? kept : departed
+        XCTAssertThrowsError(try record(firstNode, leaf: controlStays ? keptLeaf : departedLeaf, operation: operation))
+        XCTAssertThrowsError(try record(firstNode, leaf: firstLeaf, operation: UUID()))
+        let partial = try record(firstNode, leaf: firstLeaf, operation: operation)
+        XCTAssertFalse(partial.completed)
+        XCTAssertEqual(try record(firstNode, leaf: firstLeaf, operation: operation), partial)
+        XCTAssertEqual(try reopened.load(project: project), previous)
+        if controlDeparts || controlStays {
+            let binding = try XCTUnwrap(successors[lastNode])
+            let predecessor = try XCTUnwrap(previous.assignments[lastNode])
+            let intent = saga("stop", binding: binding, operation: operation, verified: false)
+            func stage(predecessor: ClusterAssignmentBinding, manifestPath: String) throws {
+                try reopened.stageControlScaleDownIntent(intent, binding: binding, operation: operation, confirmation: plan,
+                    predecessor: predecessor, manifestPath: manifestPath, authority: authority)
+            }
+            XCTAssertThrowsError(try record(lastNode, leaf: nil, operation: operation))
+            XCTAssertThrowsError(try stage(predecessor: binding, manifestPath: path))
+            XCTAssertThrowsError(try stage(predecessor: predecessor, manifestPath: path + ".other"))
+            try stage(predecessor: predecessor, manifestPath: path)
+            try stage(predecessor: predecessor, manifestPath: path)
+            XCTAssertThrowsError(try record(lastNode, leaf: nil, operation: operation))
+            _ = try store.operationGroups.resumeInterrupted(groupID: intent.id, expectedFencingToken: intent.fencingToken,
+                lockOwner: "scale-down-test", lockExpiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(60)),
+                updatedAt: timestamp)
+            XCTAssertThrowsError(try record(lastNode, leaf: nil, operation: operation))
+            XCTAssertEqual(try reopened.load(project: project), previous)
+            try store.operationGroups.finish(groupID: intent.id, status: .succeeded, checkpoint: "verified",
+                manualRecoveryHintRedacted: "", updatedAt: timestamp, metadataJSONRedacted: "{}")
+            func storeSagaFence(_ fence: UUID) throws {
+                try store.withValidatedConnection {
+                    try $0.run("UPDATE operation_groups SET fencing_token = ? WHERE id = ?",
+                        bindings: [.text(fence.uuidString.lowercased()), .text(intent.id)])
+                }
+            }
+            try storeSagaFence(UUID())
+            XCTAssertThrowsError(try record(lastNode, leaf: nil, operation: operation))
+            try storeSagaFence(binding.fencingToken)
+        }
+        let leaf = (controlDeparts || controlStays) ? nil : departedLeaf
+        let completed = try record(lastNode, leaf: leaf, operation: operation)
+        XCTAssertTrue(completed.completed)
+        XCTAssertEqual(try record(lastNode, leaf: leaf, operation: operation), completed)
+        let current = try XCTUnwrap(reopened.load(project: project))
+        XCTAssertEqual(current.operationUUID, operation)
+        XCTAssertEqual(Set(current.assignments.keys), [kept])
+        XCTAssertEqual(try reopened.nextAssignmentGeneration(project: project, node: departed, authority: authority), 3)
+        XCTAssertEqual(try reopened.placementUsage(on: [kept, departed], authority: authority).map(\.nodes), [[kept]])
+        XCTAssertFalse(try reopened.hasUnsettledDisruptions(project: project))
+        if controlStays {
+            let binding = try XCTUnwrap(current.assignments[kept])
+            let predecessor = try XCTUnwrap(previous.assignments[kept])
+            let ownership = try reopened.verifiedControlScaleDownOwnershipSource(binding: binding, operation: operation, authority: authority)
+            XCTAssertEqual(ownership.binding, predecessor)
+            XCTAssertEqual(ownership.inputs, before)
+            XCTAssertEqual(ownership.clusterOperationUUID, previous.operationUUID)
+            XCTAssertThrowsError(try reopened.verifiedControlScaleDownOwnershipSource(
+                binding: predecessor, operation: previous.operationUUID, authority: authority))
+            try store.withValidatedConnection {
+                try $0.run("UPDATE operation_groups SET checkpoint = 'intent-persisted' WHERE operation_id = ?",
+                    bindings: [.text(operation.uuidString.lowercased())])
+            }
+            XCTAssertThrowsError(try reopened.verifiedControlScaleDownOwnershipSource(
+                binding: binding, operation: operation, authority: authority))
+        }
+    }
+
     func testControlRunKeepsExactApprovalAndReceiptAcrossReopens() throws {
         try checkControlRunReceipt(revoked: false)
     }

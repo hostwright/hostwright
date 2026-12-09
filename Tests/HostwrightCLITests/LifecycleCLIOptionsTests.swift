@@ -1,4 +1,7 @@
-import HostwrightCLI
+import CryptoKit
+import Foundation
+import HostwrightCore
+@testable import HostwrightCLI
 import HostwrightRuntime
 import Testing
 
@@ -50,6 +53,40 @@ struct LifecycleCLIOptionsTests {
         #expect(options.serviceNames == ["job"])
         #expect(options.confirmationPlanSHA256 == digest)
         #expect(!options.dryRun)
+    }
+
+    @Test
+    func pinnedClusterLifecycleReadsAndVerifiesTheExactFileBytes() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let path = directory.appendingPathComponent("hostwright.yaml")
+        let text = "version: 3\r\nproject: proof\r\n"
+        let approved = Data([0xef, 0xbb, 0xbf]) + Data(text.utf8)
+        try approved.write(to: path)
+        let digest = SHA256.hash(data: approved).map { String(format: "%02x", $0) }.joined()
+        let arguments = ["down", path.path, "--cluster", "--dry-run", "--manifest-sha256", digest]
+        guard case .lifecycle(let options) = try CLICommand.parse(arguments: arguments) else {
+            Issue.record("Expected a cluster lifecycle command.")
+            return
+        }
+        #expect(options.manifestSHA256 == digest)
+        #expect(options.withOperationIdempotencyKeySHA256(digest).manifestSHA256 == digest)
+        #expect(throws: CLIUsageError.self) { try CLICommand.parse(arguments: arguments + ["--manifest-sha256", digest]) }
+        #expect(throws: CLIUsageError.self) { try CLICommand.parse(arguments: arguments.filter { $0 != "--cluster" }) }
+
+        var environment = CLIEnvironment.live.authorizingClusterLifecycle(as: "fixture")
+        environment.runClusterLifecycle = { options, manifest, _, _ in
+            #expect(options.manifestSHA256 == digest)
+            #expect(manifest == text)
+            return CLIRunResult(standardOutput: manifest)
+        }
+        #expect(try runLifecycleCommand(options, environment: environment).standardOutput == text)
+        try Data(text.utf8).write(to: path)
+        #expect(throws: HostwrightDiagnostic(code: .manifestValidationFailed,
+                                             message: "Manifest bytes differ from the approved SHA-256.")) {
+            try runLifecycleCommand(options, environment: environment)
+        }
     }
 
     @Test(arguments: [

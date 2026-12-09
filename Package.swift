@@ -206,7 +206,8 @@ let package = Package(
                 "HostwrightCore",
                 "HostwrightDaemonCore",
                 "HostwrightManifest",
-                "HostwrightRuntime"
+                "HostwrightRuntime",
+                "HostwrightScheduler"
             ],
             path: "Sources/HostwrightDesktopModel"
         ),

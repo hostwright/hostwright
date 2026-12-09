@@ -1,11 +1,42 @@
 import AppKit
-import HostwrightDesktopModel
-import HostwrightDesktopUI
+@testable import HostwrightDesktopModel
+@testable import HostwrightDesktopUI
 import SwiftUI
 import XCTest
 
 @MainActor
 final class DesktopOffscreenSnapshotTests: XCTestCase {
+    func testRendersDrainReviewAtTheNarrowSheetWidth() throws {
+        let destination = try XCTUnwrap(UUID(uuidString: "cce3132a-c30e-4ece-9fd1-41b969a34a6f"))
+        let plan = DesktopClusterDrainPlan(
+            projectUUID: try XCTUnwrap(UUID(uuidString: "652a3b12-a4d2-4168-8b1f-e1bda3aa8524")),
+            operationUUID: UUID(),
+            confirmationSHA256: String(repeating: "a1b2", count: 16),
+            moves: (0..<5).map {
+                .init(serviceName: "inventory-indexer", replicaIndex: $0, nodeUUID: destination, epoch: 2)
+            }
+        )
+        let review = DesktopClusterReview(nodeUUID: UUID(), action: .drain, drain: plan, reviewOwner: nil)
+        let view = ClusterActionReviewView(review: review, nodeName: "worker-east", confirm: {}, cancel: {})
+        let size = CGSize(width: 400, height: 480)
+        let renderers: [(String, SnapshotRenderMode)] = [
+            ("cluster-drain-review", .hostingView),
+            ("cluster-drain-review-actions", .imageRenderer),
+        ]
+        for (name, mode) in renderers {
+            let snapshot = try OffscreenSnapshotRenderer.render(rootView: AnyView(view), size: size, mode: mode)
+            let bitmap = try XCTUnwrap(NSBitmapImageRep(data: snapshot.png))
+            XCTAssertEqual(bitmap.pixelsWide, Int(size.width * 2))
+            XCTAssertEqual(bitmap.pixelsHigh, Int(size.height * 2))
+            XCTAssertFalse(snapshot.windowWasVisible)
+            XCTAssertFalse(snapshot.windowWasKey)
+            if let path = ProcessInfo.processInfo.environment["HOSTWRIGHT_DESKTOP_CLUSTER_SNAPSHOT_DIR"] {
+                let output = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent("\(name).png")
+                try snapshot.png.write(to: output, options: .withoutOverwriting)
+            }
+        }
+    }
+
     func testRendersRealUnavailableSurfacesWithoutActivatingAnAppWindow() throws {
         let model = DesktopOperationsModel.live(
             homeDirectory: "/private/tmp/hostwright-phase14-headless-home",
@@ -40,6 +71,24 @@ final class DesktopOffscreenSnapshotTests: XCTestCase {
                 CGSize(width: 680, height: 520),
                 .hostingView,
                 AnyView(OperationsConsoleView().environmentObject(model))
+            ),
+            (
+                "cluster-standard",
+                CGSize(width: 1_180, height: 760),
+                .hostingView,
+                AnyView(
+                    ClusterConsoleView()
+                        .environmentObject(model)
+                )
+            ),
+            (
+                "cluster-narrow",
+                CGSize(width: 680, height: 520),
+                .hostingView,
+                AnyView(
+                    ClusterConsoleView()
+                        .environmentObject(model)
+                )
             ),
             (
                 "events-standard",
@@ -105,6 +154,11 @@ final class DesktopOffscreenSnapshotTests: XCTestCase {
                 "\(specification.name).png"
             )
             try snapshot.png.write(to: outputURL, options: .atomic)
+            if specification.name.hasPrefix("cluster-"),
+               let path = ProcessInfo.processInfo.environment["HOSTWRIGHT_DESKTOP_CLUSTER_SNAPSHOT_DIR"] {
+                let destination = URL(fileURLWithPath: path, isDirectory: true).appendingPathComponent(outputURL.lastPathComponent)
+                try snapshot.png.write(to: destination, options: .withoutOverwriting)
+            }
             manifest.append([
                 "name": specification.name,
                 "path": outputURL.path,

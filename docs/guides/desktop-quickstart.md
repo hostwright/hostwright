@@ -59,3 +59,17 @@ hostwright status hostwright.yaml --runtime-provider apple-cli
 Verify the owned resource is absent, quit Hostwright, and press Control-C in the
 foreground daemon terminal if you started it for this walkthrough. Keep the
 manifest and local state; do not remove unrelated provider resources.
+
+## Inspect a cluster and review worker changes
+
+Connect the app to the authenticated [control daemon](../reference/cluster.md).
+Open **Cluster** to read the roster, node conditions, and heartbeat details
+available to your account. Enter a project name or UUID and use **Show placement**
+to read its confirmed replica assignments and worker observations.
+
+On a worker row, select **Review cordon** to review the exact worker before
+disabling new placements. Existing workloads keep running. To drain a cordoned
+worker, load the affected project and select **Preview drain**. Check the worker
+UUID, project UUID, and destination for each replica in the review sheet before
+selecting **Drain worker**. The control daemon checks your permissions and the
+reviewed plan again before starting the handoff.

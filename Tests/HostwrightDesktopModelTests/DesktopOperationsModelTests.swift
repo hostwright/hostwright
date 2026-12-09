@@ -2126,3 +2126,382 @@ private final class ScriptedStreamSession: DesktopControlSession, @unchecked Sen
 
     func close() {}
 }
+
+extension DesktopOperationsModelTests {
+    func testClusterModelUsesAuthenticatedRosterAndKeepsItOnProjectDenial() async throws {
+        let transport = ScriptedTransport { request in
+            switch request.operation {
+            case "node.list": return Self.clusterRosterResponse(request: request)
+            case "status.cluster.project":
+                return ControlResponseEnvelope(
+                    requestID: request.requestID, status: .rejected, reasonCode: .unauthorized,
+                    error: SanitizedError(code: "denied", message: "The project is unavailable.")
+                )
+            default: return Self.connectionResponse(request: request, generation: 3, projectName: "demo")
+            }
+        }
+        let model = Self.clusterModel(transport)
+        model.connect()
+        await model.connectionTaskForTesting?.value
+        model.refreshCluster(project: "demo")
+        await model.clusterTaskForTesting?.value
+
+        XCTAssertEqual(model.clusterNodes.first?.nodeUUID, Self.clusterWorker)
+        XCTAssertEqual(model.clusterNodes.first?.condition, "Ready")
+        XCTAssertEqual(model.clusterNodes.first?.capacityStatus, "current")
+        XCTAssertNil(model.clusterFailure)
+        XCTAssertNil(model.clusterPlacement)
+        XCTAssertEqual(model.clusterPlacementFailure?.code, "denied")
+        let clusterRequests = transport.requests.filter { ["node.list", "status.cluster.project"].contains($0.operation) }
+        XCTAssertEqual(clusterRequests.map(Self.arguments(from:)), [
+            ["node", "list", "--json"], ["status", "--cluster", "--project", Self.clusterProject.uuidString.lowercased(), "--from-replica", "0", "--json"],
+        ])
+        XCTAssertTrue(clusterRequests.allSatisfy { $0.idempotencyKey == nil })
+        let project = try XCTUnwrap(clusterRequests.last)
+        guard case .object(let fields)? = project.body else { return XCTFail("Expected CLI control scope.") }
+        XCTAssertEqual(fields["authorizationProjectID"], .string(Self.clusterProject.uuidString.lowercased()))
+        XCTAssertEqual(fields["authorizationResourceID"], .null)
+    }
+
+    func testClusterCordonRequiresExactReviewAndSendsOneScopedMutation() async throws {
+        let transport = ScriptedTransport { request in
+            switch request.operation {
+            case "node.list": return Self.clusterRosterResponse(request: request, cordoned: false)
+            case "node.cordon":
+                return Self.cliCompleted(request: request, standardOutput: """
+                    {"kind":"node.cordon","nodeUUID":"\(Self.clusterWorker)","cordoned":true}
+                    """)
+            default: return Self.connectionResponse(request: request, generation: 3, projectName: "demo")
+            }
+        }
+        let model = Self.clusterModel(transport)
+        model.connect()
+        await model.connectionTaskForTesting?.value
+        model.refreshCluster()
+        await model.clusterTaskForTesting?.value
+
+        let firstWindow = UUID()
+        let secondWindow = UUID()
+        model.reviewClusterCordon(nodeUUID: Self.clusterWorker, cordoned: true, reviewOwner: firstWindow)
+        let cancelled = try XCTUnwrap(model.clusterReview)
+        XCTAssertEqual(cancelled.reviewOwner, firstWindow)
+        model.confirmClusterReview(id: UUID())
+        XCTAssertEqual(model.clusterReview?.id, cancelled.id)
+        model.cancelClusterReview(id: cancelled.id)
+        model.confirmClusterReview(id: cancelled.id)
+        XCTAssertFalse(transport.requests.contains { $0.operation == "node.cordon" })
+
+        model.reviewClusterCordon(nodeUUID: Self.clusterWorker, cordoned: true, reviewOwner: secondWindow)
+        let accepted = try XCTUnwrap(model.clusterReview)
+        XCTAssertEqual(accepted.reviewOwner, secondWindow)
+        model.cancelClusterReview(id: cancelled.id)
+        XCTAssertEqual(model.clusterReview, accepted)
+        model.confirmClusterReview(id: accepted.id)
+        model.confirmClusterReview(id: accepted.id)
+        await model.clusterTaskForTesting?.value
+        await model.clusterTaskForTesting?.value
+
+        XCTAssertNil(model.clusterReview)
+        XCTAssertNil(model.clusterFailure)
+        let mutations = transport.requests.filter { $0.operation == "node.cordon" }
+        XCTAssertEqual(mutations.count, 1)
+        let request = try XCTUnwrap(mutations.first)
+        XCTAssertEqual(Self.arguments(from: request), ["node", "cordon", Self.clusterWorker.uuidString.lowercased(), "--json"])
+        XCTAssertEqual(request.idempotencyKey, request.requestID)
+        guard case .object(let fields)? = request.body else { return XCTFail("Expected CLI control scope.") }
+        XCTAssertEqual(fields["authorizationProjectID"], .null)
+        XCTAssertEqual(fields["authorizationResourceID"], .string(Self.clusterWorker.uuidString.lowercased()))
+        XCTAssertEqual(model.clusterNodes.first?.cordoned, false)
+    }
+
+    func testClusterDrainBindsPreviewAndConfirmationAndInvalidatesItOnProjectChange() async throws {
+        let transport = ScriptedTransport { request in
+            switch request.operation {
+            case "node.list": return Self.clusterRosterResponse(request: request)
+            case "status.cluster.project":
+                let project = Self.arguments(from: request)[3]
+                return Self.clusterPlacementResponse(request: request, project: project)
+            case "node.drain": return Self.clusterDrainResponse(request: request)
+            default: return Self.connectionResponse(request: request, generation: 3, projectName: "demo")
+            }
+        }
+        let model = Self.clusterModel(transport)
+        model.connect()
+        await model.connectionTaskForTesting?.value
+        model.refreshCluster(project: "demo")
+        await model.clusterTaskForTesting?.value
+        let placement = try XCTUnwrap(model.clusterPlacement)
+        XCTAssertTrue(placement.matches(project: "demo"))
+        XCTAssertTrue(placement.matches(project: Self.clusterProject.uuidString))
+        XCTAssertFalse(placement.matches(project: "Demo"))
+        XCTAssertFalse(placement.matches(project: Self.clusterSecondProject.uuidString))
+        let replica = try XCTUnwrap(placement.replicas.first)
+        XCTAssertEqual(replica.assignmentGeneration, 7)
+        XCTAssertEqual(replica.observation?.health, "healthy")
+        XCTAssertEqual(replica.observation?.lifecycle, "running")
+        XCTAssertEqual(replica.observationStatus, "last-known")
+        XCTAssertNil(placement.replicas.last?.observation)
+        XCTAssertEqual(placement.replicas.last?.observationStatus, "unavailable")
+
+        let firstWindow = UUID()
+        model.previewClusterDrain(nodeUUID: Self.clusterWorker, projectUUID: Self.clusterProject, reviewOwner: firstWindow)
+        await model.clusterTaskForTesting?.value
+        let stale = try XCTUnwrap(model.clusterReview)
+        XCTAssertEqual(stale.reviewOwner, firstWindow)
+        XCTAssertEqual(stale.drain?.moves.first?.nodeUUID, Self.clusterDestination)
+        model.refreshCluster(project: "second")
+        await model.clusterTaskForTesting?.value
+        XCTAssertNil(model.clusterReview)
+        model.confirmClusterReview(id: stale.id)
+        XCTAssertEqual(transport.requests.filter { $0.operation == "node.drain" }.count, 1)
+
+        model.refreshCluster(project: "demo")
+        await model.clusterTaskForTesting?.value
+        model.previewClusterDrain(nodeUUID: Self.clusterWorker, projectUUID: Self.clusterProject)
+        await model.clusterTaskForTesting?.value
+        let review = try XCTUnwrap(model.clusterReview)
+        model.confirmClusterReview(id: review.id)
+        await model.clusterTaskForTesting?.value
+        await model.clusterTaskForTesting?.value
+        XCTAssertNil(model.clusterFailure)
+        let requests = transport.requests.filter { $0.operation == "node.drain" }
+        XCTAssertEqual(requests.count, 3)
+        let preview = try XCTUnwrap(requests.dropLast().last)
+        let confirmation = try XCTUnwrap(requests.last)
+        let scope = ["node", "drain", Self.clusterWorker.uuidString.lowercased(), "--project", Self.clusterProject.uuidString.lowercased()]
+        XCTAssertEqual(Self.arguments(from: preview), scope + ["--dry-run", "--json"])
+        XCTAssertEqual(Self.arguments(from: confirmation), scope + ["--confirm-plan", Self.clusterHash, "--json"])
+        XCTAssertNil(preview.idempotencyKey)
+        XCTAssertEqual(confirmation.idempotencyKey, confirmation.requestID)
+        for request in [preview, confirmation] {
+            guard case .object(let fields)? = request.body else { return XCTFail("Expected CLI control scope.") }
+            XCTAssertEqual(fields["authorizationProjectID"], .string(Self.clusterProject.uuidString.lowercased()))
+            XCTAssertEqual(fields["authorizationResourceID"], .string(Self.clusterWorker.uuidString.lowercased()))
+        }
+    }
+
+    func testClusterDrainRejectsMismatchedScopeOrUnreviewableMoves() throws {
+        let wrongWorker = ScriptedTransport { request in
+            Self.clusterDrainResponse(request: request, node: Self.clusterDestination)
+        }
+        let opaquePreview = ScriptedTransport { request in
+            Self.clusterDrainResponse(request: request, includeMoves: false)
+        }
+        for (transport, code) in [(wrongWorker, "cluster.invalidResponse"), (opaquePreview, "cluster.drainReviewUnavailable")] {
+            let api = DesktopControlAPIClient(transport: transport)
+            XCTAssertThrowsError(try api.previewClusterDrain(
+                node: Self.clusterWorker, project: Self.clusterProject, cancellation: .init()
+            )) { error in
+                XCTAssertEqual((error as? DesktopControlFailure)?.code, code)
+            }
+            XCTAssertEqual(transport.requests.count, 1)
+            XCTAssertNil(transport.requests.first?.idempotencyKey)
+        }
+    }
+
+    func testClusterDrainRequiresAReceiptForEveryReviewedDestination() throws {
+        let transport = ScriptedTransport { request in
+            Self.clusterDrainResponse(request: request, includeStartedDestination: false)
+        }
+        let api = DesktopControlAPIClient(transport: transport)
+        let plan = try api.previewClusterDrain(node: Self.clusterWorker, project: Self.clusterProject, cancellation: .init())
+        XCTAssertThrowsError(try api.executeClusterDrain(node: Self.clusterWorker, plan: plan, cancellation: .init())) { error in
+            XCTAssertEqual((error as? DesktopControlFailure)?.code, "cluster.invalidResponse")
+        }
+        XCTAssertEqual(transport.requests.count, 2)
+    }
+
+    func testClusterPaginationDropsPlacementWhenOperationChanges() async throws {
+        let transport = ScriptedTransport { request in
+            switch request.operation {
+            case "node.list": return Self.clusterRosterResponse(request: request)
+            case "status.cluster.project":
+                let first = Self.arguments(from: request).contains("0")
+                return Self.clusterPlacementResponse(
+                    request: request, project: "demo", nextReplicaOffset: first ? 4 : nil,
+                    operation: first ? Self.clusterOperation : Self.clusterDestination
+                )
+            default: return Self.connectionResponse(request: request, generation: 3, projectName: "demo")
+            }
+        }
+        let model = Self.clusterModel(transport)
+        model.connect()
+        await model.connectionTaskForTesting?.value
+        model.refreshCluster(project: "demo")
+        await model.clusterTaskForTesting?.value
+        XCTAssertEqual(model.clusterPlacement?.nextReplicaOffset, 4)
+        model.loadMoreClusterPlacements()
+        await model.clusterTaskForTesting?.value
+        XCTAssertNil(model.clusterPlacement)
+        XCTAssertEqual(model.clusterPlacementFailure?.code, "cluster.stateChanged")
+        XCTAssertEqual(model.clusterNodes.count, 1)
+        let next = try XCTUnwrap(transport.requests.last { $0.operation == "status.cluster.project" })
+        XCTAssertEqual(Self.arguments(from: next), [
+            "status", "--cluster", "--project", Self.clusterProject.uuidString.lowercased(), "--from-replica", "4", "--json",
+        ])
+    }
+
+    func testClusterRosterPaginationInvalidatesReviewsWhenTheNextPageCannotBeVerified() async throws {
+        for invalidReply in [false, true] {
+            let transport = ScriptedTransport { request in
+                switch request.operation {
+                case "node.list":
+                    let nextPage = Self.arguments(from: request).contains("--after")
+                    if nextPage, invalidReply {
+                        return Self.cliCompleted(request: request, standardOutput: #"{"kind":"node.list","nodes":null}"#)
+                    }
+                    let nodes = nextPage
+                        ? Self.clusterRosterRow(id: Self.clusterWorker, name: "worker-z")
+                        : (0..<64).map { index in
+                            Self.clusterRosterRow(id: index == 0 ? Self.clusterWorker : UUID(), name: "worker-\(100 + index)")
+                        }.joined(separator: ",")
+                    let cursor = nextPage ? "" : #","nextName":"worker-163""#
+                    return Self.cliCompleted(request: request, standardOutput: """
+                        {"kind":"node.list","nodes":[\(nodes)]\(cursor)}
+                        """)
+                case "status.cluster.project":
+                    return Self.clusterPlacementResponse(request: request, project: "demo")
+                default: return Self.connectionResponse(request: request, generation: 3, projectName: "demo")
+                }
+            }
+            let model = Self.clusterModel(transport)
+            model.connect()
+            await model.connectionTaskForTesting?.value
+            model.refreshCluster(project: "demo")
+            await model.clusterTaskForTesting?.value
+            XCTAssertEqual(model.clusterNodes.count, 64)
+            XCTAssertEqual(model.clusterNextNodeName, "worker-163")
+            model.reviewClusterCordon(nodeUUID: Self.clusterWorker, cordoned: true)
+            let review = try XCTUnwrap(model.clusterReview)
+
+            model.loadMoreClusterNodes()
+            await model.clusterTaskForTesting?.value
+
+            XCTAssertEqual(model.clusterFailure?.code, invalidReply ? "cluster.invalidResponse" : "cluster.stateChanged")
+            XCTAssertTrue(model.clusterNodes.isEmpty)
+            XCTAssertNil(model.clusterNextNodeName)
+            XCTAssertNil(model.clusterReview)
+            XCTAssertEqual(model.clusterPlacement?.projectUUID, Self.clusterProject)
+            model.confirmClusterReview(id: review.id)
+            XCTAssertNil(model.clusterTaskForTesting)
+            XCTAssertFalse(transport.requests.contains { $0.operation == "node.cordon" })
+        }
+    }
+
+    func testClusterRefreshFromAnotherWindowKeepsConfirmedRequestInFlight() async throws {
+        let gate = BlockingResponseGate()
+        defer { gate.release() }
+        let transport = ScriptedTransport { request in
+            switch request.operation {
+            case "node.list": return Self.clusterRosterResponse(request: request)
+            case "status.cluster.project": return Self.clusterPlacementResponse(request: request, project: Self.arguments(from: request)[3])
+            case "node.drain":
+                if Self.arguments(from: request).contains("--confirm-plan") {
+                    gate.block()
+                }
+                return Self.clusterDrainResponse(request: request)
+            default: return Self.connectionResponse(request: request, generation: 3, projectName: "demo")
+            }
+        }
+        let model = Self.clusterModel(transport)
+        model.connect()
+        await model.connectionTaskForTesting?.value
+        model.refreshCluster(project: "demo")
+        await model.clusterTaskForTesting?.value
+        model.previewClusterDrain(nodeUUID: Self.clusterWorker, projectUUID: Self.clusterProject, reviewOwner: UUID())
+        await model.clusterTaskForTesting?.value
+        model.confirmClusterReview(id: try XCTUnwrap(model.clusterReview?.id))
+        let confirmationTask = try XCTUnwrap(model.clusterTaskForTesting)
+        await fulfillment(of: [gate.started], timeout: 1)
+
+        model.refreshCluster(project: "second")
+        XCTAssertFalse(confirmationTask.isCancelled)
+        XCTAssertTrue(model.isClusterBusy)
+        XCTAssertEqual(model.clusterPlacement?.projectUUID, Self.clusterProject)
+        gate.release()
+        await confirmationTask.value
+        await model.clusterTaskForTesting?.value
+        XCTAssertNil(model.clusterFailure)
+        XCTAssertEqual(transport.requests.filter { Self.arguments(from: $0).contains("--confirm-plan") }.count, 1)
+        XCTAssertFalse(transport.requests.contains { Self.arguments(from: $0).contains(Self.clusterSecondProject.uuidString.lowercased()) })
+    }
+
+    func testClusterPlacementAcceptsCursorBeyondFormerDesktopLimit() throws {
+        let transport = ScriptedTransport { request in
+            Self.clusterPlacementResponse(request: request, project: "demo", nextReplicaOffset: 4_096)
+        }
+        let api = DesktopControlAPIClient(transport: transport)
+        let page = try api.clusterPlacement(project: "demo", fromReplica: 4_092, cancellation: .init())
+        XCTAssertEqual(page.nextReplicaOffset, 4_096)
+        XCTAssertEqual(page.replicas.count, 4)
+        XCTAssertEqual(Self.arguments(from: try XCTUnwrap(transport.requests.first))[5], "4092")
+    }
+
+    nonisolated private static let clusterWorker = UUID(uuidString: "10000000-0000-4000-8000-000000000001")!
+    nonisolated private static let clusterDestination = UUID(uuidString: "10000000-0000-4000-8000-000000000002")!
+    nonisolated private static let clusterProject = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-demo"))!
+    nonisolated private static let clusterSecondProject = UUID(uuidString: HostwrightResourceUUID.legacy(kind: "project", identifier: "project-second"))!
+    nonisolated private static let clusterOperation = UUID(uuidString: "10000000-0000-4000-8000-000000000005")!
+    nonisolated private static let clusterHash = String(repeating: "a", count: 64)
+
+    private static func clusterModel(_ transport: ScriptedTransport) -> DesktopOperationsModel {
+        DesktopOperationsModel(transport: transport)
+    }
+
+    nonisolated private static func clusterRosterResponse(
+        request: ControlRequestEnvelope, cordoned: Bool = true
+    ) -> ControlResponseEnvelope {
+        cliCompleted(request: request, standardOutput: """
+            {"kind":"node.list","nodes":[\(clusterRosterRow(id: clusterWorker, name: "worker-a", cordoned: cordoned))]}
+            """)
+    }
+
+    nonisolated private static func clusterRosterRow(id: UUID, name: String, cordoned: Bool = false) -> String {
+        """
+            {"nodeUUID":"\(id)","name":"\(name)","role":"worker","condition":"Ready",
+            "cordoned":\(cordoned),"capacityStatus":"current","lastHeartbeatAtMilliseconds":1800000000000}
+            """
+    }
+
+    nonisolated private static func clusterPlacementResponse(
+        request: ControlRequestEnvelope, project: String, nextReplicaOffset: Int? = nil, operation: UUID = clusterOperation
+    ) -> ControlResponseEnvelope {
+        let id = UUID(uuidString: project) ?? (project == "second" ? clusterSecondProject : clusterProject)
+        let name = id == clusterSecondProject ? "second" : "demo"
+        let rows = (0..<(nextReplicaOffset == nil ? 2 : 4)).map { index -> String in
+            let observation = index == 0 ? """
+                ,"observation":{"lifecycle":"running","resourceUUID":"\(clusterDestination)",
+                "health":{"availability":"available","state":"healthy"},"observedAtMilliseconds":1800000000000}
+                """ : ""
+            return """
+                {"service":"web","index":\(index),"nodeUUID":"\(clusterWorker)","placementID":"\(UUID())",
+                "assignmentGeneration":7,"assignmentOutcome":"executed","observationStatus":"\(index == 0 ? "last-known" : "unavailable")"\(observation)}
+                """
+        }.joined(separator: ",")
+        let next = nextReplicaOffset.map { ",\"nextReplicaOffset\":\($0)" } ?? ""
+        return cliCompleted(request: request, standardOutput: """
+            {"kind":"status.cluster.project","projectUUID":"\(id)","projectName":"\(name)","operationUUID":"\(operation)",
+            "replicas":[\(rows)]\(next)}
+            """)
+    }
+
+    nonisolated private static func clusterDrainResponse(
+        request: ControlRequestEnvelope, node: UUID = clusterWorker, includeMoves: Bool = true, includeStartedDestination: Bool = true
+    ) -> ControlResponseEnvelope {
+        if arguments(from: request).contains("--dry-run") {
+            let destinations = includeMoves ? """
+                [{"source":{"serviceName":"web","replicaIndex":0,"nodeUUID":"\(node)","epoch":2},
+                "destination":{"serviceName":"web","replicaIndex":0,"nodeUUID":"\(clusterDestination)","epoch":3}}]
+                """ : "[]"
+            return cliCompleted(request: request, standardOutput: """
+                {"kind":"node.drain.preview","nodeUUID":"\(node)","projectUUID":"\(clusterProject)",
+                "operationUUID":"\(clusterOperation)","drainPlanSHA256":"\(clusterHash)","destinations":\(destinations)}
+                """)
+        }
+        let started = includeStartedDestination ? "[\"\(clusterDestination)\"]" : "[]"
+        return cliCompleted(request: request, standardOutput: """
+            {"kind":"node.drain","nodeUUID":"\(node)","projectUUID":"\(clusterProject)",
+            "drainPlanSHA256":"\(clusterHash)","sourceStopped":true,"destinationsStarted":\(started),"remainingSourceReplicas":0}
+            """)
+    }
+}

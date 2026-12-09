@@ -57,6 +57,10 @@ public struct OperationsConsoleView: View {
                         .accessibilityLabel("Workspace: Overview")
                         .accessibilityIdentifier(DesktopAccessibilityIdentifier.workspaceOverview)
                         .tag("overview")
+                    Label("Cluster", systemImage: "server.rack")
+                        .accessibilityLabel("Workspace: Cluster")
+                        .accessibilityIdentifier(DesktopAccessibilityIdentifier.workspaceCluster)
+                        .tag("cluster")
                     Label("Events", systemImage: "list.bullet.rectangle")
                         .accessibilityLabel("Workspace: Events")
                         .accessibilityIdentifier(DesktopAccessibilityIdentifier.workspaceEvents)
@@ -79,6 +83,7 @@ public struct OperationsConsoleView: View {
         } detail: {
             Group {
                 switch storedSelection {
+                case "cluster": ClusterConsoleView()
                 case "events": EventsView()
                 case "logs": LogsView(selectedServiceID: selectedServiceBinding)
                 default: OverviewView(
@@ -722,7 +727,7 @@ public struct MenuBarHealthView: View {
     }
 }
 
-private struct FailureBanner: View {
+struct FailureBanner: View {
     let failure: DesktopControlFailure
 
     var body: some View {
@@ -744,7 +749,7 @@ private struct FailureBanner: View {
     }
 }
 
-private struct EmptyStateView: View {
+struct EmptyStateView: View {
     let title: String
     let message: String
     let accessibilityIdentifier: String

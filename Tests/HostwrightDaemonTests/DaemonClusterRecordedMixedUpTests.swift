@@ -5,6 +5,7 @@ import HostwrightCLI
 import HostwrightCluster
 import HostwrightCommandTransport
 import HostwrightControlPlane
+import HostwrightRuntime
 import HostwrightCore
 import HostwrightManifest
 import HostwrightObservability
@@ -58,12 +59,20 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         try await runMixedLifecycle(dependent: true, restartCluster: true)
     }
 
+    func testWorkerScaleDownRevokesOnlyTheDepartingRecordedSecretBinding() async throws {
+        try await runMixedLifecycle(dependent: false, scaleDown: true)
+    }
+
+    func testWorkerStopsTheSupersededRecordedInstanceAcrossLostReply() async throws {
+        try await runMixedLifecycle(dependent: false, supersede: true)
+    }
+
     private enum RemovalMode { case explicit, cleanup }
 
     private func runMixedLifecycle(
         dependent: Bool, removalMode: RemovalMode? = nil, stopOnly: Bool = false, startWorker: Bool = false,
         startControl: Bool = false, startCluster: Bool = false, restartCluster: Bool = false,
-        fileSecret: Bool = false
+        fileSecret: Bool = false, scaleDown: Bool = false, supersede: Bool = false
     ) async throws {
         let root = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("hw-recorded-mixed-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -90,7 +99,8 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         }
         let control = try makeNode("control")
         let worker = try makeNode("worker", arguments: ["--role", "worker", "--cluster-bind-interface", "lo0",
-            "--cluster-bind-address", "127.0.0.1", "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32"])
+            "--cluster-bind-address", "127.0.0.1", "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32"]
+            + (scaleDown ? ["--cluster-secret-delivery"] : []))
         let controlStore = SQLiteStateStore(configuration: control.configuration.stateStoreConfiguration)
         let workerStore = SQLiteStateStore(configuration: worker.configuration.stateStoreConfiguration)
         try controlStore.migrate()
@@ -137,15 +147,55 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             return environment
         }
         let controlEnvironment = environment(for: control, store: controlStore, nodeID: authority.controlNodeUUID)
-        let workerEnvironment = environment(for: worker, store: workerStore, nodeID: fixture.workerID)
+        let workerEnvironment = {
+            var configured = environment(for: worker, store: workerStore, nodeID: fixture.workerID)
+            if scaleDown {
+                let authorization = DaemonClusterInitialUpAuthorization(store: workerStore,
+                    rbac: RBACAuthorizationEngine(repository: workerStore.rbac),
+                    admission: AdmissionPolicyEngine(repository: workerStore.admission))
+                _ = HostwrightDaemonControlService.configureClusterControl(
+                    role: .worker, secretDeliveryEnabled: true, store: workerStore, clusterKeychain: nil,
+                    links: DaemonClusterControlLinks(), authorization: authorization, environment: &configured
+                )
+            }
+            return configured
+        }()
         let workerPlanner = ClusterWorkerLifecyclePlanning(environment: workerEnvironment)
         let workerStatus = ClusterAssignedReadinessCollection(store: workerStore, runtime: workerEnvironment.runtimeAdapterForProvider,
                                                               allowRecordingInventory: true)
         let links = DaemonClusterControlLinks()
         let controlReadAudit = TamperEvidentAuditTrail(store: controlStore, keyStore: InMemoryAuditSigningKeyStore())
         let workerReadAudit = TamperEvidentAuditTrail(store: workerStore, keyStore: InMemoryAuditSigningKeyStore())
+        let scaleAuthorization = DaemonClusterInitialUpAuthorization(store: controlStore,
+            rbac: RBACAuthorizationEngine(repository: controlStore.rbac),
+            admission: AdmissionPolicyEngine(repository: controlStore.admission))
+        let secretValue = try HostwrightSecretValue("ephemeral-rehearsal-\(UUID())")
+        let controlSecrets: (@Sendable () -> any HostwrightSecretResolving)? = if scaleDown {
+            { RecordedFixtureSecretResolver(value: secretValue) }
+        } else {
+            nil
+        }
         let controller = DaemonClusterLifecycleCommand(store: controlStore, links: links,
-            controlEnvironment: { _ in controlEnvironment }, placementPressureProbe: probe)
+            authorization: scaleDown ? scaleAuthorization : nil, controlEnvironment: { _ in controlEnvironment },
+            placementPressureProbe: probe, auditRecorder: scaleDown ? controlReadAudit : nil, secretResolver: controlSecrets)
+        let scaleActor = LocalSubject(identifier: subject, userID: 501, codeIdentityHash: peer.codeDirectoryHash)
+        func recordedLifecycle(
+            _ command: LifecycleCommandKind = .up, path: String, text: String, confirmation: String? = nil
+        ) async throws -> CLIRunResult {
+            let pin = SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+            let arguments = [command.rawValue, path, "--cluster", "--json", "--manifest-sha256", pin]
+                + (confirmation.map { ["--confirm-plan", $0] } ?? ["--dry-run"])
+            let project = HostwrightResourceUUID.legacy(kind: "project", identifier: "project-mixed-recording")
+            let route = try CLIControlRoute.classify(arguments: arguments).withAuthorizationScope(
+                .init(projectIdentifier: project, resourceIdentifier: nil)
+            )
+            guard case .lifecycle(let options) = try CLICommand.parse(arguments: arguments) else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
+            let caller = ClusterLifecycleCaller(request: .init(requestID: UUID().uuidString.lowercased(),
+                operation: route.operation, timeoutMilliseconds: 30_000, body: route.requestBody()), actor: scaleActor)
+            return try await controller.run(options, text: text, subject: subject, caller: caller)
+        }
         let controlResource: String
         if fileSecret {
             let secret = root.appendingPathComponent("control/local-secret").resolvingSymlinksInPath()
@@ -161,7 +211,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 """
         }
         let dependency = dependent ? "\n    dependsOn: {web: started}" : ""
-        let manifest = stateless + "\n" + """
+        let mixedManifest = stateless + "\n" + """
                 scheduling:
                   requiredAffinity:
                     - {key: hostwright.io/node, operator: in, values: [measured-worker-0]}
@@ -172,6 +222,37 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                   requests: {cpus: 1, memory: 256MiB}
                   limits: {cpus: 1, memory: 256MiB}
             """ + "\n" + controlResource + dependency
+        let workerOnly = scaleDown || supersede
+        let manifest: String
+        if scaleDown {
+            manifest = stateless + "\n" + """
+                    replicas: 2
+                    secretEnv: {TOKEN: 'keychain://recorded-rehearsal/value'}
+                    scheduling:
+                      requiredAffinity:
+                        - {key: hostwright.io/node, operator: in, values: [measured-worker-0]}
+                """
+        } else if supersede {
+            manifest = stateless + "\n" + """
+                    scheduling:
+                      preferredAffinity:
+                        - {key: hostwright.io/node, operator: in, values: [measured-worker-0], weight: 100}
+                  queue:
+                    image: \(reference)
+                    volumes: ["state:/state"]
+                    resources:
+                      requests: {cpus: 1, memory: 256MiB}
+                      limits: {cpus: 1, memory: 256MiB}
+                    scheduling:
+                      requiredAffinity:
+                        - {key: hostwright.io/node, operator: in, values: [measured-worker-0]}
+                volumes:
+                  state: {capacity: 2MiB}
+                """
+        } else {
+            manifest = mixedManifest
+        }
+        let retirement = ClusterWorkerSupersededStop(store: workerStore, environment: workerEnvironment)
         enum LostWorkerReceipt: Error { case interrupted }
         let loseWorkerReceipt = Mutex(true)
         let changeLeafOnDispatch = Mutex<ClusterWorkerPlanSliceRequest.Command?>(nil)
@@ -204,18 +285,46 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             return .init(command: command, stateDatabasePath: workerStore.path, confirmationPlanSHA256: confirmation,
                 dryRun: confirmation == nil, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
         }
+        let stageSecrets: ClusterEnrolledHeartbeat.SecretStageHandler?
+        let authorizeSecretInstall: ClusterEnrolledHeartbeat.SecretInstallAuthorizer?
+        if scaleDown {
+            let storage = try XCTUnwrap(workerEnvironment.clusterWorkerSecretStorage)
+            let executor = DaemonWorkerLifecycleExecution(store: workerStore, environment: workerEnvironment)
+            let installer = ClusterWorkerSecretInstallation(store: workerStore, storage: storage)
+            stageSecrets = { request, confirmation, _, requireLive in
+                try executor.stageSecrets(request, confirmation: confirmation,
+                    options: workerOptions(request, confirmation: confirmation), authority: workerAuthority,
+                    requireLiveSession: requireLive)
+            }
+            authorizeSecretInstall = { request, _, requireLive in
+                let install = try await installer.authorize(request, authority: workerAuthority, requireLiveSession: requireLive)
+                return { value in
+                    guard value.utf8Data == secretValue.utf8Data else { throw ClusterSecretBindingError.valueConflict }
+                    try await install(value)
+                }
+            }
+        } else {
+            stageSecrets = nil
+            authorizeSecretInstall = nil
+        }
+        struct ScalePreview: Decodable { let clusterPlanSHA256: String }
         struct Preview: Decodable {
             let clusterPlanSHA256: String
             let operationUUID: UUID
             let projectUUID: UUID
             let placement: ClusterPlacementMap
         }
-        let recordObservability = removalMode == nil && !stopOnly && !restartCluster && !fileSecret
+        let recordObservability = removalMode == nil && !stopOnly && !restartCluster && !fileSecret && !workerOnly
         try await fixture.withTransport(workerStore: workerStore, recordLinkEvents: recordObservability, planSlice: { request, handoff in
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
             do {
                 let options = workerOptions(request, confirmation: nil)
                 let offer = try XCTUnwrap(request.offer)
+                if let stop = request.supersededStop {
+                    return try await retirement.preview(offer, operation: request.operationUUID, predecessor: stop.predecessor,
+                        previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds,
+                        authority: workerAuthority, retiresLocalPlacements: stop.retiresLocalPlacements == true).planSHA256
+                }
                 if let down = request.down {
                     return try workerPlanner.previewDown(options: options, offer: offer, operationUUID: request.operationUUID,
                         assignmentGenerations: request.assignmentGenerations, predecessor: down.predecessor,
@@ -242,7 +351,15 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 let options = workerOptions(request, confirmation: confirmation)
                 let offer = try XCTUnwrap(request.offer)
                 let result: LifecycleSagaExecutionResult
-                if let down = request.down {
+                if let stop = request.supersededStop {
+                    result = try await retirement.execute(offer, operation: request.operationUUID, predecessor: stop.predecessor,
+                        previousOperation: stop.previousOperationUUID, timeoutSeconds: request.timeoutSeconds,
+                        confirmation: confirmation, authority: workerAuthority,
+                        retiresLocalPlacements: stop.retiresLocalPlacements == true, requireLiveSession: requireLiveSession)
+                    if result.status == .succeeded, loseWorkerReceipt.withLock({ pending in defer { pending = false }; return pending }) {
+                        throw LostWorkerReceipt.interrupted
+                    }
+                } else if let down = request.down {
                     result = try await workerPlanner.executeDownOffer(options: options, offer: offer, operationUUID: request.operationUUID,
                         assignmentGenerations: request.assignmentGenerations, previousOperation: down.previousOperationUUID,
                         scheduleSHA256: down.scheduleSHA256, wave: .init(predecessor: down.predecessor, index: XCTUnwrap(down.wave)),
@@ -308,7 +425,8 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         }, collectEvents: { query, handoff, operation in
             XCTAssertEqual(handoff.nodeID, ClusterNodeID(uuid: authority.controlNodeUUID))
             return try DaemonClusterRemoteEvents.workerPage(query, store: workerStore, operationUUID: operation)
-        }, pressureProbe: probe) { session, timeout, _, _ in
+        }, pressureProbe: probe, stageSecrets: stageSecrets, authorizeSecretInstall: authorizeSecretInstall,
+            workerExecutionAudit: workerOnly ? workerReadAudit : nil) { session, timeout, _, _ in
             let link = DaemonClusterControlLinks.Link(target: .init(nodeUUID: fixture.workerID, address: "127.0.0.1:4431",
                 serverSHA256: session.worker.certificateSHA256), authority: authority, session: session,
                 events: recordObservability ? controlStore.events : nil)
@@ -317,19 +435,37 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             _ = try await DaemonClusterHeartbeats.registerMeasuredLink(link, repository: .init(store: controlStore),
                 roster: roster, links: links, events: controlStore.events, timeout: timeout, sampleAt: sampleStart)
             defer { links.discard(link) }
+            if scaleDown {
+                try ClusterSecretPolicyRepository(store: controlStore).set(
+                    allowed: true, scope: .init(nodeUUID: fixture.workerID, projectUUID: nil)
+                )
+            }
             if recordObservability {
                 _ = try await DaemonClusterHeartbeats.receiveHeartbeat(link, roster: roster, links: links, events: controlStore.events,
                     timeout: timeout, sampleAt: sampleStart.advanced(by: .seconds(60)))
             }
             let path = control.configuration.configPath
-            let dryRun = try await controller.run(.init(command: .up, manifestPath: path, dryRun: true, cluster: true, output: .json),
-                text: manifest, subject: subject)
+            let dryRun = if scaleDown {
+                try await recordedLifecycle(path: path, text: manifest)
+            } else {
+                try await controller.run(.init(command: .up, manifestPath: path, dryRun: true, cluster: true, output: .json),
+                    text: manifest, subject: subject)
+            }
             let preview = try JSONDecoder().decode(Preview.self, from: Data(dryRun.standardOutput.utf8))
-            XCTAssertEqual(Dictionary(uniqueKeysWithValues: preview.placement.replicas.map { ($0.serviceName, $0.nodeUUID) }),
-                ["bound": authority.controlNodeUUID, "web": fixture.workerID])
+            if workerOnly {
+                XCTAssertEqual(preview.placement.replicas.map { $0.replicaIndex }, scaleDown ? [0, 1] : [0, 0])
+                XCTAssertEqual(Set(preview.placement.replicas.map { $0.nodeUUID }), [fixture.workerID])
+            } else {
+                XCTAssertEqual(Dictionary(uniqueKeysWithValues: preview.placement.replicas.map { ($0.serviceName, $0.nodeUUID) }),
+                    ["bound": authority.controlNodeUUID, "web": fixture.workerID])
+            }
             let confirm = LifecycleCLIOptions(command: .up, manifestPath: path, confirmationPlanSHA256: preview.clusterPlanSHA256,
                 dryRun: false, cluster: true, output: .json)
-            let result = try await controller.run(confirm, text: manifest, subject: subject)
+            let result = if scaleDown {
+                try await recordedLifecycle(path: path, text: manifest, confirmation: preview.clusterPlanSHA256)
+            } else {
+                try await controller.run(confirm, text: manifest, subject: subject)
+            }
             guard result.exitCode == 0 else {
                 let localGroups = try controlStore.operationGroups.loadAll()
                 let remoteGroups = try workerStore.operationGroups.loadAll()
@@ -339,12 +475,105 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
             }
             let journal = try XCTUnwrap(ClusterInitialUpJournal(store: controlStore).load(project: preview.projectUUID))
             XCTAssertEqual(journal.operationUUID, preview.operationUUID)
-            XCTAssertEqual(journal.outcomes.mapValues(\.status), [authority.controlNodeUUID: .executed, fixture.workerID: .executed])
-            let replay = try await controller.run(confirm, text: manifest, subject: subject)
+            let expectedOutcomes: [UUID: ClusterInitialUpJournal.Outcome.Status] = workerOnly
+                ? [fixture.workerID: .executed]
+                : [authority.controlNodeUUID: .executed, fixture.workerID: .executed]
+            XCTAssertEqual(journal.outcomes.mapValues(\.status), expectedOutcomes)
+            let replay = if scaleDown {
+                try await recordedLifecycle(path: path, text: manifest, confirmation: preview.clusterPlanSHA256)
+            } else {
+                try await controller.run(confirm, text: manifest, subject: subject)
+            }
             XCTAssertEqual(replay.exitCode, 0, replay.standardError)
             let local = try await control.runtime.recordedActions()
             let remote = try await worker.runtime.recordedActions()
-            XCTAssertEqual(local.map(\.service), ["bound", "bound"])
+            if supersede {
+                XCTAssertTrue(local.isEmpty)
+                let first = try XCTUnwrap(preview.placement.replicas.first { $0.serviceName == "queue" })
+                let moved = try XCTUnwrap(preview.placement.replicas.first { $0.serviceName == "web" })
+                let destination = ClusterReplicaPlacement(serviceName: moved.serviceName, replicaIndex: moved.replicaIndex,
+                    nodeUUID: authority.controlNodeUUID, epoch: moved.epoch + 1)
+                let newMap = ClusterPlacementMap(projectUUID: preview.projectUUID, replicas: [first, destination])
+                let input = try ClusterAssignmentRecoveryInputs(canonicalManifest: journal.inputs.canonicalManifest,
+                    canonicalPlacementMapJSON: String(decoding: ControlPlaneCanonicalJSON.encode(newMap), as: UTF8.self))
+                let predecessor = try XCTUnwrap(journal.assignments[fixture.workerID])
+                let next = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: preview.projectUUID,
+                    generation: predecessor.generation + 1, fencingToken: UUID(), inputs: input)
+                let operation = UUID()
+                let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: fixture.workerID, operationUUID: operation,
+                    offer: next, command: .stop, timeoutSeconds: 20, parallelism: 1,
+                    assignmentGenerations: [fixture.workerID: next.generation],
+                    supersededStop: .init(predecessor: predecessor, previousOperationUUID: preview.operationUUID))
+                let hash = try await session.planSlice(request, timeout: timeout)
+                let before = try await worker.runtime.inventory()
+                let retainedID = first.placementID(projectUUID: preview.projectUUID)
+                let stoppedID = moved.placementID(projectUUID: preview.projectUUID)
+                let retained = try XCTUnwrap(before.containers.first { $0.ownership?.resourceUUID == retainedID })
+                let original = try XCTUnwrap(before.containers.first { $0.ownership?.resourceUUID == stoppedID })
+                XCTAssertEqual(retained.mounts.map { $0.target }, ["/state"])
+                do {
+                    _ = try await session.executeSlice(request, confirmation: hash, timeout: timeout,
+                        recorder: controlReadAudit, subject: subject)
+                    XCTFail("The first stop reply was not dropped.")
+                } catch {}
+                let receipt = try await session.executeSlice(request, confirmation: hash, timeout: timeout,
+                    recorder: controlReadAudit, subject: subject)
+                XCTAssertEqual(receipt.status, .alreadySucceeded)
+                let after = try await worker.runtime.inventory()
+                XCTAssertEqual(after.containers.first { $0.ownership?.resourceUUID == retainedID }, retained)
+                let stopped = try XCTUnwrap(after.containers.first { $0.ownership?.resourceUUID == stoppedID })
+                XCTAssertEqual(stopped.runtimeID, original.runtimeID)
+                XCTAssertEqual(stopped.lifecycle, .stopped)
+                XCTAssertEqual(stopped.ownership?.fencingToken, next.fencingToken.uuidString.lowercased())
+                let actions = try await worker.runtime.recordedActions()
+                XCTAssertEqual(actions.dropFirst(remote.count).map { $0.kind }, ["stop"])
+                return
+            }
+            if scaleDown {
+                XCTAssertTrue(local.isEmpty)
+                let before = try await worker.runtime.inventory()
+                XCTAssertEqual(before.containers.count, 2)
+                let retainedID = preview.placement.replicas[0].placementID(projectUUID: preview.projectUUID)
+                let retained = try XCTUnwrap(before.containers.first { $0.ownership?.resourceUUID == retainedID })
+                let departedID = preview.placement.replicas[1].placementID(projectUUID: preview.projectUUID)
+                func phase(_ workload: String) throws -> String? {
+                    try workerStore.withValidatedConnection(readOnly: true) {
+                        try $0.query("SELECT phase FROM cluster_secret_bindings WHERE workload_uuid = ?", bindings: [.text(workload)])
+                            .first?.first ?? nil
+                    }
+                }
+                XCTAssertEqual(try phase(retainedID), "installed")
+                XCTAssertEqual(try phase(departedID), "installed")
+                let reduced = manifest.replacingOccurrences(of: "replicas: 2", with: "replicas: 1")
+                let planned = try await recordedLifecycle(path: path, text: reduced)
+                XCTAssertEqual(planned.exitCode, 0, planned.standardError + planned.standardOutput)
+                let scale = try JSONDecoder().decode(ScalePreview.self, from: Data(planned.standardOutput.utf8))
+                let lost = try await recordedLifecycle(path: path, text: reduced, confirmation: scale.clusterPlanSHA256)
+                XCTAssertNotEqual(lost.exitCode, 0)
+                let retry = try await recordedLifecycle(path: path, text: reduced, confirmation: scale.clusterPlanSHA256)
+                XCTAssertEqual(retry.exitCode, 0, retry.standardError + retry.standardOutput)
+                let active = try XCTUnwrap(ClusterInitialUpJournal(store: controlStore).load(project: preview.projectUUID))
+                let placement = try ClusterSupersededStopPlan.placementMap(active.inputs, project: preview.projectUUID)
+                XCTAssertEqual(placement.replicas, [preview.placement.replicas[0]])
+                let after = try await worker.runtime.inventory()
+                XCTAssertEqual(after.containers, [retained])
+                XCTAssertEqual(try phase(retainedID), "installed")
+                XCTAssertEqual(try phase(departedID), "revoked")
+                let actions = try await worker.runtime.recordedActions()
+                XCTAssertEqual(actions.dropFirst(remote.count).map { $0.kind }, ["stop", "remove"])
+                for command: LifecycleCommandKind in [.down, .rm] {
+                    let cleanup = try await recordedLifecycle(command, path: path, text: reduced)
+                    XCTAssertEqual(cleanup.exitCode, 0, cleanup.standardError + cleanup.standardOutput)
+                    let plan = try JSONDecoder().decode(ScalePreview.self, from: Data(cleanup.standardOutput.utf8))
+                    let completed = try await recordedLifecycle(command, path: path, text: reduced, confirmation: plan.clusterPlanSHA256)
+                    XCTAssertEqual(completed.exitCode, 0, completed.standardError + completed.standardOutput)
+                }
+                let cleaned = try await worker.runtime.inventory()
+                XCTAssertTrue(cleaned.containers.isEmpty)
+                XCTAssertEqual(try phase(retainedID), "revoked")
+                return
+            }
+            XCTAssertEqual(local.map { $0.service }, ["bound", "bound"])
             XCTAssertEqual(remote.map(\.service), ["web", "web"])
             XCTAssertEqual(local.map(\.kind), ["create", "start"])
             XCTAssertEqual(remote.map(\.kind), ["create", "start"])
@@ -879,6 +1108,22 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         XCTAssertEqual(retained.map(\.resourceUUID), owners.map(\.resourceUUID))
         XCTAssertEqual(retained.map(\.resourceGeneration), owners.map(\.resourceGeneration))
         XCTAssertEqual(retained.map(\.fencingToken), owners.map(\.fencingToken))
+    }
+}
+
+private struct RecordedFixtureSecretResolver: HostwrightSecretResolving {
+    let value: HostwrightSecretValue
+
+    func resolve(
+        reference: HostwrightSecretReference, for scope: HostwrightSecretWorkloadScope, environmentKey: String, at resolutionTime: Date
+    ) throws -> HostwrightSecretResolution {
+        guard reference == (try HostwrightSecretReference(service: "recorded-rehearsal", account: "value")),
+              scope.serviceName == "web", environmentKey == "TOKEN" else {
+            throw ClusterSecretBindingError.bindingMismatch
+        }
+        return .init(value: value, metadata: try .init(
+            providerID: "rehearsal-test", providerKind: .keychain, version: "1", observedAt: resolutionTime
+        ))
     }
 }
 #endif

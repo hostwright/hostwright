@@ -45,15 +45,17 @@ package struct ClusterWorkerSupersededStop: Sendable {
               group.fencingToken == owned.fencingToken.uuidString.lowercased() else {
             throw ClusterAssignmentStateError.staleAssignment
         }
-        let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
+        let sourcePlan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+        let allowRecording = environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory
+        let runtime = try environment.runtimeAdapterForProvider(allowRecording ? sourcePlan.providerID : .appleContainerization)
         let capability = try await runtime.capabilitySnapshot()
         let inventory = try await ClusterWorkerStopEffects.inventory(from: runtime, expectedCapabilitySHA256: capability.canonicalSHA256,
-                                                                      retainsLocalPlacements: retainsLocalPlacements || retiresLocalPlacements)
+                                                                      retainsLocalPlacements: retainsLocalPlacements || retiresLocalPlacements, allowRecording: allowRecording)
         let owners = try store.ownership.clusterContainers(projectUUID: source.binding.projectUUID, nodeUUID: source.nodeUUID)
         let plan = try ClusterSupersededStopPlan.compile(
-            source: source, replacement: replacement, ownerSource: ownerSource, sourcePlan: LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted),
+            source: source, replacement: replacement, ownerSource: ownerSource, sourcePlan: sourcePlan,
             owners: owners, inventory: inventory, capability: capability, timeoutSeconds: timeoutSeconds,
-            retainsLocalPlacements: retainsLocalPlacements, retiresLocalPlacements: retiresLocalPlacements
+            retainsLocalPlacements: retainsLocalPlacements, retiresLocalPlacements: retiresLocalPlacements, allowRecording: allowRecording
         )
         if retiresLocalPlacements {
             for node in plan.nodes where node.action == .stop {
@@ -105,9 +107,10 @@ package struct ClusterWorkerSupersededStop: Sendable {
             throw ClusterAssignmentStateError.staleAssignment
         }
         let source = try journal.predecessorForSupersededStop(successor: assignment, authority: authority)
-        let runtime = try environment.runtimeAdapterForProvider(.appleContainerization)
+        let allowRecording = environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory
+        let runtime = try environment.runtimeAdapterForProvider(allowRecording ? plan.providerID : .appleContainerization)
         let effects = ClusterWorkerStopEffects(store: store, runtime: runtime, assignment: assignment, source: source,
-                                                secretStorage: environment.clusterWorkerSecretStorage, retireControlOwnership: nil) {
+                                                secretStorage: environment.clusterWorkerSecretStorage, retireControlOwnership: nil, allowRecording: allowRecording) {
             try validate()
             try journal.requireCurrent(assignment, authority: authority)
         }

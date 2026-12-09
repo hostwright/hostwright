@@ -12,6 +12,13 @@ public enum RuntimeInventoryAuthority: String, Codable, Equatable, Hashable, Sen
         self == .appleContainerCLIRuntimeList || self == .appleContainerizationRuntimeList
     }
 
+    package func allowsExactClusterStopInventory(provider: RuntimeProviderID, allowRecording: Bool) -> Bool {
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if allowRecording && self == .testRecordingRuntimeLedger && provider == .appleContainerCLI { return true }
+        #endif
+        return self == .appleContainerizationRuntimeList && provider == .appleContainerization
+    }
+
     package func allowsAppleContainerCLIObservation(allowRecording: Bool) -> Bool {
         #if HOSTWRIGHT_TEST_RUNTIME
         if allowRecording && self == .testRecordingRuntimeLedger { return true }

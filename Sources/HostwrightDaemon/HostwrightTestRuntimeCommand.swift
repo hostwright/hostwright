@@ -2,12 +2,14 @@
 import Darwin
 import Foundation
 import HostwrightCLI
+import HostwrightCluster
 import HostwrightCore
 import HostwrightDaemonCore
 import HostwrightManifest
 import HostwrightRuntime
 import HostwrightSecrets
 import HostwrightStorage
+import Synchronization
 
 enum HostwrightTestRuntimeCommand {
     private static let usage = """
@@ -121,12 +123,46 @@ enum HostwrightTestRuntimeCommand {
         )
         if configuration.role == .worker {
             environment.clusterWorkerResetRuntimeMode = .isolatedRecording
+            if configuration.clusterSecretDeliveryEnabled {
+                environment.clusterWorkerSecretStorage = recordingSecretStorage()
+            }
         }
         return Node(
             configuration: configuration,
             runtime: runtime,
             environment: environment,
             readConfiguration: read
+        )
+    }
+
+    private static func recordingSecretStorage() -> ClusterWorkerSecretInstallation.Storage {
+        let values = Mutex<[UUID: HostwrightSecretValue]>([:])
+        let validate: @Sendable (HostwrightSecretReference, UUID) throws -> Void = { reference, item in
+            guard reference == (try ClusterWorkerSecretItem.reference(item)) else {
+                throw SecretStoreError.unmanaged("The rehearsal item must match its worker binding.")
+            }
+        }
+        return .init(
+            read: { reference, item in
+                try validate(reference, item)
+                guard let value = values.withLock({ $0[item] }) else {
+                    throw SecretStoreError.notFound("The rehearsal item is absent.")
+                }
+                return value
+            },
+            create: { reference, value, item in
+                try validate(reference, item)
+                try values.withLock {
+                    guard $0[item] == nil else {
+                        throw SecretStoreError.duplicate("The rehearsal item already exists.")
+                    }
+                    $0[item] = value
+                }
+            },
+            delete: { reference, item in
+                try validate(reference, item)
+                values.withLock { $0[item] = nil }
+            }
         )
     }
 

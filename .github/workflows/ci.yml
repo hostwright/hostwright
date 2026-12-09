@@ -240,12 +240,15 @@ jobs:
           HOSTWRIGHT_TEST_RESULTS_DIR: ${{ runner.temp }}/hostwright-test-results
         run: |
           set -euo pipefail
+          recording_filter='SimulatedClusterHarnessTests|TestRuntimeFlavorTests|DaemonClusterRecordedMixedUpTests/(testWorkerScaleDownRevokesOnlyTheDepartingRecordedSecretBinding|testWorkerStopsTheSupersededRecordedInstanceAcrossLostReply)'
           scripts/ci-swift.sh test --jobs 3 --skip-build \
-            --filter 'SimulatedClusterHarnessTests|TestRuntimeFlavorTests' \
+            --filter "$recording_filter" \
             --xunit-output "$HOSTWRIGHT_TEST_RESULTS_DIR/recording-runtime.xml" \
             2>&1 | tee "$HOSTWRIGHT_TEST_RESULTS_DIR/recording-runtime.log"
           grep -F "Test Suite 'SimulatedClusterHarnessTests' passed" "$HOSTWRIGHT_TEST_RESULTS_DIR/recording-runtime.log"
           grep -F "Test Suite 'TestRuntimeFlavorTests' passed" "$HOSTWRIGHT_TEST_RESULTS_DIR/recording-runtime.log"
+          grep -E "testWorkerScaleDownRevokesOnlyTheDepartingRecordedSecretBinding]' passed" "$HOSTWRIGHT_TEST_RESULTS_DIR/recording-runtime.log"
+          grep -E "testWorkerStopsTheSupersededRecordedInstanceAcrossLostReply]' passed" "$HOSTWRIGHT_TEST_RESULTS_DIR/recording-runtime.log"
       - name: Documentation qualification regressions
         if: steps.check-scope.outputs.run_docs_qualification == 'true'
         shell: bash

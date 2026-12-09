@@ -27,10 +27,13 @@ extension HostwrightDaemonControlService {
     environment.runClusterCleanup = nil
     environment.clusterSecretDeliveryEnabled = secretDeliveryEnabled && role != .standalone
     // Teardown still needs to remove managed bindings after delivery has been disabled.
-    let canUseWorkerStorage = role == .worker &&
-      (!environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory || clusterKeychain != nil)
-    environment.clusterWorkerSecretStorage = canUseWorkerStorage
-      ? .init(clusterKeychain.map { MacOSKeychainSecretStore(keychain: $0) } ?? MacOSKeychainSecretStore()) : nil
+    if role != .worker {
+      environment.clusterWorkerSecretStorage = nil
+    } else if !environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory || clusterKeychain != nil {
+      environment.clusterWorkerSecretStorage = .init(
+        clusterKeychain.map { MacOSKeychainSecretStore(keychain: $0) } ?? MacOSKeychainSecretStore()
+      )
+    }
     environment.runClusterLifecycle = nil
     environment.clusterWorkerEvents = nil
     environment.clusterProjectStatus = nil

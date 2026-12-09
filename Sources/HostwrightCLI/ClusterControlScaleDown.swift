@@ -66,7 +66,7 @@ package struct ClusterControlScaleDown: Sendable {
                 guard let leaseOwner = context.leaseOwner else { throw ClusterAssignmentStateError.staleAssignment }
                 try journal.retireControlScaleDownOwnership(owner, assignment: assignment, confirmation: entry.planSHA256,
                     predecessor: source.binding, manifestPath: path, group: context.groupID, leaseOwner: leaseOwner, authority: authority)
-            }, requireCurrent: validate)
+            }, allowRecording: false, requireCurrent: validate)
         let result = try await LifecycleSagaExecutor(store: store, effects: effects, validator: effects, finalizer: effects)
             .executeControlScaleDown(plan: plan, assignment: assignment, predecessor: source, groupID: intent.id, authorize: validate)
         if result.status == .alreadySucceeded { try await effects.verifyRetired(plan) }

@@ -200,6 +200,31 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testConsumedOfflineRestartSkipsItsOldBudgetAndRestartsIndependentReplica() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, startReply: .lostBeforeFirstEffect, steadyExited: true)
+            let steady = try XCTUnwrap(fixture.store.ownership.loadAll().first { $0.serviceName == "steady" })
+            XCTAssertThrowsError(try fixture.wait { try await offline.reconcile() })
+            XCTAssertEqual(try fixture.wait { await offline.helper.starts() }.map(\.payload.resourceUUID),
+                           [offline.exactOwner.resourceUUID])
+            try fixture.store.withValidatedConnection { connection in
+                try connection.run("""
+                    UPDATE restart_policy_state SET status = 'operatorHold', hold_token = ?
+                    WHERE project_id = 'project-demo' AND service_name = 'api'
+                    """, bindings: [.text(String(repeating: "a", count: 64))])
+            }
+            let reopened = ClusterWorkerExitedRestart(
+                store: SQLiteStateStore(configuration: fixture.store.configuration), environment: offline.environment
+            )
+            XCTAssertTrue(try fixture.wait {
+                try await reopened.reconcile(project: offline.project, credential: offline.credential, requireOrdinaryMode: {})
+            })
+            XCTAssertFalse(try fixture.wait { try await offline.reconcile() })
+            XCTAssertEqual(try fixture.wait { await offline.helper.starts() }.map(\.payload.resourceUUID),
+                           [offline.exactOwner.resourceUUID, steady.resourceUUID])
+        }
+    }
+
     func testOfflineRestartPreservesItsReservationUntilTheSignedAuditIsAvailable() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, startReply: .lostAfterEffect)
@@ -501,6 +526,24 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
             XCTAssertEqual(try fixture.store.ownership.loadAll().first { $0.id == runningOwner.id }?.fencingToken, offer.fencingToken.canonical)
             XCTAssertEqual(after.containers.filter { $0.name != runningOwner.resourceIdentifier },
                            before.containers.filter { $0.name != runningOwner.resourceIdentifier })
+
+            let previousCapability = OfflineRestartHelper.capability(qualified: false)
+            let changedCapability = RuntimeCapabilitySnapshot(
+                descriptor: previousCapability.descriptor,
+                host: .init(macOSVersion: previousCapability.host.macOSVersion, macOSBuild: "updated",
+                            architecture: previousCapability.host.architecture),
+                features: previousCapability.features
+            )
+            try fixture.wait { await offline.helper.setCapability(changedCapability) }
+            let negotiated = try fixture.wait { try await runtime.capabilitySnapshot() }
+            XCTAssertNotEqual(negotiated.canonicalSHA256, plan.capabilitySHA256)
+            XCTAssertThrowsError(try fixture.wait {
+                try await reopened.execute(offer, operation: operation, predecessor: prior.binding, previousOperation: prior.clusterOperationUUID,
+                                            timeoutSeconds: 30, confirmation: plan.planSHA256, authority: offline.authority, requireLiveSession: {})
+            })
+            XCTAssertEqual(try fixture.wait { await offline.helper.stops().count }, 1)
+            try fixture.wait { await offline.helper.setCapability(previousCapability) }
+            _ = try fixture.wait { try await runtime.capabilitySnapshot() }
 
             try fixture.wait { await offline.helper.replaceNativeInstance(for: runningOwner.resourceUUID) }
             XCTAssertThrowsError(try fixture.wait {
@@ -993,7 +1036,7 @@ private struct OfflineRestartFixture: Sendable {
 }
 
 private actor OfflineRestartHelper {
-    enum StartReply { case received, lostBeforeEffect, lostAfterEffect, lostWithDifferentInstance }
+    enum StartReply { case received, lostBeforeEffect, lostBeforeFirstEffect, lostAfterEffect, lostWithDifferentInstance }
 
     struct Replica: Sendable {
         let owner: OwnershipRecord
@@ -1019,6 +1062,7 @@ private actor OfflineRestartHelper {
     private var requestedStarts: [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] = []
     private var replacementInstances: [String: String] = [:]
     private let initialCapability: RuntimeCapabilitySnapshot
+    private var currentCapability: RuntimeCapabilitySnapshot
     private var regularInventoryRequests = 0
     private var failingInventoryRequest: Int?
     private var removedResources: [String] = []
@@ -1031,6 +1075,7 @@ private actor OfflineRestartHelper {
         self.loseStopReply = loseStopReply
         self.afterStart = afterStart
         self.initialCapability = snapshot
+        self.currentCapability = snapshot
     }
 
     func stops() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStops }
@@ -1050,6 +1095,7 @@ private actor OfflineRestartHelper {
     func starts() -> [ContainerizationHelperRequest<ContainerizationHelperMutationPayload>] { requestedStarts }
     func deleted() -> [String] { removedResources }
     func regularObservations() -> Int { regularInventoryRequests }
+    func setCapability(_ capability: RuntimeCapabilitySnapshot) { currentCapability = capability }
     func failInventoryRequest(_ number: Int) { failingInventoryRequest = number }
 
     func exchange(_ frame: Data) throws -> ContainerizationHelperTransportResponse {
@@ -1057,7 +1103,7 @@ private actor OfflineRestartHelper {
         switch try JSONDecoder().decode(Route.self, from: bytes).operation {
         case .negotiate:
             let request = try ContainerizationHelperCanonicalJSON.decodeRequest(ContainerizationHelperEmptyPayload.self, from: bytes)
-            return try response(request, result: initialCapability)
+            return try response(request, result: currentCapability)
         case .observe:
             regularInventoryRequests += 1
             if regularInventoryRequests == failingInventoryRequest {
@@ -1078,12 +1124,16 @@ private actor OfflineRestartHelper {
                   request.mutationContext?.fencingToken == replica.owner.fencingToken else {
                 throw ContainerizationHelperClientError.invalidResponse
             }
-            if startReply == .lostBeforeEffect { throw ContainerizationHelperClientError.connectionFailed }
+            if startReply == .lostBeforeEffect || (startReply == .lostBeforeFirstEffect && requestedStarts.count == 1) {
+                throw ContainerizationHelperClientError.connectionFailed
+            }
             let operation = try XCTUnwrap(request.mutationContext?.operationID)
             let successor = try XCTUnwrap(exit.restartSuccessorID(resourceUUID: replica.owner.resourceUUID, operationID: operation))
             replacementInstances[replica.owner.resourceUUID] = startReply == .lostWithDifferentInstance ? UUID().canonical : successor
             afterStart()
-            if startReply != .received { throw ContainerizationHelperClientError.truncatedResponse }
+            if startReply == .lostAfterEffect || startReply == .lostWithDifferentInstance {
+                throw ContainerizationHelperClientError.truncatedResponse
+            }
             return try response(request, result: ContainerizationHelperMutationResult(
                 resourceIdentifier: replica.owner.resourceIdentifier, lifecycle: .running, verified: true
             ))

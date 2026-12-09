@@ -148,16 +148,18 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
 
     func executeRemoteSlice(
         _ request: ClusterWorkerPlanSliceRequest, on link: DaemonClusterControlLinks.Link, confirmation: String,
-        timeout: Duration, subject: String?, authorize: @escaping @Sendable () throws -> Void
+        timeout: Duration, subject: String?, authorizeReply: (@Sendable () throws -> Void)? = nil,
+        authorize: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult {
         try await link.session.executeSlice(request, confirmation: confirmation, timeout: timeout,
-            recorder: auditRecorder, subject: subject, authorize: authorize)
+            recorder: auditRecorder, subject: subject, authorizeReply: authorizeReply, authorize: authorize)
     }
 
     func execute(
         _ preview: Preview, confirmation: String, completed: Set<UUID> = [], waiting: [UUID: UUID] = [:],
         subject: String? = nil, permitsSecretDelivery: Bool = false,
         requireAuthorization: @escaping @Sendable () throws -> Void = {},
+        requireReceiptAuthorization: (@Sendable () throws -> Void)? = nil,
         control: ControlCallbacks? = nil,
         record: (Outcome) throws -> Void = { _ in }
     ) async throws -> [Outcome] {
@@ -177,9 +179,10 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                   preview.gates[node]?.contains(where: { $0.waitingPlacementID == placement }) == true
               }) else { throw DispatchError.invalidOffers }
 
+        let authorizeReceipt = requireReceiptAuthorization ?? requireAuthorization
         var outcomes: [UUID: Outcome] = [:]
         func save(_ result: ClusterWorkerExecuteSliceResult?, node: UUID, latencyMilliseconds: UInt64? = nil) throws {
-            try requireAuthorization()
+            try (result == nil ? requireAuthorization : authorizeReceipt)()
             let outcome = Outcome(nodeUUID: node, result: result, latencyMilliseconds: latencyMilliseconds)
             try record(outcome)
             outcomes[node] = outcome
@@ -203,7 +206,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 }
             } else {
                 let result = try await executeSlice(request, binding: binding, preview: preview, subject: subject,
-                    permitsSecretDelivery: permitsSecretDelivery, deliverSecrets: true, requireAuthorization: requireAuthorization) {
+                    permitsSecretDelivery: permitsSecretDelivery, deliverSecrets: true,
+                    requireAuthorization: requireAuthorization, authorizeReceipt: authorizeReceipt) {
                     try save($0, node: node, latencyMilliseconds: $1)
                 }
                 if result == nil { try save(nil, node: node) }
@@ -241,7 +245,8 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                     revisited[node, default: []].insert(placement)
                     if let result = try await executeSlice(request, binding: binding, preview: preview, participants: participants,
                         subject: subject, permitsSecretDelivery: permitsSecretDelivery, deliverSecrets: false,
-                        requireAuthorization: requireAuthorization, record: { try save($0, node: node, latencyMilliseconds: $1) }) {
+                        requireAuthorization: requireAuthorization, authorizeReceipt: authorizeReceipt,
+                        record: { try save($0, node: node, latencyMilliseconds: $1) }) {
                         advanced = advanced || result.waitingPlacementID != placement
                     }
                 }
@@ -278,20 +283,24 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
         _ request: ClusterWorkerPlanSliceRequest, binding: ClusterAssignmentBinding, preview: Preview,
         participants: [DaemonClusterControlLinks.Link] = [], subject: String?, permitsSecretDelivery: Bool, deliverSecrets: Bool,
         requireAuthorization: @escaping @Sendable () throws -> Void,
-        record: (ClusterWorkerExecuteSliceResult, UInt64?) throws -> Void
+        authorizeReceipt: @escaping @Sendable () throws -> Void, record: (ClusterWorkerExecuteSliceResult, UInt64?) throws -> Void
     ) async throws -> ClusterWorkerExecuteSliceResult? {
         let result: ClusterWorkerExecuteSliceResult
         let link: DaemonClusterControlLinks.Link
         let startedAt = ContinuousClock.now
         do {
             link = try currentLink(node: request.targetNodeUUID, preview: preview)
-            let requireLiveParticipants: @Sendable () throws -> Void = {
-                try requireAuthorization()
+            let requireParticipants: @Sendable () throws -> Void = {
                 try requireCurrent(preview)
                 guard links.areCurrent(participants + [link]) else { throw DispatchError.workerUnavailable(request.targetNodeUUID) }
                 try requireEnrolledWorkers(participants + [link], authority: preview.authority)
             }
+            let requireLiveParticipants: @Sendable () throws -> Void = {
+                try requireAuthorization()
+                try requireParticipants()
+            }
             let authorize: @Sendable () throws -> Void
+            let authorizeReply: @Sendable () throws -> Void
             if let target = try DaemonClusterSecretDelivery.target(for: request) {
                 guard permitsSecretDelivery, let secretDelivery else { throw ClusterSecretBindingError.missing }
                 authorize = {
@@ -302,6 +311,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                     }
                     try secretDelivery.requirePolicy(target)
                 }
+                authorizeReply = authorize
                 if deliverSecrets {
                     try await secretDelivery.deliver(target, slice: request, binding: binding, on: link.session,
                         recorder: auditRecorder, subject: subject, authorize: authorize) { scope in
@@ -319,11 +329,15 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 }
             } else {
                 authorize = requireLiveParticipants
+                authorizeReply = {
+                    try authorizeReceipt()
+                    try requireParticipants()
+                }
             }
             result = try await executeRemoteSlice(
                 request, on: link, confirmation: binding.nodePlanSHA256,
                 timeout: .seconds(request.start == nil ? 300 : request.timeoutSeconds), subject: subject,
-                authorize: authorize
+                authorizeReply: authorizeReply, authorize: authorize
             )
         } catch is CancellationError {
             throw CancellationError()

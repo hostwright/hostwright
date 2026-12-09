@@ -77,10 +77,9 @@ struct DaemonClusterAutomaticReplacement: Sendable {
     private func activate(_ saved: ClusterInitialUpJournal.SavedReplacement, authority: ClusterWorkerRemovalAuthority) async throws {
         let reservation = saved.reservation
         let project = saved.previous.projectUUID
-        let requireActivation: @Sendable () throws -> Void = {
+        let requireReceipt: @Sendable () throws -> Void = {
             try Task.checkCancellation()
-            guard try ClusterAutoReplacementPolicy(store: store).enabled(authority: authority),
-                  let current = try journal.loadReplacement(project: project, authority: authority),
+            guard let current = try journal.loadReplacement(project: project, authority: authority),
                   current.reservation == reservation, current.inputs == saved.inputs,
                   current.delegatedImageTrust == saved.delegatedImageTrust else {
                 throw ClusterAssignmentStateError.staleAssignment
@@ -93,6 +92,12 @@ struct DaemonClusterAutomaticReplacement: Sendable {
                 else { throw ClusterAssignmentStateError.staleAssignment }
             }
         }
+        let requireActivation: @Sendable () throws -> Void = {
+            guard try ClusterAutoReplacementPolicy(store: store).enabled(authority: authority) else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            try requireReceipt()
+        }
         for peer in reservation.peers where saved.outcomes[peer.node]?.status != .executed {
             guard let predecessor = saved.previous.assignments[peer.node] else { throw ClusterAssignmentStateError.invalidBinding }
             let link = try currentLink(peer.node, leaf: peer.serverSHA256, authority: authority)
@@ -102,10 +107,16 @@ struct DaemonClusterAutomaticReplacement: Sendable {
                 assignmentGenerations: [peer.node: peer.binding.generation],
                 supersededStop: .init(predecessor: predecessor, previousOperationUUID: saved.previous.operationUUID, retainsLocalPlacements: true)
             )
+            let requirePeerReceipt: @Sendable () throws -> Void = {
+                try requireReceipt()
+                guard dispatch.links.areCurrent([link]) else { throw ClusterAssignmentStateError.staleAssignment }
+                try dispatch.requireEnrolledWorkers([link], authority: authority)
+            }
             let result = try await dispatch.executeRemoteSlice(request, on: link, confirmation: peer.binding.nodePlanSHA256,
-                timeout: .seconds(saved.previous.options.timeoutSeconds), subject: saved.previous.options.subject) {
+                timeout: .seconds(saved.previous.options.timeoutSeconds), subject: saved.previous.options.subject,
+                authorizeReply: requirePeerReceipt) {
                     try requireActivation()
-                    guard dispatch.links.areCurrent([link]) else { throw ClusterAssignmentStateError.staleAssignment }
+                    try requirePeerReceipt()
                 }
             guard result.status == .succeeded || result.status == .alreadySucceeded else { return }
             guard try dispatch.links.recordIfCurrent(link, {
@@ -142,7 +153,8 @@ struct DaemonClusterAutomaticReplacement: Sendable {
             control = nil
         }
         _ = try await dispatch.execute(preview, confirmation: reservation.destinationPlanSHA256, completed: completed,
-            waiting: waiting, subject: saved.previous.options.subject, requireAuthorization: requireActivation, control: control) { outcome in
+            waiting: waiting, subject: saved.previous.options.subject, requireAuthorization: requireActivation,
+            requireReceiptAuthorization: requireReceipt, control: control) { outcome in
                 guard let target = reservation.destinations.first(where: { $0.node == outcome.nodeUUID }),
                       let result = outcome.result else { return }
                 let status: ClusterInitialUpJournal.Outcome.Status = switch result.status {

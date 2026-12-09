@@ -519,6 +519,7 @@ final class DaemonClusterAutomaticReplacementTests: XCTestCase {
             XCTAssertNil(links.link(for: source.workerID))
             let attempt = starts.withLock { attempts in attempts.append(request); return attempts.count }
             if attempt == 1 { throw LostReceipt.expected }
+            try policy.setEnabled(false, authority: authority, subject: "operator", generation: generation)
             return .init(status: .alreadySucceeded, operationUUID: request.operationUUID, nodePlanSHA256: digest)
         }, collectReadiness: { request, _ in
             let sequence = readinessQueries.withLock { $0 += 1; return $0 }
@@ -567,6 +568,7 @@ final class DaemonClusterAutomaticReplacementTests: XCTestCase {
             XCTAssertEqual(starts.withLock { $0.count }, 1)
             try policy.setEnabled(true, authority: authority, subject: "operator", generation: generation)
             _ = try await recovery.recover(after: nil)
+            XCTAssertFalse(try policy.enabled(authority: authority))
             XCTAssertTrue(try XCTUnwrap(journal.loadReplacement(project: project, authority: authority)).destinationsExecuted)
             let pendingReceipt = try replacementStatus()
             XCTAssertEqual(pendingReceipt["status"] as? String, "pending")
@@ -598,7 +600,6 @@ final class DaemonClusterAutomaticReplacementTests: XCTestCase {
             let offset = try projectStatus(offset: 1)
             XCTAssertEqual((offset["replicas"] as? [[String: Any]])?.count, 1)
             XCTAssertEqual(instance(try statusReplica(offset, "web")), replacementWebInstance)
-            try policy.setEnabled(false, authority: authority, subject: "operator", generation: generation)
 
             try await source.withSession(workerStore: sourceStore, planSlice: { request, _ in
                 XCTAssertEqual(request.command, .stop)

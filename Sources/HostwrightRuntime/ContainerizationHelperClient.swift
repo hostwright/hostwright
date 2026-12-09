@@ -765,15 +765,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
     }
 
     public func observe() async throws -> RuntimeInventory {
-        let snapshot = try await requireSnapshot()
-        let result: ContainerizationHelperObservation = try await request(
-            operation: .observe,
-            capabilityDigest: snapshot.canonicalSHA256,
-            mutationContext: nil,
-            idempotencyKey: "observe/\(UUID().uuidString.lowercased())",
-            payload: ContainerizationHelperObservePayload(includeResourceUsage: true)
-        )
-        return try inventory(result)
+        try await observe(expectedCapabilitySHA256: nil)
     }
 
     public func localImageEvidence(_ reference: String) async throws -> RuntimeLocalImageEvidence {

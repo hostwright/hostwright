@@ -49,11 +49,11 @@ public final class SystemDaemonClock: DaemonClock {
 
     public func sleep(seconds: Int) async throws -> DaemonWakeReason {
         let started = sampleClocks()
-        defer { lastClockSample = sampleClocks() }
+        var current = started
+        defer { lastClockSample = current }
         if shutdownToken.isShutdownRequested { return .shutdownRequested }
         if suspended(from: lastClockSample, to: started) { return .systemWake }
         let requested = Duration.seconds(max(0, seconds))
-        var current = started
         while true {
             if shutdownToken.isShutdownRequested { return .shutdownRequested }
             if suspended(from: started, to: current) { return .systemWake }

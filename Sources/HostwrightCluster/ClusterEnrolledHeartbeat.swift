@@ -190,28 +190,6 @@ package enum ClusterEnrolledHeartbeat {
             }
         }
 
-        package func executeSlice(
-            _ request: ClusterWorkerPlanSliceRequest, confirmation: String, timeout: Duration,
-            recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
-            authorize: @escaping @Sendable () throws -> Void = {}
-        ) async throws -> ClusterWorkerExecuteSliceResult {
-            guard worker.identity.nodeID == ClusterNodeID(uuid: request.targetNodeUUID) else {
-                throw ClusterEnrolledLinkError.unauthorizedPeer
-            }
-            return try await withQUICTimeout(timeout) {
-                let requireCurrent: @Sendable () throws -> Void = {
-                    try requireUnfenced()
-                    try authorize()
-                }
-                let audit = recorder.flatMap { recorder in
-                    subject.map { ClusterExecutionWireAudit(recorder: recorder, subject: $0, side: .control) }
-                }
-                return try await ClusterWorkerExecuteSliceWire.send(request, confirmation: confirmation, audit: audit, authorize: requireCurrent) {
-                    try await openOperationStream(.executeSlice, operation: request.operationUUID, priority: .control, authorize: requireCurrent)
-                }
-            }
-        }
-
         package func deliverReadiness(
             _ request: ClusterWorkerReadinessDelivery, timeout: Duration,
             recorder: (any ControlSecurityAuditRecording)? = nil, subject: String? = nil,
@@ -326,9 +304,13 @@ package enum ClusterEnrolledHeartbeat {
 
         func openOperationStream(
             _ selector: ClusterOperationSelector, operation: UUID, priority: ClusterLinkStreamPriority = .bulk,
-            authorize: @escaping @Sendable () throws -> Void
+            authorizeReply: (@Sendable () throws -> Void)? = nil, authorize: @escaping @Sendable () throws -> Void
         ) async throws -> ClusterOperationSelector.Opened {
-            try await link.openOperationStream(selector, operation: operation, priority: priority) {
+            let requireReply: @Sendable () throws -> Void = {
+                try requireUnfenced()
+                try (authorizeReply ?? authorize)()
+            }
+            return try await link.openOperationStream(selector, operation: operation, priority: priority, authorizeReply: requireReply) {
                 try requireUnfenced()
                 try authorize()
             }

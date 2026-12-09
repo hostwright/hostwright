@@ -202,7 +202,9 @@ them. It also skips replicas with an opened disruption permit for that
 resource. A verified drain that retains the replica preserves its original
 instance fence and restart history. If the restart reply is lost, the worker
 requires inventory evidence of the exact replacement instance before treating
-the attempt as successful.
+the attempt as successful. A consumed restart permission stays fenced for
+that exit. The worker can continue checking independent replicas after a
+budget change or operator hold for the earlier attempt.
 
 ## Start and stop replicas across the control Mac and workers
 
@@ -297,8 +299,8 @@ Replacement provides at-least-once placement. Two instances can run while the
 source is partitioned. On reconnect, the controller verifies the replacement's
 readiness and fences cleanup of the exact superseded instance. The controller
 resumes saved placement and cleanup after a restart. Disabling replacement
-pauses new starts and allows cleanup with verified destination receipts to
-finish. Run `hostwright node drain <source> --project <uuid> --replacement-plan
+pauses new starts. The controller can still verify and record replies for
+already-dispatched starts, then finish cleanup with verified destination receipts. Run `hostwright node drain <source> --project <uuid> --replacement-plan
 --json` to see destination outcomes and the source stop receipt.
 
 ## Inspect cluster replicas

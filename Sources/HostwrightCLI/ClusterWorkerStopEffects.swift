@@ -23,9 +23,11 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     static func inventory(
         from runtime: any RuntimeAdapter, expectedCapabilitySHA256: String, retainsLocalPlacements: Bool
     ) async throws -> RuntimeInventory {
-        guard retainsLocalPlacements else { return try await runtime.inventory() }
         guard let native = runtime as? AppleContainerizationRuntimeAdapter else { throw ClusterAssignmentStateError.invalidAuthority }
-        return try await native.passiveInventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
+        if retainsLocalPlacements {
+            return try await native.passiveInventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
+        }
+        return try await native.inventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
     }
 
     func validate(plan: LifecyclePlan, node: LifecyclePlanNode, expectedFencingToken: String) async -> LifecycleSagaValidation {

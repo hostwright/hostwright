@@ -33,6 +33,7 @@ enum ClusterOperationSelector: UInt8, CaseIterable, Sendable {
         let stream: ClusterQUICStream
         let traced: Bool
         let authorize: @Sendable () throws -> Void
+        let authorizeReply: @Sendable () throws -> Void
     }
 
     var legacy: Data {
@@ -94,24 +95,29 @@ enum ClusterOperationSelector: UInt8, CaseIterable, Sendable {
     func open(
         operation: UUID, openStream: () async throws -> ClusterQUICStream,
         previouslyTraced: @escaping @Sendable () -> Bool, recordTrace: @Sendable () -> Void,
+        authorizeReply: (@Sendable () throws -> Void)? = nil,
         authorize: @escaping @Sendable () throws -> Void
     ) async throws -> Opened {
+        let requireReply = authorizeReply ?? authorize
         let probe = try await openStream()
         do {
             try authorize()
             if try await negotiate(operation, on: probe) {
                 recordTrace()
                 try authorize()
-                return Opened(stream: probe, traced: true, authorize: authorize)
+                return Opened(stream: probe, traced: true, authorize: authorize, authorizeReply: requireReply)
             }
         } catch {
             probe.cancel()
             throw error
         }
         probe.cancel()
-        let authorizeLegacy: @Sendable () throws -> Void = {
+        let requireLegacy: @Sendable () throws -> Void = {
             try Task.checkCancellation()
             guard !previouslyTraced() else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        }
+        let authorizeLegacy: @Sendable () throws -> Void = {
+            try requireLegacy()
             try authorize()
         }
         try authorizeLegacy()
@@ -119,7 +125,10 @@ enum ClusterOperationSelector: UInt8, CaseIterable, Sendable {
         do {
             try authorizeLegacy()
             try await stream.sendFrame(legacy, maximumPayloadBytes: 1)
-            return Opened(stream: stream, traced: false, authorize: authorizeLegacy)
+            return Opened(stream: stream, traced: false, authorize: authorizeLegacy, authorizeReply: {
+                try requireLegacy()
+                try requireReply()
+            })
         } catch {
             stream.cancel()
             throw error
@@ -148,11 +157,11 @@ enum ClusterOperationSelector: UInt8, CaseIterable, Sendable {
 extension ClusterQUICLink {
     func openOperationStream(
         _ selector: ClusterOperationSelector, operation: UUID, priority: ClusterLinkStreamPriority = .bulk,
-        authorize: @escaping @Sendable () throws -> Void
+        authorizeReply: (@Sendable () throws -> Void)? = nil, authorize: @escaping @Sendable () throws -> Void
     ) async throws -> ClusterOperationSelector.Opened {
         try await selector.open(operation: operation, openStream: { try await openStream(priority: priority) },
             previouslyTraced: { self.tracesHandshake || self.acknowledgedOperationSelectors.withLock { $0.contains(selector) } },
             recordTrace: { self.acknowledgedOperationSelectors.withLock { _ = $0.insert(selector) } },
-            authorize: authorize)
+            authorizeReply: authorizeReply, authorize: authorize)
     }
 }

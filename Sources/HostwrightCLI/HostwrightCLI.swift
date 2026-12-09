@@ -412,8 +412,8 @@ public enum HostwrightCLI {
                     ? CLIJSON.manifestMigrationPreview(preview)
                     : preview.migratedManifest
             )
-        case .help:
-            return CLIRunResult(standardOutput: helpText)
+        case .help: return CLIRunResult(standardOutput: helpText)
+        case .clusterOperatorHelp(let topic): return CLIRunResult(standardOutput: topic.text + "\n")
         case .nodeAdd, .nodeJoin, .nodeMetadata, .nodeStatus, .nodeDrainPreview, .clusterSecretPolicy, .clusterAutoReplacementPolicy, .clusterWorkerEvents, .clusterProjectStatus, .clusterReplicaLogs, .clusterReplicaExec:
             return try ClusterWorkerJoinCommand.run(command, environment: environment)
         case .clusterInit, .clusterRecoveryStatus, .clusterRecoveryChange:
@@ -660,11 +660,11 @@ public enum HostwrightCLI {
       hostwright image cache pin|unpin <managed-reference> [--state-db <path>] [--runtime-provider auto|apple-cli|containerization] [--json|--output text|json]
       hostwright migrate preview <path> [--json|--output text|json]
       hostwright init
-    \(ClusterRecoveryStatusCommand.helpText)
+    \(ClusterOperatorHelpTopic.clusterCommands)
     \(ClusterWorkerJoinCommand.nodeHelpText)
       hostwright import-stack <path> [--output text|json] [--team-profile <path>]
       hostwright export-stack <manifest> [--output text|json]
-      hostwright explain placement <service> [--config <manifest>] [--from-replica <index>] [--input-digest <sha256>] [--output text|json]
+      \(ClusterOperatorHelpTopic.explainCommand)
       hostwright plan-stack-update <current> <desired> [--output text|json]
       hostwright validate [path] [--team-profile <path>]
       hostwright plan [path] [--output text|json] [--team-profile <path>]
@@ -687,7 +687,6 @@ public enum HostwrightCLI {
       hostwright stats <service> [--manifest <path>] [--state-db <path>] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--json|--output text|json]
       hostwright logs <service> [path] [--tail <n>] [--follow] [--runtime-provider <auto|apple-cli|containerization>] [--timeout <seconds>] [--state-db <path>] [--output <text|json>]
       hostwright events [--state-db <path>] [--project <name>] [--type <event>] [--service <name>] [--severity info|warning|error] [--limit <1...1000>] [--sort asc|desc] [--cursor beginning|<token>] [--watch] [--timeout <1...300>] [--output text|json]
-      hostwright cluster events [--state-db <path>] [--type <event>] [--limit <1...1000>] [--cursor beginning|<token>] [--output text|json]
       hostwright recovery [--state-db <path>] [--project <name>] [--output text|json]
       hostwright recovery resume --group <uuid> --confirm-plan <hash> [--timeout <seconds>] [--state-db <path>] [--project <name>] [--output text|json]
       hostwright recovery rollback --group <uuid> --confirm-plan <hash> [--timeout <seconds>] [--state-db <path>] [--project <name>] [--output text|json]

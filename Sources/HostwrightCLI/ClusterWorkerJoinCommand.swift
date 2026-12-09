@@ -17,10 +17,7 @@ package struct ClusterWorkerJoinResult: Sendable {
 
 enum ClusterWorkerJoinCommand {
     static let nodeHelpText = """
-      hostwright cluster policy auto-replacement status|enable|disable [--json]
       hostwright node drain <name|uuid> --project <uuid> --replacement-plan [--json]
-      hostwright cluster events --node <uuid> [--cursor <token>] [--limit <count>] [--json]
-      hostwright cluster policy secrets allow|deny --node <name|uuid> [--project <name|uuid>] [--json]
       hostwright node add <name> (--address <host:port> | --rejoin [--address <host:port>])
       hostwright node join [--rejoin] [--json | --output text|json]
       hostwright node remove <name|uuid> [--json]
@@ -28,7 +25,7 @@ enum ClusterWorkerJoinCommand {
       hostwright node list [--after <name>] [--json|--output text|json]
       hostwright node show <name|uuid> [--json|--output text|json]
       hostwright node cordon|uncordon <name|uuid> [--json]
-      hostwright node drain <name|uuid> --project <uuid> --dry-run [--json]
+      hostwright node drain <name|uuid> --project <uuid> (--dry-run|--confirm-plan <sha256>) [--json|--output text|json]
       hostwright node label <name|uuid> set <key> <value> [--json]
       hostwright node label <name|uuid> remove <key> [--json]
       hostwright node taint <name|uuid> set <key> <effect> [--value <value>] [--json]

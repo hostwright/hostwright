@@ -81,6 +81,11 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         let listed = try await cli.run(["node", "list", "--json"], as: List.self).nodes
         XCTAssertEqual(listed.count, 2)
         XCTAssertEqual(listed.first { $0.nodeUUID == fixture.workerID }, shown)
+        let status = try await cli.run(["status", "--cluster", "--json"], as: List.self)
+        XCTAssertEqual(status.nodes.map(\.nodeUUID), listed.map(\.nodeUUID))
+        let after = try XCTUnwrap(listed.first?.name)
+        let later = try await cli.run(["status", "--cluster", "--after", after, "--json"], as: List.self)
+        XCTAssertEqual(later.nodes.map(\.nodeUUID), listed.dropFirst().map(\.nodeUUID))
         let control = try XCTUnwrap(listed.first { $0.nodeUUID == fixture.authority.controlNodeUUID })
         XCTAssertEqual(control.capacityStatus, "current")
         XCTAssertEqual(control.capacity?.capacity.nodeID, fixture.authority.controlNodeUUID)
@@ -975,6 +980,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
 
     private struct Node: Decodable, Equatable, Sendable {
         let nodeUUID: UUID
+        let name: String
         let capacityStatus: String
         let capacityReceivedAtMilliseconds: Int64?
         let capacity: ClusterNodeCapacityReport?

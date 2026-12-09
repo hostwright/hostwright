@@ -304,12 +304,11 @@ public enum CLICommand: Equatable, Sendable {
     case doctor(stateDatabasePath: String?, output: CLIOutputFormat)
     case scheduler(options: SchedulerCLIOptions)
     case help
+    case clusterOperatorHelp(ClusterOperatorHelpTopic)
 
     public static func parse(arguments: [String]) throws -> CLICommand {
-        guard let first = arguments.first else {
-            return .help
-        }
-
+        guard let first = arguments.first else { return .help }
+        if let help = ClusterOperatorHelpTopic(arguments: arguments) { return .clusterOperatorHelp(help) }
         switch first {
         case "--version", "version":
             guard arguments.count == 1 else { throw CLIUsageError("version does not accept arguments.") }

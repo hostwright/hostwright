@@ -5,6 +5,7 @@ import XCTest
 @testable import HostwrightCore
 @testable import HostwrightManifest
 @testable import HostwrightRuntime
+import HostwrightState
 
 extension HostwrightCLITests {
     func testContentSHA256MatchesKnownVector() {
@@ -330,5 +331,63 @@ extension HostwrightCLITests {
         XCTAssertEqual(manifestJSON["kind"] as? String, "error")
         let issues = try XCTUnwrap(manifestJSON["issues"] as? [[String: Any]])
         XCTAssertTrue(issues.contains { $0["code"] as? String == HostwrightErrorCode.manifestValidationFailed.rawValue })
+    }
+
+    func testClusterOperatorHelpPrintsPublicCommandsAndOptions() {
+        let environment = environment(files: FileBox())
+        let topics: [(prefix: [String], examples: [String])] = [
+            (["cluster"], ["hostwright cluster init", "hostwright cluster events --node", "hostwright cluster recover status",
+                            "hostwright cluster policy secrets", "hostwright cluster policy auto-replacement",
+                            "hostwright logs <service> --cluster", "hostwright exec <service> --cluster"]),
+            (["node"], ["hostwright node add", "hostwright node join", "hostwright node list", "hostwright node show",
+                         "hostwright node label", "hostwright node taint", "hostwright node cordon|uncordon",
+                         "hostwright node drain", "--confirm-plan", "--replacement-plan", "hostwright node remove", "hostwright node reset"]),
+            (["status", "--cluster"], ["hostwright status --cluster", "--after <node-name>", "--project <uuid>", "--from-replica <offset>"]),
+            (["explain", "placement"], ["hostwright explain placement <service>", "--config <manifest>", "--from-replica <index>"]),
+        ]
+        for (prefix, examples) in topics {
+            let result = HostwrightCLI.run(arguments: prefix + ["--help"], environment: environment)
+            XCTAssertEqual(result.exitCode, 0, result.standardError)
+            XCTAssertEqual(result.standardError, "")
+            for example in examples { XCTAssertTrue(result.standardOutput.contains(example), "Missing \(example) from \(prefix) help.") }
+        }
+    }
+
+    func testClusterOperatorJSONErrorsKeepStableCodesOnUsageAndStateFailures() throws {
+        var environment = environment(files: FileBox())
+        func check(_ arguments: [String], code: String, exit: Int32) throws {
+            let result = HostwrightCLI.run(arguments: arguments, environment: environment)
+            XCTAssertEqual(result.exitCode, exit, result.standardError)
+            XCTAssertEqual(result.standardOutput, "")
+            let fields = try jsonObject(result.standardError)
+            XCTAssertEqual(Set(fields.keys), ["kind", "code", "exitCode", "message"])
+            XCTAssertEqual(fields["kind"] as? String, "error")
+            XCTAssertEqual(fields["code"] as? String, code)
+            XCTAssertEqual(fields["exitCode"] as? Int, Int(exit))
+            XCTAssertFalse(try XCTUnwrap(fields["message"] as? String).isEmpty)
+        }
+
+        for arguments in [
+            ["node", "taint", "worker", "set", "zone", "unsupported-effect", "--json"],
+            ["node", "cordon", "invalid name", "--output", "json"],
+            ["status", "--cluster", "--after", "worker", "--project", "demo", "--json"],
+            ["explain", "placement", "api", "--from-replica", "-1", "--json"],
+        ] {
+            try check(arguments, code: "HW-CLI-001", exit: 64)
+        }
+        for arguments in [["cluster", "init", "--json"], ["node", "list", "--json"], ["explain", "placement", "api", "--json"]] {
+            try check(arguments, code: "HW-DAEMON-104", exit: 71)
+        }
+        XCTAssertEqual(CLICommand.outputFormatHint(arguments: ["node", "label", "worker", "set", "--output", "json"]), .text)
+
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("hostwright-cluster-cli-contract-\(UUID())")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
+        try store.migrate()
+        environment.clusterNodeRoster = ClusterNodeRepository(store: store)
+        let roster = HostwrightCLI.run(arguments: ["status", "--cluster", "--json"], environment: environment)
+        XCTAssertEqual(roster.exitCode, 0, roster.standardError)
+        XCTAssertEqual(try jsonObject(roster.standardOutput)["kind"] as? String, "node.list")
     }
 }

@@ -4,7 +4,10 @@ import HostwrightRuntime
 extension CLICommand {
     static func statusCommand(arguments: [String]) throws -> CLICommand {
         if arguments.dropFirst().first == "--cluster" {
-            return .clusterProjectStatus(try ClusterProjectStatusOptions.parse(arguments))
+            if arguments.dropFirst(2).first == "--project" {
+                return .clusterProjectStatus(try ClusterProjectStatusOptions.parse(arguments))
+            }
+            return try nodeStatusCommand(arguments: ["node", "list"] + arguments.dropFirst(2))
         }
         var path: String?
         var stateDatabasePath: String?

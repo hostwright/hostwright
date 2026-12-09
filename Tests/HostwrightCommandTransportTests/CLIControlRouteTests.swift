@@ -26,6 +26,41 @@ final class CLIControlRouteTests: XCTestCase {
         XCTAssertEqual(try CLIControlRoute.validate(request: request(route: confirmation)), confirmation)
     }
 
+    func testClusterHelpUsesLocalPresentationWhileClusterOperationsRequireControl() throws {
+        let topics = [
+            (["cluster", "--help"], "cluster recover release"),
+            (["node", "-h"], "node drain"),
+            (["status", "--cluster", "--help"], "--from-replica"),
+            (["explain", "placement", "--help"], "explain placement <service>"),
+        ]
+        for (arguments, expected) in topics {
+            let route = try CLIControlRoute.classify(arguments: arguments)
+            XCTAssertEqual(route.transport, .localPresentation)
+            XCTAssertFalse(route.mutating)
+            let result = HostwrightCommandRunner.run(arguments: arguments)
+            XCTAssertEqual(result.exitCode, 0)
+            XCTAssertTrue(result.standardError.isEmpty)
+            XCTAssertTrue(result.standardOutput.contains(expected))
+        }
+        for arguments in [
+            ["cluster", "recover", "status"], ["node", "list"], ["status", "--cluster"],
+            ["explain", "placement", "api"],
+        ] {
+            XCTAssertEqual(try CLIControlRoute.classify(arguments: arguments).transport, .persistentControlAPI)
+        }
+        let roster = try CLIControlRoute.classify(arguments: ["status", "--cluster", "--after", "worker", "--json"])
+        XCTAssertEqual(roster.operation, "node.list")
+        XCTAssertNil(roster.authorizationScope.projectIdentifier)
+        let project = "3d2d09f8-74a8-4de0-9100-25f9e2913a78"
+        let replicas = try CLIControlRoute.classify(arguments: ["status", "--cluster", "--project", project, "--json"])
+        XCTAssertEqual(replicas.operation, "status.cluster.project")
+        XCTAssertEqual(replicas.authorizationScope.projectIdentifier, project)
+        let invalid = HostwrightCommandRunner.run(arguments: ["status", "--cluster", "--help", "--json"])
+        XCTAssertEqual(invalid.exitCode, 64)
+        XCTAssertTrue(invalid.standardOutput.isEmpty)
+        XCTAssertTrue(invalid.standardError.contains("HW-CLI-001"))
+    }
+
     func testBoundedSDKLogsPreservesAuthenticatedControlStreamRouteAndProviderFlag() throws {
         let arguments = ["logs", "api", "--runtime-provider", "containerization", "--state-db", "/tmp/sdk-state.sqlite"]
         let route = try CLIControlRoute.classify(arguments: arguments)

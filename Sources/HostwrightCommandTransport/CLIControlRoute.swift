@@ -43,6 +43,10 @@ public struct CLIControlRoute: Equatable, Sendable {
             operation = "cluster.image.pull"
             subcommand = "pull"
             scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
+        case .nodeStatus(.list, _):
+            operation = "node.list"
+            subcommand = "list"
+            scope = .init(projectIdentifier: nil, resourceIdentifier: nil)
         case .clusterProjectStatus(let options):
             operation = ClusterProjectStatusOptions.operation
             subcommand = "status"
@@ -69,7 +73,7 @@ public struct CLIControlRoute: Equatable, Sendable {
         let execution: CLIControlExecutionKind
 
         switch command {
-        case .help, .version:
+        case .help, .clusterOperatorHelp, .version:
             transport = .localPresentation
             execution = .unary
         case .daemon:
@@ -526,7 +530,7 @@ public struct CLIControlRoute: Equatable, Sendable {
             return !options.dryRun
         case .nodeDrainPreview(let options):
             return options.confirmation != nil
-        case .version, .help, .capabilities, .observabilityStatus, .runtimeProviders,
+        case .version, .help, .clusterOperatorHelp, .capabilities, .observabilityStatus, .runtimeProviders,
              .paths, .migrateManifestPreview, .importStack, .exportStack,
              .planStackUpdate, .validate, .plan, .explainPlacement, .status, .clusterWorkerEvents,
              .clusterProjectStatus, .clusterReplicaLogs, .logs, .doctor, .nodeStatus, .clusterRecoveryStatus:

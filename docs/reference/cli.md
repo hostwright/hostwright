@@ -139,6 +139,19 @@ hostwright-dist help
 
 ## Cluster node status
 
+Use `hostwright cluster --help` for initialization, events, recovery, and secret policy,
+or `hostwright node --help` for enrollment, capacity, labels, taints, cordon, drain,
+removal, and reset. Use `hostwright status --cluster --help` and
+`hostwright explain placement --help` for inspection options. Help is available
+offline. Cluster operations use the authenticated local daemon and the
+permissions for the selected node or project. Use `status --cluster` for the
+roster and `status --cluster --project <uuid>` for
+[project replica status](cluster.md#inspect-cluster-replicas). Use
+`explain placement <service>` for
+[placement decisions](cluster.md#inspect-named-volume-placement).
+See [cluster CLI failures](error-codes.md#cluster-cli-failures) for the JSON
+diagnostic codes and process exit codes.
+
 Run these commands against the local control daemon with cluster-node read permission. Node lists are sorted by name. Pass the returned `nextName` to `node list --after` to see the next page.
 
 The control daemon measures CPU and memory available for scheduling and records host pressure. Reports become stale after 30 seconds. A roster entry without a report shows capacity as unavailable.

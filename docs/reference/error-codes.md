@@ -81,3 +81,26 @@ JSON mode uses the same process exit codes. Classified CLI, manifest, import, st
 ```
 
 The `message` supplies the exact refusal or recovery instruction; automation should branch on `code` and `exitCode`, then inspect `hostwright-dist status` after interruption. `doctor --output json` reports readiness as a normal doctor document on stdout: unsupported/blocked policy exits 65, failed existing-state integrity exits 66, and an external runtime constraint exits 69.
+
+## Cluster CLI failures
+
+For `cluster`, `node`, `status --cluster`, and `explain placement`, use JSON output
+where the command supports it. The error envelope on stderr preserves the
+diagnostic code and its process exit code. Commands that report observations can
+return exit 0 when a worker is unreachable or its runtime state is unavailable.
+Read the per-node condition, assignment outcome, and observation status.
+
+| Diagnostic | Exit | Meaning |
+| --- | ---: | --- |
+| `HW-CLI-001` | 64 | Invalid command, flag, identifier shape, or required argument. |
+| `HW-DAEMON-101` | 65 | The daemon rejected invalid cluster input. |
+| `HW-STATE-001` | 66 | The daemon could not read its authoritative state. |
+| `HW-API-002` | 66 | The client could not use the authenticated local control transport. |
+| `HW-DAEMON-102` | 69 | A required control identity or worker connection was unavailable. |
+| `HW-CLI-003` | 70 | The reviewed confirmation or its authority changed. Review a fresh preview. |
+| `HW-DAEMON-104` | 71 | The current caller, role, policy, or target cannot perform the operation. |
+| `HW-SECURITY-001` | 71 | Current node or volume ownership makes the requested placement unsafe. |
+| `HW-DAEMON-103`, `HW-DAEMON-105`, `HW-DAEMON-106` | 72 | The daemon reported a conflict, cancellation, or partial effect. Inspect current status before retrying. |
+
+See the [cluster command reference](cli.md#cluster-node-status) and
+[cluster setup and recovery guide](cluster.md) for exact command syntax.

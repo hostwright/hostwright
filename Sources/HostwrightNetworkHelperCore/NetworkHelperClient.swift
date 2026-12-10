@@ -947,10 +947,7 @@ public actor NetworkHelperClient {
             throw NetworkHelperClientError.executableRejected
         }
         let socketURL = configuration.runtimeDirectoryURL
-            .appendingPathComponent(
-                "network-helper.sock",
-                isDirectory: false
-            )
+            .appendingPathComponent("network-helper.sock", isDirectory: false)
         if FileManager.default.fileExists(atPath: socketURL.path) {
             let attachDeadline =
                 Self.monotonicMilliseconds() + 250
@@ -988,10 +985,7 @@ public actor NetworkHelperClient {
         lease: NetworkHelperProcessLease
     ) throws -> Int32 {
         let socketURL = configuration.runtimeDirectoryURL
-            .appendingPathComponent(
-                "network-helper.sock",
-                isDirectory: false
-            )
+            .appendingPathComponent("network-helper.sock", isDirectory: false)
         let deadline = Self.monotonicMilliseconds()
             + configuration.launchTimeoutMilliseconds
         while Self.monotonicMilliseconds() < deadline {

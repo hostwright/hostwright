@@ -39,7 +39,7 @@ package enum ClusterSupersededStopPlan {
     package static func compile(
         source: ClusterAcceptedAssignment, replacement: ClusterAssignmentPlanningInput, ownerSource: ClusterAcceptedAssignment, sourcePlan: LifecyclePlan,
         owners: [OwnershipRecord], inventory: RuntimeInventory, capability: RuntimeCapabilitySnapshot, timeoutSeconds: Int,
-        retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool = false
+        retainsLocalPlacements: Bool = false, retiresLocalPlacements: Bool = false, allowRecording: Bool = false
     ) throws -> LifecyclePlan {
         let prior = source.binding
         let owned = ownerSource.binding
@@ -54,14 +54,16 @@ package enum ClusterSupersededStopPlan {
               ownerSource.inputs.canonicalManifest == source.inputs.canonicalManifest || retiresLocalPlacements,
               sourcePlan.command == .up, sourcePlan.planSHA256 == owned.nodePlanSHA256,
               sourcePlan.projectResourceUUID == prior.projectUUID.uuidString.lowercased(),
-              sourcePlan.manifestSHA256 == owned.manifestSHA256, sourcePlan.providerID == .appleContainerization,
+              sourcePlan.manifestSHA256 == owned.manifestSHA256,
               sourcePlan.clusterScope?.nodeUUID == source.nodeUUID,
               sourcePlan.clusterScope?.assignmentGeneration == owned.generation,
               sourcePlan.clusterScope?.fencingToken == owned.fencingToken,
               sourcePlan.clusterScope?.operationUUID == ownerSource.clusterOperationUUID,
               sourcePlan.clusterScope?.placementMapSHA256 == owned.placementMapSHA256,
               capability.descriptor.providerID == sourcePlan.providerID, capability.canonicalSHA256 == sourcePlan.capabilitySHA256,
-              inventory.authority == .appleContainerizationRuntimeList else { throw ClusterAssignmentStateError.invalidBinding }
+              inventory.authority.allowsExactClusterStopInventory(provider: sourcePlan.providerID,
+                                                              allowRecording: allowRecording)
+        else { throw ClusterAssignmentStateError.invalidBinding }
         let manifest = try ManifestValidator.validated(source.inputs.canonicalManifest)
         let old = try placementMap(source.inputs, project: prior.projectUUID)
         let new = try placementMap(replacement.inputs, project: prior.projectUUID)

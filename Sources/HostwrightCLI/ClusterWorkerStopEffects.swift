@@ -18,16 +18,25 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     let source: ClusterAcceptedAssignment
     let secretStorage: ClusterWorkerSecretInstallation.Storage?
     let retireControlOwnership: (@Sendable (OwnershipRecord, LifecycleSagaContext) throws -> Void)?
+    let allowRecording: Bool
     let requireCurrent: @Sendable () throws -> Void
 
     static func inventory(
-        from runtime: any RuntimeAdapter, expectedCapabilitySHA256: String, retainsLocalPlacements: Bool
+        from runtime: any RuntimeAdapter, expectedCapabilitySHA256: String, retainsLocalPlacements: Bool, allowRecording: Bool = false
     ) async throws -> RuntimeInventory {
-        guard let native = runtime as? AppleContainerizationRuntimeAdapter else { throw ClusterAssignmentStateError.invalidAuthority }
-        if retainsLocalPlacements {
-            return try await native.passiveInventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
+        if let native = runtime as? AppleContainerizationRuntimeAdapter {
+            if retainsLocalPlacements {
+                return try await native.passiveInventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
+            }
+            return try await native.inventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
         }
-        return try await native.inventory(expectedCapabilitySHA256: expectedCapabilitySHA256)
+        guard allowRecording else { throw ClusterAssignmentStateError.invalidAuthority }
+        let capability = try await runtime.capabilitySnapshot()
+        let observation = try await runtime.inventory()
+        guard capability.canonicalSHA256 == expectedCapabilitySHA256,
+              observation.authority.allowsExactClusterStopInventory(provider: capability.descriptor.providerID, allowRecording: true)
+        else { throw ClusterAssignmentStateError.staleAssignment }
+        return observation
     }
 
     func validate(plan: LifecyclePlan, node: LifecyclePlanNode, expectedFencingToken: String) async -> LifecycleSagaValidation {
@@ -120,7 +129,6 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
 
     private func retire(_ context: LifecycleSagaContext) async throws {
         let plan = context.plan
-        guard let native = runtime as? AppleContainerizationRuntimeAdapter else { throw ClusterAssignmentStateError.invalidAuthority }
         let journal = ClusterWorkerAssignmentJournal(store: store)
         let project = assignment.binding.projectUUID
         for node in plan.nodes where node.action == .stop {
@@ -153,7 +161,15 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
                     try Self.requireRetirementDependentsReleased(node, project: plan.projectResourceUUID, store: store)
                 }) {
                     try RuntimeActivationAuthority.validate()
-                    _ = try await native.deleteExactInactiveInstance(payload, identity: exact.identity, confirmation: confirmation)
+                    if let native = runtime as? AppleContainerizationRuntimeAdapter {
+                        _ = try await native.deleteExactInactiveInstance(payload, identity: exact.identity, confirmation: confirmation)
+                    } else {
+                        guard allowRecording else { throw ClusterAssignmentStateError.invalidAuthority }
+                        _ = try await runtime.execute(PlannedRuntimeAction(kind: .remove, identity: exact.identity,
+                            resourceIdentifier: exact.owner.resourceIdentifier, isDestructive: true,
+                            stopWitness: try node.supersededStopWitness(), summary: "Retire the recorded cluster instance."),
+                            confirmation: confirmation)
+                    }
                 }
             }
             let refreshed = try await retirementInventory(plan)
@@ -180,9 +196,11 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
             throw ClusterAssignmentStateError.staleAssignment
         }
         try requireCurrent()
-        let observed = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256, retainsLocalPlacements: true)
+        let observed = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
+                                                retainsLocalPlacements: true, allowRecording: allowRecording)
         try requireCurrent()
-        guard observed.authority == .appleContainerizationRuntimeList else { throw ClusterAssignmentStateError.staleAssignment }
+        guard observed.authority.allowsExactClusterStopInventory(provider: plan.providerID, allowRecording: allowRecording)
+        else { throw ClusterAssignmentStateError.staleAssignment }
         return observed
     }
 
@@ -221,7 +239,8 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
         guard let stop = plan.clusterScope?.supersededStop, stop.assignmentUUID == assignment.binding.assignmentUUID,
               stop.predecessor == source.binding.assignmentUUID else { throw ClusterAssignmentStateError.staleAssignment }
         let inventory = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
-                                                 retainsLocalPlacements: stop.retainsLocalPlacements == true)
+                                                 retainsLocalPlacements: stop.retainsLocalPlacements == true,
+                                                 allowRecording: allowRecording)
         try requireCurrent()
         let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
         if stop.retainsLocalPlacements != true {
@@ -248,7 +267,8 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
     private func requireDeparturesInactive(
         plan: LifecyclePlan, inventory: RuntimeInventory, owners: [OwnershipRecord]
     ) throws {
-        guard inventory.authority == .appleContainerizationRuntimeList else { throw ClusterAssignmentStateError.staleAssignment }
+        guard inventory.authority.allowsExactClusterStopInventory(provider: plan.providerID, allowRecording: allowRecording)
+        else { throw ClusterAssignmentStateError.staleAssignment }
         let project = source.binding.projectUUID
         let manifest = try ManifestValidator.validated(source.inputs.canonicalManifest)
         let before = try ClusterSupersededStopPlan.placementMap(source.inputs, project: project)
@@ -279,7 +299,8 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
         try requireCurrent()
         let inventory = try await Self.inventory(from: runtime, expectedCapabilitySHA256: plan.capabilitySHA256,
                                                  retainsLocalPlacements: plan.clusterScope?.supersededStop?.retainsLocalPlacements == true ||
-                                                     plan.clusterScope?.supersededStop?.retiresLocalPlacements == true)
+                                                     plan.clusterScope?.supersededStop?.retiresLocalPlacements == true,
+                                                 allowRecording: allowRecording)
         try requireCurrent()
         let owners = try store.ownership.clusterContainers(projectUUID: assignment.binding.projectUUID, nodeUUID: assignment.nodeUUID)
         return try match(node, plan: plan, inventory: inventory, owners: owners)
@@ -292,7 +313,7 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
         let fences = node.action == .verify ? [witness.sourceFencingToken] : [witness.sourceFencingToken, node.fencingToken]
         let records = owners.filter { $0.resourceIdentifier == node.resourceIdentifier || $0.resourceUUID == node.resourceUUID }
         let natives = inventory.containers.filter { $0.name == node.resourceIdentifier || $0.ownership?.resourceUUID == node.resourceUUID }
-        guard inventory.authority == .appleContainerizationRuntimeList, plan.providerID == .appleContainerization,
+        guard inventory.authority.allowsExactClusterStopInventory(provider: plan.providerID, allowRecording: allowRecording),
               let stop = plan.clusterScope?.supersededStop, stop.assignmentUUID == assignment.binding.assignmentUUID,
               node.clusterPlacement?.nodeUUID == assignment.nodeUUID, node.fencingToken == assignment.binding.fencingToken.uuidString.lowercased(),
               records.count == 1, let owner = records.first, owner.resourceIdentifier == node.resourceIdentifier,

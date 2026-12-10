@@ -191,6 +191,62 @@ final class TestRuntimeFlavorTests: XCTestCase {
         XCTAssertTrue(actions.isEmpty)
     }
 
+    func testRecordingRetirementRequiresExactInactiveInstance() async throws {
+        let home = try makeNodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
+        let capability = try await runtime.capabilitySnapshot()
+        let identity = RuntimeServiceIdentity(projectName: "rehearsal", serviceName: "api")
+        let desired = DesiredRuntimeService(
+            identity: identity, image: "registry.invalid/api@sha256:" + String(repeating: "a", count: 64)
+        )
+        let resource = UUID().uuidString.lowercased()
+        let project = UUID().uuidString.lowercased()
+        let sourceFence = UUID().uuidString.lowercased()
+        let newFence = UUID().uuidString.lowercased()
+        func execute(
+            _ kind: PlannedRuntimeActionKind, fence: String, witness: RuntimeStopWitness? = nil
+        ) async throws {
+            let context = RuntimeMutationContext(
+                providerID: .appleContainerCLI, capabilitySHA256: capability.canonicalSHA256,
+                operationID: "recorded retirement", resourceUUID: resource, resourceGeneration: 1,
+                projectResourceUUID: project, projectGeneration: 1, providerGeneration: 1, fencingToken: fence
+            )
+            let action = PlannedRuntimeAction(
+                kind: kind, identity: identity, resourceIdentifier: identity.managedResourceIdentifier,
+                isDestructive: kind == .stop || kind == .remove, stopWitness: witness,
+                summary: "Recorded retirement", desiredService: desired
+            )
+            _ = try await runtime.execute(action, confirmation: .init(confirmed: true, reason: "Test", context: context))
+        }
+        try await execute(.create, fence: sourceFence)
+        try await execute(.start, fence: sourceFence)
+        let running = try await runtime.inventory()
+        let instance = try XCTUnwrap(running.containers.first?.runtimeID)
+        XCTAssertFalse(running.authority.allowsExactClusterStopInventory(provider: .appleContainerCLI, allowRecording: false))
+        XCTAssertTrue(running.authority.allowsExactClusterStopInventory(provider: .appleContainerCLI, allowRecording: true))
+        let witness = RuntimeStopWitness(runtimeInstanceID: instance, sourceFencingToken: sourceFence)
+        do {
+            try await execute(.remove, fence: sourceFence, witness: witness)
+            XCTFail("Retired a running instance.")
+        } catch RuntimeAdapterError.mutationUnavailableByPolicy {}
+        let wrong = RuntimeStopWitness(runtimeInstanceID: UUID().uuidString.lowercased(), sourceFencingToken: sourceFence)
+        do {
+            try await execute(.stop, fence: newFence, witness: wrong)
+            XCTFail("Stopped a different instance.")
+        } catch RuntimeAdapterError.mutationUnavailableByPolicy {}
+        try await execute(.stop, fence: newFence, witness: witness)
+        do {
+            try await execute(.remove, fence: sourceFence, witness: witness)
+            XCTFail("Retired with the old fence.")
+        } catch RuntimeAdapterError.mutationUnavailableByPolicy {}
+        try await execute(.remove, fence: newFence, witness: witness)
+        let final = try await runtime.inventory()
+        XCTAssertTrue(final.containers.isEmpty)
+        let actions = try await runtime.recordedActions()
+        XCTAssertEqual(actions.map(\.kind), ["create", "start", "stop", "remove"])
+    }
+
     func testFlaggedWorkerLoopDoesNotStartTheProductionNetworkHelper() async throws {
         let home = try makeNodeHome()
         defer { try? FileManager.default.removeItem(at: home) }

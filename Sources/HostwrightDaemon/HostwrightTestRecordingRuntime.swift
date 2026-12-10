@@ -264,6 +264,15 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 )
             }
         }
+        if let witness = action.stopWitness {
+            guard witness.isValid, let previous, let previousFence = previous.ownership?.fencingToken,
+                  let nextFence = ownership?.fencingToken,
+                  witness.runtimeInstanceID == previous.runtimeInstanceUUID?.uuidString.lowercased(),
+                  [witness.sourceFencingToken, nextFence].contains(previousFence),
+                  action.kind == .stop || (action.kind == .remove && previous.lifecycle != .running && previousFence == nextFence) else {
+                throw RuntimeAdapterError.mutationUnavailableByPolicy("The recorded instance does not match the exact stop witness.")
+            }
+        }
         switch action.kind {
         case .create:
             guard previous == nil else { return event }

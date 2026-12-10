@@ -559,8 +559,7 @@ public actor NetworkHelperClient {
     }
 
     public func bootstrap() throws {
-        let lease = try ensureProcess()
-        let descriptor = try connect(to: lease)
+        let descriptor = try connectToHelper()
         Darwin.close(descriptor)
     }
 
@@ -855,8 +854,7 @@ public actor NetworkHelperClient {
         _ request: NetworkHelperRequest
     ) throws -> NetworkHelperResponse {
         _ = try request.validated()
-        let lease = try ensureProcess()
-        let descriptor = try connect(to: lease)
+        let descriptor = try connectToHelper()
         defer { Darwin.close(descriptor) }
         let frame = try NetworkHelperCanonicalJSON.frame(request)
         try Self.writeAll(
@@ -936,10 +934,10 @@ public actor NetworkHelperClient {
         }
     }
 
-    private func ensureProcess() throws -> NetworkHelperProcessLease? {
+    private func connectToHelper() throws -> Int32 {
         let configuration = try configuration.validated()
         if let processLease, processLease.isRunning {
-            return processLease
+            return try connect(to: processLease)
         }
         do {
             try executableValidator.validate(
@@ -959,9 +957,8 @@ public actor NetworkHelperClient {
             while true {
                 do {
                     let descriptor = try connect(to: nil)
-                    Darwin.close(descriptor)
                     processLease = nil
-                    return nil
+                    return descriptor
                 } catch NetworkHelperClientError.socketUnavailable {
                     guard Self.monotonicMilliseconds()
                             < attachDeadline else {
@@ -975,8 +972,7 @@ public actor NetworkHelperClient {
         let lease = try launcher.launch(configuration)
         processLease = lease
         do {
-            try waitForSocket(lease: lease)
-            return lease
+            return try waitForConnection(lease: lease)
         } catch {
             lease.terminateIfRunning()
             _ = lease.waitForExit(
@@ -988,9 +984,9 @@ public actor NetworkHelperClient {
         }
     }
 
-    private func waitForSocket(
+    private func waitForConnection(
         lease: NetworkHelperProcessLease
-    ) throws {
+    ) throws -> Int32 {
         let socketURL = configuration.runtimeDirectoryURL
             .appendingPathComponent(
                 "network-helper.sock",
@@ -1003,12 +999,19 @@ public actor NetworkHelperClient {
             if lstat(socketURL.path, &metadata) == 0 {
                 guard (metadata.st_mode & S_IFMT) == S_IFSOCK,
                       metadata.st_uid == geteuid(),
-                      metadata.st_mode & mode_t(0o7777) == 0o600 else {
+                      metadata.st_nlink == 1 else {
                     throw NetworkHelperClientError.unsafeState
                 }
-                return
-            }
-            guard errno == ENOENT else {
+                // The helper binds, sets permissions, then starts listening.
+                // Only try connecting once the socket has its private mode.
+                if metadata.st_mode & mode_t(0o7777) == 0o600 {
+                    do {
+                        return try connect(to: lease)
+                    } catch NetworkHelperClientError.socketUnavailable {
+                        // A socket with its final mode may still be starting.
+                    }
+                }
+            } else if errno != ENOENT {
                 throw NetworkHelperClientError.socketUnavailable
             }
             guard lease.isRunning else {

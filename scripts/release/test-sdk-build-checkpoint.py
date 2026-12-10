@@ -235,6 +235,27 @@ class SDKBuildCheckpointTests(unittest.TestCase):
         (self.records / "ubuntu-package-versions.tsv").write_text("libstdc++-fixture-dev\t1.0\n")
         return bootstrap, link
 
+    def test_restore_preserves_git_link_text_without_overwriting_changed_target(self):
+        unchanged = self.project / "include" / "alias.h"
+        changed = self.project / "include" / "changed.h"
+        unchanged.parent.mkdir()
+        unchanged.symlink_to("../include/../macro.h")
+        changed.symlink_to("../include/../macro.h")
+        self.git(self.project, "add", "include")
+        self.git(self.project, "commit", "--quiet", "-m", "track source symlinks")
+        changed.unlink()
+        changed.symlink_to("../value.c")
+        self.create()
+
+        restored = self.root / "restored-source-links"
+        with mock.patch.object(CHECKPOINT.V, "authenticate"):
+            CHECKPOINT.restore(self.checkpoint, restored, self.source_commit, self.run_id, self.attempt)
+        project = restored / "sources/swift-project"
+        self.assertEqual(os.readlink(project / "include/alias.h"), "../include/../macro.h")
+        self.assertEqual((project / "include/alias.h").resolve(), project / "macro.h")
+        self.assertEqual(os.readlink(project / "include/changed.h"), "../value.c")
+        self.assertEqual(self.git(project, "diff", "--name-only", "HEAD"), "include/changed.h\n")
+
     def test_restore_preserves_bootstrap_header_link_and_real_object_mapping(self):
         bootstrap, link = self.bootstrap_fixture()
         (bootstrap / "alias.h").symlink_to("value.h")

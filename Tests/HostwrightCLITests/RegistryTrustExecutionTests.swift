@@ -1,6 +1,7 @@
 import CryptoKit
 import Darwin
 import Foundation
+import HostwrightCore
 import HostwrightManifest
 import HostwrightRegistry
 import HostwrightState
@@ -102,6 +103,21 @@ final class RegistryTrustExecutionTests: XCTestCase {
             let delegated = try XCTUnwrap(bundles[node])
             XCTAssertEqual(delegated.records.map(\.verification), records)
             XCTAssertEqual(delegated.policySHA256, records[0].policySHA256)
+
+            let unsignedDigest = "sha256:" + String(repeating: "0", count: 64)
+            let unsigned = try ManifestValidator.validated(
+                ManifestCanonicalEncoder.encode(manifest).replacingOccurrences(of: fixture.subjectDigest, with: unsignedDigest)
+            )
+            XCTAssertThrowsError(try ClusterWorkerImageTrust.delegate(
+                manifest: unsigned, servicesByNode: [node: ["api"]], offers: [node: offer],
+                control: UUID(), operation: UUID(), store: store
+            )) {
+                let diagnostic = $0 as? HostwrightDiagnostic
+                XCTAssertEqual(diagnostic?.code, .imageDenied)
+                XCTAssertEqual(diagnostic?.message,
+                    "No current image trust for project project-demo, service api, digest \(unsignedDigest), "
+                    + "policy \(delegated.policySHA256), workers \(node.uuidString.lowercased()).")
+            }
 
             let status = try RegistryTrustCommandRunner(
                 action: .status(

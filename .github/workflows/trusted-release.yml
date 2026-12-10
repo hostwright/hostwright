@@ -77,7 +77,11 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$VALIDATION_COMMIT"
-          python3 scripts/release/staged-release.py version --version "$VALIDATION_VERSION"
+          version_check=(version --version "$VALIDATION_VERSION")
+          if grep -Fq -- '--exact-build' scripts/release/staged-release.py; then
+            version_check+=(--exact-build)
+          fi
+          python3 scripts/release/staged-release.py "${version_check[@]}"
           baseline_commit="$(git ls-remote origin 'refs/tags/v0.0.2-dev.11^{}' | awk '{ print $1 }')"
           [[ "$baseline_commit" =~ ^[a-f0-9]{40}$ ]] || exit 1
           test "$baseline_commit" != "$VALIDATION_COMMIT"
@@ -138,7 +142,11 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$RELEASE_COMMIT" =~ ^[a-f0-9]{40}$ ]] || exit 1
-          python3 scripts/release/staged-release.py version --version "$RELEASE_VERSION"
+          version_check=(version --version "$RELEASE_VERSION")
+          if grep -Fq -- '--exact-build' scripts/release/staged-release.py; then
+            version_check+=(--exact-build)
+          fi
+          python3 scripts/release/staged-release.py "${version_check[@]}"
           [[ "$RELEASE_TAG" == "v$RELEASE_VERSION" ]] || exit 1
           [[ "$RELEASE_APPLICATION_IDENTITY" =~ ^[A-F0-9]{40}$ ]] || exit 1
           [[ "$RELEASE_INSTALLER_IDENTITY" =~ ^[A-F0-9]{40}$ ]] || exit 1

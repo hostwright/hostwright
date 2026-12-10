@@ -5,6 +5,7 @@ import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRegistry
 import HostwrightSecrets
+import Security
 import Synchronization
 @testable import HostwrightState
 import XCTest
@@ -19,7 +20,37 @@ final class ClusterWorkerSecretStagingTests: XCTestCase {
         try exerciseWorkerSecretDelivery(withImageTrust: true)
     }
 
-    private func exerciseWorkerSecretDelivery(withImageTrust: Bool) throws {
+    func testConfirmedWorkerSecretDeliveryInIsolatedKeychain() throws {
+        let environment = ProcessInfo.processInfo.environment
+        try XCTSkipUnless(environment["HOSTWRIGHT_RUN_ISOLATED_WORKER_KEYCHAIN"] == "1",
+                          "Run only in an isolated worker session with a disposable file Keychain.")
+        let path = try XCTUnwrap(environment["HOSTWRIGHT_WORKER_TEST_KEYCHAIN"])
+        let file = URL(fileURLWithPath: path)
+        guard path.hasPrefix("/"),
+              file.lastPathComponent == "hostwright-worker-test.keychain-db",
+              file.resolvingSymlinksInPath().lastPathComponent == file.lastPathComponent else {
+            return XCTFail("Supply the absolute path to the disposable worker Keychain.")
+        }
+        let attributes = try FileManager.default.attributesOfItem(atPath: path)
+        guard attributes[.type] as? FileAttributeType == .typeRegular,
+              attributes[.referenceCount] as? Int == 1 else {
+            return XCTFail("The disposable worker Keychain must be a regular file with one link.")
+        }
+        var keychain: SecKeychain?
+        XCTAssertEqual(path.withCString { SecKeychainOpen($0, &keychain) }, errSecSuccess)
+        let keychainStore = MacOSKeychainSecretStore(keychain: try XCTUnwrap(keychain))
+        let unrelated = try HostwrightSecretReference(service: "hostwright.worker-test", account: UUID().uuidString)
+        let unrelatedID = UUID()
+        let unrelatedValue = try HostwrightSecretValue(UUID().uuidString)
+        _ = try keychainStore.create(reference: unrelated, value: unrelatedValue, itemID: unrelatedID)
+        defer { XCTAssertNoThrow(try keychainStore.delete(reference: unrelated, expectedItemID: unrelatedID)) }
+
+        try exerciseWorkerSecretDelivery(withImageTrust: false, keychain: keychainStore)
+        let preserved = try keychainStore.readManagedValue(reference: unrelated, expectedItemID: unrelatedID)
+        XCTAssertTrue(preserved.dataString() == unrelatedValue.dataString())
+    }
+
+    private func exerciseWorkerSecretDelivery(withImageTrust: Bool, keychain: MacOSKeychainSecretStore? = nil) throws {
         try withFixture { fixture in
             try fixture.wait { await fixture.adapter.useAuthoritativeInventory() }
             let cluster = UUID()
@@ -176,25 +207,30 @@ final class ClusterWorkerSecretStagingTests: XCTestCase {
             XCTAssertEqual(try fixture.store.operationGroups.loadAll().count, 1)
             XCTAssertTrue(try fixture.adapterSnapshot().mutations.isEmpty)
             XCTAssertEqual(secretSentinel.count, 0)
+            let managedReference = try ClusterWorkerSecretItem.reference(scope.bindingUUID)
+            defer { try? keychain?.delete(reference: managedReference, expectedItemID: scope.bindingUUID) }
             let installed = Mutex((value: Optional<HostwrightSecretValue>.none, writes: 0, live: true))
             let storage = ClusterWorkerSecretInstallation.Storage(
-                read: { _, itemID in
+                read: { reference, itemID in
                     XCTAssertEqual(itemID, scope.bindingUUID)
+                    if let keychain { return try keychain.readManagedValue(reference: reference, expectedItemID: itemID) }
                     return try installed.withLock {
                         guard let value = $0.value else { throw SecretStoreError.notFound("fixture item") }
                         return value
                     }
                 },
-                create: { _, value, itemID in
+                create: { reference, value, itemID in
                     XCTAssertEqual(itemID, scope.bindingUUID)
+                    _ = try keychain?.create(reference: reference, value: value, itemID: itemID)
                     installed.withLock {
                         $0.value = value
                         $0.writes += 1
                         $0.live = false
                     }
                 },
-                delete: { _, itemID in
+                delete: { reference, itemID in
                     XCTAssertEqual(itemID, scope.bindingUUID)
+                    try keychain?.delete(reference: reference, expectedItemID: itemID)
                     installed.withLock { $0.value = nil }
                 }
             )
@@ -278,6 +314,11 @@ final class ClusterWorkerSecretStagingTests: XCTestCase {
             }
             XCTAssertEqual(stopped.status, .succeeded)
             XCTAssertNil(installed.withLock { $0.value })
+            if let keychain {
+                XCTAssertThrowsError(try keychain.readManagedValue(reference: managedReference, expectedItemID: scope.bindingUUID)) {
+                    guard case SecretStoreError.notFound = $0 else { return XCTFail("Expected the retired binding to be absent.") }
+                }
+            }
             XCTAssertEqual(try fixture.adapterSnapshot().mutations, [.create, .start, .stop])
             XCTAssertFalse(try fixture.stateBytesContain(payload.dataString()))
             let retainedLogs = HostwrightCLI.run(arguments: logsArguments, environment: workerEnvironment)

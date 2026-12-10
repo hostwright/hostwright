@@ -1,5 +1,6 @@
 import Foundation
 import HostwrightCluster
+import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
 import HostwrightRuntime
@@ -26,7 +27,13 @@ package enum ClusterWorkerImageTrust {
                 return try lifecycleVerifiedImageEvidence(
                     record, policy: mapping.policy, material: mapping.material, activeAuthorityIDs: active, store: store
                 )
-            }) else { throw ClusterDelegatedImageTrustError.insufficientEvidence }
+            }) else {
+                let workers = servicesByNode.filter { $0.value.contains(service.name) }.keys
+                    .map { $0.uuidString.lowercased() }.sorted().joined(separator: ",")
+                throw HostwrightDiagnostic(code: .imageDenied,
+                    message: "No current image trust for project project-\(project), service \(service.name), digest \(descriptor), "
+                        + "policy \(mapping.material.policySHA256), workers \(workers).")
+            }
             return (service.name, record)
         })
         return try Dictionary(uniqueKeysWithValues: offers.map { node, offer in

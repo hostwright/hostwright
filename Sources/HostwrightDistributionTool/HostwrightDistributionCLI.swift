@@ -103,6 +103,10 @@ enum HostwrightDistributionCLI {
                 output: "Verified trusted release\nVersion: \(result.manifest.packageVersion)\nCommit: \(result.manifest.sourceCommit)\nTeam: \(result.manifest.applicationSigner.teamIdentifier)\nStatus: passed\n",
                 exitCode: 0
             )
+        case "verify-audit-export":
+            let options = try parse(values, required: ["--input"])
+            let report = try verifyAuditExport(fileURL(options["--input"]!))
+            return ToolResult(output: try jsonLine(report), exitCode: 0)
         case "homebrew-formula":
             let options = try parse(
                 values,
@@ -675,6 +679,7 @@ enum HostwrightDistributionCLI {
     Usage:
       hostwright-dist release --source-root <path> --output-dir <path> --expected-commit <40-hex> --expected-version <semver> --release-tag <v-semver> --application-identity <SHA-1> --installer-identity <SHA-1> --team-id <10-char> --notary-keychain-profile <name> [--format text|json]
       hostwright-dist verify-release --release-dir <path> --team-id <10-char> [--format text|json]
+      hostwright-dist verify-audit-export --input <path>
       hostwright-dist homebrew-formula --release-dir <path> --team-id <10-char> --artifact-url <immutable-https-url> --output <Formula/hostwright.rb> [--format text|json]
       HOSTWRIGHT_CONTAINERIZATION_ASSET_ROOT=<verified-root> hostwright-dist build --source-root <path> --output-dir <path> --expected-commit <40-hex>
       hostwright-dist --version

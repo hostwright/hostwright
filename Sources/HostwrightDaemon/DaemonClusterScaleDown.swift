@@ -17,6 +17,7 @@ struct DaemonClusterScaleDown: Sendable {
         let clusterPlanSHA256: String
         let operationUUID: UUID
         let projectUUID: UUID
+        let manifestSHA256: String?
         let nodes: [Node]
         let retryArguments: [String]?
     }
@@ -262,7 +263,7 @@ struct DaemonClusterScaleDown: Sendable {
         if options.runtimeProvider != .automatic { retry += ["--runtime-provider", options.runtimeProvider.rawValue] }
         if options.output == .json { retry.append("--json") }
         let output = Output(clusterPlanSHA256: digest, operationUUID: operation, projectUUID: project,
-                            nodes: nodes, retryArguments: complete ? nil : retry)
+                            manifestSHA256: options.manifestSHA256, nodes: nodes, retryArguments: complete ? nil : retry)
         let text = if options.output == .json {
             String(decoding: try ControlPlaneCanonicalJSON.encode(output), as: UTF8.self) + "\n"
         } else {

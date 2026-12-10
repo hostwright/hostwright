@@ -154,13 +154,15 @@ func runReleaseQualificationGit(
 func makeDocumentationSnapshotRepository() throws -> URL {
     let source = ReleaseQualificationTestSupport.repositoryRoot()
     let root = try ReleaseQualificationTestSupport.temporaryDirectory()
-    let prefixes = ["docs/", "examples/", "schemas/", "contracts/", "Sources/", "Tests/"]
+    let prefixes = [
+        "docs/", "examples/", "schemas/", "contracts/", "Sources/", "Tests/",
+        ".github/workflows/", "scripts/qualification/",
+    ]
     let required = [
         "README.md", "CONTRIBUTING.md", "GOVERNANCE.md", "SECURITY.md",
         "scripts/check-doc-links.py", "scripts/check-current-truth.py",
         "scripts/swift-source-file-size-baseline.tsv",
         "scripts/phase09-gate16-qualification.sh",
-        "scripts/qualification/cluster-network-measurement.py",
         "scripts/release/staged-release.py", "scripts/release/accept-qualification.py",
         "docs/design/adr-0016-release-focused-test-suite.md",
     ]

@@ -2,6 +2,7 @@
 """Measure direct and relayed TCP paths with bounded synthetic traffic."""
 
 import argparse
+from contextlib import ExitStack
 import datetime as dt
 import hashlib
 import ipaddress
@@ -10,19 +11,57 @@ import os
 from pathlib import Path
 import re
 import secrets
+import select
 import socket
 import statistics
 import struct
 import sys
 import tempfile
 import time
+import uuid
 
 
 GREETING = b"HWM4"
 PROBE_ID_BYTES = 16
+NODE_ID_BYTES = 16
+UNSCOPED_NODE = bytes(NODE_ID_BYTES)
 BLOCK = bytes(range(256)) * 128
 BLOCK_POSITION = struct.Struct("<I")
 MAX_TRANSFER = 64 * 1024 * 1024
+PROBE_PATH = "/opt/hostwright-proof/cluster-network-measurement.py"
+
+
+def probe_manifest(args):
+    if re.fullmatch(r"[a-z0-9][a-z0-9./:_-]*@sha256:[a-f0-9]{64}", args.image) is None:
+        raise ValueError("use a digest-pinned ARM64 probe image")
+    names = (args.project, args.control_name, args.worker_name)
+    if any(re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name) is None for name in names) or args.control_name == args.worker_name:
+        raise ValueError("use a manifest project name and distinct enrolled node names")
+    def service(node):
+        return {
+            "image": args.image,
+            "platform": {"os": "linux", "architecture": "arm64"},
+            "networks": ["measurement"],
+            "resources": {"requests": {"cpus": 1, "memory": "256MiB"}, "limits": {"cpus": 1, "memory": "256MiB"}},
+            "scheduling": {"requiredAffinity": [{"key": "hostwright.io/node", "operator": "in", "values": [node]}]},
+        }
+
+    return {
+        "version": 3,
+        "project": args.project,
+        "imagePolicy": "require-digest",
+        "networks": {"measurement": {}},
+        "services": {
+            "control-anchor": {**service(args.control_name), "entrypoint": ["/bin/sleep"], "command": [str(args.duration)]},
+            "probe": {
+                **service(args.worker_name),
+                "entrypoint": ["python3", "-B", PROBE_PATH],
+                "command": ["serve", "--bind", f"0.0.0.0:{args.port}", "--node", str(args.worker_node),
+                            "--duration", str(args.duration), "--connections", "512"],
+                "ports": [{"target": args.port, "protocol": "tcp"}],
+            },
+        },
+    }
 
 
 def endpoint(value):
@@ -45,6 +84,28 @@ def dial_endpoint(value):
     if address.is_unspecified or address.is_multicast:
         raise argparse.ArgumentTypeError("use a concrete unicast IP address for measurement")
     return host, port
+
+
+def node_uuid(value):
+    try:
+        identifier = uuid.UUID(value)
+        if identifier.int and str(identifier) == value:
+            return identifier
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("use a canonical nonzero node UUID")
+
+
+def measurement_topology(args):
+    workers = sorted(args.worker_node)
+    if args.tier == "loopback":
+        if args.control_node is not None or workers:
+            raise ValueError("loopback measurements do not take cluster node UUIDs")
+        return {}
+    worker_limit = 1 if args.tier == "T2b" else 2
+    if args.control_node is None or not 1 <= len(workers) <= worker_limit or len({args.control_node, *workers}) != len(workers) + 1:
+        raise ValueError("specify the control node and the distinct enrolled workers for this tier")
+    return {"controlNodeUUID": str(args.control_node), "workerNodeUUIDs": [str(worker) for worker in workers]}
 
 
 def bounded_integer(minimum, maximum):
@@ -100,9 +161,9 @@ def payload(sock, size, deadline, *, upload):
                 raise ConnectionError("measurement payload changed in transit")
 
 
-def serve_connection(peer, deadline, probe_id):
+def serve_connection(peer, deadline, probe_id, node_id=UNSCOPED_NODE):
     peer.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    send(peer, GREETING + probe_id, deadline)
+    send(peer, GREETING + probe_id + node_id, deadline)
     operation, count = struct.unpack("!cI", receive(peer, 5, deadline))
     if operation == b"p" and 1 <= count <= 256:
         for _ in range(count):
@@ -120,38 +181,69 @@ def serve_connection(peer, deadline, probe_id):
 
 
 def serve(args):
-    host, port = args.bind
-    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    addresses = args.bind
+    if len(addresses) > 1:
+        hosts = [ipaddress.ip_address(host) for host, _ in addresses]
+        ports = {port for _, port in addresses}
+        if (len(hosts) != 2 or len(set(hosts)) != 2 or len(ports) != 1
+                or not any(host.is_loopback for host in hosts)
+                or not all(host.is_private and not host.is_unspecified and not host.is_multicast for host in hosts)):
+            raise ValueError("dual binding requires loopback and a distinct private address on the same port")
+    if args.exit_receipt is not None and (len(addresses) != 2 or args.node is None):
+        raise ValueError("a T3 exit receipt requires dual binding and the enrolled worker UUID")
     probe_id = secrets.token_bytes(PROBE_ID_BYTES)
-    with socket.socket(family, socket.SOCK_STREAM) as listener:
-        listener.bind((host, port))
-        listener.listen(8)
+    node_id = args.node.bytes if args.node is not None else UNSCOPED_NODE
+    accepted = completed = 0
+    with ExitStack() as stack:
+        listeners = []
+        for host, port in addresses:
+            family = socket.AF_INET6 if ":" in host else socket.AF_INET
+            listener = stack.enter_context(socket.socket(family, socket.SOCK_STREAM))
+            listener.bind((host, port))
+            listeners.append(listener)
+        for listener in listeners:
+            listener.listen(8)
+        started = time.time_ns() // 1_000_000
         deadline = time.monotonic() + args.duration
         for _ in range(args.connections):
             try:
-                set_remaining(listener, deadline)
-                peer, _ = listener.accept()
+                ready, _, _ = select.select(listeners, [], [], remaining(deadline))
+                if not ready:
+                    break
+                peer, _ = ready[0].accept()
             except TimeoutError:
                 break
+            accepted += 1
             with peer:
                 try:
-                    serve_connection(peer, min(deadline, time.monotonic() + args.timeout), probe_id)
+                    serve_connection(peer, min(deadline, time.monotonic() + args.timeout), probe_id, node_id)
                 except (OSError, ValueError):
                     continue
+            completed += 1
+    if args.exit_receipt is not None:
+        write_report(args.exit_receipt, {
+            "schemaVersion": 1, "kind": "hostwright-network-probe-exit", "probeNodeUUID": str(args.node),
+            "probeInstanceSHA256": hashlib.sha256(probe_id).hexdigest(),
+            "startedAtMilliseconds": started, "finishedAtMilliseconds": time.time_ns() // 1_000_000,
+            "connectionLimit": args.connections, "acceptedConnections": accepted, "completedConnections": completed,
+        })
 
 
-def connect(address, deadline, expected_probe=None):
+def connect(address, deadline, expected_probe=None, workers=()):
     started = time.monotonic_ns()
     sock = socket.create_connection(address, timeout=remaining(deadline))
     try:
         sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        greeting = receive(sock, len(GREETING) + PROBE_ID_BYTES, deadline)
+        greeting = receive(sock, len(GREETING) + PROBE_ID_BYTES + NODE_ID_BYTES, deadline)
         if not greeting.startswith(GREETING):
             raise ConnectionError("measurement peer returned the wrong greeting")
-        probe_id = greeting[len(GREETING):]
-        if expected_probe is not None and probe_id != expected_probe:
+        probe = greeting[len(GREETING):]
+        probe_node = uuid.UUID(bytes=probe[PROBE_ID_BYTES:])
+        if workers and probe_node not in workers:
+            raise ConnectionError("measurement probe is outside the declared worker roster")
+        if expected_probe is not None and probe != expected_probe:
             raise ConnectionError("measurement paths must reach the same running probe")
-        return sock, (time.monotonic_ns() - started) / 1_000_000, probe_id
+        return sock, (time.monotonic_ns() - started) / 1_000_000, probe
     except BaseException:
         sock.close()
         raise
@@ -165,7 +257,7 @@ def summary(samples):
 
 def measure(address, args, run_deadline, expected_probe=None):
     deadline = min(run_deadline, time.monotonic() + args.timeout)
-    sock, _, probe_id = connect(address, deadline, expected_probe)
+    sock, _, probe = connect(address, deadline, expected_probe, args.worker_node)
     latencies = []
     with sock:
         send(sock, struct.pack("!cI", b"p", args.samples), deadline)
@@ -179,7 +271,7 @@ def measure(address, args, run_deadline, expected_probe=None):
     rates = {}
     for operation, label in ((b"u", "upload"), (b"d", "download")):
         deadline = min(run_deadline, time.monotonic() + args.timeout)
-        sock, _, _ = connect(address, deadline, probe_id)
+        sock, _, _ = connect(address, deadline, probe)
         with sock:
             started = time.monotonic_ns()
             send(sock, struct.pack("!cI", operation, args.bytes), deadline)
@@ -192,14 +284,14 @@ def measure(address, args, run_deadline, expected_probe=None):
     started = time.monotonic()
     for _ in range(args.connections):
         deadline = min(run_deadline, time.monotonic() + args.timeout)
-        sock, elapsed, _ = connect(address, deadline, probe_id)
+        sock, elapsed, _ = connect(address, deadline, probe)
         with sock:
             send(sock, struct.pack("!cI", b"c", 0), deadline)
             if receive(sock, 1, deadline) != b"a":
                 raise ConnectionError("measurement connection was not acknowledged")
         churn.append(elapsed)
     return ({"roundTripMilliseconds": summary(latencies), "connectToGreetingMilliseconds": summary(churn),
-             "connectionsPerSecond": len(churn) / max(0.000001, time.monotonic() - started), **rates}, probe_id)
+             "connectionsPerSecond": len(churn) / max(0.000001, time.monotonic() - started), **rates}, probe)
 
 
 def run(args):
@@ -207,30 +299,58 @@ def run(args):
         raise ValueError("bind the report to one lowercase artifact SHA-256")
     if args.direct == args.relayed:
         raise ValueError("choose distinct direct and relayed addresses")
+    manifest = args.proof_manifest_sha256
+    if manifest is not None and not re.fullmatch(r"[a-f0-9]{64}", manifest):
+        raise ValueError("bind the report to one lowercase proof manifest SHA-256")
+    if args.tier == "T4" and manifest is None:
+        raise ValueError("T4 measurement requires an approved proof manifest SHA-256")
+    network_manifest = args.network_manifest_sha256
+    if network_manifest is not None and (network_manifest == manifest or not re.fullmatch(r"[a-f0-9]{64}", network_manifest)):
+        raise ValueError("bind the report to a distinct lowercase S14 probe manifest SHA-256")
+    if args.tier == "T4" and network_manifest is None:
+        raise ValueError("T4 measurement requires an approved S14 probe manifest SHA-256")
+    topology = measurement_topology(args)
     deadline = time.monotonic() + args.duration
-    direct, probe_id = measure(args.direct, args, deadline)
-    relayed, _ = measure(args.relayed, args, deadline, probe_id)
-    report = {"schemaVersion": 1, "kind": "hostwright-cluster-network-measurement", "tier": args.tier,
+    started = time.time_ns() // 1_000_000
+    direct, probe = measure(args.direct, args, deadline)
+    relayed_started = time.time_ns() // 1_000_000
+    relayed, _ = measure(args.relayed, args, deadline, probe)
+    report = {"schemaVersion": 2, "kind": "hostwright-cluster-network-measurement", "tier": args.tier, **topology,
               "artifactSHA256": args.artifact_sha256, "recordedAt": dt.datetime.now(dt.timezone.utc).isoformat(),
-              "probeInstanceSHA256": hashlib.sha256(probe_id).hexdigest(),
+              "startedAtMilliseconds": started, "relayedStartedAtMilliseconds": relayed_started,
+              "finishedAtMilliseconds": time.time_ns() // 1_000_000,
+              "probeInstanceSHA256": hashlib.sha256(probe[:PROBE_ID_BYTES]).hexdigest(),
               "transferBytes": args.bytes, "direct": direct, "relayed": relayed,
               "relayMedianLatencyDeltaMilliseconds": relayed["roundTripMilliseconds"]["median"]
               - direct["roundTripMilliseconds"]["median"]}
-    with tempfile.TemporaryDirectory(dir=args.output.parent, prefix=".hostwright-measurement-") as directory:
+    if manifest is not None:
+        report["proofManifestSHA256"] = manifest
+    if network_manifest is not None:
+        report["networkManifestSHA256"] = network_manifest
+    if topology:
+        report["probeNodeUUID"] = str(uuid.UUID(bytes=probe[PROBE_ID_BYTES:]))
+    write_report(args.output, report)
+
+
+def write_report(path, report):
+    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".hostwright-measurement-") as directory:
         recorded = Path(directory) / "report.json"
         with recorded.open("x", encoding="utf-8") as file:
             json.dump(report, file, sort_keys=True, indent=2, allow_nan=False)
             file.write("\n")
             file.flush()
             os.fsync(file.fileno())
-        os.link(recorded, args.output)
+        os.link(recorded, path)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
     server = commands.add_parser("serve")
-    server.add_argument("--bind", type=endpoint, required=True)
+    server.add_argument("--bind", type=endpoint, action="append", required=True,
+                        help="repeat once for a T3 VM's loopback and private addresses")
+    server.add_argument("--node", type=node_uuid, help="enrolled worker UUID for cluster measurements")
+    server.add_argument("--exit-receipt", type=Path, help="write the T3 probe's receipt after closing both listeners")
     server.add_argument("--duration", type=bounded_integer(1, 3600), default=180)
     server.add_argument("--connections", type=bounded_integer(1, 512), default=128)
     client = commands.add_parser("measure")
@@ -238,6 +358,10 @@ def main():
     client.add_argument("--relayed", type=dial_endpoint, required=True)
     client.add_argument("--tier", choices=("loopback", "T2", "T2b", "T3", "T4"), required=True)
     client.add_argument("--artifact-sha256", required=True)
+    client.add_argument("--proof-manifest-sha256", help="digest of the approved proof manifest, required for T4")
+    client.add_argument("--network-manifest-sha256", help="approved S14 probe manifest SHA-256")
+    client.add_argument("--control-node", type=node_uuid)
+    client.add_argument("--worker-node", type=node_uuid, action="append", default=[])
     client.add_argument("--output", type=Path, required=True)
     client.add_argument("--samples", type=bounded_integer(1, 256), default=32)
     client.add_argument("--bytes", type=bounded_integer(1, MAX_TRANSFER), default=8 * 1024 * 1024)
@@ -245,9 +369,19 @@ def main():
     client.add_argument("--duration", type=bounded_integer(1, 3600), default=180, help="total time budget in seconds across both paths")
     for command in (server, client):
         command.add_argument("--timeout", type=bounded_integer(1, 120), default=15, help="time budget in seconds per connection, including greeting and traffic")
+    manifest = commands.add_parser("manifest", help="render the dedicated control and worker probe deployment")
+    manifest.add_argument("--image", required=True, help="digest-pinned ARM64 probe image from the Containerfile")
+    manifest.add_argument("--project", default="hostwright-proof-s14")
+    manifest.add_argument("--control-name", default="control")
+    manifest.add_argument("--worker-name", required=True)
+    manifest.add_argument("--worker-node", type=node_uuid, required=True)
+    manifest.add_argument("--port", type=bounded_integer(1024, 65535), default=8094)
+    manifest.add_argument("--duration", type=bounded_integer(1, 3600), default=1800)
     args = parser.parse_args()
     try:
-        if args.command == "serve":
+        if args.command == "manifest":
+            print(json.dumps(probe_manifest(args), sort_keys=True, indent=2))
+        elif args.command == "serve":
             serve(args)
         else:
             run(args)

@@ -16,6 +16,7 @@ final class DaemonClusterScaleDownTests: XCTestCase {
     private struct Reply: Decodable {
         let clusterPlanSHA256: String
         let operationUUID: UUID
+        let manifestSHA256: String?
         let retryArguments: [String]?
     }
 
@@ -168,6 +169,7 @@ final class DaemonClusterScaleDownTests: XCTestCase {
             }
             let pin = SHA256.hash(data: Data(reduced.utf8)).map { String(format: "%02x", $0) }.joined()
             XCTAssertEqual(retryOptions.manifestSHA256, pin)
+            XCTAssertEqual(reply.manifestSHA256, pin)
             XCTAssertEqual(try ClusterInitialUpJournal(store: store).load(project: project)?.operationUUID, initial.operationUUID)
             return reply
         }
@@ -193,6 +195,7 @@ final class DaemonClusterScaleDownTests: XCTestCase {
                 XCTAssertEqual(code, 0)
                 XCTAssertEqual(result.operationUUID, lost.operationUUID)
                 XCTAssertNil(result.retryArguments)
+                XCTAssertEqual(result.manifestSHA256, lost.manifestSHA256)
             }
             let current = try XCTUnwrap(ClusterInitialUpJournal(store: reopened).load(project: project))
             XCTAssertEqual(current.operationUUID, lost.operationUUID)

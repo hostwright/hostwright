@@ -354,10 +354,11 @@ public struct TrustedReleaseVerifier: Sendable {
         commands: inout [HostwrightEvidenceCommand]
     ) throws {
         let archive = releaseDirectory.appendingPathComponent(manifest.archive.fileName)
-        let expectedEntries = Set(
-            (manifest.payloadFiles.map(\.path) + [DistributionLayout.manifestFileName])
-                .map { "\(manifest.artifactID)/\($0)" }
-        )
+        var expectedModes = Dictionary(uniqueKeysWithValues: manifest.payloadFiles.map {
+            ("\(manifest.artifactID)/\($0.path)", $0.mode == 0o755 ? "-rwxr-xr-x" : "-rw-r--r--")
+        })
+        expectedModes["\(manifest.artifactID)/\(DistributionLayout.manifestFileName)"] = "-rw-r--r--"
+        let expectedEntries = Set(expectedModes.keys)
         let table = try runner.run(
             executablePath: "/usr/bin/tar",
             arguments: ["-tf", archive.path],
@@ -379,15 +380,24 @@ public struct TrustedReleaseVerifier: Sendable {
             cancellation: cancellation
         )
         let typeLines = types.standardOutput.split(separator: "\n")
-        guard typeLines.count == expectedEntries.count,
-              typeLines.allSatisfy({ $0.first == "-" }) else {
-            throw DistributionError.invalidArtifact("trusted ZIP contains a link, directory entry, or special file")
+        for line in typeLines {
+            let fields = line.split(whereSeparator: \.isWhitespace)
+            guard let mode = fields.first, let path = fields.last,
+                  expectedModes.removeValue(forKey: String(path)) == String(mode) else {
+                throw DistributionError.invalidArtifact("trusted ZIP entry is not a regular file with its declared mode")
+            }
+        }
+        guard expectedModes.isEmpty else {
+            throw DistributionError.invalidArtifact("trusted ZIP mode inventory is incomplete")
         }
         commands.append(record("inspect trusted ZIP entry types", types))
         try DistributionFileSystem.createExclusiveDirectory(extractionRoot)
         let extraction = try runner.run(
             executablePath: "/usr/bin/tar",
-            arguments: ["-xf", archive.path, "-C", extractionRoot.path],
+            arguments: [
+                "--no-same-owner", "--no-acls", "--no-xattrs", "--no-fflags",
+                "-xpf", archive.path, "-C", extractionRoot.path
+            ],
             label: "extract trusted ZIP into a new private directory",
             timeoutSeconds: 120,
             cancellation: cancellation

@@ -89,7 +89,7 @@ The hard limits are a **$60 one-time** budget for rented hardware, one physical 
 
 | Constraint | Consequence |
 |---|---|
-| $60 one-time rental budget | One guaranteed 24-hour AWS `mac-m4.metal` day (a second only if the first bill leaves room), or about four 3-node days on Scaleway if it offers macOS 26 (section 8) |
+| $60 one-time rental budget | One planned 24-hour AWS `mac-m4.metal` day, subject to the current all-in estimate. See section 8 for other options. |
 | Lab: one M4 Pro Mac, one macOS VM | The VM can run the node agent and network tests, but not containers. Apple `container` needs bare-metal macOS 26. |
 | Apple `container` needs macOS 26 on bare metal | Rented workers must be bare metal (EC2 Mac or Scaleway Mac mini), never a macOS VM |
 | No privileged helper (`docs/architecture/daemon.md`, `networking-boundary.md`) | All networking stays in user space, inside the existing per-user network helper |
@@ -714,11 +714,11 @@ Every scenario writes to one evidence bundle: commands, outputs, state digests, 
 
 | Option | Nodes | Cost per attempt | Attempts within $60 | Covers |
 |---|---|---|---|---|
-| A. AWS `mac-m4.metal`, 1 host | 2 (home control plus 1 worker) | about $30: $1.23/h for 24 h, plus about $0.50 for IP address and storage, plus any sales tax | 1 guaranteed. A second only if the first bill, tax included, leaves room under $60. | S1–S14. With 2 nodes the control Mac must also run workloads, so traffic crosses Macs in both directions. S15 needs three nodes. |
+| A. AWS `mac-m4.metal`, 1 host | 2 (home control plus 1 worker) | about $30: $1.23/h for 24 h, plus about $0.50 for IP address and storage, plus any sales tax | One planned if the current estimate fits. For a second, confirm that the first bill plus the new estimate fits under $60. | S1–S14. With 2 nodes the control Mac must also run workloads, so traffic crosses Macs in both directions. S15 needs three nodes. |
 | B. Scaleway Mac mini M4, 2 machines | 3 | about €11: €0.22/h each for 24 h | about 4 | S1–S15 |
 | C. Funded (section 9) | more | $0 out of pocket | more | Repeat runs, longer soak |
 
-Prices come from third-party trackers and Scaleway's pricing page as of 2026-11-20; recheck before renting. Sales tax may apply. Option B depends on Scaleway offering macOS 26, which V3-15 checks without renting.
+The table shows historical prices from third-party trackers and Scaleway's pricing page as of 2026-11-20. Use current provider rates for the allocation decision. Sales tax may apply. Option B depends on Scaleway offering macOS 26, which V3-15 checks without renting.
 
 **Proof-day baseline:** use option A after the free rehearsals pass. Option B remains available if two Tahoe hosts and their GUI workflow are confirmed before booking. One rented AWS worker and the home control Mac cover S1–S14. Record S15 as unproved unless a third physical node is available.
 
@@ -730,32 +730,85 @@ Prices come from third-party trackers and Scaleway's pricing page as of 2026-11-
 
 The [V3-15 desk research](https://github.com/hostwright/hostwright/issues/474#issuecomment-7112150758) records the source findings. The live proof remains V3-82.
 
-### Preflight (all free, before renting)
+### Preflight before allocating a host
 
-1. V3-81 is green twice on T3, and on T2b if V3-92 succeeded.
-2. V3-15 is answered: GUI session, Keychain unlock, LaunchAgent, Apple `container`, macOS 26.
-3. The AWS dedicated-host quota is approved.
-4. An AWS Budgets alert is set at $40. It warns but does not stop charges.
-5. A signed build of the exact release commit is downloaded and verified.
-6. The proof manifest pins every image by digest, and the images are signed.
-7. The security group allows only the control Mac's public IP to SSH and the node listener port.
-8. The teardown script is tested against T3.
+Complete the checklist after #556 and #557 are green on main. Keep the
+approved inputs and exact resource identifiers in the private run record.
 
-### Day timeline (attempt with option A)
+1. Keep the passing T3 `verify-rehearsal-pair` receipt for the exact signed
+   candidate. Include the T2b pair if V3-92 qualified that path. Keep the
+   successful `verify-cleanup` receipts from both clean rehearsals.
+2. Download the signed candidate and verify it against the approved 40-character
+   source commit, artifact SHA-256, and signing team. Keep the release
+   verification result, CLI and daemon digests, and exact macOS build.
+3. Record the approved raw SHA-256 for each proof manifest, including the
+   S2 proof, S11 restart, S8 baseline and desired rollout, and S4/S14
+   workload manifests. Pin every image by OCI digest and verify image
+   signatures. Some manifests contain enrolled node identifiers. Generate
+   those on Proof Day once the roster is known, then approve their exact
+   bytes before preview or mutation. Use the evidence runner with the
+   corresponding manifest digest in each command. Hash the shared proof
+   manifest before booking. Run the T4 preflight against the enrolled
+   roster before workload deployment. Follow the
+   [cluster proof evidence procedure](../../reference/testing-evidence.md).
+4. Record the approved region, AMI, Dedicated Host type, expected host count,
+   and hourly rate. Calculate the minimum cost for all hosts as
+   `host count × 24 × hourly rate`. Add instance storage, public IPv4,
+   transfer, and applicable tax. Check which charges the available credit
+   covers and leave room for delayed release. Keep the $60 ceiling,
+   including uncovered costs. The two-node baseline uses one rented worker
+   and a local control Mac. A second rental needs its own budget approval.
+5. Confirm a $40 AWS Budgets notification reaches the operator after AWS
+   account access is authorized. Use the cost estimate in step 4 for the
+   allocation decision. AWS billing and notification data can lag.
+   [AWS Budgets guidance](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html)
+6. Record separate ingress rules for TCP 22 from the operator's SSH source
+   and UDP on the configured worker QUIC port from the control Mac's
+   source. Use exact source CIDRs, such as /32 for a fixed IPv4 address.
+   Forward Screen Sharing over SSH. Bind the worker to the actual interface
+   and apply the same narrow peer rule to the daemon. See the
+   [cluster guide](../../reference/cluster.md).
+7. Write the absolute UTC termination and release alarms from the actual
+   allocation timestamp. Record who will terminate, release, and check
+   billable leftovers, including any separately allocated volumes,
+   snapshots, and public IP addresses.
+
+### Day timeline (one rented worker)
 
 | Hour | Step |
 |---|---|
-| 0 | Allocate the dedicated host and launch macOS 26. SSH with key only. |
-| 0–1 | Set the `ec2-user` password, log in to the GUI through Screen Sharing over SSH (this sets the secure token on Apple silicon), and keep the session logged in. Install the signed package and start Apple `container`. |
-| 1–2 | Preflight: doctor, capabilities, versions, clock offset, Keychain unlocked. `node join`. |
-| 2–6 | Run S1–S14 with the script, capturing evidence as it goes |
-| 6–8 | Buffer for one scripted rerun of failed scenarios |
-| 8 | Verify the evidence bundle on the control Mac |
-| 8–21 | Keep the instance for reruns; the dedicated host bills regardless |
-| by 22 | Terminate the instance. This is the "done" decision: AWS then scrubs the host for up to 110 minutes on Apple silicon and erases its disk, so nothing can rerun afterward. The scrub is not billed. |
-| 24 | Release the host once it is available again and 24 hours have passed; check billing |
+| 0 | Allocate the dedicated host after approval, log the allocation time and IDs, and launch macOS 26. Use key-based SSH. |
+| 0–1 | Set the `ec2-user` password and sign in through SSH-forwarded Screen Sharing. Keep the GUI session running. Install the verified signed package and start Apple `container`. |
+| 1–2 | Verify the exact builds, clock offset, GUI-backed LaunchAgent, credential access and disposable runtime workload, then enroll and confirm the roster. |
+| 2–6 | Run S1–S14, capturing evidence as each scenario completes. Approve each enrolled-node manifest before using it. |
+| 6–8 | Finish any authorized scenario retry and verify the evidence bundle on the control Mac. Complete and verify workload teardown. |
+| 8–19 | Terminate as soon as the evidence and cleanup receipts are safely copied off the instance. Start termination by hour 19 at the latest. Allow up to 4½ hours for Apple silicon scrubbing. AWS pauses host metering while the host is pending during scrubbing. |
+| 24 | Release the Dedicated Host as soon as it is available and the minimum 24-hour allocation period has elapsed. Confirm release and check for remaining resources and charges. An unavailable host remains an active cleanup incident. |
 
-AWS documents the scrub, its unbilled pending state, and the release rules in [Stop or terminate your Amazon EC2 Mac instance](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/mac-instance-stop.html).
+See [AWS Mac instance termination and host release](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/mac-instance-stop.html).
+
+Run the [Mac teardown script](../../../scripts/qualification/aws-mac-teardown.py)
+from a control Mac that will stay awake through host release. Before arming it,
+verify that both resources carry the same `HostwrightProofRun` tag. Use the
+exact UTC allocation time reported by EC2 and a profile with credentials
+that stay valid through release. The first run prints the schedule offline.
+
+```sh
+python3 scripts/qualification/aws-mac-teardown.py \
+  --account "$account" --region "$region" --run-id "$proof_run" \
+  --host-id "$host_id" --instance-id "$instance_id" --allocated-at "$allocated_utc"
+```
+
+On Proof Day, after verifying the schedule and approving termination of that
+instance, add `--profile "$profile" --execute` to keep the watcher active.
+It terminates the instance by the hour-19 deadline and releases the empty
+host once EC2 reports it available at or after hour 24. Keep the separate
+termination and release alarms. After an AWS CLI timeout, the watcher reads
+current EC2 state before another teardown request. Three consecutive
+observation timeouts, three timeouts submitting the same teardown action,
+any other error, or an unconfirmed release at hour 26 require operator
+follow-up.
+Verify separately allocated storage and IP addresses.
 
 **Abort rule:** if a GUI session with an unlocked Keychain cannot be held by hour 2, collect diagnostics and stop. The signed worker has no test runtime (D19), so no partial scenarios run. A second attempt happens only after the cause is fixed and rehearsed on T3, and only if the first bill, tax included, leaves room under $60.
 
@@ -791,7 +844,7 @@ Funding is a bonus, not a dependency. The maintainer submits every application. 
 | R7 | Control Mac loss | Low | High | Documented re-enrollment; store backups; v0.0.4 HA | none (accepted) |
 | R8 | Scope too large for one maintainer | High | High | Vertical slices; phases ship behind flags; matrix allows Partial | A phase overruns by 2x |
 | R9 | CI time grows with cluster tests | Medium | Medium | T1 in PR under 3 min; T2 nightly; Phase 0 targets | PR CI p50 over 15 min |
-| R10 | Rental overspend | Low | Medium | Budget alert; scripted teardown; one guaranteed attempt, a second only if the first bill leaves room under $60 | Alert fires |
+| R10 | Rental overspend | Low | Medium | Budget alert; scripted teardown; allocate only when the current all-in estimate fits the remaining $60 budget | Alert fires |
 | R11 | Secret exposure on a worker | Low | High | Default deny; Keychain binding; deletion; V3-57 tests | Any value found in logs or state |
 | R12 | Clock skew breaks certificates or leases | Medium | Medium | Skew check in preflight; tolerance; control-side monotonic timers | Skew over 2 s |
 | R13 | macOS point-release differences between Macs | Medium | Low | Exact versions in preflight; capability snapshot per node | Capability mismatch |

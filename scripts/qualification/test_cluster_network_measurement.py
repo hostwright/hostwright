@@ -5,22 +5,29 @@ import argparse
 from contextlib import contextmanager
 import hashlib
 import importlib.util
+import io
 import json
 from pathlib import Path
 import select
 import socket
 import socketserver
+import subprocess
+import sys
 import tempfile
 import threading
 import time
 from types import SimpleNamespace
 import unittest
+import uuid
 from unittest.mock import patch
 
 
 SPEC = importlib.util.spec_from_file_location("cluster_network_measurement", Path(__file__).with_name("cluster-network-measurement.py"))
 MEASURE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(MEASURE)
+PROOF_SPEC = importlib.util.spec_from_file_location("cluster_proof_evidence", Path(__file__).with_name("cluster-proof-evidence.py"))
+PROOF = importlib.util.module_from_spec(PROOF_SPEC)
+PROOF_SPEC.loader.exec_module(PROOF)
 
 
 class Probe(socketserver.BaseRequestHandler):
@@ -31,11 +38,11 @@ class Probe(socketserver.BaseRequestHandler):
         if self.server.next_probe_id is not None and self.server.accepted > 1:
             probe_id = self.server.next_probe_id
         if self.server.drop_churn_ack and self.server.accepted == 4:
-            MEASURE.send(self.request, MEASURE.GREETING + probe_id, deadline)
+            MEASURE.send(self.request, MEASURE.GREETING + probe_id + self.server.node_id, deadline)
             MEASURE.receive(self.request, 5, deadline)
         else:
             try:
-                MEASURE.serve_connection(self.request, deadline, probe_id)
+                MEASURE.serve_connection(self.request, deadline, probe_id, self.server.node_id)
             except (OSError, ValueError):
                 pass
 
@@ -62,7 +69,8 @@ class Relay(socketserver.BaseRequestHandler):
 @contextmanager
 def listening(handler, **settings):
     with socketserver.TCPServer(("127.0.0.1", 0), handler) as server:
-        for key, value in {"accepted": 0, "next_probe_id": None, "drop_churn_ack": False, **settings}.items():
+        for key, value in {"accepted": 0, "next_probe_id": None, "drop_churn_ack": False,
+                           "node_id": MEASURE.UNSCOPED_NODE, **settings}.items():
             setattr(server, key, value)
         worker = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         worker.start()
@@ -75,10 +83,88 @@ def listening(handler, **settings):
 
 def options(direct, relayed, output):
     return SimpleNamespace(direct=direct, relayed=relayed, tier="loopback", artifact_sha256="a" * 64,
-                           output=output, samples=3, bytes=65_537, connections=2, timeout=3, duration=10)
+                           output=output, samples=3, bytes=65_537, connections=2, timeout=3, duration=10,
+                           control_node=None, worker_node=[], proof_manifest_sha256=None, network_manifest_sha256=None)
 
 
 class NetworkMeasurementTests(unittest.TestCase):
+    def test_two_addresses_reach_the_same_running_worker_probe(self):
+        worker = uuid.uuid4()
+        with socket.socket() as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "measurement.json"
+            exit_path = Path(directory) / "probe-exit.json"
+            direct, upstream = ("127.0.0.1", port), ("::1", port)
+            with listening(Relay, target=upstream) as relay, subprocess.Popen([
+                sys.executable, SPEC.origin, "serve", "--bind", f"127.0.0.1:{port}",
+                "--bind", f"[::1]:{port}", "--node", str(worker), "--connections", "10", "--duration", "10",
+                "--exit-receipt", str(exit_path),
+            ], stderr=subprocess.PIPE) as probe:
+                try:
+                    args = options(direct, relay, path)
+                    args.tier = "T3"
+                    args.control_node = uuid.uuid4()
+                    args.worker_node = [worker]
+                    deadline = time.monotonic() + 3
+                    while True:
+                        try:
+                            MEASURE.run(args)
+                            break
+                        except ConnectionRefusedError:
+                            time.sleep(min(0.02, MEASURE.remaining(deadline)))
+                    _, errors = probe.communicate(timeout=3)
+                    self.assertEqual(probe.returncode, 0, errors.decode())
+                finally:
+                    if probe.poll() is None:
+                        probe.terminate()
+            measurement = json.loads(path.read_text())
+            self.assertEqual(measurement["probeNodeUUID"], str(worker))
+            report = json.loads(exit_path.read_text())
+            teardown = time.time_ns() // 1_000_000
+            PROOF.validate_t3_probe_exit(report, measurement, teardown)
+            for change in ({"probeInstanceSHA256": "f" * 64}, {"completedConnections": 9}):
+                with self.subTest(change=change), self.assertRaisesRegex(PROOF.Rejected, "match the measured instance"):
+                    PROOF.validate_t3_probe_exit({**report, **change}, measurement, teardown)
+            with self.assertRaisesRegex(PROOF.Rejected, "precede teardown"):
+                PROOF.validate_t3_probe_exit(report, measurement, report["finishedAtMilliseconds"] - 2_000)
+            for address in (direct, upstream):
+                with self.assertRaises(ConnectionRefusedError):
+                    socket.create_connection(address, timeout=1)
+
+    def test_dual_binding_refuses_wildcard_duplicate_or_unrelated_addresses(self):
+        loopback = ("127.0.0.1", 8094)
+        for other in [("0.0.0.0", 8094), loopback, ("8.8.8.8", 8094), ("::1", 8095)]:
+            with self.subTest(other=other), self.assertRaisesRegex(ValueError, "distinct private address"):
+                MEASURE.serve(SimpleNamespace(bind=[loopback, other]))
+
+    def test_manifest_pins_both_nodes_and_publishes_only_the_worker_probe(self):
+        worker = str(uuid.uuid4())
+        image = "hostwright-proof-network-probe@sha256:" + "a" * 64
+        command = [sys.executable, SPEC.origin, "manifest", "--image", image, "--worker-name", "proof-worker",
+                   "--worker-node", worker]
+        result = subprocess.run(command, capture_output=True, check=True, timeout=5)
+        manifest = json.loads(result.stdout)
+        anchor, probe = (manifest["services"][name] for name in ("control-anchor", "probe"))
+        self.assertEqual(manifest["imagePolicy"], "require-digest")
+        self.assertEqual({row["image"] for row in (anchor, probe)}, {image})
+        self.assertEqual(anchor["scheduling"]["requiredAffinity"][0]["values"], ["control"])
+        self.assertEqual(probe["scheduling"]["requiredAffinity"][0]["values"], ["proof-worker"])
+        self.assertNotIn("ports", anchor)
+        self.assertEqual(probe["entrypoint"], ["python3", "-B", MEASURE.PROBE_PATH])
+        self.assertEqual(probe["command"], ["serve", "--bind", "0.0.0.0:8094", "--node", worker,
+                                            "--duration", "1800", "--connections", "512"])
+        self.assertEqual(probe["ports"], [{"target": 8094, "protocol": "tcp"}])
+
+        for option, value in (("--image", "hostwright-proof-network-probe:latest"), ("--worker-name", "control")):
+            changed = command.copy()
+            changed[changed.index(option) + 1] = value
+            with self.subTest(option=option, value=value):
+                refused = subprocess.run(changed, capture_output=True, timeout=5)
+                self.assertEqual(refused.returncode, 1)
+                self.assertEqual(refused.stdout, b"")
+
     def test_transfer_rejects_repeated_or_reordered_blocks(self):
         size = 2 * len(MEASURE.BLOCK) + 3
         chunks = []
@@ -94,6 +180,86 @@ class NetworkMeasurementTests(unittest.TestCase):
             with self.subTest(), patch.object(MEASURE, "receive", side_effect=bad_chunks):
                 with self.assertRaisesRegex(ConnectionError, "payload changed"):
                     MEASURE.payload(None, size, 0, upload=False)
+
+    def test_cluster_measurement_verifies_for_the_exact_worker_roster(self):
+        control = uuid.uuid4()
+        worker = uuid.uuid4()
+        unrelated = uuid.uuid4()
+        with tempfile.TemporaryDirectory() as directory, listening(Probe, probe_id=b"p" * 16, node_id=worker.bytes) as direct:
+            with listening(Relay, target=direct) as relay:
+                path = Path(directory) / "measurement.json"
+                args = options(direct, relay, path)
+                args.tier = "T4"
+                args.control_node = control
+                args.worker_node = [unrelated]
+                args.proof_manifest_sha256 = "b" * 64
+                args.network_manifest_sha256 = "c" * 64
+                with self.assertRaisesRegex(ConnectionError, "outside the declared worker roster"):
+                    MEASURE.run(args)
+                self.assertFalse(path.exists())
+                subprocess.run([
+                    sys.executable, SPEC.origin, "measure", "--tier", "T4",
+                    "--direct", f"{direct[0]}:{direct[1]}", "--relayed", f"{relay[0]}:{relay[1]}",
+                    "--artifact-sha256", args.artifact_sha256, "--proof-manifest-sha256", args.proof_manifest_sha256,
+                    "--network-manifest-sha256", args.network_manifest_sha256, "--control-node", str(control),
+                    "--worker-node", str(worker), "--samples", "3", "--bytes", "65537",
+                    "--connections", "2", "--timeout", "3", "--duration", "10", "--output", str(path),
+                ], check=True, timeout=15)
+                report = json.loads(path.read_text())
+        config = {"tier": "T4", "artifactSHA256": args.artifact_sha256, "proofManifestSHA256": args.proof_manifest_sha256,
+                  "networkManifestSHA256": args.network_manifest_sha256,
+                  "controlNodeUUID": str(control), "workerNodeUUIDs": [str(worker)]}
+        self.assertEqual(report["probeNodeUUID"], str(worker))
+        PROOF.validate_measurement(report, config)
+        start, finish = report["startedAtMilliseconds"], report["finishedAtMilliseconds"]
+        self.assertGreater(start, 0)
+        self.assertGreaterEqual(finish, start)
+        receipt = {
+            "receiptBinding": {"scenarioID": "S14", **config},
+            "outcome": "passed",
+            "durationMilliseconds": finish - start,
+            "checks": {"direct-and-relayed-measurements": PROOF.S14_MEASUREMENT},
+            "nodeEvidence": {str(control): {"stateSHA256": "c" * 64, "auditHeadSHA256": "d" * 64, "eventCursor": 1}},
+        }
+        files = {"scenario.json": PROOF.encoded(receipt), PROOF.S14_MEASUREMENT: PROOF.encoded(report),
+                 "transcript.txt": b"measurement fixture", "screen.mov": b"screen fixture"}
+        with self.assertRaisesRegex(PROOF.Rejected, "exact probe deployment and cleanup receipts"):
+            PROOF.collect_scenario(
+                config, "S14", set(files), lambda member: io.BytesIO(files[member.split("/", 1)[1]]), (),
+            )
+        with self.assertRaisesRegex(PROOF.Rejected, "measurement capture window is invalid"):
+            PROOF.validate_measurement({**report, "finishedAtMilliseconds": start - 1}, config)
+        self.assertEqual(report["proofManifestSHA256"], args.proof_manifest_sha256)
+        with self.assertRaisesRegex(PROOF.Rejected, "measurement binding mismatch"):
+            PROOF.validate_measurement(report, {**config, "proofManifestSHA256": "c" * 64})
+        with self.assertRaisesRegex(PROOF.Rejected, "measurement binding mismatch"):
+            PROOF.validate_measurement({key: value for key, value in report.items() if key != "proofManifestSHA256"}, config)
+        invalid_delta = {**report, "relayed": report["direct"], "relayMedianLatencyDeltaMilliseconds": False}
+        with self.assertRaisesRegex(PROOF.Rejected, "latency difference"):
+            PROOF.validate_measurement(invalid_delta, config)
+        with self.assertRaisesRegex(PROOF.Rejected, "measurement binding mismatch"):
+            PROOF.validate_measurement(report, {**config, "workerNodeUUIDs": [str(unrelated)]})
+        with self.assertRaisesRegex(PROOF.Rejected, "measurement binding mismatch"):
+            PROOF.validate_measurement({**report, "probeNodeUUID": str(control)}, config)
+
+    def test_physical_proof_measurement_requires_manifest_before_dialing(self):
+        args = options(("127.0.0.1", 1), ("127.0.0.1", 2), Path("unused.json"))
+        args.tier = "T4"
+        args.control_node = uuid.uuid4()
+        args.worker_node = [uuid.uuid4()]
+        with patch.object(MEASURE, "measure") as measure:
+            with self.assertRaisesRegex(ValueError, "requires an approved proof manifest"):
+                MEASURE.run(args)
+            args.proof_manifest_sha256 = "B" * 64
+            with self.assertRaisesRegex(ValueError, "lowercase proof manifest"):
+                MEASURE.run(args)
+            args.proof_manifest_sha256 = "b" * 64
+            with self.assertRaisesRegex(ValueError, "requires an approved S14 probe manifest"):
+                MEASURE.run(args)
+            args.network_manifest_sha256 = args.proof_manifest_sha256
+            with self.assertRaisesRegex(ValueError, "distinct lowercase S14"):
+                MEASURE.run(args)
+            measure.assert_not_called()
 
     def test_both_paths_measure_one_probe_without_recording_addresses(self):
         with tempfile.TemporaryDirectory() as directory, listening(Probe, probe_id=b"p" * 16) as direct:

@@ -71,6 +71,17 @@ def load(path, expected_sha256=None):
 def version(value):
     return RELEASE_LINE.require_current(value)
 
+def exact_build_version(value):
+    version(value)
+    declared = re.findall(r'^[ \t]*public static let version = "([^"]+)"[ \t]*$',
+                          RELEASE_LINE.identity_text(), re.MULTILINE)
+    if declared != [value]:
+        raise ValueError("requested release version differs from HostwrightIdentity.version")
+    contract = load(RELEASE_LINE.contracts_dir() / "versions.json")
+    if not isinstance(contract, dict) or contract.get("productVersion") != value:
+        raise ValueError("requested release version differs from the checked-in product version")
+    return value
+
 def channel(value):
     return 'stable' if RELEASE_LINE.is_stable(value) else 'prerelease'
 
@@ -200,21 +211,29 @@ def main():
     parser.add_argument('--release', type=pathlib.Path)
     parser.add_argument('--tag-ref', type=pathlib.Path)
     parser.add_argument('--tag-object', type=pathlib.Path)
-    parser.add_argument('--any-line', action='store_true', help='check only the version shape, for published history')
+    version_checks = parser.add_mutually_exclusive_group()
+    version_checks.add_argument('--any-line', action='store_true', help='check only the version shape, for published history')
+    version_checks.add_argument('--exact-build', action='store_true', help='check the checked-in binary and contract version')
     args = parser.parse_args()
-    if args.any_line and args.mode != "version":
-        parser.error("--any-line applies only to the version check")
+    if (args.any_line or args.exact_build) and args.mode != "version":
+        parser.error("--any-line and --exact-build apply only to the version check")
     if args.runtime_scan is not None and args.mode != 'stage':
         parser.error('--runtime-scan applies only when staging a build')
     if args.mode == 'channel':
         print(channel(args.version))
         return
-    if args.mode == 'published' or (args.mode == 'version' and args.any_line):
+    if args.mode == 'version':
+        if args.exact_build:
+            exact_build_version(args.version)
+        elif args.any_line:
+            RELEASE_LINE.shape(args.version)
+        else:
+            version(args.version)
+        return
+    if args.mode == 'published':
         RELEASE_LINE.shape(args.version)
     else:
         version(args.version)
-    if args.mode == 'version':
-        return
     if args.mode == 'published':
         if not all((args.commit, args.qualification_run, args.receipt, args.release, args.tag_ref, args.tag_object)):
             parser.error('published verification requires source, qualification run, receipt, release, and both tag objects')

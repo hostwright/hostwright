@@ -386,6 +386,30 @@ class NextReleaseLineFixtureTests(unittest.TestCase):
             with self.assertRaises(ValueError): staging.version(version)
             with self.assertRaises(ValueError): provenance.runtime_version(version)
 
+    def test_exact_build_version_rejects_drift_before_signing(self):
+        staging = load_script('next_stage', 'staged-release.py')
+        self.assertEqual(staging.exact_build_version('0.0.3'), '0.0.3')
+        self.assertEqual(staging.version('0.0.3-rc.1'), '0.0.3-rc.1')
+        with self.assertRaisesRegex(ValueError, 'differs from HostwrightIdentity'):
+            staging.exact_build_version('0.0.3-rc.1')
+        contract = self.root / 'contracts/v0.0.3/versions.json'
+        contract.write_text(json.dumps(dict(productVersion='0.0.3-rc.1', releaseTarget='v0.0.3')))
+        with self.assertRaisesRegex(ValueError, 'differs from the checked-in product'):
+            staging.exact_build_version('0.0.3')
+
+    def test_trusted_stage_checks_exact_version_in_both_jobs(self):
+        workflow = (self.REPO / '.github/workflows/trusted-release.yml').read_text()
+        steps = re.findall(
+            r'^          version_check=\(version --version "\$(VALIDATION_VERSION|RELEASE_VERSION)"\)\n'
+            r'((?:^          [^\n]*\n){4})', workflow, re.MULTILINE,
+        )
+        self.assertEqual([name for name, _ in steps], ['VALIDATION_VERSION', 'RELEASE_VERSION'])
+        for _, block in steps:
+            self.assertIn("if grep -Fq -- '--exact-build' scripts/release/staged-release.py; then", block)
+            self.assertIn('version_check+=(--exact-build)', block)
+            self.assertIn('staged-release.py "${version_check[@]}"', block)
+        self.assertIn('hostwright --version)" = "$RELEASE_VERSION"', workflow)
+
     def test_stable_next_line_stages_the_complete_inventory(self):
         staging = load_script('next_stage', 'staged-release.py')
         bundle = self.root / 'bundle'; bundle.mkdir()

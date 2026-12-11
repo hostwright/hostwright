@@ -294,6 +294,46 @@ final class NetworkHelperClientTests: XCTestCase {
         )
     }
 
+    func testBootstrapWaitsForPrivateSocketModeBeforeConnecting()
+        async throws {
+        let parent = try makePrivateParent()
+        defer { try? FileManager.default.removeItem(at: parent) }
+        let runtime = try ContainerizationHelperRuntimeDirectory.prepare(
+            at: parent.appendingPathComponent("runtime", isDirectory: true),
+            socketName: "network-helper.sock"
+        )
+        let client = NetworkHelperClient(
+            configuration: NetworkHelperClientConfiguration(
+                executableURL: URL(fileURLWithPath: "/bin/sleep"),
+                runtimeDirectoryURL: runtime.directoryURL,
+                launchTimeoutMilliseconds: 2_000
+            ),
+            executableValidator: NetworkHelperExecutableValidator { _ in },
+            peerAuthenticator: NetworkHelperServerPeerAuthenticator { descriptor, expectedProcessID in
+                var metadata = stat()
+                XCTAssertEqual(lstat(runtime.socketURL.path, &metadata), 0)
+                XCTAssertEqual(metadata.st_mode & mode_t(0o7777), 0o600)
+                XCTAssertEqual(
+                    try NetworkHelperPeerSecurity.validateSameUser(connectionDescriptor: descriptor),
+                    expectedProcessID
+                )
+            },
+            launcher: NetworkHelperProcessLauncher { _ in
+                let socket = try runtime.makeListeningSocket()
+                XCTAssertEqual(chmod(runtime.socketURL.path, 0o700), 0)
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(100)) {
+                    XCTAssertEqual(chmod(runtime.socketURL.path, 0o600), 0)
+                }
+                return NetworkHelperProcessLease(
+                    processID: getpid(),
+                    isRunning: { true },
+                    terminate: { try? socket.closeAndRemove() }
+                )
+            }
+        )
+        try await client.bootstrap()
+    }
+
     func testSecondClientAttachesToPersistentGuardedHostAccessHelper()
         async throws
     {

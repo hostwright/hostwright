@@ -549,10 +549,34 @@ def restore(checkpoint, output, source_commit, run_id, attempt, producer_commit=
             if PurePosixPath(name).parts[0] == "bootstrap":
                 V.require(target.is_relative_to(output.resolve() / "bootstrap") and target.exists(),
                           "restored bootstrap header symlink escapes or is missing")
+            elif PurePosixPath(name).parts[0] == "sources":
+                _restore_tracked_source_link(path, target, output / "sources")
         return manifest
     except BaseException:
         shutil.rmtree(output, ignore_errors=True)
         raise
+
+
+def _restore_tracked_source_link(path, target, sources):
+    # The archive records a canonical in-root target. Git compares the literal
+    # link text, including redundant path components that the archive removes.
+    repository = next((parent for parent in path.parents
+                       if parent.is_relative_to(sources) and (parent / ".git").is_dir()
+                       and not (parent / ".git").is_symlink()), None)
+    if repository is None:
+        return
+    relative = path.relative_to(repository).as_posix()
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1")
+    git = ["git", "--literal-pathspecs", "-C", str(repository)]
+    entry = subprocess.check_output(git + ["ls-tree", "-z", "HEAD", "--", relative], env=env)
+    if not entry.startswith(b"120000 blob "):
+        return
+    object_id = entry.split(b"\t", 1)[0].split()[2].decode("ascii")
+    literal = subprocess.check_output(git + ["cat-file", "blob", object_id], env=env)
+    linkname = os.fsdecode(literal)
+    if linkname and not Path(linkname).is_absolute() and (path.parent / linkname).resolve() == target:
+        path.unlink()
+        path.symlink_to(linkname)
 
 
 def _relative_link(member_name, target, original_roots):

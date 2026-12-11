@@ -30,6 +30,51 @@ CORRESPONDING_SOURCE = load("corresponding_source", "corresponding-source.py")
 class RuntimeProvenanceAssemblerTests(unittest.TestCase):
     """Exercise archive closure only; synthetic bytes are not producer evidence."""
 
+    def test_kernel_receipts_match_signed_inputs_across_verifier_environments(self):
+        canonical = VERIFIER_TEST.v.canonical
+        fingerprint = ASSEMBLER.KERNEL_SIGNATURE.FINGERPRINT
+        status = f"[GNUPG:] VALIDSIG {fingerprint} 2026-01-01 1767225600 0 4 0 1 10 00 {fingerprint}\n"
+        retained = dict(
+            kind="hostwright.kernel-source-signature.v1",
+            archiveSHA256=ASSEMBLER.KERNEL_SIGNATURE.SOURCE_PINS["6.18.55"],
+            signatureSHA256="a" * 64,
+            publicKeySHA256="b" * 64,
+            fingerprint=fingerprint,
+            identitySource="https://www.kernel.org/signature.html",
+            signatureVerified=True,
+            exitStatus=0,
+            status=status,
+            diagnostics="producer diagnostics",
+            verificationExecutable="/usr/bin/gpg",
+            verificationExecutableSHA256="c" * 64,
+        )
+        independent = dict(
+            retained,
+            status=status + "[GNUPG:] TRUST_UNDEFINED 0 pgp\n",
+            diagnostics="independent diagnostics",
+            verificationExecutable="/opt/homebrew/bin/gpg",
+            verificationExecutableSHA256="d" * 64,
+        )
+        self.assertNotEqual(canonical(retained), canonical(independent))
+        ASSEMBLER.verify_kernel_receipts(canonical(retained), canonical(independent))
+
+        replacements = {
+            "archiveSHA256": "e" * 64,
+            "signatureSHA256": "e" * 64,
+            "publicKeySHA256": "e" * 64,
+            "fingerprint": "A" * 40,
+            "signatureVerified": False,
+            "exitStatus": 1,
+            "status": status + "[GNUPG:] BADSIG fabricated\n",
+        }
+        for field, value in replacements.items():
+            for changed_retained in (False, True):
+                with self.subTest(field=field, changed_retained=changed_retained):
+                    producer = dict(retained, **{field: value}) if changed_retained else retained
+                    verifier = independent if changed_retained else dict(independent, **{field: value})
+                    with self.assertRaises(ValueError):
+                        ASSEMBLER.verify_kernel_receipts(canonical(producer), canonical(verifier))
+
     def test_streamed_archive_matches_legacy_bytes_with_bounded_file_io(self):
         evidence = {
             "payload/large": hashlib.shake_256(b"archive-streaming-fixture").digest(3 * 1024 * 1024 + 117),

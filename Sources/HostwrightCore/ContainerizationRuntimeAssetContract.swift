@@ -5,19 +5,19 @@ public enum ContainerizationRuntimeAssetContract {
     public static let frameworkRevision = "44bec8b9933bc491d0cbf44abac90a1f6aaebf6b"
 
     public static let initImageManifestDigest =
-        "3a5094a64cdef4cf046d2c14c4ddcc7b90b9cb3770557448057963f3bf407ee6"
+        "f64df27e6091269672d4ff291cd6d3d00dd03126be314b54a7a14512e102ff7e"
     public static let initImageManifestSize: Int64 = 406
     public static let initImageImportedIndexSHA256 =
-        "192a6c09c051ff325dc287c74b7a0abd98ba9f8de774bf49cba668103b2f9ba8"
+        "904af99c040f3faab20f029d4f72cbb6216c362ab859fe2b520dff53df21d5a0"
     public static let initImageImportedIndexSize: Int64 = 358
     public static let initImageConfigurationDigest =
-        "3fb2ac47d7b42b5021eeb8df651ef59376d21a195ead7e6c06d165b033b01542"
+        "50da7faa434de6c2a0c8db78b4c106670b799c1ca517817e10c8b7db357822bd"
     public static let initImageConfigurationSize: Int64 = 151
     public static let initImageLayerDigest =
-        "2dfd62ec0dadc8639b0d9791290c7f7cbb5bf6c6c8be835a206146f8783b2de0"
-    public static let initImageLayerSize: Int64 = 67_299_790
+        "a29cc64485925deebd0148db20c73b75f442f41f81b5912af9418a69622faf9b"
+    public static let initImageLayerSize: Int64 = 67_299_783
     public static let initImageIndexJSONSHA256 =
-        "59846bfa4f0493957ef54a6fecb0d6d80a16f4613a277e7c4c3aaca34894526b"
+        "b5fcdc8cb6f322ad0546890aef94747744a5e741f717ac1db967690037f4ea8e"
     public static let initImageIndexJSONSize: Int64 = 240
     public static let initImageLayoutSHA256 =
         "18f0797eab35a4597c1e9624aa4f15fd91f6254e5538c1e0d193b2a95dd4acc6"

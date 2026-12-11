@@ -49,17 +49,17 @@ LANES = {'apple-cli-1.0.0': ('apple-container-cli', '1.0.0'),
          'apple-cli-1.1.0': ('apple-container-cli', '1.1.0'),
          'containerization-0.35.0': ('apple-containerization', '0.35.0')}
 HEX = re.compile(r'^[0-9a-f]{64}$')
-SDK_INIT_DESCRIPTOR_DIGEST = 'sha256:192a6c09c051ff325dc287c74b7a0abd98ba9f8de774bf49cba668103b2f9ba8'
-SDK_INIT_VARIANT_DIGEST = 'sha256:3a5094a64cdef4cf046d2c14c4ddcc7b90b9cb3770557448057963f3bf407ee6'
+SDK_INIT_DESCRIPTOR_DIGEST = 'sha256:904af99c040f3faab20f029d4f72cbb6216c362ab859fe2b520dff53df21d5a0'
+SDK_INIT_VARIANT_DIGEST = 'sha256:f64df27e6091269672d4ff291cd6d3d00dd03126be314b54a7a14512e102ff7e'
 SDK_INIT_IMPORTED_INDEX_SIZE = 358
 SDK_KERNEL_SHA256 = 'f9f44ee7f47457dce364e494633d1056950f22301aeba1c8f01f665d958f3adf'
 SDK_KERNEL_SIZE = 16151040
 SDK_INIT_ASSETS = {
     'oci-layout': ('18f0797eab35a4597c1e9624aa4f15fd91f6254e5538c1e0d193b2a95dd4acc6', 30),
-    'index.json': ('59846bfa4f0493957ef54a6fecb0d6d80a16f4613a277e7c4c3aaca34894526b', 240),
-    'blobs/sha256/3a5094a64cdef4cf046d2c14c4ddcc7b90b9cb3770557448057963f3bf407ee6': ('3a5094a64cdef4cf046d2c14c4ddcc7b90b9cb3770557448057963f3bf407ee6', 406),
-    'blobs/sha256/3fb2ac47d7b42b5021eeb8df651ef59376d21a195ead7e6c06d165b033b01542': ('3fb2ac47d7b42b5021eeb8df651ef59376d21a195ead7e6c06d165b033b01542', 151),
-    'blobs/sha256/2dfd62ec0dadc8639b0d9791290c7f7cbb5bf6c6c8be835a206146f8783b2de0': ('2dfd62ec0dadc8639b0d9791290c7f7cbb5bf6c6c8be835a206146f8783b2de0', 67299790),
+    'index.json': ('b5fcdc8cb6f322ad0546890aef94747744a5e741f717ac1db967690037f4ea8e', 240),
+    'blobs/sha256/f64df27e6091269672d4ff291cd6d3d00dd03126be314b54a7a14512e102ff7e': ('f64df27e6091269672d4ff291cd6d3d00dd03126be314b54a7a14512e102ff7e', 406),
+    'blobs/sha256/50da7faa434de6c2a0c8db78b4c106670b799c1ca517817e10c8b7db357822bd': ('50da7faa434de6c2a0c8db78b4c106670b799c1ca517817e10c8b7db357822bd', 151),
+    'blobs/sha256/a29cc64485925deebd0148db20c73b75f442f41f81b5912af9418a69622faf9b': ('a29cc64485925deebd0148db20c73b75f442f41f81b5912af9418a69622faf9b', 67299783),
 }
 
 class Rejected(RuntimeError):

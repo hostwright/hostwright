@@ -567,9 +567,40 @@ manifest and save the completed result as `S5/removal.json`. Both commands
 bind the cleanup to the saved scale-down result and the exact reduced digest.
 Finish S5 cleanup before revoking the worker in S12.
 
+For T4 scenarios that select the Containerization provider, stage the
+approved OCI layouts together on each node before its first native helper
+startup. Apple Container CLI image storage is separate. Use the
+`hostwright-runtime-conformance` qualification binary built from the
+reviewed release source, with the node's private helper configuration.
+The configuration must identify a fresh Containerization data root whose
+parent is owned by the node user and has mode `0700`. Retain this seed
+receipt before starting the helper.
+
+The image-set JSON has `schemaVersion: 1` and an `images` array. For each
+layout, record its absolute `layout` path, the `layoutDigest` from
+`oci_tree_digest` in `scripts/qualification/sdk_qualification_observer.py`,
+the digest-pinned `reference`, and the Linux ARM64 `variantDigest`. Include
+`descriptorDigest` when the approved binding requires a specific index
+digest. Approve the SHA-256 of the whole image-set file before importing it.
+
+```sh
+hostwright-runtime-conformance sdk-seed \
+  --config "$helper_config" --config-sha256 "$helper_config_sha256" \
+  --image-set "$image_set" --image-set-sha256 "$image_set_sha256" > "$seed_receipt"
+```
+
+The tool validates every layout and imports them into a private staging
+directory. It publishes the new data root only after all image references
+and platform digests match. Include every image needed by the selected
+scenarios, including both rollout versions and both S6 trust cases.
+
 For S6, use one service and the same image trust policy for both digests. Pin
 the platform-specific image manifest in each case and pre-stage both images
-on the worker. Keep the authority material on control. On control, run
+on the worker. On T4, use `--runtime-provider containerization` for the signed
+Up preview and confirmation. The unsigned denial capture selects the same
+provider. The Containerization observation reports the native workload's
+platform manifest digest, which the verifier matches to the trust receipt.
+Keep the authority material on control. On control, run
 `registry referrers fetch <registry> --repository <name> --subject <signed-digest>
 --json` to cache the complete graph. Use its discovery UUID with
 `registry trust verify <discovery-uuid> --manifest <signed-manifest>

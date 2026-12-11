@@ -42,7 +42,8 @@ public enum ImageTrustEvidenceExtractor {
                 bundles.append(
                     try SigstoreBundleEvidence(
                         digest: object.digest.canonicalValue,
-                        payload: object.payload
+                        payload: object.payload,
+                        acceptsImageSignatureEnvelope: true
                     )
                 )
             } catch {

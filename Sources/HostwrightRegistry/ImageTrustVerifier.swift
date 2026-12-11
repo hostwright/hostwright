@@ -139,6 +139,10 @@ public struct SigstoreBundleEvidence: Equatable, Sendable {
     public let signedContentSHA256: String
 
     public init(digest: String, payload: Data) throws {
+        try self.init(digest: digest, payload: payload, acceptsImageSignatureEnvelope: false)
+    }
+
+    init(digest: String, payload: Data, acceptsImageSignatureEnvelope: Bool) throws {
         let parsedDigest: OCIContentDigest
         do {
             parsedDigest = try OCIContentDigest(digest)
@@ -155,29 +159,21 @@ public struct SigstoreBundleEvidence: Equatable, Sendable {
                 payload,
                 maximumBytes: Self.maximumBytes,
                 allowedKeys: [
-                    "mediaType", "messageSignature", "verificationMaterial"
+                    "mediaType", "messageSignature", "dsseEnvelope", "verificationMaterial"
                 ],
-                requiredKeys: [
-                    "mediaType", "messageSignature", "verificationMaterial"
-                ]
+                requiredKeys: ["mediaType", "verificationMaterial"]
             )
-            guard object["mediaType"] as? String == Self.mediaType,
-                  let message = object["messageSignature"]
-                    as? [String: Any],
-                  Set(message.keys) == ["messageDigest", "signature"],
-                  message["signature"] is String,
-                  let messageDigest = message["messageDigest"]
-                    as? [String: Any],
-                  Set(messageDigest.keys) == ["algorithm", "digest"],
-                  messageDigest["algorithm"] as? String == "SHA2_256",
-                  let encoded = messageDigest["digest"] as? String,
-                  let decoded = Data(base64Encoded: encoded),
-                  decoded.count == 32 else {
+            guard object["mediaType"] as? String == Self.mediaType else {
                 throw ImageTrustVerifierError.invalidBundle
             }
-            signedContentSHA256 = decoded.map {
-                String(format: "%02x", $0)
-            }.joined()
+            if object.keys.contains("dsseEnvelope") {
+                guard acceptsImageSignatureEnvelope, !object.keys.contains("messageSignature") else {
+                    throw ImageTrustVerifierError.invalidBundle
+                }
+                signedContentSHA256 = try Self.imageEnvelopeDigest(object["dsseEnvelope"])
+            } else {
+                signedContentSHA256 = try Self.messageDigest(object["messageSignature"])
+            }
         } catch let error as ImageTrustVerifierError {
             throw error
         } catch {
@@ -185,6 +181,51 @@ public struct SigstoreBundleEvidence: Equatable, Sendable {
         }
         self.digest = parsedDigest.canonicalValue
         self.payload = payload
+    }
+
+    private static func messageDigest(_ value: Any?) throws -> String {
+        guard let message = value as? [String: Any],
+              Set(message.keys) == ["messageDigest", "signature"],
+              message["signature"] is String,
+              let digest = message["messageDigest"] as? [String: Any],
+              Set(digest.keys) == ["algorithm", "digest"],
+              digest["algorithm"] as? String == "SHA2_256",
+              let encoded = digest["digest"] as? String,
+              let decoded = Data(base64Encoded: encoded), decoded.count == 32 else {
+            throw ImageTrustVerifierError.invalidBundle
+        }
+        return decoded.map { String(format: "%02x", $0) }.joined()
+    }
+
+    private static func imageEnvelopeDigest(_ value: Any?) throws -> String {
+        guard let envelope = value as? [String: Any],
+              Set(envelope.keys) == ["payloadType", "payload", "signatures"],
+              envelope["payloadType"] as? String == "application/vnd.in-toto+json",
+              let encoded = envelope["payload"] as? String,
+              let payload = Data(base64Encoded: encoded),
+              let signatures = envelope["signatures"] as? [[String: Any]],
+              signatures.count == 1,
+              let signature = signatures.first?["sig"] as? String,
+              !signature.isEmpty else {
+            throw ImageTrustVerifierError.invalidBundle
+        }
+        let statement = try RegistryStrictJSONObject.decode(
+            payload,
+            maximumBytes: maximumBytes,
+            allowedKeys: ["_type", "predicateType", "subject", "predicate"],
+            requiredKeys: ["_type", "predicateType", "subject"]
+        )
+        guard statement["_type"] as? String == "https://in-toto.io/Statement/v1",
+              statement["predicateType"] as? String == "https://sigstore.dev/cosign/sign/v1",
+              let subjects = statement["subject"] as? [[String: Any]],
+              subjects.count == 1,
+              let digest = subjects.first?["digest"] as? [String: String],
+              Set(digest.keys) == ["sha256"],
+              let sha256 = digest["sha256"],
+              let parsed = try? OCIContentDigest("sha256:\(sha256)") else {
+            throw ImageTrustVerifierError.invalidBundle
+        }
+        return parsed.encoded
     }
 }
 

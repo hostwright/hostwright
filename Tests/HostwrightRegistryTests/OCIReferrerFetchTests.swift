@@ -41,7 +41,7 @@ final class OCIReferrerFetchTests: XCTestCase {
             ),
             objectResponse(
                 config,
-                mediaType: "application/vnd.example.config.v1+json",
+                mediaType: "application/octet-stream",
                 digest: configDigest
             ),
             objectResponse(
@@ -63,6 +63,10 @@ final class OCIReferrerFetchTests: XCTestCase {
             [manifestDigest]
         )
         XCTAssertEqual(graph.objects.count, 3)
+        XCTAssertEqual(
+            graph.objects.first { $0.digest == configDigest }?.mediaType,
+            "application/vnd.example.config.v1+json"
+        )
         XCTAssertEqual(graph.totalBytes, manifest.count + config.count + layer.count)
         XCTAssertEqual(
             graph.objects.map(\.digest.canonicalValue).sorted(),
@@ -73,6 +77,36 @@ final class OCIReferrerFetchTests: XCTestCase {
             ].sorted()
         )
         XCTAssertEqual(transport.requests.count, 4)
+    }
+
+    func testFetchRejectsGenericContentTypeForManifest() throws {
+        let config = Data("{}".utf8)
+        let configDigest = try OCIContentDigest.sha256(of: config)
+        let manifest = try manifestData(
+            subject: subject,
+            config: descriptor(
+                mediaType: "application/vnd.oci.empty.v1+json",
+                digest: configDigest.canonicalValue,
+                size: config.count
+            ),
+            layers: []
+        )
+        let manifestDigest = try OCIContentDigest.sha256(of: manifest)
+        let transport = RecordingRegistryTransport([
+            discoveryResponse(manifestDigest: manifestDigest, manifestBytes: manifest.count),
+            objectResponse(manifest, mediaType: "application/octet-stream", digest: manifestDigest)
+        ])
+
+        XCTAssertThrowsError(
+            try makeClient(transport).fetch(
+                endpoint: RegistryEndpoint("registry.example.com"),
+                repository: OCIRepositoryName("team/app"),
+                subjectDigest: OCIContentDigest(subject)
+            )
+        ) {
+            XCTAssertEqual($0 as? OCIReferrerRegistryError, .invalidResponse)
+        }
+        XCTAssertEqual(transport.requests.count, 2)
     }
 
     func testFetchRejectsWrongSubjectBeforeFetchingChildren() throws {

@@ -185,6 +185,49 @@ final class ImageTrustVerifierTests: XCTestCase {
         XCTAssertTrue(recorder.requests.isEmpty)
     }
 
+    func testImageSignatureEnvelopeRequiresOneSHA256SubjectAndImagePredicate() throws {
+        let sha256 = String(repeating: "a", count: 64)
+        func envelope(predicateType: String, subjects: [[String: Any]]) throws -> Data {
+            let statement = try JSONSerialization.data(withJSONObject: [
+                "_type": "https://in-toto.io/Statement/v1",
+                "predicateType": predicateType,
+                "subject": subjects
+            ])
+            return try JSONSerialization.data(withJSONObject: [
+                "mediaType": SigstoreBundleEvidence.mediaType,
+                "verificationMaterial": [:],
+                "dsseEnvelope": [
+                    "payloadType": "application/vnd.in-toto+json",
+                    "payload": statement.base64EncodedString(),
+                    "signatures": [["sig": "fixture"]]
+                ]
+            ])
+        }
+        let imageSignature = "https://sigstore.dev/cosign/sign/v1"
+        let subject = ["digest": ["sha256": sha256]]
+        let valid = try envelope(predicateType: imageSignature, subjects: [subject])
+        XCTAssertEqual(
+            try SigstoreBundleEvidence(
+                digest: digest(valid), payload: valid, acceptsImageSignatureEnvelope: true
+            ).signedContentSHA256,
+            sha256
+        )
+        XCTAssertThrowsError(try SigstoreBundleEvidence(digest: digest(valid), payload: valid))
+        for invalid in try [
+            envelope(predicateType: "https://slsa.dev/provenance/v1", subjects: [subject]),
+            envelope(predicateType: imageSignature, subjects: [subject, subject]),
+            envelope(predicateType: imageSignature, subjects: [["digest": ["sha256": "bad"]]])
+        ] {
+            XCTAssertThrowsError(
+                try SigstoreBundleEvidence(
+                    digest: digest(invalid), payload: invalid, acceptsImageSignatureEnvelope: true
+                )
+            ) {
+                XCTAssertEqual($0 as? ImageTrustVerifierError, .invalidBundle)
+            }
+        }
+    }
+
     func testRejectsUnsupportedOrMalformedBundleAndVerifierContracts() throws {
         let payload = Data(
             #"{"mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","mediaType":"application/vnd.dev.sigstore.bundle.v0.3+json","messageSignature":{},"verificationMaterial":{}}"#.utf8

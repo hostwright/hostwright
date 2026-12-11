@@ -394,6 +394,42 @@ class ObjectSourceTests(unittest.TestCase):
         self.assertEqual([(item["project"], item["path"]) for item in verified],
                          [("swift-sdk/example", "value.swift")])
 
+    def test_traced_clang_precompiled_header_is_retained_and_verified(self):
+        (self.build / "compile_commands.json").unlink()
+        source = self.project / "value.c"
+        header = self.project / "value.h"
+        module = self.build / "value.h.pch"
+        output = self.build / "value.o"
+        clang = shutil.which("clang")
+        options = [clang, "--target=aarch64-linux-gnu", "-ffreestanding"]
+        subprocess.run([*options, "-x", "c-header", str(header), "-o", str(module)],
+                       cwd=self.build, check=True, capture_output=True)
+        argv = [*options, "-include-pch", str(module), "-c", str(source), "-o", str(output)]
+        subprocess.run(argv, cwd=self.build, check=True, capture_output=True)
+        self.archive([output])
+        trace = self.root / "clang-pch.trace"
+        trace.write_text("\n".join([
+            f'51 execve("{clang}", {json.dumps(argv)}, 0xffff /* 20 vars */) = 0',
+            f'51 openat(AT_FDCWD<{self.build}>, "{module}", O_RDONLY) = 3<{module}>',
+            f'51 openat(AT_FDCWD<{self.build}>, "{source}", O_RDONLY) = 4<{source}>',
+            f'51 openat(AT_FDCWD<{self.build}>, "{header}", O_RDONLY) = 5<{header}>',
+            '51 exit_group(0) = ?',
+        ]) + "\n")
+        result = self.capture(traces=[trace], trace_cwd=self.build,
+                              generated_output=self.root / "clang-pch-retained")
+        self.assertEqual(result["counts"]["mappedMembers"], 1)
+        record = result["sourceMap"][0]
+        modules = self.full_inputs(record)["compilerModuleFiles"]
+        self.assertEqual([row["originalPath"] for row in modules], [str(module)])
+        retained_module = self.root / modules[0]["file"]["path"]
+        self.assertEqual(retained_module.read_bytes(), module.read_bytes())
+        fetch = lambda name: (self.root / C.V.path(name)).read_bytes()
+        self.assertEqual({row["path"] for row in C.V.native_source_files(record, fetch)},
+                         {"value.c", "value.h"})
+        retained_module.write_bytes(b"changed precompiled header")
+        with self.assertRaisesRegex(ValueError, "mismatch"):
+            C.V.native_source_files(record, fetch)
+
     def test_generated_swift_template_and_pcm_are_retained_and_verified(self):
         (self.build / "compile_commands.json").unlink()
         template = self.project / "Template.swift.gyb"

@@ -671,7 +671,7 @@ def capture(source_root, build_roots, sdk_root, pins, traces=(), relocations=(),
                         rows[V.canonical(row)] = row
                 except ValueError:
                     path = sources.relocate(name, cwd)
-                    if path.suffix == ".pcm":
+                    if path.suffix in (".pcm", ".pch"):
                         V.require(retained is not None and any(path.is_relative_to(root) for root in header_roots),
                                   "compiler module retention is required: " + str(path))
                         modules.append(dict(originalPath=str(path), file=retained.retain_file(path)))

@@ -613,7 +613,7 @@ def native_source_files(record, fetch):
         for module in module_files:
             require(isinstance(module,dict) and isinstance(module.get('originalPath'),str)
                     and pathlib.PurePosixPath(module['originalPath']).is_absolute()
-                    and pathlib.PurePosixPath(module['originalPath']).suffix=='.pcm'
+                    and pathlib.PurePosixPath(module['originalPath']).suffix in ('.pcm','.pch')
                     and isinstance(module.get('file'),dict)
                     and {'path','sha256','sizeBytes'}<=module['file'].keys(),
                     'invalid compiler module-file record')

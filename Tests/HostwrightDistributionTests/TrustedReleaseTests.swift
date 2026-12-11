@@ -1094,7 +1094,7 @@ final class TrustedReleaseTests: XCTestCase {
             fileURLWithPath: repository.output.trimmingCharacters(in: .whitespacesAndNewlines),
             isDirectory: true
         ).appendingPathComponent("Formula/hostwright.rb")
-        try Data(formula.utf8).write(to: formulaURL, options: .withoutOverwriting)
+        try DistributionFileSystem.writeNewFile(Data(formula.utf8), to: formulaURL, mode: 0o644)
 
         let syntax = try run(brew, arguments: ["ruby", "--", "-c", formulaURL.path])
         XCTAssertEqual(syntax.status, 0, syntax.output)

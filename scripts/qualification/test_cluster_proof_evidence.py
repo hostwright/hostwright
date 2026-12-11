@@ -2978,6 +2978,15 @@ class WorkerImageTrustEvidenceTests(unittest.TestCase):
                 ["hostwright", "up", str(manifest.resolve()), "--cluster", "--dry-run", "--json", "--manifest-sha256", pin],
                 timeout=90, label="S6 unsigned Up preview", exit_codes=(71,), standard_error=True,
             )
+            live = {**CONFIG, "mode": "live", "tier": "T4"}
+            with patch.object(PROOF, "command_result", return_value=(71, PROOF.encoded(diagnostic))) as command:
+                live_denial = PROOF.observe_s6_denial("hostwright", manifest, pin, live)
+            self.assertEqual(live_denial["receiptBinding"], live)
+            command.assert_called_once_with(
+                ["hostwright", "up", str(manifest.resolve()), "--cluster", "--dry-run", "--json",
+                 "--manifest-sha256", pin, "--runtime-provider", "containerization"],
+                timeout=90, label="S6 unsigned Up preview", exit_codes=(71,), standard_error=True,
+            )
             with patch.object(PROOF, "command_result", return_value=(71, PROOF.encoded({**diagnostic, "code": "HW-SECRET-005"}))):
                 with self.assertRaisesRegex(PROOF.Rejected, "delegated image-trust refusal"):
                     PROOF.observe_s6_denial("hostwright", manifest, pin, CONFIG)

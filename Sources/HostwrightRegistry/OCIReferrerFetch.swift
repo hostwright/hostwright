@@ -184,7 +184,8 @@ private struct OCIReferrerGraphFetcher {
             response: response
         )?.split(separator: ";", maxSplits: 1).first?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           observedMediaType != descriptor.mediaType {
+           observedMediaType != descriptor.mediaType,
+           !(kind == .blob && observedMediaType.lowercased() == "application/octet-stream") {
             throw OCIReferrerRegistryError.invalidResponse
         }
 

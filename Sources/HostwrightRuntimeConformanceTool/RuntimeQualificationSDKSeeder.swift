@@ -3,6 +3,7 @@ import CryptoKit
 import Darwin
 import Foundation
 import HostwrightCore
+import HostwrightRuntime
 import Security
 
 /// Qualification preparation only. This never contacts a helper or starts a VM.
@@ -10,30 +11,83 @@ enum RuntimeQualificationSDKSeeder {
     struct Options {
         let config: URL
         let configDigest: String
-        let layout: URL
+        let images: [ImageBinding]
+        let imageSet: URL?
+        let imageSetDigest: String?
+    }
+
+    struct ImageBinding: Codable {
+        let layout: String
         let layoutDigest: String
         let reference: String
-        let descriptorDigest: String
+        let descriptorDigest: String?
         let variantDigest: String
+
+        var layoutURL: URL { URL(fileURLWithPath: layout, isDirectory: true) }
+    }
+
+    private struct ImageSet: Decodable {
+        let schemaVersion: Int
+        let images: [ImageBinding]
     }
 
     static func parse(_ arguments: [String]) throws -> Options {
-        let keys = Set(["--config", "--config-sha256", "--layout", "--layout-sha256", "--reference", "--descriptor", "--variant"])
+        let common: Set = ["--config", "--config-sha256"]
+        let single = common.union(["--layout", "--layout-sha256", "--reference", "--descriptor", "--variant"])
+        let batch = common.union(["--image-set", "--image-set-sha256"])
+        let keys = single.union(batch)
         var values: [String: String] = [:]
-        guard arguments.count == keys.count * 2 else { throw RuntimeQualificationCommandError.usage("sdk-seed requires exact config/layout hashes, reference, descriptor and variant") }
+        guard arguments.count == single.count * 2 || arguments.count == batch.count * 2 else {
+            throw RuntimeQualificationCommandError.usage("sdk-seed requires exact config and image input bindings")
+        }
         for index in stride(from: 0, to: arguments.count, by: 2) {
             guard keys.contains(arguments[index]), values[arguments[index]] == nil else { throw RuntimeQualificationCommandError.usage("duplicate or unknown sdk-seed argument") }
             values[arguments[index]] = arguments[index + 1]
         }
-        let options = Options(config: URL(fileURLWithPath: values["--config"]!), configDigest: values["--config-sha256"]!,
-            layout: URL(fileURLWithPath: values["--layout"]!, isDirectory: true), layoutDigest: values["--layout-sha256"]!,
-            reference: values["--reference"]!, descriptorDigest: values["--descriptor"]!, variantDigest: values["--variant"]!)
-        guard values["--config"]!.hasPrefix("/"), values["--layout"]!.hasPrefix("/"),
-              validDigest(options.configDigest), validDigest(options.layoutDigest),
-              options.descriptorDigest.hasPrefix("sha256:"), validDigest(String(options.descriptorDigest.dropFirst(7))),
-              options.variantDigest.hasPrefix("sha256:"), validDigest(String(options.variantDigest.dropFirst(7))),
-              !options.reference.isEmpty else { throw RuntimeQualificationCommandError.usage("invalid sdk-seed binding") }
-        return options
+        guard let configPath = values["--config"], configPath.hasPrefix("/"),
+              let configDigest = values["--config-sha256"], validDigest(configDigest) else {
+            throw RuntimeQualificationCommandError.usage("invalid sdk-seed configuration binding")
+        }
+        let config = URL(fileURLWithPath: configPath)
+        if Set(values.keys) == single {
+            let image = ImageBinding(
+                layout: values["--layout"]!, layoutDigest: values["--layout-sha256"]!,
+                reference: values["--reference"]!, descriptorDigest: values["--descriptor"]!,
+                variantDigest: values["--variant"]!
+            )
+            try validate(image)
+            return Options(config: config, configDigest: configDigest, images: [image], imageSet: nil, imageSetDigest: nil)
+        }
+        guard Set(values.keys) == batch, let path = values["--image-set"], path.hasPrefix("/"),
+              let expected = values["--image-set-sha256"], validDigest(expected) else {
+            throw RuntimeQualificationCommandError.usage("invalid sdk-seed image-set binding")
+        }
+        let url = URL(fileURLWithPath: path)
+        let bytes = try readSafe(url, maximumBytes: 64 * 1_024)
+        guard digest(bytes) == expected,
+              let set = try? JSONDecoder().decode(ImageSet.self, from: bytes),
+              set.schemaVersion == 1, (1...32).contains(set.images.count),
+              Set(set.images.map(\.reference)).count == set.images.count else {
+            throw RuntimeQualificationCommandError.blocked("invalid or changed SDK image set")
+        }
+        for image in set.images {
+            try validate(image)
+            let pin = image.reference.split(separator: "@", omittingEmptySubsequences: false)
+            guard pin.count == 2,
+                  pin[1] == image.variantDigest || image.descriptorDigest == String(pin[1]) else {
+                throw RuntimeQualificationCommandError.blocked("SDK image-set reference must pin its declared image digest")
+            }
+        }
+        return Options(config: config, configDigest: configDigest, images: set.images, imageSet: url, imageSetDigest: expected)
+    }
+
+    private static func validate(_ image: ImageBinding) throws {
+        guard image.layout.hasPrefix("/"), validDigest(image.layoutDigest),
+              (try? RuntimeImageLifecycleContract.validatedReference(image.reference)) != nil,
+              image.descriptorDigest.map({ (try? RuntimeImageLifecycleContract.validatedDigest($0)) != nil }) ?? true,
+              (try? RuntimeImageLifecycleContract.validatedDigest(image.variantDigest)) != nil else {
+            throw RuntimeQualificationCommandError.usage("invalid sdk-seed image binding")
+        }
     }
 
     static func run(arguments: [String]) async -> RuntimeQualificationCommandResult {
@@ -55,11 +109,15 @@ enum RuntimeQualificationSDKSeeder {
             let runtime = URL(fileURLWithPath: runtimePath, isDirectory: true)
             try safeAncestry(root, allowMissingLeaf: true)
             try safeAncestry(runtime, allowMissingLeaf: true)
-            try safeAncestry(options.layout, allowMissingLeaf: false)
+            for image in options.images {
+                try safeAncestry(image.layoutURL, allowMissingLeaf: false)
+            }
             let kernelBytes = try readSafe(URL(fileURLWithPath: kernelPath))
             guard rootPath.hasPrefix("/"), runtimePath.hasPrefix("/"),
                   !FileManager.default.fileExists(atPath: root.path), root.path != "/",
-                  !overlap(root, runtime), !overlap(root, options.layout), !overlap(root, options.config),
+                  !overlap(root, runtime), !overlap(root, options.config),
+                  options.images.allSatisfy({ !overlap(root, $0.layoutURL) }),
+                  options.imageSet.map({ !overlap(root, $0) }) ?? true,
                   !overlap(root, URL(fileURLWithPath: initPath, isDirectory: true)),
                   !overlap(root, URL(fileURLWithPath: kernelPath)),
                   kernelDigest == ContainerizationRuntimeAssetContract.kernelSHA256,
@@ -93,8 +151,11 @@ enum RuntimeQualificationSDKSeeder {
                   parentMetadata.st_uid == geteuid(), parentMetadata.st_mode & 0o7777 == 0o700 else {
                 throw RuntimeQualificationCommandError.blocked("SDK seed direct parent must be private and owned")
             }
-            let treeDigest = try layoutDigest(options.layout)
-            guard treeDigest == options.layoutDigest else { throw RuntimeQualificationCommandError.blocked("SDK OCI tree digest mismatch") }
+            for image in options.images {
+                guard try layoutDigest(image.layoutURL) == image.layoutDigest else {
+                    throw RuntimeQualificationCommandError.blocked("SDK OCI tree digest mismatch")
+                }
+            }
             let executable = try SecureExecutableResolver.verify(path: "/usr/bin/pgrep", ownershipPolicy: .rootOnly)
             try validateProcessInventoryCode(processID: nil)
             let processes = try SecureSubprocessRunner().run(
@@ -108,26 +169,55 @@ enum RuntimeQualificationSDKSeeder {
                 suspendedProcessValidator: { try validateProcessInventoryCode(processID: $0) }
             )
             try validateHelperAbsence(processes)
-            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-            let images = root.appendingPathComponent("images", isDirectory: true)
+            let staging = root.deletingLastPathComponent().appendingPathComponent(".sdk-seed-" + UUID().uuidString, isDirectory: true)
+            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            defer { try? FileManager.default.removeItem(at: staging) }
+            let images = staging.appendingPathComponent("images", isDirectory: true)
             try FileManager.default.createDirectory(at: images, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             let store = try ImageStore(path: images)
-            let imported = try await store.load(from: options.layout)
-            guard imported.count == 1, let image = imported.first,
-                  image.reference == options.reference, image.descriptor.digest == options.descriptorDigest,
-                  try await image.descriptor(for: .current).digest == options.variantDigest,
-                  digest(try readSafe(options.config, privateFile: true)) == options.configDigest,
-                  try layoutDigest(options.layout) == treeDigest else {
-                throw RuntimeQualificationCommandError.failed("SDK imported image identity/input binding mismatch; fresh root retained for diagnosis")
+            var imageReceipts: [[String: String]] = []
+            for binding in options.images {
+                imageReceipts.append(try await importImage(binding, into: store))
             }
-            let report: [String: Any] = ["kind": "hostwright.sdk-seed.v1", "framework": "0.35.0", "frameworkRevision": ContainerizationRuntimeAssetContract.frameworkRevision, "dataRootPath": root.path,
-                "configurationSHA256": options.configDigest, "OCITreeSHA256": treeDigest,
-                "reference": image.reference, "descriptorDigest": image.descriptor.digest, "variantDigest": options.variantDigest]
+            guard digest(try readSafe(options.config, privateFile: true)) == options.configDigest else {
+                throw RuntimeQualificationCommandError.failed("SDK configuration changed during image staging")
+            }
+            if let set = options.imageSet, let pin = options.imageSetDigest {
+                guard digest(try readSafe(set, maximumBytes: 64 * 1_024)) == pin else {
+                    throw RuntimeQualificationCommandError.failed("SDK image set changed during staging")
+                }
+            }
+            var report: [String: Any] = ["kind": "hostwright.sdk-seed.v1", "framework": ContainerizationRuntimeAssetContract.frameworkVersion,
+                "frameworkRevision": ContainerizationRuntimeAssetContract.frameworkRevision, "dataRootPath": root.path,
+                "configurationSHA256": options.configDigest]
+            if let pin = options.imageSetDigest {
+                report["kind"] = "hostwright.sdk-seed-set.v1"
+                report["imageSetSHA256"] = pin
+                report["images"] = imageReceipts
+            } else {
+                for (key, value) in imageReceipts[0] { report[key] = value }
+            }
             let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+            guard renamex_np(staging.path, root.path, UInt32(RENAME_EXCL)) == 0 else {
+                throw RuntimeQualificationCommandError.failed("SDK data root appeared or could not be published")
+            }
             return .success(String(decoding: data, as: UTF8.self) + "\n")
         } catch let error as RuntimeQualificationCommandError {
             return .failure(error.message, exitCode: error.exitCode)
         } catch { return .failure("SDK seed failed: \(error)", exitCode: 70) }
+    }
+
+    static func importImage(_ binding: ImageBinding, into store: ImageStore) async throws -> [String: String] {
+        let imported = try await store.load(from: binding.layoutURL)
+        guard imported.count == 1, let image = imported.first,
+              image.reference == binding.reference,
+              binding.descriptorDigest.map({ image.descriptor.digest == $0 }) ?? true,
+              try await image.descriptor(for: .current).digest == binding.variantDigest,
+              try layoutDigest(binding.layoutURL) == binding.layoutDigest else {
+            throw RuntimeQualificationCommandError.failed("SDK imported image identity/input binding mismatch")
+        }
+        return ["OCITreeSHA256": binding.layoutDigest, "reference": image.reference,
+                "descriptorDigest": image.descriptor.digest, "variantDigest": binding.variantDigest]
     }
 
     static func validateHelperAbsence(_ result: SecureSubprocessResult) throws {
@@ -141,7 +231,7 @@ enum RuntimeQualificationSDKSeeder {
     private static func validateProcessInventoryCode(processID: pid_t?) throws {
         var requirement: SecRequirement?
         guard SecRequirementCreateWithString(
-            #"anchor apple and identifier "com.apple.pkill""# as CFString, [], &requirement
+            #"anchor apple and (identifier "com.apple.pkill" or identifier "com.apple.pgrep")"# as CFString, [], &requirement
         ) == errSecSuccess, let requirement else {
             throw RuntimeQualificationCommandError.blocked("system process inventory code requirement unavailable")
         }
@@ -188,14 +278,14 @@ enum RuntimeQualificationSDKSeeder {
         }
     }
 
-    static func readSafe(_ url: URL, privateFile: Bool = false) throws -> Data {
+    static func readSafe(_ url: URL, privateFile: Bool = false, maximumBytes: Int = 1_073_741_824) throws -> Data {
         try safeAncestry(url, allowMissingLeaf: false)
         let descriptor = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC)
         guard descriptor >= 0 else { throw RuntimeQualificationCommandError.blocked("SDK bound file unavailable") }
         defer { Darwin.close(descriptor) }
         var info = stat()
         guard fstat(descriptor, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_nlink == 1,
-              info.st_size > 0, info.st_size <= 1_073_741_824,
+              info.st_size > 0, info.st_size <= maximumBytes,
               !privateFile || (info.st_uid == geteuid() && info.st_mode & 0o7777 == 0o600) else { throw RuntimeQualificationCommandError.blocked("unsafe SDK bound file") }
         let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: false)
         let bytes = try handle.readToEnd() ?? Data()

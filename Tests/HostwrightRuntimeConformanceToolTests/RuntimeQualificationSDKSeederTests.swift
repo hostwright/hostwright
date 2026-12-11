@@ -27,7 +27,7 @@ final class RuntimeQualificationSDKSeederTests: XCTestCase {
                     "--variant", "sha256:" + String(repeating: "d", count: 64)]
         let parsed = try RuntimeQualificationSDKSeeder.parse(args)
         XCTAssertEqual(parsed.config.path, "/Users/sdk/config.json")
-        XCTAssertEqual(parsed.reference, "docker.io/library/python:qualified")
+        XCTAssertEqual(parsed.images.map(\.reference), ["docker.io/library/python:qualified"])
         XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(args + ["--config", "/another/config"]))
         var unknown = args; unknown[0] = "--passed"
         XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(unknown))
@@ -35,6 +35,47 @@ final class RuntimeQualificationSDKSeederTests: XCTestCase {
         XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(relative))
         var badHash = args; badHash[3] = "true"
         XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(badHash))
+    }
+
+    func testImageSetRequiresBoundDistinctDigestPinnedInputs() throws {
+        let directory = FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".hostwright-sdk-set-" + UUID().uuidString)
+        try FileManager.default.createDirectory(
+            at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]
+        )
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("images.json")
+        let firstDigest = "sha256:" + String(repeating: "a", count: 64)
+        let secondDigest = "sha256:" + String(repeating: "b", count: 64)
+        func image(_ suffix: String, pin: String, descriptor: String = firstDigest) -> [String: String] {
+            [
+                "layout": directory.appendingPathComponent(suffix).path,
+                "layoutDigest": String(repeating: "c", count: 64),
+                "reference": "example.com/runtime/workload@" + pin,
+                "descriptorDigest": descriptor,
+                "variantDigest": secondDigest
+            ]
+        }
+        func arguments(_ images: [[String: String]]) throws -> [String] {
+            let bytes = try JSONSerialization.data(withJSONObject: ["schemaVersion": 1, "images": images])
+            try bytes.write(to: file)
+            return [
+                "--config", directory.appendingPathComponent("config.json").path,
+                "--config-sha256", String(repeating: "d", count: 64),
+                "--image-set", file.path, "--image-set-sha256", RuntimeQualificationSDKSeeder.digest(bytes)
+            ]
+        }
+        let first = image("first", pin: firstDigest)
+        let second = image("second", pin: secondDigest)
+        let accepted = try arguments([first, second])
+        let options = try RuntimeQualificationSDKSeeder.parse(accepted)
+        XCTAssertEqual(options.images.map(\.layoutURL.lastPathComponent), ["first", "second"])
+        XCTAssertEqual(options.imageSet, file)
+        XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(arguments([first, first])))
+        XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(arguments([
+            image("mismatch", pin: "sha256:" + String(repeating: "e", count: 64))
+        ])))
+        XCTAssertThrowsError(try RuntimeQualificationSDKSeeder.parse(accepted))
     }
 
     func testSeedScopeRejectsOverlapInEitherDirection() {

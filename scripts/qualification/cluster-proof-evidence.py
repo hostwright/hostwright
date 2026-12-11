@@ -1749,8 +1749,11 @@ def validate_scenario(scenario, receipt, names, config):
 def observe_s6_denial(hostwright, manifest, pin, config):
     require(digest(pin), "S6 needs the approved unsigned manifest SHA-256")
     manifest_digest(manifest, "S6 unsigned", pin)
+    command = [hostwright, "up", str(manifest.resolve()), "--cluster", "--dry-run", "--json", "--manifest-sha256", pin]
+    if config["tier"] == "T4":
+        command += ["--runtime-provider", "containerization"]
     _, raw = command_result(
-        [hostwright, "up", str(manifest.resolve()), "--cluster", "--dry-run", "--json", "--manifest-sha256", pin],
+        command,
         timeout=90, label="S6 unsigned Up preview", exit_codes=(71,), standard_error=True,
     )
     diagnostic = decode(raw)

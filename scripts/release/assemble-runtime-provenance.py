@@ -7,6 +7,7 @@ import hashlib
 import importlib.util
 import io
 import pathlib
+import re
 import subprocess
 import sys
 import tarfile
@@ -19,6 +20,11 @@ SPEC = importlib.util.spec_from_file_location(
 )
 VERIFIER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VERIFIER)
+SIGNATURE_SPEC = importlib.util.spec_from_file_location(
+    "kernel_source_signature", HERE / "verify-kernel-source-signature.py"
+)
+KERNEL_SIGNATURE = importlib.util.module_from_spec(SIGNATURE_SPEC)
+SIGNATURE_SPEC.loader.exec_module(KERNEL_SIGNATURE)
 RELEASE_LINE = sys.modules.get("hostwright_release_line")
 if RELEASE_LINE is None:
     LINE_SPEC = importlib.util.spec_from_file_location("hostwright_release_line", HERE / "release_line.py")
@@ -36,6 +42,29 @@ def runtime_version(version):
 
 def fail(message):
     raise ValueError(message)
+
+
+def verify_kernel_receipts(retained, independent):
+    """Compare the signed inputs and signer without comparing GnuPG diagnostics."""
+    claims = []
+    for data in (retained, independent):
+        receipt = VERIFIER.parse(data)
+        if not (isinstance(receipt, dict)
+                and receipt.get("kind") == "hostwright.kernel-source-signature.v1"
+                and receipt.get("archiveSHA256") == KERNEL_SIGNATURE.SOURCE_PINS["6.18.55"]
+                and receipt.get("fingerprint") == KERNEL_SIGNATURE.FINGERPRINT
+                and receipt.get("identitySource") == "https://www.kernel.org/signature.html"
+                and receipt.get("signatureVerified") is True
+                and type(receipt.get("exitStatus")) is int
+                and isinstance(receipt.get("status"), str)):
+            fail("kernel upstream signature receipt is not qualified")
+        KERNEL_SIGNATURE.valid_status(receipt["status"], receipt["exitStatus"])
+        claim = tuple(receipt.get(field) for field in ("signatureSHA256", "publicKeySHA256"))
+        if not all(isinstance(value, str) and re.fullmatch("[a-f0-9]{64}", value) for value in claim):
+            fail("kernel upstream signature receipt lacks exact input digests")
+        claims.append(claim)
+    if claims[0] != claims[1]:
+        fail("retained kernel signature inputs differ from independent verification")
 
 
 def regular(root, relative):
@@ -264,9 +293,8 @@ def main():
         subprocess.run(command, check=True)
         receipt = verified_receipt.read_bytes()
         retained = regular(args.input_root.resolve(), "upstream/kernel-source-signature.json").read_bytes()
-        if receipt != retained:
-            fail("retained kernel signature receipt differs from independent verification")
-        print(assemble(args.input_root, args.output, args.version, state, receipt))
+        verify_kernel_receipts(retained, receipt)
+        print(assemble(args.input_root, args.output, args.version, state, retained))
 
 
 if __name__ == "__main__":

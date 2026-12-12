@@ -25,6 +25,12 @@ package actor ClusterAssignedLiveReadiness {
 
     package init(store: SQLiteStateStore) {
         self.init(store: store, nowMilliseconds: { Int64(Date().timeIntervalSince1970 * 1_000) }) { binding, context, request in
+            #if HOSTWRIGHT_TEST_RUNTIME
+            if let recording = context.runtime as? any RecordingReadinessProviding, request.action.kind == .exec {
+                return await RecordingReadinessExecutor(runtime: recording, binding: binding, desired: context.desired)
+                    .executeProbe(request)
+            }
+            #endif
             if let helper = context.runtime as? AppleContainerizationRuntimeAdapter,
                ContainerizationHelperExecProbeRequest.isSupported(by: context.capability),
                let instance = UUID(uuidString: context.native.runtimeID) {

@@ -15,6 +15,8 @@ enum HostwrightTestRuntimeCommand {
     private static let usage = """
         Usage: hostwrightd --test-runtime --node-home <private-directory> --foreground --config <hostwright.yaml> [options]
         The manifest, daemon state, and recording history belong to this node home.
+        Inbound worker stand-ins use stand-in-services.json (recording-inbound-network-v1).
+        Approved proof workloads support loopback readiness (recording-readiness-v1).
 
         """
 
@@ -98,7 +100,8 @@ enum HostwrightTestRuntimeCommand {
         }
         _ = try read(manifestPath, .manifest, nil)
 
-        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
+        let services = try configuration.role == .worker ? RecordingServiceMap.load(home: home) : RecordingServiceMap()
+        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true, serviceMap: services)
         let storageRoot = home.appendingPathComponent("storage", isDirectory: true)
         let storage = try RecordingNodeStorage(root: storageRoot)
         var environment = CLIEnvironment(
@@ -114,7 +117,12 @@ enum HostwrightTestRuntimeCommand {
                 return resolution
             },
             runtimeAdapter: { runtime },
-            networkProviderForProvider: { _ in throw unsupportedHostEffect },
+            networkProviderForProvider: { provider in
+                guard configuration.role == .worker, provider == HostwrightTestRecordingRuntime.lifecycleBinding else {
+                    throw unsupportedHostEffect
+                }
+                return runtime
+            },
             storageProvider: { storage },
             storageProviderRootURL: { storageRoot },
             swiftVersion: { nil },

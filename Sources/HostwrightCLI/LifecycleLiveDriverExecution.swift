@@ -117,6 +117,14 @@ extension LifecycleLiveDriver {
             store: store,
             manifest: validated.manifest, clusterAssignment: cluster?.workerAssignment
         )
+        #if HOSTWRIGHT_TEST_RUNTIME
+        let recordedInbound = try recordingInboundWorker(
+            assignment: cluster?.workerAssignment, manifest: validated.manifest, adapter: adapter,
+            store: store, preparation: preparation, environment: environment
+        )
+        #else
+        let recordedInbound = false
+        #endif
         let schedulerSession: LifecycleSchedulerSession?
         if let context = environment.lifecycleScheduler {
             if hasExplicitSchedulerAuthorityValidator {
@@ -203,9 +211,8 @@ extension LifecycleLiveDriver {
             try store.projectDNS.load(
                 projectUUID: preparation.projectResourceUUID
             ) != nil
-        if !preparation.desiredState.networks.isEmpty ||
-            !preparation.ingress.isEmpty ||
-            hasPersistedProjectDNS {
+        if !recordedInbound && (!preparation.desiredState.networks.isEmpty ||
+            !preparation.ingress.isEmpty || hasPersistedProjectDNS) {
             let helper = try LiveProjectDNSHelperDriver(
                 environment: environment,
                 stateDatabasePath: options.stateDatabasePath
@@ -497,7 +504,9 @@ extension LifecycleLiveDriver {
                         )
                 }
             }
-            if compiled.plan.command == .remove, cluster == nil {
+            if compiled.plan.command == .remove, cluster == nil || recordedInbound {
+                try cluster?.requireRecoveryAuthority?()
+                try cluster?.requireCurrent(store: store)
                 if let projectDNSHelper,
                    let projectDNSRuntime {
                     try hostwrightWaitForAsync {
@@ -657,3 +666,28 @@ func lifecyclePersistDesiredImageLocks(
         persistedResourceUUIDs.insert(node.resourceUUID)
     }
 }
+
+#if HOSTWRIGHT_TEST_RUNTIME
+/// Only inbound VM stand-ins have no local DNS client. The control node owns the real listeners.
+private func recordingInboundWorker(
+    assignment: ClusterAcceptedAssignment?, manifest: HostwrightManifest, adapter: any RuntimeAdapter,
+    store: SQLiteStateStore, preparation: LifecycleCommandPreparation, environment: CLIEnvironment
+) throws -> Bool {
+    guard environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory, let assignment,
+          !preparation.desiredState.networks.isEmpty || !preparation.ingress.isEmpty else { return false }
+    let inventory = try hostwrightWaitForAsync { try await adapter.inventory() }
+    guard inventory.authority == .testRecordingRuntimeLedger,
+          try store.projectDNS.load(projectUUID: preparation.projectResourceUUID) == nil,
+          manifest.services.allSatisfy({ $0.networkPolicy == nil && $0.hostAccess.isEmpty && $0.publishedSockets.isEmpty }) else {
+        throw RuntimeAdapterError.mutationUnavailableByPolicy("Recording workers cannot manage host DNS or network policy.")
+    }
+    let placement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: assignment.binding.projectUUID)
+    let exposed = ClusterGatewayPlacementValidation.readinessServices(in: manifest)
+    guard placement.replicas.contains(where: { $0.nodeUUID == assignment.controlNodeUUID }),
+          placement.replicas.contains(where: { $0.nodeUUID == assignment.nodeUUID && exposed.contains($0.serviceName) }),
+          !placement.replicas.contains(where: { $0.nodeUUID != assignment.nodeUUID && exposed.contains($0.serviceName) }) else {
+        throw RuntimeAdapterError.mutationUnavailableByPolicy("Recording workers require a separate outbound DNS gateway.")
+    }
+    return true
+}
+#endif

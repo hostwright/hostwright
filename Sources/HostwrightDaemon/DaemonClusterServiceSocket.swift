@@ -208,3 +208,36 @@ extension EventLedger {
         }.value
     }
 }
+
+#if HOSTWRIGHT_TEST_RUNTIME
+extension DaemonClusterServiceSocket {
+    /// Fixed proof workload protocol. No URL loading, redirects, proxies or cookies.
+    static func checkRecordingReadiness(port: UInt16, timeout: Duration) async throws -> Bool {
+        let deadline = ContinuousClock.now.advanced(by: timeout)
+        return try await withQUICTimeout(timeout) {
+            let socket = try await connect(to: "127.0.0.1", port: port, deadline: deadline)
+            defer { socket.cancel() }
+            let request = "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:\(port)\r\nConnection: close\r\n\r\n"
+            try await socket.send(Data(request.utf8), revalidate: {})
+            var response = Data()
+            while let bytes = try await socket.receive() {
+                guard response.count + bytes.count <= 4096 else { return false }
+                response.append(bytes)
+            }
+            return isRecordingReady(response)
+        }
+    }
+
+    static func isRecordingReady(_ data: Data) -> Bool {
+        guard data.count <= 4096, let wire = String(data: data, encoding: .ascii) else { return false }
+        let parts = wire.components(separatedBy: "\r\n\r\n")
+        guard parts.count == 2, parts[1] == "ready\n" else { return false }
+        let headers = parts[0].components(separatedBy: "\r\n")
+        guard headers.first == "HTTP/1.1 200 OK" else { return false }
+        let framing = headers.dropFirst().map { $0.lowercased() }.filter {
+            $0.hasPrefix("content-length") || $0.hasPrefix("transfer-encoding")
+        }
+        return framing == ["content-length: 6"]
+    }
+}
+#endif

@@ -393,7 +393,7 @@ final class LoopbackService: Sendable {
 
     deinit { Darwin.close(descriptor) }
 
-    func serve(banner: Data, expected: Data) async throws {
+    func serve(banner: Data, expected: Data, reply: Data? = nil) async throws {
         let peer = try await withQUICTimeout(.seconds(10)) {
             while true {
                 try Task.checkCancellation()
@@ -411,7 +411,7 @@ final class LoopbackService: Sendable {
               setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0 else {
             throw POSIXError(.EIO)
         }
-        try send(banner, to: peer)
+        if !banner.isEmpty { try send(banner, to: peer) }
         var received = Data()
         var readBuffer = [UInt8](repeating: 0, count: 128)
         while true {
@@ -419,10 +419,12 @@ final class LoopbackService: Sendable {
             guard count >= 0 else { throw POSIXError(.EIO) }
             if count == 0 { break }
             received.append(contentsOf: readBuffer.prefix(count))
+            if reply != nil && received.count == expected.count { break }
             guard received.count <= expected.count else { throw POSIXError(.EBADMSG) }
         }
         guard received == expected else { throw POSIXError(.EBADMSG) }
-        if !expected.isEmpty { try send(received, to: peer) }
+        if let reply { try send(reply, to: peer) }
+        else if !expected.isEmpty { try send(received, to: peer) }
     }
 
     private func send(_ bytes: Data, to peer: Int32) throws {

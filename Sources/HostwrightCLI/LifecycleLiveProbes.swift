@@ -72,7 +72,7 @@ extension LifecycleLiveEffects {
             return await terminalProbeFailure(node: node, context: context, outcome: .unavailable,
                                               diagnostic: "The native probe target could not be bound to its running instance.")
         }
-        let executor: any RuntimeProbeExecuting = native.map { $0 as any RuntimeProbeExecuting } ?? LifecycleProbeExecutor(
+        let defaultExecutor: any RuntimeProbeExecuting = native.map { $0 as any RuntimeProbeExecuting } ?? LifecycleProbeExecutor(
             binding: binding,
             desiredService: desired,
             capabilitySnapshot: capability,
@@ -80,6 +80,16 @@ extension LifecycleLiveEffects {
             networkClient: probeNetworkClient,
             nowMilliseconds: nowMilliseconds
         )
+        #if HOSTWRIGHT_TEST_RUNTIME
+        let executor: any RuntimeProbeExecuting
+        if let recording = adapter as? any RecordingReadinessProviding, desired.probes.readiness?.action.kind == .exec {
+            executor = RecordingReadinessExecutor(runtime: recording, binding: binding, desired: desired)
+        } else {
+            executor = defaultExecutor
+        }
+        #else
+        let executor = defaultExecutor
+        #endif
         let start = probeNodeStartedAtMilliseconds(
             node: node,
             groupID: context.groupID

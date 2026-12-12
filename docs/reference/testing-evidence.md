@@ -56,9 +56,47 @@ declares the container port with a localhost port allocation.
 
 On a T3 recording worker, use the `projectUUID` from the deployment preview
 to add a `probe` entry to the worker's private `stand-in-services.json`. Set
-its port to the probe's declared TCP target port. Restart the recording
-worker to load that entry, then validate the current preview before confirming
-the deployment. Set `measurement_connections` to the number of short
+its port to the probe's declared TCP target port. The file goes directly
+under the worker's private `--node-home`. Use a regular file owned by the
+worker user with mode 0600 and no other links. Replace each example UUID
+with the matching project's UUID from its own preview. Include only the
+services currently under test.
+
+```json
+[
+  {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"probe","port":8094},
+  {"projectUUID":"22222222-2222-4222-8222-222222222222","service":"web","port":8080}
+]
+```
+
+Each port must be unique across the map and at least 1024. The recording
+worker reads up to 64 entries (16 KiB total) at startup. A missing file
+authorizes no destinations. After checking the incoming stream's assignment,
+source, placement, ownership and running instance, the worker can dial only
+`127.0.0.1` at the listed target port. Stop the worker before replacing or
+removing the map. Finish S5 cleanup before restarting a worker that holds
+in-memory secrets. Restart the recording worker to load the entry and
+validate the current preview before confirming the deployment.
+
+For S8 and S10 worker startup, map the assigned web service to port 8080
+under the scenario's project UUID. Start the pinned proof workload on the
+worker VM with its loopback listener before confirming Up. The recording
+worker recognizes only the proof workload's exact Python HTTP readiness
+check. It sends a fixed GET to the approved loopback port and checks the
+status, length and body. It never runs the manifest command on the host.
+This checks the VM stand-in only. Container exec, native rollout and live
+partition recovery still require separate evidence.
+
+For inbound S4 and S14 rehearsals, the worker records the assigned NAT
+network, attachments and ports in its private ledger. It creates no host
+interfaces or DNS listeners. The control node owns the gateway or ingress
+listener. Use automatic addressing, a control anchor with no published
+services, and a worker-side target. The worker refuses outbound service DNS,
+host access and network policy in this mode. A successful recording proves
+neither native container networking nor the S3 outbound path. After Down,
+confirm removal and check the worker ledger for leftover project resources.
+
+Set `measurement_connections` to the number of short
 connections per path (16 below). Start one copy of the probe on the VM, with
 both listeners on the target port. Set `probe_exit_receipt` to a fresh path on
 the VM:

@@ -719,6 +719,7 @@ enum DaemonClusterHeartbeats {
                     let target = request.target
                     let authority = try authorizeSlice(credential.nodeUUID, target.controlRelease, handoff)
                     let collector = ClusterAssignedReadinessCollection(store: store, runtime: execution.environment.runtimeAdapterForProvider,
+                        allowRecordingInventory: execution.environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
                         probe: { try await execution.readiness.sample($0) })
                     let authorize: @Sendable () throws -> Void = {
                         try requireLiveSession()

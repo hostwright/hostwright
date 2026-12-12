@@ -461,10 +461,10 @@ public enum RuntimeInventoryBuilder {
 
     #if HOSTWRIGHT_TEST_RUNTIME
     package static func buildRecordingLedger(
-        machine: RuntimeInventoryMachine, containers: [RuntimeInventoryContainer]
+        machine: RuntimeInventoryMachine, containers: [RuntimeInventoryContainer], networks: [RuntimeInventoryNetwork] = []
     ) throws -> RuntimeInventory {
         try build(
-            machine: machine, containers: containers, images: [], networks: [], volumes: [],
+            machine: machine, containers: containers, images: [], networks: networks, volumes: [],
             redactionPolicy: .default, cancellationCheck: { try Task.checkCancellation() },
             authority: .testRecordingRuntimeLedger
         )

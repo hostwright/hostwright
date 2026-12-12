@@ -67,10 +67,40 @@ extension LifecycleLiveEffects {
             context: context
         )
         let inventory = try await adapter.inventory()
-        let priorFencingToken = await state.binding(
+        var priorFencingToken = await state.binding(
             resourceUUID: node.resourceUUID,
             resourceIdentifier: node.resourceIdentifier
         )?.currentFencingToken
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if inventory.authority == .testRecordingRuntimeLedger, context.plan.command == .remove,
+           environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
+           let scope = context.plan.clusterScope, let placement = node.clusterPlacement, placement.nodeUUID == scope.nodeUUID,
+           let container = inventory.containers.first(where: { $0.name == node.resourceIdentifier }),
+           container.lifecycle == .stopped, let owner = container.ownership, owner.fencingToken != priorFencingToken {
+            // The recording ledger advances its fence on Down. Only the immediately preceding verified
+            // stop of this placement may supply that fence. The coordinator still checks ownership and ports.
+            var matches = 0
+            try store.operationGroups.visitProjectLifecycleHistory(projectID: context.plan.projectID) { group in
+                guard group.fencingToken == owner.fencingToken, group.status == .succeeded, group.checkpoint == "verified",
+                      group.plannedActionType == "down", group.groupIdempotencyKey == group.planHash,
+                      group.lockOwner == nil, group.lockExpiresAt == nil else { return }
+                let down = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+                guard down.command == .down, down.planSHA256 == group.planHash,
+                      down.providerID == context.plan.providerID, down.providerGeneration == context.plan.providerGeneration,
+                      down.projectGeneration == context.plan.projectGeneration,
+                      down.projectResourceUUID == context.plan.projectResourceUUID, down.manifestSHA256 == context.plan.manifestSHA256,
+                      let prior = down.clusterScope, prior.down != nil, prior.nodeUUID == scope.nodeUUID,
+                      prior.assignmentGeneration == scope.assignmentGeneration - 1, prior.placementMapSHA256 == scope.placementMapSHA256,
+                      prior.fencingToken.uuidString.lowercased() == owner.fencingToken,
+                      prior.operationUUID.uuidString.lowercased() == group.operationID,
+                      down.nodes.contains(where: { $0.action == .stop && $0.clusterPlacement == placement &&
+                          $0.resourceUUID == node.resourceUUID && $0.resourceGeneration == node.resourceGeneration &&
+                          $0.resourceIdentifier == node.resourceIdentifier }) else { return }
+                matches += 1
+            }
+            if matches == 1 { priorFencingToken = owner.fencingToken }
+        }
+        #endif
         _ = try NetworkPortLifecycleCoordinator.beginRelease(
             node: node,
             plan: context.plan,

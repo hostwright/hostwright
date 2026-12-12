@@ -19,6 +19,8 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         let instance: String?
         let image: String
         let mounts: [RuntimeInventoryMount]?
+        let networks: [RuntimeInventoryNetworkAttachment]?
+        let ports: [RuntimeInventoryPort]?
         var lifecycle: RuntimeInventoryLifecycleState
         var ownership: RuntimeInventoryOwnershipEvidence?
         var runtimeInstanceUUID: UUID?
@@ -31,6 +33,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     private struct State: Codable {
         var resources: [String: Resource] = [:]
         var actions: [Action] = []
+        var networks: [String: RuntimeInventoryNetwork]?
     }
 
     static let providerID = RuntimeProviderID(rawValue: "hostwright-test-recording-v1")
@@ -38,10 +41,12 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     static let stateFile = "recording-runtime.json"
     private static let maximumStateBytes = 8 * 1_024 * 1_024
     private static let runtimeCapabilities: [RuntimeCapability] = [.readOnlyObservation, .lifecycleMutation, .logStreaming]
+    nonisolated let serviceMap: RecordingServiceMap
     private let homeDirectory: URL
     private let bindingID: RuntimeProviderID
 
-    init(homeDirectory: URL, useLifecycleBinding: Bool = false) {
+    init(homeDirectory: URL, useLifecycleBinding: Bool = false, serviceMap: RecordingServiceMap = .init()) {
+        self.serviceMap = serviceMap
         self.homeDirectory = homeDirectory
         // The isolated daemon uses the same stable storage binding as the lifecycle adapter fixtures.
         self.bindingID = useLifecycleBinding ? Self.lifecycleBinding : Self.providerID
@@ -96,7 +101,8 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     }
 
     func inventory() async throws -> RuntimeInventory {
-        let containers = try load().resources.map { identifier, resource in
+        let state = try load()
+        let containers = try state.resources.map { identifier, resource in
             let labels: [RuntimeInventoryLabel]
             if let owner = resource.ownership {
                 let context = RuntimeMutationContext(
@@ -128,9 +134,9 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 labels: labels,
                 ownership: resource.ownership,
                 initConfiguration: RuntimeInventoryInitConfiguration(executable: "rehearsal", arguments: [], environment: []),
-                ports: [],
+                ports: resource.ports ?? [],
                 mounts: resource.mounts ?? [],
-                networks: [],
+                networks: resource.networks ?? [],
                 services: []
             )
         }
@@ -142,7 +148,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 runtimeVersion: "1.1.0",
                 services: [RuntimeInventoryService(identifier: "recording-runtime", state: .running, required: true)]
             ),
-            containers: containers
+            containers: containers, networks: (state.networks ?? [:]).values.sorted { $0.runtimeID < $1.runtimeID }
         )
     }
 
@@ -155,6 +161,11 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 image: resource.image,
                 lifecycleState: RuntimeLifecycleState(rawValue: resource.lifecycle.rawValue) ?? .unknown,
                 healthState: .notConfigured,
+                ports: (resource.ports ?? []).map {
+                    RuntimePortMapping(hostPort: $0.hostPort, containerPort: $0.containerPort,
+                        protocolName: $0.protocolName == .tcp ? .tcp : .udp, bindAddress: $0.hostAddress)
+                },
+                networks: (resource.networks ?? []).map { RuntimeNetworkAttachment(name: $0.networkID) },
                 mounts: (resource.mounts ?? []).map {
                     RuntimeMountReference(source: $0.source, target: $0.target,
                         kind: RuntimeMountKind(rawValue: $0.kind.rawValue) ?? .bind,
@@ -273,6 +284,15 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 throw RuntimeAdapterError.mutationUnavailableByPolicy("The recorded instance does not match the exact stop witness.")
             }
         }
+        if let desired = action.desiredService, action.kind == .create || action.kind == .update {
+            for attachment in desired.networks {
+                guard let owner = state.networks?[attachment.networkRuntimeIdentifier]?.ownership,
+                      owner.resourceUUID == attachment.networkResourceUUID,
+                      owner.projectUUID == context?.projectResourceUUID, owner.providerID == bindingID,
+                      owner.providerGeneration == context?.providerGeneration,
+                      owner.projectGeneration == context?.projectGeneration else { throw networkRefusal }
+            }
+        }
         switch action.kind {
         case .create:
             guard previous == nil else { return event }
@@ -345,6 +365,13 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
             instance: action.identity.instanceName,
             image: desired.image,
             mounts: mounts,
+            networks: desired.networks.map {
+                RuntimeInventoryNetworkAttachment(networkID: $0.networkRuntimeIdentifier, addresses: [])
+            },
+            ports: desired.ports.map {
+                RuntimeInventoryPort(hostAddress: $0.bindAddress, hostPort: $0.hostPort, containerPort: $0.containerPort,
+                    protocolName: $0.protocolName == .tcp ? .tcp : .udp)
+            },
             lifecycle: lifecycle,
             ownership: ownership,
             runtimeInstanceUUID: instance
@@ -382,6 +409,149 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
             throw DaemonError.invalidConfiguration("The recording runtime state size limit was reached.")
         }
         try data.write(to: stateURL, options: .atomic)
+    }
+}
+
+extension HostwrightTestRecordingRuntime: RuntimeNetworkProvider {
+    private var networkRefusal: RuntimeAdapterError {
+        .mutationUnavailableByPolicy("Recording network identity, ownership or capability does not match.")
+    }
+
+    func networkCapabilities() async throws -> RuntimeNetworkProviderCapabilities {
+        guard bindingID == Self.lifecycleBinding else { throw networkRefusal }
+        return RuntimeNetworkProviderCapabilities(providerID: bindingID,
+            operations: RuntimeNetworkProviderCapabilities.appleContainerCLI.operations,
+            modes: [.nat], ipv4AddressModes: [.automatic], ipv6AddressModes: [.automatic],
+            attachmentTiming: .containerCreateOnly, hostAccess: .unavailable, networkPolicy: .unavailable)
+    }
+
+    func networkInspect(_ request: RuntimeNetworkInspectRequest) async throws -> RuntimeNetworkOperationResult {
+        let identity = request.identity
+        let network = try load().networks?[identity.runtimeIdentifier]
+        guard bindingID == Self.lifecycleBinding, network == nil || (network?.ownership?.resourceUUID == identity.resourceUUID &&
+            network?.ownership?.projectUUID == identity.projectUUID) else { throw networkRefusal }
+        return RuntimeNetworkOperationResult(providerID: bindingID, operation: .inspect,
+            networkRuntimeIdentifier: identity.runtimeIdentifier, networkResourceUUID: identity.resourceUUID,
+            state: network == nil ? .missing : .present, verified: true, observedNetwork: network)
+    }
+
+    func networkCreate(_ request: RuntimeNetworkCreateRequest, context: RuntimeMutationContext) async throws -> RuntimeNetworkOperationResult {
+        let identity = request.identity
+        let name = identity.runtimeIdentifier
+        guard bindingID == Self.lifecycleBinding, context.providerID == bindingID,
+              context.capabilitySHA256 == snapshot.canonicalSHA256, request.mode == .nat,
+              request.ipv4 == .automatic, request.ipv6 == .automatic else { throw networkRefusal }
+        let labels = try RuntimeNetworkOwnership.labels(for: identity, context: context, userLabels: request.labels)
+        let owner = RuntimeInventoryOwnershipEvidence(resourceUUID: context.resourceUUID, projectUUID: context.projectResourceUUID,
+            resourceGeneration: context.resourceGeneration, projectGeneration: context.projectGeneration,
+            providerID: context.providerID, providerGeneration: context.providerGeneration, fencingToken: context.fencingToken)
+        var state = try load()
+        var networks = state.networks ?? [:]
+        let addresses: [String]
+        if let existing = networks[name] {
+            addresses = existing.addresses
+        } else {
+            // These subnets exist only in the private rehearsal ledger. No host routes are installed.
+            let used = Set(networks.values.flatMap(\.addresses))
+            guard let slot = (1...254).first(where: { !used.contains("192.168.\($0).0/24") }) else { throw networkRefusal }
+            addresses = ["192.168.\(slot).0/24", "192.168.\(slot).1", "fd88:\(slot)::/64", "fd88:\(slot)::1"]
+        }
+        let network = RuntimeInventoryNetwork(runtimeID: name, name: name, kind: request.mode.rawValue,
+            addresses: addresses, labels: labels.sorted { $0.key < $1.key }.map {
+                RuntimeInventoryLabel(key: $0.key, value: $0.value)
+            }, ownership: owner)
+        if let old = networks[name] {
+            guard old == network else { throw networkRefusal }
+        } else {
+            guard !networks.values.contains(where: { $0.ownership?.resourceUUID == identity.resourceUUID }) else { throw networkRefusal }
+            networks[name] = network
+            state.networks = networks
+            try RuntimeActivationAuthority.validate()
+            try save(state)
+        }
+        return RuntimeNetworkOperationResult(providerID: bindingID, operation: .create, networkRuntimeIdentifier: name,
+            networkResourceUUID: identity.resourceUUID, state: .present, verified: true, observedNetwork: network)
+    }
+
+    func networkDelete(_ request: RuntimeNetworkDeleteRequest, context: RuntimeMutationContext) async throws -> RuntimeNetworkOperationResult {
+        let identity = request.identity
+        let name = identity.runtimeIdentifier
+        var state = try load()
+        guard bindingID == Self.lifecycleBinding, context.providerID == bindingID,
+              context.capabilitySHA256 == snapshot.canonicalSHA256, context.validationIssue == nil,
+              context.resourceUUID == identity.resourceUUID, context.projectResourceUUID == identity.projectUUID,
+              !state.resources.values.contains(where: { $0.networks?.contains(where: { $0.networkID == name }) == true }),
+              let owner = request.expectedOwnership, owner == state.networks?[name]?.ownership,
+              owner.resourceUUID == context.resourceUUID, owner.projectUUID == context.projectResourceUUID,
+              owner.providerID == bindingID, owner.providerGeneration == context.providerGeneration,
+              owner.projectGeneration == context.projectGeneration, owner.resourceGeneration == context.resourceGeneration - 1
+        else { throw networkRefusal }
+        try RuntimeActivationAuthority.validate()
+        state.networks?[name] = nil
+        try save(state)
+        return RuntimeNetworkOperationResult(providerID: bindingID, operation: .delete, networkRuntimeIdentifier: name,
+            networkResourceUUID: identity.resourceUUID, state: .missing, verified: true)
+    }
+
+    func networkAttach(_ request: RuntimeNetworkAttachmentRequest, context: RuntimeMutationContext) async throws -> RuntimeNetworkOperationResult {
+        throw networkRefusal
+    }
+
+    func networkDetach(_ request: RuntimeNetworkAttachmentRequest, context: RuntimeMutationContext) async throws -> RuntimeNetworkOperationResult {
+        throw networkRefusal
+    }
+}
+#endif
+
+#if HOSTWRIGHT_TEST_RUNTIME
+import HostwrightCLI
+
+extension HostwrightTestRecordingRuntime: RecordingReadinessProviding {
+    nonisolated func approvesReadiness(_ desired: DesiredRuntimeService, projectUUID: String) -> Bool {
+        approvedPort(desired, projectUUID: projectUUID) != nil
+    }
+
+    private nonisolated func approvedPort(_ desired: DesiredRuntimeService, projectUUID: String) -> UInt16? {
+        guard let project = UUID(uuidString: projectUUID),
+              desired.entrypoint == ["python3", "-B", "/opt/hostwright-proof/cluster-proof-workload.py"],
+              let value = desired.command.last, let port = UInt16(value),
+              desired.command == ["--bind", "0.0.0.0", "--port", String(port)],
+              desired.probes.startup == nil, desired.probes.liveness == nil,
+              case .exec(let action) = desired.probes.readiness?.action,
+              action.command == ["python3", "-B", "-c",
+                "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:\(port)/readyz', timeout=2).read() == b'ready\\n'"],
+              (try? serviceMap.require(project: project, service: desired.logicalServiceName, port: port)) != nil else {
+            return nil
+        }
+        return port
+    }
+
+    func checkReadiness(
+        _ request: RuntimeProbeExecutionRequest, desired: DesiredRuntimeService, owner: RuntimeInventoryOwnershipEvidence
+    ) async -> RuntimeProbeAttemptResult {
+        func result(_ outcome: RuntimeProbeAttemptOutcome) -> RuntimeProbeAttemptResult {
+            .init(outcome: outcome, completedAtMilliseconds: Int64(Date().timeIntervalSince1970 * 1000),
+                  diagnosticRedacted: "Recording worker loopback readiness check.")
+        }
+        func instance() throws -> UUID? {
+            guard let resource = try load().resources[request.resourceIdentifier],
+                  resource.identity == desired.identity, resource.lifecycle == .running,
+                  resource.ownership == owner, resource.image == desired.image else { return nil }
+            return resource.runtimeInstanceUUID
+        }
+        guard request.kind == .readiness, request.timeoutSeconds > 0,
+              request.action == desired.probes.readiness?.action, owner.providerID == bindingID,
+              let port = approvedPort(desired, projectUUID: owner.projectUUID),
+              let original = try? instance() else { return result(.unavailable) }
+        do {
+            let ready = try await DaemonClusterServiceSocket.checkRecordingReadiness(
+                port: port, timeout: .seconds(min(2, request.timeoutSeconds)))
+            try Task.checkCancellation()
+            guard try instance() == original else { return result(.unavailable) }
+            return result(ready ? .succeeded : .failed)
+        } catch {
+            return result(Task.isCancelled ? .cancelled : .failed)
+        }
     }
 }
 #endif

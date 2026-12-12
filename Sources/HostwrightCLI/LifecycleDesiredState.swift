@@ -358,17 +358,16 @@ func lifecyclePreflightDesiredExecution(
         store: store,
         manifest: manifest
     )
-    let probeCapabilities = lifecycleProbeCapabilities(for: capability)
+    let providerProbes = lifecycleProbeCapabilities(for: capability)
     let interactiveCapabilities = RuntimeInteractiveCapabilityContract(
         snapshot: capability
     )
-    for service in preparation.desiredState.services.sorted(by: {
-        $0.identity.displayName < $1.identity.displayName
-    }) {
+    for service in preparation.desiredState.services.sorted(by: { $0.identity.displayName < $1.identity.displayName }) {
         try RuntimeProbeValidator.validate(
             service.probes,
             declaredPorts: service.ports,
-            capabilities: probeCapabilities
+            capabilities: providerProbes.forService(service, in: preparation.desiredState, adapter: adapter,
+                                                   projectUUID: compiled.plan.projectResourceUUID)
         )
         let hooks = [service.hooks.postStart, service.hooks.preStop].compactMap {
             $0

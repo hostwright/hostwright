@@ -44,6 +44,13 @@ package struct ClusterAssignedReadinessCollection: Sendable {
     let store: SQLiteStateStore
     let runtime: @Sendable (RuntimeProviderID) throws -> any RuntimeAdapter
     private let allowRecordingInventory: Bool
+
+    #if HOSTWRIGHT_TEST_RUNTIME
+    package func recordingServiceAdapter() throws -> any RuntimeAdapter {
+        guard allowRecordingInventory else { throw RuntimeInventoryError.invalidAuthority }
+        return try runtime(.appleContainerCLI)
+    }
+    #endif
     private let probe: @Sendable (ClusterAssignedReadinessProbeContext) async throws -> Bool
 
     package init(

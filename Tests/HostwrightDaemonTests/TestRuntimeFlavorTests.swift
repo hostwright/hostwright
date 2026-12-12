@@ -5,6 +5,8 @@ import XCTest
 #if HOSTWRIGHT_TEST_RUNTIME
 import CryptoKit
 import HostwrightCLI
+import HostwrightControlPlane
+import HostwrightScheduler
 import HostwrightCore
 import HostwrightDaemonCore
 import HostwrightCluster
@@ -22,6 +24,376 @@ final class TestRuntimeFlavorTests: XCTestCase {
     }
 
     #if HOSTWRIGHT_TEST_RUNTIME
+    func testFlaggedWorkerRelaysAnAuthorizedStandInThroughTheEnrolledLink() async throws {
+        let home = try makeNodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let endpoint = try LoopbackService()
+        let project = UUID()
+        let declared = RecordingServiceMap.Entry(projectUUID: project, service: "api", port: endpoint.port)
+        let map = home.appendingPathComponent("stand-in-services.json")
+        let arguments = try nodeArguments(home, iterations: 1) + [
+            "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
+            "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32",
+        ]
+        let unapproved = try HostwrightTestRuntimeCommand.node(arguments: arguments)
+        try JSONEncoder().encode([declared]).write(to: map)
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: map.path)
+        let node = try HostwrightTestRuntimeCommand.node(arguments: arguments)
+
+        let store = SQLiteStateStore(configuration: node.configuration.stateStoreConfiguration)
+        let controllerStore = SQLiteStateStore(path: home.appendingPathComponent("controller.sqlite").path)
+        try store.migrate()
+        try controllerStore.migrate()
+        let link = try MeasuredWorkerLink(controlStore: controllerStore)
+        let control = link.authority.controlNodeUUID
+        let cluster = link.authority.clusterUUID
+        let worker = link.workerID
+        try store.withValidatedConnection {
+            try $0.run("""
+                INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                  certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, 1, 1)
+                """, bindings: [cluster, worker, control].map { .text($0.uuidString.lowercased()) }
+                    + [.text(link.authority.authoritySHA256)])
+        }
+        let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control,
+            caSHA256: link.authority.authoritySHA256, certificateGeneration: 1, membershipEpoch: 1,
+            controlRelease: HostwrightIdentity.version, expiresAt: Date().addingTimeInterval(60))
+        let resource = try await RecordedWorkerResetFixture.startService("api", project: project, runtime: node.runtime)
+        let operation = try XCTUnwrap(UUID(uuidString: resource.operationID))
+        let fence = try XCTUnwrap(UUID(uuidString: resource.fencingToken))
+        let placed = ClusterReplicaPlacement(serviceName: "api", replicaIndex: 0, nodeUUID: worker, epoch: 1)
+        let placement = try XCTUnwrap(UUID(uuidString: placed.placementID(projectUUID: project)))
+        let placements = ClusterPlacementMap(projectUUID: project, replicas: [
+            placed, .init(serviceName: "client", replicaIndex: 0, nodeUUID: control, epoch: 1),
+        ])
+        let manifest = try ManifestValidator.validated("""
+            version: 3
+            project: rehearsal
+            services:
+              api:
+                image: registry.invalid/api@sha256:\(String(repeating: "a", count: 64))
+                ports: [{target: \(endpoint.port), protocol: tcp}]
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
+              client:
+                image: registry.invalid/client@sha256:\(String(repeating: "a", count: 64))
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
+            """)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: ManifestCanonicalEncoder.encode(manifest),
+            canonicalPlacementMapJSON: String(decoding: encoder.encode(placements), as: UTF8.self))
+        let scope = ClusterLifecyclePlanScope(nodeUUID: worker, assignmentGeneration: 1, placementMapSHA256: inputs.placementMapSHA256,
+            fencingToken: fence, operationUUID: operation, remoteGates: [])
+        let plan = try LifecyclePlan(command: .up, projectID: "project-rehearsal", projectName: "rehearsal",
+            projectResourceUUID: project.uuidString.lowercased(), projectGeneration: 1, providerID: .appleContainerCLI,
+            providerGeneration: 1, manifestSHA256: inputs.manifestSHA256, observationSHA256: String(repeating: "a", count: 64),
+            capabilitySHA256: resource.capabilitySHA256, nodes: [], clusterScope: scope)
+        let binding = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: fence, inputs: inputs).confirmed(nodePlanSHA256: plan.planSHA256)
+        let now = ISO8601DateFormatter().string(from: Date())
+        try store.withValidatedConnection {
+            try $0.run("""
+                INSERT INTO projects (id, name, manifest_hash, created_at, updated_at)
+                VALUES ('project-rehearsal', 'rehearsal', ?, ?, ?)
+                """, bindings: [.text(inputs.manifestSHA256), .text(now), .text(now)])
+        }
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        let intent = try LifecycleSagaExecutor.acceptedWorkerIntent(plan)
+        XCTAssertEqual(try journal.accept(binding, inputs: inputs, operationUUID: operation, authority: authority, intent: intent),
+                       .accepted)
+        _ = try store.operationGroups.resumeInterrupted(groupID: intent.id, expectedFencingToken: intent.fencingToken,
+            lockOwner: "stand-in-fixture", lockExpiresAt: ISO8601DateFormatter().string(from: Date().addingTimeInterval(60)), updatedAt: now)
+        try store.operationGroups.finish(groupID: intent.id, status: .succeeded, checkpoint: "verified",
+            manualRecoveryHintRedacted: "", updatedAt: now, metadataJSONRedacted: "{}")
+        let identity = RuntimeServiceIdentity(projectName: "rehearsal", serviceName: "api")
+        try store.ownership.upsert(OwnershipRecord(id: "stand-in-api", resourceIdentifier: identity.managedResourceIdentifier,
+            resourceType: "container", projectID: "project-rehearsal", serviceName: "api", runtimeAdapter: resource.providerID.rawValue,
+            createdAt: now, observedAt: now, cleanupEligible: true, metadataJSONRedacted: "{}",
+            identityVersion: RuntimeManagedResourceIdentity.currentVersion, resourceUUID: resource.resourceUUID,
+            projectResourceUUID: resource.projectResourceUUID, fencingToken: resource.fencingToken,
+            clusterPlacement: try ClusterOwnershipPlacement(nodeUUID: worker, placementID: placement, epoch: 1)))
+        let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker, placementID: placement,
+            placementEpoch: 1, assignmentGeneration: 1)
+        let request = try ClusterWorkerServiceStreamRequest(sourceNodeUUID: control,
+            target: .init(targetNodeUUID: worker, operationUUID: operation, binding: binding, targets: [target]),
+            serviceName: "api", port: endpoint.port)
+        let collector = ClusterAssignedReadinessCollection(store: store, runtime: node.environment.runtimeAdapterForProvider,
+            allowRecordingInventory: true)
+        let denied = ClusterAssignedReadinessCollection(store: store, runtime: unapproved.environment.runtimeAdapterForProvider,
+            allowRecordingInventory: true)
+        do {
+            _ = try await DaemonClusterWorkerService.open(request, store: store, authority: authority, collector: denied,
+                                                          requireLiveSession: {})
+            XCTFail("A worker started without approval must refuse the loopback route.")
+        } catch let error as ClusterEnrolledLinkError {
+            XCTAssertEqual(error, .unauthorizedPeer)
+        }
+        let wrongSource = try ClusterWorkerServiceStreamRequest(sourceNodeUUID: UUID(), target: request.target,
+            serviceName: "api", port: endpoint.port)
+        do {
+            _ = try await DaemonClusterWorkerService.open(wrongSource, store: store, authority: authority,
+                collector: collector, requireLiveSession: {})
+            XCTFail("Local approval must not override the source placement.")
+        } catch ClusterAssignmentStateError.invalidAuthority {}
+        let banner = Data([0xff, 0x00])
+        let payload = Data([0x00, 0x4a, 0xff])
+        let serving = Task { try await endpoint.serve(banner: banner, expected: payload) }
+        defer { serving.cancel() }
+        try await link.withSession(workerStore: store, serviceStream: { request, _, requireLive in
+            return try await DaemonClusterWorkerService.open(request, store: store, authority: authority,
+                collector: collector, requireLiveSession: requireLive)
+        }) { session, timeout in
+            let stream = try await session.openServiceStream(request, timeout: timeout, authorize: {})
+            defer { stream.cancel() }
+            let greeting = try await stream.receive(minimumBytes: banner.count, maximumBytes: banner.count)
+            XCTAssertEqual(greeting, banner)
+            try await stream.send(payload)
+            try await stream.finishSending()
+            let echoed = try await stream.receive(minimumBytes: payload.count, maximumBytes: payload.count)
+            XCTAssertEqual(echoed, payload)
+        }
+        try await serving.value
+    }
+
+    func testRecordingWorkerReplaysAndRemovesInboundServiceNetwork() async throws {
+        try await exerciseRecordingNetwork(remoteEndpoint: false)
+    }
+
+    func testRecordingWorkerRefusesOutboundDNSBeforeCreatingNetwork() async throws {
+        try await exerciseRecordingNetwork(remoteEndpoint: true)
+    }
+
+    func testRecordingWorkerDoesNotReleasePortsForAnUnrelatedStoppedFence() async throws {
+        try await exerciseRecordingNetwork(remoteEndpoint: false, replaceFence: true)
+    }
+
+    func testRecordingReadinessRequiresTheApprovedWorkloadAndARealReply() async throws {
+        let server = try LoopbackService()
+        let request = "GET /readyz HTTP/1.1\r\nHost: 127.0.0.1:\(server.port)\r\nConnection: close\r\n\r\n"
+        let reply = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nready\n"
+        async let served: Void = server.serve(banner: Data(), expected: Data(request.utf8), reply: Data(reply.utf8))
+        try await exerciseRecordingNetwork(remoteEndpoint: false, probePort: server.port)
+        try await served
+    }
+
+    func testRecordingReadinessRejectsForeignProjectsAndAlteredExecBeforeMutation() async throws {
+        try await exerciseRecordingNetwork(remoteEndpoint: false, probePort: 8080, foreign: true)
+        try await exerciseRecordingNetwork(remoteEndpoint: false, probePort: 8080, altered: true)
+    }
+
+    func testRecordingReadinessRejectsRedirectsAmbiguousLengthsAndWrongBodies() {
+        let message = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nready\n"
+        for replacement in ["302 Found", "503 Unavailable"] {
+            XCTAssertFalse(DaemonClusterServiceSocket.isRecordingReady(Data(message.replacingOccurrences(
+                of: "200 OK", with: replacement).utf8)))
+        }
+        for field in ["Content-Length: 7", "Content-Length: 6\r\nContent-Length: 6",
+                      "Content-Length: 6\r\nTransfer-Encoding: chunked"] {
+            XCTAssertFalse(DaemonClusterServiceSocket.isRecordingReady(Data(message.replacingOccurrences(
+                of: "Content-Length: 6", with: field).utf8)))
+        }
+        XCTAssertFalse(DaemonClusterServiceSocket.isRecordingReady(Data((message + "extra").utf8)))
+    }
+
+    private func exerciseRecordingNetwork(
+        remoteEndpoint: Bool, replaceFence: Bool = false, probePort: UInt16? = nil, foreign: Bool = false, altered: Bool = false
+    ) async throws {
+        let home = try makeNodeHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let project = UUID()
+        var checks = ""
+        if let port = probePort {
+            let services = home.appendingPathComponent(RecordingServiceMap.filename)
+            let entry = RecordingServiceMap.Entry(projectUUID: foreign ? UUID() : project, service: "web", port: port)
+            try JSONEncoder().encode([entry]).write(to: services)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: services.path)
+            let suffix = altered ? "; print(1)" : ""
+            checks = """
+
+                entrypoint: ["python3", "-B", "/opt/hostwright-proof/cluster-proof-workload.py"]
+                command: ["--bind", "0.0.0.0", "--port", "\(port)"]
+                probes:
+                  readiness:
+                    exec: ["python3", "-B", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:\(port)/readyz', timeout=2).read() == b'ready\\\\n'\(suffix)"]
+                    timeout: 7s
+                    interval: 10s
+            """
+        }
+        let node = try HostwrightTestRuntimeCommand.node(arguments: nodeArguments(home, iterations: 1) + [
+            "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
+            "--cluster-bind-port", "8443", "--cluster-allow-peer", "127.0.0.1/32",
+        ])
+        let store = SQLiteStateStore(configuration: node.configuration.stateStoreConfiguration)
+        try store.migrate()
+        let worker = UUID()
+        let control = UUID()
+        let cluster = UUID()
+        let operation = UUID()
+        let authoritySHA256 = String(repeating: "c", count: 64)
+        try store.withValidatedConnection {
+            try $0.run("""
+                INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
+                    certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, 1, 1)
+                """, bindings: [cluster, worker, control].map { .text($0.uuidString.lowercased()) } + [.text(authoritySHA256)])
+        }
+        let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control,
+            caSHA256: authoritySHA256, certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
+            expiresAt: Date().addingTimeInterval(60))
+        let image = "registry.invalid/web@sha256:" + String(repeating: "a", count: 64)
+        let extraPort = remoteEndpoint ? "\n    ports: [{target: 8081, protocol: tcp}]" : ""
+        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+            version: 3
+            project: network-rehearsal
+            networks: {proof: {}}
+            ingress:
+              proof:
+                port: 18080
+                routes:
+                  - {hostname: proof.example, targetService: web, targetPort: 8080}
+            services:
+              control-anchor:
+                image: \(image)
+                networks: [proof]
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}\(extraPort)
+              web:
+                image: \(image)
+                networks: [proof]
+                ports: [{target: 8080, protocol: tcp}]\(checks)
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
+            """))
+        func metadata(_ id: UUID, _ name: String) throws -> ClusterPlacementMap.NodeMetadata {
+            .init(try NodePlacementSnapshot(nodeID: id, capacity: ResourceVector(["cpu": 2]), allocation: .zero,
+                architecture: "arm64", runtime: "linux-vm", provider: "apple-container-cli", labels: ["hostwright.io/node": name]))
+        }
+        let placements = try ClusterPlacementMap(projectUUID: project, replicas: [
+            .init(serviceName: "control-anchor", replicaIndex: 0, nodeUUID: control, epoch: 1),
+            .init(serviceName: "web", replicaIndex: 0, nodeUUID: worker, epoch: 1),
+        ], nodeMetadata: [metadata(control, "control"), metadata(worker, "proof-worker")])
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
+            canonicalPlacementMapJSON: String(decoding: encoder.encode(placements), as: UTF8.self))
+        let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
+            fencingToken: UUID(), inputs: inputs)
+        let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: worker, operationUUID: operation, offer: offer,
+                command: .up, timeoutSeconds: 20, parallelism: 1, assignmentGenerations: [worker: 1, control: 1])
+        let preview = LifecycleCLIOptions(command: .up, stateDatabasePath: store.path, dryRun: true,
+                                          timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+        let plan = try ClusterWorkerLifecyclePlanning(environment: node.environment).preview(options: preview, offer: offer,
+            operationUUID: operation, assignmentGenerations: request.assignmentGenerations, authority: authority)
+        XCTAssertTrue(plan.nodes.contains { $0.action == .create })
+        let subject = "mixed-recording-operator"
+        let peer = CodeIdentity(teamIdentifier: "TESTTEAM01", signingIdentifier: "hostwright-mixed-recording",
+            codeDirectoryHash: String(repeating: "a", count: 40), validationMode: .installedRequirement)
+        let timestamp = ISO8601DateFormatter().string(from: Date())
+        try store.controlIdentities.bootstrap(.init(subjectID: subject, userID: 501, codeIdentity: peer,
+            declaredBySubjectID: subject, declaredAt: timestamp, updatedAt: timestamp))
+        try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subject, timestamp: timestamp)
+        let run = LifecycleCLIOptions(command: .up, stateDatabasePath: store.path, confirmationPlanSHA256: plan.planSHA256,
+            dryRun: false, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+        let executor = DaemonWorkerLifecycleExecution(store: store, environment: node.environment)
+        if foreign || altered {
+            do {
+                _ = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
+                    requireLiveSession: {})
+                XCTFail("A foreign map or altered check must fail before provisioning.")
+            } catch RuntimeProbeValidationError.capabilityUnavailable {
+                let inventory = try await node.runtime.inventory()
+                XCTAssertTrue(inventory.containers.isEmpty && inventory.networks.isEmpty)
+            }
+            return
+        }
+        if remoteEndpoint {
+            do {
+                _ = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
+                    requireLiveSession: {})
+                XCTFail("A recording worker cannot provide an outbound DNS gateway.")
+            } catch RuntimeAdapterError.mutationUnavailableByPolicy(let message) {
+                XCTAssertTrue(message.contains("outbound DNS gateway"))
+            }
+            let untouched = try await node.runtime.inventory()
+            XCTAssertTrue(untouched.networks.isEmpty)
+            XCTAssertTrue(untouched.containers.isEmpty)
+            XCTAssertTrue(try store.networks.listNetworks(projectUUID: project.uuidString.lowercased()).isEmpty)
+            return
+        }
+        let result = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
+            requireLiveSession: {})
+        XCTAssertEqual(result.status, .succeeded)
+        let inventory = try await node.runtime.inventory()
+        XCTAssertEqual(inventory.networks.count, 1)
+        let network = try XCTUnwrap(inventory.networks.first)
+        XCTAssertEqual(inventory.containers.count, 1)
+        let container = try XCTUnwrap(inventory.containers.first)
+        XCTAssertEqual(container.networks.map(\.networkID), [network.runtimeID])
+        XCTAssertEqual(network.ownership?.projectUUID, project.uuidString.lowercased())
+        let replay = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
+            requireLiveSession: {})
+        XCTAssertTrue([.succeeded, .alreadySucceeded].contains(replay.status))
+        let reopened = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
+        let persisted = try await reopened.inventory()
+        XCTAssertEqual(persisted.networks, inventory.networks)
+        XCTAssertEqual(persisted.containers, inventory.containers)
+
+        func options(_ command: LifecycleCommandKind, _ confirmation: String? = nil) -> LifecycleCLIOptions {
+            .init(command: command, stateDatabasePath: store.path, confirmationPlanSHA256: confirmation, dryRun: confirmation == nil,
+                timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
+        }
+        let planner = ClusterWorkerLifecyclePlanning(environment: node.environment)
+        let up = try offer.confirmed(nodePlanSHA256: plan.planSHA256)
+        let schedule = try ClusterReplicaActionGraph(manifest: ManifestValidator.validated(manifest),
+            placements: placements, controlNodeUUID: control).downReplicaSchedule().sha256()
+        let down = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 2,
+            fencingToken: UUID(), inputs: inputs)
+        let downID = UUID()
+        let generations: [UUID: Int64] = [worker: 2, control: 2]
+        let stopPlan = try planner.previewDown(options: options(.down), offer: down, operationUUID: downID,
+            assignmentGenerations: generations, predecessor: up, previousOperation: operation,
+            scheduleSHA256: schedule, authority: authority)
+        let stopRequest = try ClusterWorkerPlanSliceRequest(targetNodeUUID: worker, operationUUID: downID, offer: down,
+            command: .down, timeoutSeconds: 20, parallelism: 1, assignmentGenerations: generations,
+            down: .init(predecessor: up, previousOperationUUID: operation, scheduleSHA256: schedule, wave: 0))
+        let stopped = try await executor.execute(stopRequest, confirmation: stopPlan.planSHA256,
+            options: options(.down, stopPlan.planSHA256), authority: authority, requireLiveSession: {})
+        XCTAssertEqual(stopped.status, .succeeded)
+        let stoppedBinding = try down.confirmed(nodePlanSHA256: stopPlan.planSHA256)
+        let removeID = UUID()
+        let removal = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 3,
+            fencingToken: UUID(), inputs: inputs)
+        let next: [UUID: Int64] = [worker: 3, control: 3]
+        if replaceFence {
+            let path = home.appendingPathComponent(HostwrightTestRecordingRuntime.stateFile)
+            let ledger = try String(contentsOf: path, encoding: .utf8)
+            let changed = ledger.replacingOccurrences(of: down.fencingToken.uuidString.lowercased(),
+                with: UUID().uuidString.lowercased())
+            XCTAssertNotEqual(changed, ledger)
+            try changed.write(to: path, atomically: true, encoding: .utf8)
+        }
+        let removePlan = try planner.previewRemoval(options: options(.rm), offer: removal, operationUUID: removeID,
+            assignmentGenerations: next, down: stoppedBinding, downOperation: downID, authority: authority)
+        let removeRequest = try ClusterWorkerPlanSliceRequest(targetNodeUUID: worker, operationUUID: removeID, offer: removal,
+            command: .remove, timeoutSeconds: 20, parallelism: 1, assignmentGenerations: next,
+            removal: .init(predecessor: stoppedBinding, previousOperationUUID: downID))
+        let removed = try await executor.execute(removeRequest, confirmation: removePlan.planSHA256,
+            options: options(.rm, removePlan.planSHA256), authority: authority, requireLiveSession: {})
+        if replaceFence {
+            XCTAssertEqual(removed.status, .safeHold)
+            let retained = try await reopened.inventory()
+            XCTAssertEqual(retained.networks, inventory.networks)
+            XCTAssertEqual(retained.containers.first?.lifecycle, .stopped)
+            XCTAssertFalse(try store.networkPorts.loadProject(projectUUID: project.uuidString.lowercased()).isEmpty)
+            return
+        }
+        XCTAssertEqual(removed.status, .succeeded)
+        let retry = try await executor.execute(removeRequest, confirmation: removePlan.planSHA256,
+            options: options(.rm, removePlan.planSHA256), authority: authority, requireLiveSession: {})
+        XCTAssertEqual(retry.status, .alreadySucceeded)
+        let empty = try await reopened.inventory()
+        XCTAssertTrue(empty.networks.isEmpty)
+        XCTAssertTrue(empty.containers.isEmpty)
+        XCTAssertTrue(try store.networks.listNetworks(projectUUID: project.uuidString.lowercased()).isEmpty)
+    }
+
     func testFlaggedWorkerPreparesAssignedNamedVolumeInsideItsNodeHome() async throws {
         let home = try makeNodeHome()
         defer { try? FileManager.default.removeItem(at: home) }

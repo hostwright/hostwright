@@ -1356,18 +1356,21 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
             XCTAssertEqual($0 as? ClusterWorkerRemovalError, .workerDenied)
           }
           if scenario != .liveStream {
-            let endpoints = ClusterWorkerEndpointRepository(store: controlStore)
-            try hostwrightWaitForAsync {
-              try await DaemonClusterHeartbeats.deliverRevokedRemoval(
-                removal, enrollment: authority, repository: removals, endpoints: endpoints
-              )
-            }
+            // The control daemon also recovers pending removals. Share its delivery guard
+            // so two cleanup-only connections cannot race to reset the same worker.
+            let delivery = DaemonClusterRemovalDelivery(
+              store: controlStore, links: service.clusterControlLinks, enrollment: authority, auditRecorder: nil
+            )
+            try hostwrightWaitForAsync { try await delivery.deliver(removal) }
           }
           let resets = ClusterWorkerResetRepository(store: workerStore)
           let deadline = ContinuousClock.now + .seconds(10)
-          while try resets.status()?.completed != true, ContinuousClock.now < deadline {
+          while ContinuousClock.now < deadline {
+            if try resets.status()?.completed == true,
+               try scenario == .liveStream || removals.deliveryRecorded(removal) { break }
             Thread.sleep(forTimeInterval: 0.1)
           }
+          if scenario != .liveStream { XCTAssertTrue(try removals.deliveryRecorded(removal)) }
           let reset = try XCTUnwrap(try resets.status())
           XCTAssertEqual(reset.id, removal.id)
           XCTAssertTrue(reset.completed)

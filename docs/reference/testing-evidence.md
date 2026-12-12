@@ -449,8 +449,10 @@ active through the three service probes. Repeat the direct check with
 `worker-service-through-nat`. Use the same IP and TCP port in all three
 checks. The verifier requires direct reachability before the block and
 direct refusal or timeout on each side of the successful service probes.
-The worker's API and database probes must resolve to a project gateway
-address distinct from the control Mac's direct IP.
+The worker's API and database probes must reach the same project IPv4
+gateway on distinct TCP ports. The gateway address must differ from the
+control Mac's direct IP, including when represented as IPv4-mapped IPv6.
+The control-side queue probe uses the control node's own gateway.
 Retain the policy change and restoration in the private rehearsal record.
 
 On Proof Day, use `capture-audit --tier T4 --audit-socket <absolute-local-control-socket>`

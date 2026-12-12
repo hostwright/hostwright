@@ -3739,7 +3739,7 @@ def scenario_state(state, reason, **details):
 def recording_worker_daemon(path, expected_sha256, release_daemon_sha256=None):
     require(digest(expected_sha256), "T3 recording worker needs an approved daemon SHA-256")
     require(expected_sha256 != release_daemon_sha256, "T3 recording daemon must differ from the signed production daemon")
-    markers = {b"hostwright-test-recording-v1", b"test-recording-runtime-ledger"}
+    markers = {b"hostwright-test-recording-v1", b"test-recording-runtime-ledger", b"stand-in-services.json"}
     overlap = max(map(len, markers)) - 1
     tail = b""
     checksum = hashlib.sha256()

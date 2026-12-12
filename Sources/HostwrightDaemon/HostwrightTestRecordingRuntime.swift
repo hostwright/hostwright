@@ -38,10 +38,12 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     static let stateFile = "recording-runtime.json"
     private static let maximumStateBytes = 8 * 1_024 * 1_024
     private static let runtimeCapabilities: [RuntimeCapability] = [.readOnlyObservation, .lifecycleMutation, .logStreaming]
+    nonisolated let serviceMap: RecordingServiceMap
     private let homeDirectory: URL
     private let bindingID: RuntimeProviderID
 
-    init(homeDirectory: URL, useLifecycleBinding: Bool = false) {
+    init(homeDirectory: URL, useLifecycleBinding: Bool = false, serviceMap: RecordingServiceMap = .init()) {
+        self.serviceMap = serviceMap
         self.homeDirectory = homeDirectory
         // The isolated daemon uses the same stable storage binding as the lifecycle adapter fixtures.
         self.bindingID = useLifecycleBinding ? Self.lifecycleBinding : Self.providerID

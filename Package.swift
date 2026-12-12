@@ -508,7 +508,8 @@ let package = Package(
                 "HostwrightSecrets",
                 "HostwrightState",
                 "HostwrightStorage"
-            ]
+            ],
+            swiftSettings: recordingRuntimeSettings
         ),
         .target(name: "HostwrightScheduler"),
         .target(name: "HostwrightAccelerator"),

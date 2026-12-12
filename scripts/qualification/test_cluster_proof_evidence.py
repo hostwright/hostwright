@@ -1236,7 +1236,8 @@ class LocalRehearsalTests(unittest.TestCase):
             daemon = Path(directory) / "hostwrightd"
             header = bytes.fromhex("cffaedfe0c0000010000000002000000")
             padded = header.ljust(PROOF.CHUNK - 4, b"\0")
-            payload = padded + b"hostwright-test-recording-v1\0test-recording-runtime-ledger\0"
+            old_worker = padded + b"hostwright-test-recording-v1\0test-recording-runtime-ledger\0"
+            payload = old_worker + b"stand-in-services.json\0"
             daemon.write_bytes(payload)
             pin = hashlib.sha256(payload).hexdigest()
             args = self.args(action="preflight", tier="T3", recording_worker_daemon=daemon, recording_worker_sha256=pin)
@@ -1249,7 +1250,8 @@ class LocalRehearsalTests(unittest.TestCase):
                 self.assertEqual(report["prerequisites"]["recordingWorkerDaemon"]["state"], "blocked")
             with self.assertRaisesRegex(PROOF.Rejected, "must differ from the signed production daemon"):
                 PROOF.recording_worker_daemon(daemon, pin, pin)
-            for invalid, error in ((header, "missing the recording runtime"), (b"plain script", "Mach-O executable")):
+            for invalid, error in ((header, "missing the recording runtime"), (old_worker, "missing the recording runtime"),
+                                   (b"plain script", "Mach-O executable")):
                 daemon.write_bytes(invalid)
                 with self.assertRaisesRegex(PROOF.Rejected, error):
                     PROOF.recording_worker_daemon(daemon, hashlib.sha256(invalid).hexdigest())

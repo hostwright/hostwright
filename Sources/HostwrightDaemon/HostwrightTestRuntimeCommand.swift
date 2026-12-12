@@ -98,7 +98,8 @@ enum HostwrightTestRuntimeCommand {
         }
         _ = try read(manifestPath, .manifest, nil)
 
-        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
+        let services = try configuration.role == .worker ? RecordingServiceMap.load(home: home) : RecordingServiceMap()
+        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true, serviceMap: services)
         let storageRoot = home.appendingPathComponent("storage", isDirectory: true)
         let storage = try RecordingNodeStorage(root: storageRoot)
         var environment = CLIEnvironment(

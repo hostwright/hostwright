@@ -53,6 +53,35 @@ enum DaemonClusterWorkerService {
             try requireLiveSession()
             try journal.requireCurrent(initial.assignment, authority: authority)
         }
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if initial.inventory.authority == .testRecordingRuntimeLedger {
+            guard let runtime = try collector.recordingServiceAdapter() as? HostwrightTestRecordingRuntime else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+            try runtime.serviceMap.require(project: target.projectUUID, service: request.serviceName, port: request.port)
+            let check: @Sendable () throws -> Void = {
+                try revalidate()
+                let owners = try store.ownership.clusterContainers(projectUUID: target.projectUUID, nodeUUID: target.nodeUUID)
+                guard owners.filter({ $0.clusterPlacement?.placementID == target.placementID }) == [initial.owner] else {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            let socket = try await DaemonClusterServiceSocket.connect(to: "127.0.0.1", port: request.port,
+                deadline: ContinuousClock.now + .seconds(3), authorize: check)
+            let current = try await endpoint()
+            guard current.inventory.authority == .testRecordingRuntimeLedger, current.owner == initial.owner,
+                  ClusterNativeReplicaInstance(current.native) == ClusterNativeReplicaInstance(initial.native) else {
+                throw ClusterAssignmentStateError.staleAssignment
+            }
+            try check()
+            return { stream in
+                try check()
+                try await store.events.withServiceTunnel(operationUUID: scope.operationUUID, nodeUUID: target.nodeUUID) {
+                    try await socket.forward(stream: stream, revalidate: check)
+                }
+            }
+        }
+        #endif
         return try await bridge(request, target: target, initial: initial, store: store, endpoint: endpoint, authorize: revalidate)
     }
 

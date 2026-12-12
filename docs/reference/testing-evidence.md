@@ -56,7 +56,26 @@ declares the container port with a localhost port allocation.
 
 On a T3 recording worker, use the `projectUUID` from the deployment preview
 to add a `probe` entry to the worker's private `stand-in-services.json`. Set
-its port to the probe's declared TCP target port. Restart the recording
+its port to the probe's declared TCP target port. The file goes directly
+under the worker's private `--node-home`. Use a regular file owned by the
+worker user with mode 0600 and no other links. Replace each example UUID
+with the matching project's UUID from its own preview. Include only the
+services currently under test.
+
+```json
+[
+  {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"probe","port":8094},
+  {"projectUUID":"22222222-2222-4222-8222-222222222222","service":"web","port":8080}
+]
+```
+
+Each port must be unique across the map and at least 1024. The recording
+worker reads up to 64 entries (16 KiB total) at startup. A missing file
+authorizes no destinations. After checking the incoming stream's assignment,
+source, placement, ownership and running instance, the worker can dial only
+`127.0.0.1` at the listed target port. Stop the worker before replacing or
+removing the map. Finish S5 cleanup before restarting a worker that holds
+in-memory secrets. Restart the recording
 worker to load that entry, then validate the current preview before confirming
 the deployment. Set `measurement_connections` to the number of short
 connections per path (16 below). Start one copy of the probe on the VM, with

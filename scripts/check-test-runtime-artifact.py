@@ -15,7 +15,8 @@ from typing import BinaryIO
 from zipfile import BadZipFile, ZipFile, ZipInfo
 
 
-LITERAL_MARKERS = ("hostwright-test-recording-v1", "test-recording-runtime-ledger", "stand-in-services.json", "recording-inbound-network-v1", "recording-readiness-v1")
+LITERAL_MARKERS = ("hostwright-test-recording-v1", "test-recording-runtime-ledger", "stand-in-services.json", "recording-inbound-network-v1", "recording-readiness-v1",
+                   "recording-outbound-v1", "stand-in-gateway.json")
 SYMBOL_MARKERS = ("HostwrightTestRecordingRuntime", "HostwrightTestRuntimeCommand", "HostwrightTestRuntimeKeychain")
 MACH_O_MAGICS = {
     bytes.fromhex(magic) for magic in (

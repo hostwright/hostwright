@@ -29,7 +29,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: home) }
         let endpoint = try LoopbackService()
         let project = UUID()
-        let declared = RecordingServiceMap.Entry(projectUUID: project, service: "api", port: endpoint.port)
+        let declared = RecordingServiceMap.Entry(projectUUID: project, service: "api", port: 8081, localPort: endpoint.port)
         let map = home.appendingPathComponent("stand-in-services.json")
         let arguments = try nodeArguments(home, iterations: 1) + [
             "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
@@ -72,7 +72,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
             services:
               api:
                 image: registry.invalid/api@sha256:\(String(repeating: "a", count: 64))
-                ports: [{target: \(endpoint.port), protocol: tcp}]
+                ports: [{target: \(declared.port), protocol: tcp}]
                 resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}
               client:
                 image: registry.invalid/client@sha256:\(String(repeating: "a", count: 64))
@@ -116,7 +116,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
             placementEpoch: 1, assignmentGeneration: 1)
         let request = try ClusterWorkerServiceStreamRequest(sourceNodeUUID: control,
             target: .init(targetNodeUUID: worker, operationUUID: operation, binding: binding, targets: [target]),
-            serviceName: "api", port: endpoint.port)
+            serviceName: "api", port: declared.port)
         let collector = ClusterAssignedReadinessCollection(store: store, runtime: node.environment.runtimeAdapterForProvider,
             allowRecordingInventory: true)
         let denied = ClusterAssignedReadinessCollection(store: store, runtime: unapproved.environment.runtimeAdapterForProvider,
@@ -129,7 +129,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
             XCTAssertEqual(error, .unauthorizedPeer)
         }
         let wrongSource = try ClusterWorkerServiceStreamRequest(sourceNodeUUID: UUID(), target: request.target,
-            serviceName: "api", port: endpoint.port)
+            serviceName: "api", port: declared.port)
         do {
             _ = try await DaemonClusterWorkerService.open(wrongSource, store: store, authority: authority,
                 collector: collector, requireLiveSession: {})
@@ -195,8 +195,14 @@ final class TestRuntimeFlavorTests: XCTestCase {
         XCTAssertFalse(DaemonClusterServiceSocket.isRecordingReady(Data((message + "extra").utf8)))
     }
 
+    func testRecordingGatewayForwardsOnlyWhileTheControlPlacementIsReady() async throws {
+        let port = try LoopbackService().port
+        try await exerciseRecordingNetwork(remoteEndpoint: true, gatewayPort: port)
+    }
+
     private func exerciseRecordingNetwork(
-        remoteEndpoint: Bool, replaceFence: Bool = false, probePort: UInt16? = nil, foreign: Bool = false, altered: Bool = false
+        remoteEndpoint: Bool, replaceFence: Bool = false, probePort: UInt16? = nil,
+        gatewayPort: UInt16? = nil, foreign: Bool = false, altered: Bool = false
     ) async throws {
         let home = try makeNodeHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -204,20 +210,27 @@ final class TestRuntimeFlavorTests: XCTestCase {
         var checks = ""
         if let port = probePort {
             let services = home.appendingPathComponent(RecordingServiceMap.filename)
-            let entry = RecordingServiceMap.Entry(projectUUID: foreign ? UUID() : project, service: "web", port: port)
+            let entry = RecordingServiceMap.Entry(projectUUID: foreign ? UUID() : project, service: "web", port: 8080,
+                                                  localPort: port)
             try JSONEncoder().encode([entry]).write(to: services)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: services.path)
             let suffix = altered ? "; print(1)" : ""
             checks = """
 
                 entrypoint: ["python3", "-B", "/opt/hostwright-proof/cluster-proof-workload.py"]
-                command: ["--bind", "0.0.0.0", "--port", "\(port)"]
+                command: ["--bind", "0.0.0.0", "--port", "8080"]
                 probes:
                   readiness:
-                    exec: ["python3", "-B", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:\(port)/readyz', timeout=2).read() == b'ready\\\\n'\(suffix)"]
+                    exec: ["python3", "-B", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:8080/readyz', timeout=2).read() == b'ready\\\\n'\(suffix)"]
                     timeout: 7s
                     interval: 10s
             """
+        }
+        if let gatewayPort {
+            let file = home.appendingPathComponent("stand-in-gateway.json")
+            let route = RecordingServiceMap.Entry(projectUUID: project, service: "control-anchor", port: gatewayPort)
+            try JSONEncoder().encode([route]).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
         let node = try HostwrightTestRuntimeCommand.node(arguments: nodeArguments(home, iterations: 1) + [
             "--role", "worker", "--cluster-bind-interface", "lo0", "--cluster-bind-address", "127.0.0.1",
@@ -225,32 +238,45 @@ final class TestRuntimeFlavorTests: XCTestCase {
         ])
         let store = SQLiteStateStore(configuration: node.configuration.stateStoreConfiguration)
         try store.migrate()
-        let worker = UUID()
-        let control = UUID()
-        let cluster = UUID()
+        let enrolled: MeasuredWorkerLink?
+        if gatewayPort != nil {
+            let controlStore = SQLiteStateStore(path: home.appendingPathComponent("control.sqlite").path)
+            try controlStore.migrate()
+            enrolled = try MeasuredWorkerLink(controlStore: controlStore)
+        } else {
+            enrolled = nil
+        }
+        let worker = enrolled?.workerID ?? UUID()
+        let control = enrolled?.authority.controlNodeUUID ?? UUID()
+        let cluster = enrolled?.authority.clusterUUID ?? UUID()
+        let epoch = enrolled?.authority.membershipEpoch ?? 1
+        let generation = enrolled?.authority.authorityGeneration ?? 1
         let operation = UUID()
-        let authoritySHA256 = String(repeating: "c", count: 64)
+        let authoritySHA256 = enrolled?.authority.authoritySHA256 ?? String(repeating: "c", count: 64)
         try store.withValidatedConnection {
             try $0.run("""
                 INSERT INTO cluster_membership (singleton, cluster_uuid, node_uuid, control_node_uuid, ca_certificate_sha256,
-                    certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, 1, 1)
-                """, bindings: [cluster, worker, control].map { .text($0.uuidString.lowercased()) } + [.text(authoritySHA256)])
+                    certificate_generation, membership_epoch) VALUES (1, ?, ?, ?, ?, ?, ?)
+                """, bindings: [cluster, worker, control].map { .text($0.uuidString.lowercased()) } + [.text(authoritySHA256), .int64(generation), .int64(epoch)])
         }
         let authority = try ClusterWorkerAssignmentAuthority(clusterUUID: cluster, nodeUUID: worker, controlNodeUUID: control,
-            caSHA256: authoritySHA256, certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version,
+            caSHA256: authoritySHA256, certificateGeneration: generation, membershipEpoch: epoch, controlRelease: HostwrightIdentity.version,
             expiresAt: Date().addingTimeInterval(60))
         let image = "registry.invalid/web@sha256:" + String(repeating: "a", count: 64)
-        let extraPort = remoteEndpoint ? "\n    ports: [{target: 8081, protocol: tcp}]" : ""
-        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
-            version: 3
-            project: network-rehearsal
-            networks: {proof: {}}
+        let extraPort = remoteEndpoint ? "\n    ports: [{target: \(gatewayPort ?? 8081), protocol: tcp}]" : ""
+        let ingress = gatewayPort == nil ? """
             ingress:
               proof:
                 port: 18080
                 routes:
                   - {hostname: proof.example, targetService: web, targetPort: 8080}
-            services:
+
+            """ : ""
+        let manifest = try ManifestCanonicalEncoder.encode(ManifestValidator.validated("""
+            version: 3
+            project: network-rehearsal
+            networks: {proof: {}}
+            \(ingress)services:
               control-anchor:
                 image: \(image)
                 networks: [proof]
@@ -303,7 +329,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
             }
             return
         }
-        if remoteEndpoint {
+        if remoteEndpoint && gatewayPort == nil {
             do {
                 _ = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
                     requireLiveSession: {})
@@ -320,6 +346,12 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let result = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
             requireLiveSession: {})
         XCTAssertEqual(result.status, .succeeded)
+        if let enrolled {
+            let outbound = try XCTUnwrap(node.runtime.outbound)
+            let placement = try XCTUnwrap(placements.replicas.first { $0.nodeUUID == control })
+            try await verifyRecordingRelay(outbound, store: store, enrolled: enrolled,
+                remote: placement, binding: offer.confirmed(nodePlanSHA256: plan.planSHA256), operation: operation)
+        }
         let inventory = try await node.runtime.inventory()
         XCTAssertEqual(inventory.networks.count, 1)
         let network = try XCTUnwrap(inventory.networks.first)

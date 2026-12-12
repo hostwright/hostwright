@@ -42,10 +42,13 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     private static let maximumStateBytes = 8 * 1_024 * 1_024
     private static let runtimeCapabilities: [RuntimeCapability] = [.readOnlyObservation, .lifecycleMutation, .logStreaming]
     nonisolated let serviceMap: RecordingServiceMap
+    nonisolated let outbound: RecordingGateway?
     private let homeDirectory: URL
     private let bindingID: RuntimeProviderID
 
-    init(homeDirectory: URL, useLifecycleBinding: Bool = false, serviceMap: RecordingServiceMap = .init()) {
+    init(homeDirectory: URL, useLifecycleBinding: Bool = false, serviceMap: RecordingServiceMap = .init(),
+         outbound: RecordingGateway? = nil) {
+        self.outbound = outbound
         self.serviceMap = serviceMap
         self.homeDirectory = homeDirectory
         // The isolated daemon uses the same stable storage binding as the lifecycle adapter fixtures.
@@ -520,10 +523,10 @@ extension HostwrightTestRecordingRuntime: RecordingReadinessProviding {
               case .exec(let action) = desired.probes.readiness?.action,
               action.command == ["python3", "-B", "-c",
                 "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:\(port)/readyz', timeout=2).read() == b'ready\\n'"],
-              (try? serviceMap.require(project: project, service: desired.logicalServiceName, port: port)) != nil else {
+              let destination = try? serviceMap.require(project: project, service: desired.logicalServiceName, port: port) else {
             return nil
         }
-        return port
+        return destination
     }
 
     func checkReadiness(

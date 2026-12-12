@@ -1,0 +1,146 @@
+#if HOSTWRIGHT_TEST_RUNTIME
+import CryptoKit
+import Darwin
+import Foundation
+import HostwrightCluster
+import HostwrightControlPlane
+import HostwrightReconciler
+import HostwrightState
+import XCTest
+@testable import HostwrightDaemon
+
+extension TestRuntimeFlavorTests {
+    func testRecordingGatewayRejectsUnscopedOrAmbiguousListeners() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: home) }
+        let file = home.appendingPathComponent("stand-in-gateway.json")
+        func write(_ entries: [RecordingGateway.Entry]) throws {
+            try JSONEncoder().encode(entries).write(to: file)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+        }
+        let project = UUID()
+        let held = try LoopbackService()
+        let entry = RecordingGateway.Entry(projectUUID: project, service: "api", port: held.port)
+        XCTAssertNil(try RecordingGateway.load(home: home, address: "127.0.0.1", inbound: .init()))
+        try write([entry])
+        for address in ["0.0.0.0", "::1", "224.0.0.1", "8.8.8.8", "127.0.0.1"] {
+            XCTAssertThrowsError(try RecordingGateway.load(home: home, address: address, inbound: .init()))
+        }
+        XCTAssertTrue(RecordingGateway.privateAddress("192.168.64.15"))
+        XCTAssertTrue(RecordingGateway.privateAddress("172.16.0.1"))
+        XCTAssertFalse(RecordingGateway.privateAddress("172.32.0.1"))
+        try write([.init(projectUUID: project, service: "api", port: 8081, localPort: 18081)])
+        XCTAssertThrowsError(try RecordingServiceMap.load(home: home, outbound: true))
+        try write([.init(projectUUID: project, service: "api", port: 8081),
+                   .init(projectUUID: UUID(), service: "db", port: 8082)])
+        XCTAssertThrowsError(try RecordingGateway.load(home: home, address: "127.0.0.1", inbound: .init()))
+        let free = try LoopbackService().port
+        try write([.init(projectUUID: project, service: "db", port: free)])
+        let output = home.appendingPathComponent("stand-in-ready.hosts")
+        try Data("preserve".utf8).write(to: output)
+        XCTAssertThrowsError(try RecordingGateway.load(home: home, address: "127.0.0.1", inbound: .init()))
+        XCTAssertEqual(try String(contentsOf: output, encoding: .utf8), "preserve")
+        try FileManager.default.removeItem(at: output)
+        try FileManager.default.createSymbolicLink(at: output, withDestinationURL: file)
+        XCTAssertThrowsError(try RecordingGateway.load(home: home, address: "127.0.0.1", inbound: .init()))
+        try write([entry])
+        try FileManager.default.setAttributes([.posixPermissions: 0o644], ofItemAtPath: file.path)
+        XCTAssertThrowsError(try RecordingServiceMap.load(home: home, outbound: true))
+        withExtendedLifetime(held) {}
+    }
+
+    func verifyRecordingRelay(
+        _ outbound: RecordingGateway, store: SQLiteStateStore, enrolled: MeasuredWorkerLink,
+        remote: ClusterReplicaPlacement, binding: ClusterAssignmentBinding, operation: UUID
+    ) async throws {
+        let gateway = DaemonClusterWorkerGateway(store: store)
+        let entry = try XCTUnwrap(outbound.entries.first)
+        let placement = try XCTUnwrap(UUID(uuidString: remote.placementID(projectUUID: binding.projectUUID)))
+        try await enrolled.withTransport(workerStore: store, gatewayReadiness: { update, link, _, authorize in
+            try gateway.updateReadiness(update, on: link, authorize: authorize)
+        }, registerWorkerRelay: { link, _, authorize in
+            gateway.register(link, authorize: authorize)
+        }) { session, timeout, _, _ in
+            session.receiveServiceRelays { stream in
+                let (request, bytes, traced) = try await ClusterServiceRelayWire.receiveRequest(
+                    on: stream, requiresTrace: session.requiresTracedOperations, authorize: session.requireUnfenced)
+                XCTAssertEqual(request.operationUUID, operation)
+                XCTAssertEqual(request.sourceAssignmentUUID, binding.assignmentUUID)
+                XCTAssertEqual(request.destinationNodeUUID, enrolled.authority.controlNodeUUID)
+                XCTAssertEqual(request.placementID, placement)
+                XCTAssertEqual(request.service, entry.service)
+                XCTAssertEqual(request.port, entry.port)
+                let reply = ClusterServiceRelayWire.Reply(requestUUID: request.requestUUID,
+                    requestDigest: Data(SHA256.hash(data: bytes)), operationUUID: operation)
+                try await stream.sendFrame(ControlPlaneCanonicalJSON.encode(reply), maximumPayloadBytes: ClusterServiceRelayWire.maximumReplyBytes)
+                if traced { try await stream.traceServicePayload(operation: operation) }
+                try await stream.send(Data("hello".utf8), priority: .bulk)
+                let echo = try await stream.receive(minimumBytes: 5, maximumBytes: 5)
+                XCTAssertEqual(echo, Data("hello".utf8))
+                try await stream.send(Data("ok".utf8), priority: .bulk)
+                try await stream.finishSending()
+            }
+            func update(_ sequence: UInt64, _ ready: Set<UUID>) -> ClusterGatewayReadinessUpdate {
+                .init(targetNodeUUID: enrolled.workerID, operationUUID: operation, binding: binding,
+                      sequence: sequence, validForMilliseconds: 10_000, placements: ready)
+            }
+            XCTAssertThrowsError(try gateway.recordingRoute(entry))
+            try await session.publishGatewayReadiness(update(1, [placement]), timeout: timeout, authorize: {})
+            let route = try gateway.recordingRoute(entry)
+            XCTAssertThrowsError(try gateway.recordingRoute(.init(projectUUID: UUID(), service: entry.service, port: entry.port)))
+            XCTAssertThrowsError(try gateway.recordingRoute(.init(projectUUID: binding.projectUUID, service: entry.service,
+                                                                 port: entry.port == 8081 ? 8082 : 8081)))
+            func waitForRecord(_ expected: Bool) async throws {
+                let line = "\(outbound.address) \(entry.service) \(entry.service).\(entry.projectUUID.uuidString.lowercased()).hostwright.internal\n"
+                try await withQUICTimeout(.seconds(4)) {
+                    while true {
+                        if let text = try? String(contentsOf: outbound.hosts, encoding: .utf8),
+                           text.contains(line) == expected { return }
+                        try await Task.sleep(for: .milliseconds(25))
+                    }
+                }
+            }
+            let serving = Task { await outbound.run(gateway) }
+            defer { serving.cancel() }
+            try await waitForRecord(true)
+            try await Task.detached { try Self.probeGateway(port: entry.port) }.value
+            try await session.publishGatewayReadiness(update(2, []), timeout: timeout, authorize: {})
+            XCTAssertThrowsError(try route.authorize())
+            try await waitForRecord(false)
+            serving.cancel()
+            await serving.value
+            let rebound = try RecordingGateway.Listener(address: outbound.address, port: entry.port)
+            withExtendedLifetime(rebound) {}
+            XCTAssertThrowsError(try gateway.recordingRoute(entry))
+        }
+    }
+
+    private static func probeGateway(port: UInt16) throws {
+        let client = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        guard client >= 0 else { throw POSIXError(.EIO) }
+        defer { Darwin.close(client) }
+        var addr = sockaddr_in()
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = port.bigEndian
+        var timeout = timeval(tv_sec: 4, tv_usec: 0)
+        var one: Int32 = 1
+        let connected = withUnsafePointer(to: &addr) {
+            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                Darwin.connect(client, $0, socklen_t(MemoryLayout<sockaddr_in>.size)) == 0
+            }
+        }
+        guard connected,
+              setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, 4) == 0,
+              setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
+        else { throw POSIXError(.ECONNREFUSED) }
+        var bytes = [UInt8](repeating: 0, count: 5)
+        guard Darwin.recv(client, &bytes, 5, MSG_WAITALL) == 5, bytes == Array("hello".utf8),
+              Darwin.send(client, bytes, 5, 0) == 5, Darwin.shutdown(client, SHUT_WR) == 0,
+              Darwin.recv(client, &bytes, 2, MSG_WAITALL) == 2, bytes.prefix(2).elementsEqual("ok".utf8)
+        else { throw POSIXError(.EBADMSG) }
+    }
+}
+#endif

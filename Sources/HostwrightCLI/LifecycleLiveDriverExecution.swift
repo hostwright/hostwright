@@ -118,12 +118,12 @@ extension LifecycleLiveDriver {
             manifest: validated.manifest, clusterAssignment: cluster?.workerAssignment
         )
         #if HOSTWRIGHT_TEST_RUNTIME
-        let recordedInbound = try recordingInboundWorker(
+        let recordedNetwork = try recordingNetworkWorker(
             assignment: cluster?.workerAssignment, manifest: validated.manifest, adapter: adapter,
             store: store, preparation: preparation, environment: environment
         )
         #else
-        let recordedInbound = false
+        let recordedNetwork = false
         #endif
         let schedulerSession: LifecycleSchedulerSession?
         if let context = environment.lifecycleScheduler {
@@ -211,7 +211,7 @@ extension LifecycleLiveDriver {
             try store.projectDNS.load(
                 projectUUID: preparation.projectResourceUUID
             ) != nil
-        if !recordedInbound && (!preparation.desiredState.networks.isEmpty ||
+        if !recordedNetwork && (!preparation.desiredState.networks.isEmpty ||
             !preparation.ingress.isEmpty || hasPersistedProjectDNS) {
             let helper = try LiveProjectDNSHelperDriver(
                 environment: environment,
@@ -504,7 +504,7 @@ extension LifecycleLiveDriver {
                         )
                 }
             }
-            if compiled.plan.command == .remove, cluster == nil || recordedInbound {
+            if compiled.plan.command == .remove, cluster == nil || recordedNetwork {
                 try cluster?.requireRecoveryAuthority?()
                 try cluster?.requireCurrent(store: store)
                 if let projectDNSHelper,
@@ -668,8 +668,12 @@ func lifecyclePersistDesiredImageLocks(
 }
 
 #if HOSTWRIGHT_TEST_RUNTIME
-/// Only inbound VM stand-ins have no local DNS client. The control node owns the real listeners.
-private func recordingInboundWorker(
+/// The VM must approve every remote gateway route before recording a network.
+package protocol RecordingGatewayProviding: RuntimeAdapter {
+    func approvesOutbound(assignment: ClusterAcceptedAssignment, manifest: HostwrightManifest, services: Set<String>) -> Bool
+}
+
+private func recordingNetworkWorker(
     assignment: ClusterAcceptedAssignment?, manifest: HostwrightManifest, adapter: any RuntimeAdapter,
     store: SQLiteStateStore, preparation: LifecycleCommandPreparation, environment: CLIEnvironment
 ) throws -> Bool {
@@ -683,9 +687,13 @@ private func recordingInboundWorker(
     }
     let placement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: assignment.binding.projectUUID)
     let exposed = ClusterGatewayPlacementValidation.readinessServices(in: manifest)
+    let remote = Set(placement.replicas.filter {
+        $0.nodeUUID != assignment.nodeUUID && exposed.contains($0.serviceName)
+    }.map(\.serviceName))
     guard placement.replicas.contains(where: { $0.nodeUUID == assignment.controlNodeUUID }),
           placement.replicas.contains(where: { $0.nodeUUID == assignment.nodeUUID && exposed.contains($0.serviceName) }),
-          !placement.replicas.contains(where: { $0.nodeUUID != assignment.nodeUUID && exposed.contains($0.serviceName) }) else {
+          remote.isEmpty || (adapter as? any RecordingGatewayProviding)?.approvesOutbound(
+            assignment: assignment, manifest: manifest, services: remote) == true else {
         throw RuntimeAdapterError.mutationUnavailableByPolicy("Recording workers require a separate outbound DNS gateway.")
     }
     return true

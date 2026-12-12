@@ -17,6 +17,7 @@ enum HostwrightTestRuntimeCommand {
         The manifest, daemon state, and recording history belong to this node home.
         Inbound worker stand-ins use stand-in-services.json (recording-inbound-network-v1).
         Approved proof workloads support loopback readiness (recording-readiness-v1).
+        VM-local routes to control services require stand-in-gateway.json (recording-outbound-v1).
 
         """
 
@@ -101,7 +102,10 @@ enum HostwrightTestRuntimeCommand {
         _ = try read(manifestPath, .manifest, nil)
 
         let services = try configuration.role == .worker ? RecordingServiceMap.load(home: home) : RecordingServiceMap()
-        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true, serviceMap: services)
+        let outbound = try configuration.role == .worker
+            ? RecordingGateway.load(home: home, address: configuration.clusterListenerPolicy?.address, inbound: services) : nil
+        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true,
+            serviceMap: services, outbound: outbound)
         let storageRoot = home.appendingPathComponent("storage", isDirectory: true)
         let storage = try RecordingNodeStorage(root: storageRoot)
         var environment = CLIEnvironment(

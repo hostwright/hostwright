@@ -201,6 +201,13 @@ extension HostwrightDaemonControlService {
           await DaemonClusterHeartbeats.worker(store: store, enrollment: worker, removal: removal, rotation: rotation,
                                                environment: environment, auditRecorder: auditRecorder, gateway: gateway)
         }
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
+           let runtime = try? environment.runtimeAdapterForProvider(.appleContainerCLI) as? HostwrightTestRecordingRuntime,
+           let outbound = runtime.outbound {
+          tasks.addTask { await outbound.run(gateway) }
+        }
+        #endif
         tasks.addTask { await gateway.run() }
         tasks.addTask { await gateway.runDNSRefresh(environment: environment) }
         tasks.addTask {

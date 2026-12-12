@@ -69,16 +69,18 @@ services currently under test.
 ]
 ```
 
-Each port must be unique across the map and at least 1024. The recording
+Each service port and each loopback destination must be unique in its map
+and at least 1024. The optional `localPort` selects a different loopback
+destination when the manifest already reserves that host port. The recording
 worker reads up to 64 entries (16 KiB total) at startup. A missing file
 authorizes no destinations. After checking the incoming stream's assignment,
 source, placement, ownership and running instance, the worker can dial only
-`127.0.0.1` at the listed target port. Stop the worker before replacing or
+`127.0.0.1` at the approved local port or, by default, the target port. Stop the worker before replacing or
 removing the map. Finish S5 cleanup before restarting a worker that holds
 in-memory secrets. Restart the recording worker to load the entry and
 validate the current preview before confirming the deployment.
 
-For S8 and S10 worker startup, map the assigned web service to port 8080
+For S10 and the CLI startup fixture, map the assigned web service to port 8080
 under the scenario's project UUID. Start the pinned proof workload on the
 worker VM with its loopback listener before confirming Up. The recording
 worker recognizes only the proof workload's exact Python HTTP readiness
@@ -413,6 +415,70 @@ requires the same roster authorization state and the same worker and
 revocation timestamp as the S12 removal receipt. The operator reviews the
 cause of each refusal against the transcript and recording.
 
+#### T3 worker gateway for S2 and S3
+
+In the dedicated VM, use the recording worker with a private IPv4 cluster
+bind address. Obtain the project UUID from preview. In the private node
+home, create both maps with mode 0600 before starting the worker. Replace
+the example UUID throughout. Keep the daemon bootstrap manifest separate
+from the four-service manifest submitted to control.
+
+Use `stand-in-services.json` for worker destinations. Run the pinned proof
+workload on loopback ports 8080 and 18083 with the respective web and queue
+challenges. The queue keeps service port 8083 and its original manifest
+reservation. Starting a stand-in on that reserved port would block Up.
+
+```json
+[
+  {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"web","port":8080},
+  {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"queue","port":8083,"localPort":18083}
+]
+```
+
+Use `stand-in-gateway.json` for the two control destinations.
+
+```json
+[
+  {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"api","port":8081},
+  {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"db","port":8082}
+]
+```
+
+The gateway permits up to eight TCP ports for one project. It checks port
+availability at startup. A listener opens only after verified Up and a fresh
+control readiness grant. The socket is bound to the VM address on `lo0`
+and accepts only the VM itself. Use a dedicated guest with no unrelated
+local users. Each port serves one probe at a time. Run the probes serially.
+A loopback-only T2 address cannot qualify an S3 receipt.
+
+The worker writes `stand-in-ready.hosts` for CoreDNS. In the guest, run the
+approved Darwin CoreDNS build with the following Corefile, replacing the
+path with the absolute path inside the VM. Wait for the worker to create
+the file first. Run the resolver only for the lifetime of this worker.
+
+```text
+.:15953 {
+    bind 127.0.0.1
+    hosts /absolute/node-home/stand-in-ready.hosts {
+        ttl 1
+        reload 200ms
+        no_reverse
+    }
+}
+```
+
+Use this resolver for the VM probe processes. Verify both `dig @127.0.0.1
+-p 15953 +short api A` and the corresponding `db` query return the private
+VM address. Check that the probe processes resolve both short names through
+that resolver before the NAT drill. The worker never edits system DNS.
+A DNS lookup alone cannot prove service traffic. Keep the probe hostnames
+unchanged. On withdrawal check both DNS answers disappear and the listener
+ports close. Stop the disposable resolver and stand-ins, restore the VM's
+resolver settings and retire the maps before reusing the guest. Native T4
+uses its installed helper and project DNS without either recording map.
+
+#### Service probes
+
 For S3's server-first path, run the proof image with `--server-first` and a
 fresh, nonsecret `HOSTWRIGHT_PROOF_CHALLENGE` at the control-side `db` service.
 From the placed worker workload, run the same Python script with
@@ -721,8 +787,31 @@ Pass the approved baseline manifest digest as
 Use `deploy --rollout-workload --manifest "$s8_base_manifest"` for both the
 preview and confirmation. The preview must place the two `web` replicas on
 distinct enrolled nodes before the command will confirm Up. The preview and
-completion carry the baseline digest. The T4 deploy selects the native
-Containerization runtime. Keep the same
+completion carry the baseline digest. Both T3 and T4 select Containerization.
+Omit the separate `entrypoint` override. Use the same complete command
+on both revisions so the native helper receives the executable and its arguments.
+
+```yaml
+command: ["python3", "-B", "/opt/hostwright-proof/cluster-proof-workload.py", "--bind", "0.0.0.0", "--port", "8080"]
+```
+
+On T3 only, put a file named `recording-rollout-images.json` under the
+recording worker's private node home before starting it. Use mode 0600
+and a JSON array of two distinct strings, each the full
+`hostwright-proof-workload@sha256:<digest>` reference from one of the
+verified ARM64 image archives. The worker uses these pins for simulated
+image lookup. After preview, add the assigned project's `web` port 8080
+to `stand-in-services.json`. Restart the recording worker to load the map
+and repeat preview before confirming. Run the proof HTTP server on the
+mapped loopback port through the last wave and teardown.
+
+The test worker sends framed helper requests to an in-process recorder.
+It persists instance IDs and ownership across restarts. Its readiness
+check makes a fixed HTTP request to the stand-in. It never runs a container
+or executes a supplied probe command. Treat the recorded worker revision
+and probe as rehearsal evidence only. T4 requires native execution on both Macs.
+
+Keep the same
 S8 baseline pin across capture, bundle verification, and both rehearsals.
 Save the deploy preview, completed deploy receipt, and baseline project
 status as `deployment-preview.json`, `deployment-completed.json`, and

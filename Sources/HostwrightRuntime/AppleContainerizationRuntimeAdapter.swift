@@ -18,6 +18,17 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
         let version = snapshot?.descriptor.components.first(where: {
             $0.identifier == .appleContainerizationHelper
         })?.version
+        #if HOSTWRIGHT_TEST_RUNTIME
+        if snapshot?.descriptor.components.contains(where: {
+            $0.identifier == .appleContainerizationHelper && $0.build == "recording-rollout-v1"
+        }) == true {
+            return RuntimeAdapterMetadata(
+                providerID: .appleContainerization, adapterName: "RecordingRolloutHelper", adapterVersion: HostwrightIdentity.version,
+                runtimeName: "hostwright-test-recording-v1", runtimeVersion: version,
+                supportsMutation: true, capabilities: [.readOnlyObservation, .lifecycleMutation, .cleanup]
+            )
+        }
+        #endif
         return RuntimeAdapterMetadata(
             providerID: .appleContainerization,
             adapterName: "AppleContainerizationRuntimeAdapter",

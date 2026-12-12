@@ -1246,7 +1246,9 @@ class LocalRehearsalTests(unittest.TestCase):
             old_worker = padded + b"hostwright-test-recording-v1\0test-recording-runtime-ledger\0"
             relay_only = old_worker + b"stand-in-services.json\0"
             inbound = relay_only + b"recording-inbound-network-v1\0"
-            payload = inbound + b"recording-readiness-v1\0"
+            readiness = inbound + b"recording-readiness-v1\0"
+            gateway = readiness + b"recording-outbound-v1\0stand-in-gateway.json\0"
+            payload = gateway + b"recording-rollout-v1\0recording-rollout-images.json\0"
             daemon.write_bytes(payload)
             pin = hashlib.sha256(payload).hexdigest()
             args = self.args(action="preflight", tier="T3", recording_worker_daemon=daemon, recording_worker_sha256=pin)
@@ -1262,6 +1264,8 @@ class LocalRehearsalTests(unittest.TestCase):
             for invalid, error in ((header, "missing the recording runtime"), (old_worker, "missing the recording runtime"),
                                    (relay_only, "missing the recording runtime"),
                                    (inbound, "missing the recording runtime"),
+                                   (readiness, "missing the recording runtime"),
+                                   (gateway, "missing the recording runtime"),
                                    (b"plain script", "Mach-O executable")):
                 daemon.write_bytes(invalid)
                 with self.assertRaisesRegex(PROOF.Rejected, error):
@@ -1600,8 +1604,14 @@ class WorkloadOperationTests(unittest.TestCase):
             self.assertEqual(command.call_count, 3)
 
     def test_live_rollout_deploy_binds_its_own_manifest_and_uses_the_native_provider(self):
+        self.check_rollout_provider("T4", "live")
+
+    def test_recording_rollout_uses_the_same_provider_for_preview_and_confirmation(self):
+        self.check_rollout_provider("T3", "rehearsal")
+
+    def check_rollout_provider(self, tier, mode):
         rollout_pin = hashlib.sha256(self.manifest.read_bytes()).hexdigest()
-        config = {**CONFIG, "tier": "T4", "mode": "live", "proofManifestSHA256": "9" * 64,
+        config = {**CONFIG, "tier": tier, "mode": mode, "proofManifestSHA256": "9" * 64,
                   "restartManifestSHA256": "8" * 64, "rolloutBaseManifestSHA256": rollout_pin}
         rollout_preview = copy.deepcopy(self.preview)
         rollout_preview["placement"]["replicas"].append({

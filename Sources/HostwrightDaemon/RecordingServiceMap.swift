@@ -10,12 +10,17 @@ struct RecordingServiceMap: Sendable {
         let projectUUID: UUID
         let service: String
         let port: UInt16
+        var localPort: UInt16? = nil
+        var destination: UInt16 { localPort ?? port }
     }
 
     static let filename = "stand-in-services.json"
     private var entries: [UInt16: Entry] = [:]
 
-    static func load(home: URL) throws -> Self {
+    var approved: [Entry] { entries.values.sorted { $0.port < $1.port } }
+
+    static func load(home: URL, outbound: Bool = false) throws -> Self {
+        let filename = outbound ? "stand-in-gateway.json" : Self.filename
         let fd = open(home.appendingPathComponent(filename).path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         let invalid = DaemonError.invalidConfiguration("Invalid private recording service map.")
         guard fd >= 0 else {
@@ -31,20 +36,28 @@ struct RecordingServiceMap: Sendable {
               info.st_size > 0, info.st_size <= limit,
               let data = try file.read(upToCount: limit + 1), data.count == info.st_size,
               let objects = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
-              objects.allSatisfy({ Set($0.keys) == ["projectUUID", "service", "port"] }),
+              objects.allSatisfy({
+                  Set($0.keys) == ["projectUUID", "service", "port"] ||
+                      (!outbound && Set($0.keys) == ["projectUUID", "service", "port", "localPort"] &&
+                          !($0["localPort"] is NSNull))
+              }),
               let rows = try? JSONDecoder().decode([Entry].self, from: data), rows.count <= 64 else { throw invalid }
         var map = Self()
         for row in rows {
-            guard row.port >= 1024, row.service.wholeMatch(of: /[a-z0-9][a-z0-9-]{0,62}/) != nil,
+            guard row.port >= 1024, row.destination >= 1024,
+                  !map.entries.values.contains(where: { $0.destination == row.destination }),
+                  row.service.wholeMatch(of: /[a-z0-9][a-z0-9-]{0,62}/) != nil,
                   map.entries.updateValue(row, forKey: row.port) == nil else { throw invalid }
         }
         return map
     }
 
-    func require(project: UUID, service: String, port: UInt16) throws {
-        guard entries[port] == Entry(projectUUID: project, service: service, port: port) else {
+    @discardableResult
+    func require(project: UUID, service: String, port: UInt16) throws -> UInt16 {
+        guard let entry = entries[port], entry.projectUUID == project, entry.service == service else {
             throw ClusterEnrolledLinkError.unauthorizedPeer
         }
+        return entry.destination
     }
 }
 #endif

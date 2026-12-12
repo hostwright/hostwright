@@ -408,9 +408,16 @@ class DeploymentEvidenceTests(unittest.TestCase):
                                ({"nonce": worker_to_api["nonce"]}, "fresh nonce")):
             with self.subTest(change=change), self.assertRaisesRegex(PROOF.Rejected, reason):
                 collect_s3({**s3_members, PROOF.S3_CONTROL_TO_QUEUE: PROOF.encoded({**control_to_queue, **change})})
-        for address in ("10.2.0.5", "::ffff:10.2.0.5"):
+        for address in ("10.2.0.5", "::ffff:10.2.0.5", "::ffff:10.2.0.5%en0"):
             with self.subTest(direct=address), self.assertRaisesRegex(PROOF.Rejected, "must use the project gateway"):
                 collect_s3({**s3_members, PROOF.S3_WORKER_TO_API: PROOF.encoded({**worker_to_api, "peerAddress": address})})
+        for change in ({"peerAddress": "192.168.64.2"}, {"peerAddress": "fd00::1"}, {"port": probe["port"]}):
+            with self.subTest(route=change), self.assertRaisesRegex(PROOF.Rejected, "same IPv4 project gateway on distinct ports"):
+                collect_s3({**s3_members, PROOF.S3_WORKER_TO_API: PROOF.encoded({**worker_to_api, **change})})
+        # The control node has its own gateway. Only the two worker probes share a listener address.
+        collect_s3({**s3_members,
+                    PROOF.S3_WORKER_TO_API: PROOF.encoded({**worker_to_api, "peerAddress": "::ffff:192.168.64.1"}),
+                    PROOF.S3_CONTROL_TO_QUEUE: PROOF.encoded({**control_to_queue, "peerAddress": "192.168.68.1"})})
         with tempfile.TemporaryDirectory() as directory:
             capture = Path(directory)
             (capture / "S2").mkdir()

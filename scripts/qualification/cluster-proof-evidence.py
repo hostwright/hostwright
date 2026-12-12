@@ -2193,10 +2193,14 @@ def validate_s3_nat(documents, probes, plan, config, worker_web, captured):
         receipts.append((start, finish))
     require(len(endpoints) == 1, "S3 NAT probes must use the same direct control endpoint")
     host, _ = endpoints.pop()
-    direct = {ipaddress.IPv4Address(host), ipaddress.IPv6Address(f"::ffff:{host}")}
-    require(all(ipaddress.ip_address(probe["peerAddress"]) not in direct
-                for probe in probes if probe["target"] in {"api", "db"}),
+    worker_routes = [(s3_peer_address(probe["peerAddress"]), probe["port"])
+                     for probe in probes if probe["target"] in {"api", "db"}]
+    require(all(address != ipaddress.IPv4Address(host) for address, _ in worker_routes),
             "S3 worker service probes must use the project gateway instead of the direct control address")
+    # ControlGatewayDNSBindings assigns one shared IPv4 gateway per source project.
+    require(len(worker_routes) == 2 and worker_routes[0][0].version == 4
+            and worker_routes[0][0] == worker_routes[1][0] and worker_routes[0][1] != worker_routes[1][1],
+            "S3 worker service probes must use the same IPv4 project gateway on distinct ports")
     baseline, blocked_before, blocked_after = receipts
     require(captured - WORKER_CLOCK_TOLERANCE_MS <= baseline[0] <= baseline[1] <= blocked_before[0]
             and blocked_before[1] <= min(probe["startedAtMilliseconds"] for probe in probes)
@@ -2205,18 +2209,23 @@ def validate_s3_nat(documents, probes, plan, config, worker_web, captured):
             "S3 NAT observations must bracket the current relayed probes")
 
 
+def s3_peer_address(value):
+    try:
+        peer = ipaddress.ip_address(value)
+    except ValueError as error:
+        raise Rejected("S3 probe has an invalid peer address") from error
+    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
+        peer = peer.ipv4_mapped
+    return peer
+
+
 def s3_probe_nonce(probe, target, captured, result_key, result):
     require(isinstance(probe, dict) and probe.keys() == {
                 "target", "port", "peerAddress", "nonce", result_key, "startedAtMilliseconds", "finishedAtMilliseconds"}
             and probe["target"] == target and type(probe[result_key]) is type(result) and probe[result_key] == result
             and type(probe["port"]) is int and 0 < probe["port"] <= 65_535 and digest(probe["nonce"])
             and isinstance(probe["peerAddress"], str), f"S3 probe does not verify the {target} service by name")
-    try:
-        peer = ipaddress.ip_address(probe["peerAddress"])
-    except ValueError as error:
-        raise Rejected("S3 probe has an invalid peer address") from error
-    if isinstance(peer, ipaddress.IPv6Address) and peer.ipv4_mapped is not None:
-        peer = peer.ipv4_mapped
+    peer = s3_peer_address(probe["peerAddress"])
     require(not (peer.is_loopback or peer.is_unspecified or peer.is_multicast),
             "S3 probe must connect to a non-loopback unicast peer")
     start, end = probe["startedAtMilliseconds"], probe["finishedAtMilliseconds"]

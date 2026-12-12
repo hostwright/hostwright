@@ -397,6 +397,22 @@ class NextReleaseLineFixtureTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'differs from the checked-in product'):
             staging.exact_build_version('0.0.3')
 
+    def test_source_attestations_use_step_scoped_read_credentials(self):
+        workflow = (self.REPO / '.github/workflows/trusted-release.yml').read_text()
+        job = workflow.split('  build-sign-notarize:', 1)[1].split('  attest:', 1)[0]
+        settings, *steps = job.split('      - name: ')
+        self.assertIn('      attestations: read\n', settings)
+        self.assertNotRegex(settings, r'(?m)^ +(?:GH_TOKEN|GITHUB_TOKEN):')
+        for command in ('corresponding-source.py prepare', 'stage-corresponding-source.py install'):
+            with self.subTest(command=command):
+                matches = [step for step in steps if 'scripts/release/' + command in step]
+                self.assertEqual(len(matches), 1)
+                env = matches[0].split('        run: |', 1)[0].split('        env:\n', 1)[1]
+                self.assertIn('          GH_TOKEN: ${{ github.token }}', env.splitlines())
+        for step in steps:
+            if 'swift run' in step or 'scripts/test.sh' in step:
+                self.assertNotRegex(step, r'(?m)^ +(?:GH_TOKEN|GITHUB_TOKEN):')
+
     def test_trusted_stage_checks_exact_version_in_both_jobs(self):
         workflow = (self.REPO / '.github/workflows/trusted-release.yml').read_text()
         steps = re.findall(

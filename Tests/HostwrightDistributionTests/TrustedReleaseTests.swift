@@ -1247,6 +1247,8 @@ final class TrustedReleaseTests: XCTestCase {
         XCTAssertEqual(tokenSteps.map { $0.components(separatedBy: "\n")[0] }, [
             "Select protected regression evidence for the exact release source",
             "Download runtime provenance from the exact authenticated producer run",
+            "Prepare pinned corresponding-source bytes from the clean reviewed checkout",
+            "Stage independently verified source bytes and bind product source evidence",
         ])
         for step in tokenSteps {
             XCTAssertEqual(step.components(separatedBy: "GH_TOKEN: ${{ github.token }}").count - 1, 1)

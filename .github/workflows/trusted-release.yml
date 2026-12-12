@@ -276,6 +276,7 @@ jobs:
         id: source
         shell: bash
         env:
+          GH_TOKEN: ${{ github.token }}
           RELEASE_RUNTIME_PROVENANCE_ARCHIVE: ${{ steps.runtime-source.outputs.archive }}
         run: |
           set -euo pipefail
@@ -364,6 +365,7 @@ jobs:
         shell: bash
         env:
           STAGE_BUNDLE: ${{ steps.release.outputs.bundle }}
+          GH_TOKEN: ${{ github.token }}
           SOURCE_PREPARED: ${{ steps.source.outputs.prepared }}
         run: |
           set -euo pipefail

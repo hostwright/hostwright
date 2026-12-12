@@ -17,6 +17,8 @@ enum HostwrightTestRuntimeCommand {
         The manifest, daemon state, and recording history belong to this node home.
         Inbound worker stand-ins use stand-in-services.json (recording-inbound-network-v1).
         Approved proof workloads support loopback readiness (recording-readiness-v1).
+        Rehearsal rollout requires two pins in recording-rollout-images.json (recording-rollout-v1).
+        VM-local routes to control services require stand-in-gateway.json (recording-outbound-v1).
 
         """
 
@@ -101,9 +103,14 @@ enum HostwrightTestRuntimeCommand {
         _ = try read(manifestPath, .manifest, nil)
 
         let services = try configuration.role == .worker ? RecordingServiceMap.load(home: home) : RecordingServiceMap()
-        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true, serviceMap: services)
+        let outbound = try configuration.role == .worker
+            ? RecordingGateway.load(home: home, address: configuration.clusterListenerPolicy?.address, inbound: services) : nil
+        let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true,
+            serviceMap: services, outbound: outbound)
         let storageRoot = home.appendingPathComponent("storage", isDirectory: true)
         let storage = try RecordingNodeStorage(root: storageRoot)
+        let rollout = configuration.role == .worker
+            ? try RecordingRolloutHelper(home: home, services: services)?.adapter() : nil
         var environment = CLIEnvironment(
             fileExists: { FileManager.default.fileExists(atPath: $0) },
             readTextFile: { try read($0, .manifest, nil).text },
@@ -117,11 +124,24 @@ enum HostwrightTestRuntimeCommand {
                 return resolution
             },
             runtimeAdapter: { runtime },
+            runtimeAdapterForProvider: { provider in
+                if provider == .appleContainerization, let rollout { return rollout }
+                guard provider == HostwrightTestRecordingRuntime.lifecycleBinding else { throw unsupportedHostEffect }
+                return runtime
+            },
             networkProviderForProvider: { provider in
                 guard configuration.role == .worker, provider == HostwrightTestRecordingRuntime.lifecycleBinding else {
                     throw unsupportedHostEffect
                 }
                 return runtime
+            },
+            runtimeProviderProbes: {
+                guard let primary = try? await runtime.capabilitySnapshot() else { return [] }
+                let cli = RuntimeProviderProbeResult.available(primary)
+                guard let rollout, let snapshot = try? await rollout.capabilitySnapshot() else {
+                    return [cli, .unavailable(.appleContainerization, reason: .helperHandshakeUnavailable)]
+                }
+                return [cli, .available(snapshot)]
             },
             storageProvider: { storage },
             storageProviderRootURL: { storageRoot },

@@ -122,7 +122,7 @@ final class DaemonClusterServiceSocket: Sendable {
         }
     }
 
-    private static func waitForSocket(_ source: any DispatchSourceProtocol & Sendable) async throws {
+    static func waitForSocket(_ source: any DispatchSourceProtocol & Sendable) async throws {
         let active = Mutex(false)
         await withTaskCancellationHandler {
             await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in

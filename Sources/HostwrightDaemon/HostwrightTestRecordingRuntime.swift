@@ -39,13 +39,15 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
     static let providerID = RuntimeProviderID(rawValue: "hostwright-test-recording-v1")
     static let lifecycleBinding = RuntimeProviderID.appleContainerCLI
     static let stateFile = "recording-runtime.json"
-    private static let maximumStateBytes = 8 * 1_024 * 1_024
     private static let runtimeCapabilities: [RuntimeCapability] = [.readOnlyObservation, .lifecycleMutation, .logStreaming]
     nonisolated let serviceMap: RecordingServiceMap
+    nonisolated let outbound: RecordingGateway?
     private let homeDirectory: URL
     private let bindingID: RuntimeProviderID
 
-    init(homeDirectory: URL, useLifecycleBinding: Bool = false, serviceMap: RecordingServiceMap = .init()) {
+    init(homeDirectory: URL, useLifecycleBinding: Bool = false, serviceMap: RecordingServiceMap = .init(),
+         outbound: RecordingGateway? = nil) {
+        self.outbound = outbound
         self.serviceMap = serviceMap
         self.homeDirectory = homeDirectory
         // The isolated daemon uses the same stable storage binding as the lifecycle adapter fixtures.
@@ -378,12 +380,21 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         )
     }
 
-    private var stateURL: URL { homeDirectory.appendingPathComponent(Self.stateFile) }
+    private var ledger: RecordingLedger<State> { .init(stateURL: homeDirectory.appendingPathComponent(Self.stateFile)) }
+    private func load() throws -> State { try ledger.load(default: State()) }
+    private func save(_ state: State) throws { try ledger.save(state) }
+}
 
-    private func load() throws -> State {
+struct RecordingLedger<State: Codable>: Sendable {
+    let stateURL: URL
+    private static var maximumStateBytes: Int { 8 * 1_024 * 1_024 }
+
+    func load(default initial: State) throws -> State { try read() ?? initial }
+
+    func read(privateFile: Bool = false) throws -> State? {
         let descriptor = open(stateURL.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
         guard descriptor >= 0 else {
-            if errno == ENOENT { return State() }
+            if errno == ENOENT { return nil }
             throw DaemonError.invalidConfiguration("The recording runtime state file cannot be opened safely.")
         }
         let file = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
@@ -392,7 +403,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         guard fstat(descriptor, &metadata) == 0,
               metadata.st_mode & S_IFMT == S_IFREG,
               metadata.st_uid == geteuid(), metadata.st_nlink == 1,
-              metadata.st_mode & (S_IWGRP | S_IWOTH) == 0,
+              metadata.st_mode & (privateFile ? 0o077 : (S_IWGRP | S_IWOTH)) == 0,
               metadata.st_size > 0, metadata.st_size <= Self.maximumStateBytes,
               let data = try file.read(upToCount: Self.maximumStateBytes + 1),
               data.count == Int(metadata.st_size) else {
@@ -401,7 +412,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
         return try JSONDecoder().decode(State.self, from: data)
     }
 
-    private func save(_ state: State) throws {
+    func save(_ state: State) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         let data = try encoder.encode(state)
@@ -520,10 +531,10 @@ extension HostwrightTestRecordingRuntime: RecordingReadinessProviding {
               case .exec(let action) = desired.probes.readiness?.action,
               action.command == ["python3", "-B", "-c",
                 "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:\(port)/readyz', timeout=2).read() == b'ready\\n'"],
-              (try? serviceMap.require(project: project, service: desired.logicalServiceName, port: port)) != nil else {
+              let destination = try? serviceMap.require(project: project, service: desired.logicalServiceName, port: port) else {
             return nil
         }
-        return port
+        return destination
     }
 
     func checkReadiness(

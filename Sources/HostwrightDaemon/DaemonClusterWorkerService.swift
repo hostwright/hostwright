@@ -58,7 +58,7 @@ enum DaemonClusterWorkerService {
             guard let runtime = try collector.recordingServiceAdapter() as? HostwrightTestRecordingRuntime else {
                 throw ClusterEnrolledLinkError.unauthorizedPeer
             }
-            try runtime.serviceMap.require(project: target.projectUUID, service: request.serviceName, port: request.port)
+            let localPort = try runtime.serviceMap.require(project: target.projectUUID, service: request.serviceName, port: request.port)
             let check: @Sendable () throws -> Void = {
                 try revalidate()
                 let owners = try store.ownership.clusterContainers(projectUUID: target.projectUUID, nodeUUID: target.nodeUUID)
@@ -66,7 +66,7 @@ enum DaemonClusterWorkerService {
                     throw ClusterAssignmentStateError.staleAssignment
                 }
             }
-            let socket = try await DaemonClusterServiceSocket.connect(to: "127.0.0.1", port: request.port,
+            let socket = try await DaemonClusterServiceSocket.connect(to: "127.0.0.1", port: localPort,
                 deadline: ContinuousClock.now + .seconds(3), authorize: check)
             let current = try await endpoint()
             guard current.inventory.authority == .testRecordingRuntimeLedger, current.owner == initial.owner,

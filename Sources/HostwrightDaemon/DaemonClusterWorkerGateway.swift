@@ -251,3 +251,58 @@ final class DaemonClusterWorkerGateway: Sendable {
         throw lastError
     }
 }
+
+#if HOSTWRIGHT_TEST_RUNTIME
+extension DaemonClusterWorkerGateway {
+    /// A private VM listener has no native DNS reservation. Require the verified local Up
+    /// receipt and the control's live readiness grant for the approved control service.
+    func recordingRoute(_ entry: RecordingGateway.Entry) throws -> RecordingGateway.Route {
+        let journal = ClusterWorkerAssignmentJournal(store: store)
+        guard let assignment = try journal.current(project: entry.projectUUID),
+              let (peer, placements) = currentReadiness(for: assignment.binding, at: .now),
+              let group = try store.operationGroups.latest(groupIdempotencyKey: assignment.binding.nodePlanSHA256),
+              group.status == .succeeded, group.groupKind == "lifecycle-v1", group.checkpoint == "verified",
+              group.planHash == assignment.binding.nodePlanSHA256,
+              group.operationID == assignment.clusterOperationUUID.uuidString.lowercased(),
+              group.fencingToken == assignment.binding.fencingToken.uuidString.lowercased()
+        else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let plan = try LifecyclePersistedIntentCodec.decode(group.intentJSONRedacted)
+        guard plan.command == .up, plan.planSHA256 == group.planHash,
+              plan.projectResourceUUID == entry.projectUUID.uuidString.lowercased(),
+              plan.manifestSHA256 == assignment.binding.manifestSHA256,
+              let scope = plan.clusterScope, scope.nodeUUID == assignment.nodeUUID,
+              scope.operationUUID == assignment.clusterOperationUUID,
+              scope.placementMapSHA256 == assignment.binding.placementMapSHA256,
+              scope.assignmentGeneration == assignment.binding.generation,
+              scope.fencingToken == assignment.binding.fencingToken else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let target = try NetworkHelperSocketHandoffTarget(projectUUID: entry.projectUUID,
+            assignmentUUID: assignment.binding.assignmentUUID, nodeUUID: assignment.controlNodeUUID,
+            serviceName: entry.service, port: entry.port)
+        guard let placement = try destinations(for: target, assignment: assignment, ready: placements).first else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
+        let authorize: @Sendable () throws -> Void = {
+            try Task.checkCancellation()
+            try peer.authorize()
+            guard let (active, ready) = self.currentReadiness(for: assignment.binding, at: .now),
+                  active.id == peer.id, ready.contains(placement),
+                  try journal.current(project: entry.projectUUID) == assignment else {
+                throw ClusterEnrolledLinkError.unauthorizedPeer
+            }
+        }
+        try authorize()
+        let audit = auditRecorder.map {
+            ClusterExecutionWireAudit(recorder: $0, subject: assignment.nodeUUID.uuidString.lowercased(), side: .worker)
+        }
+        return RecordingGateway.Route(authorize: authorize) { local in
+            let request = self.request(for: target, assignment: assignment, destination: placement, id: UUID())
+            let opened = try await DaemonClusterServiceRelay.open(request, on: peer.link, audit: audit, authorize: authorize)
+            defer { opened.stream.cancel() }
+            try await self.store.events.withServiceTunnel(operationUUID: opened.operationUUID, nodeUUID: request.destinationNodeUUID) {
+                try authorize()
+                try await local.forward(stream: opened.stream, revalidate: authorize)
+            }
+        }
+    }
+}
+#endif

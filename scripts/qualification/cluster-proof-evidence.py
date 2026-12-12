@@ -731,7 +731,7 @@ def workload_operation(hostwright, manifest, config, project, confirmation, oper
             f"{action} control CLI differs from the verified release")
     command = [hostwright, verb, str(manifest.resolve()), "--timeout", "30", "--parallelism", "1", "--json", "--cluster",
                "--manifest-sha256", pin]
-    if (restart or rollout) and action == "deploy" and config["tier"] == "T4":
+    if action == "deploy" and ((restart and config["tier"] == "T4") or (rollout and config["tier"] in ("T3", "T4"))):
         command += ["--runtime-provider", "containerization"]
     accepted_exits = (0, 1, 72) if action == "deploy" else (0, 72)
     verified_control_cli(hostwright, config)
@@ -3748,7 +3748,8 @@ def scenario_state(state, reason, **details):
 def recording_worker_daemon(path, expected_sha256, release_daemon_sha256=None):
     require(digest(expected_sha256), "T3 recording worker needs an approved daemon SHA-256")
     require(expected_sha256 != release_daemon_sha256, "T3 recording daemon must differ from the signed production daemon")
-    markers = {b"hostwright-test-recording-v1", b"test-recording-runtime-ledger", b"stand-in-services.json", b"recording-inbound-network-v1", b"recording-readiness-v1"}
+    markers = {b"hostwright-test-recording-v1", b"test-recording-runtime-ledger", b"stand-in-services.json", b"recording-inbound-network-v1", b"recording-readiness-v1",
+               b"recording-outbound-v1", b"stand-in-gateway.json", b"recording-rollout-v1", b"recording-rollout-images.json"}
     overlap = max(map(len, markers)) - 1
     tail = b""
     checksum = hashlib.sha256()

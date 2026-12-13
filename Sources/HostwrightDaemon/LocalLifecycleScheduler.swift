@@ -80,6 +80,15 @@ enum LocalLifecycleScheduler {
         }
     }
 
+    static func configDigest(path: String, isControl: Bool) throws -> String {
+        // A control daemon can receive all manifests through the API. Bind that
+        // mode separately from any UTF-8 YAML, including a zero-byte file.
+        let bytes = isControl && path.isEmpty
+            ? Data([0xff]) + Data("hostwright.control.no-config.v1".utf8)
+            : try Data(contentsOf: URL(fileURLWithPath: path))
+        return SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func context(
         subjectID: String,
         store: SQLiteStateStore,
@@ -93,7 +102,8 @@ enum LocalLifecycleScheduler {
             let labels: [String: String]
             let taints: [NodeTaint]
             let nodeMetadataDigest: String?
-            if let control = try roster.localControlIdentity() {
+            let control = try roster.localControlIdentity()
+            if let control {
                 report = try ClusterControlCapacitySampler(store: store).measure(nodeID: control.nodeUUID, now: now)
                 try roster.recordLocalControlReport(report, identity: control, now: now)
                 guard let node = try roster.load(nameOrUUID: control.nodeUUID.uuidString, now: now) else {
@@ -111,11 +121,10 @@ enum LocalLifecycleScheduler {
                 taints = []
                 nodeMetadataDigest = nil
             }
-            let config = try Data(contentsOf: URL(fileURLWithPath: configPath))
             let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
             return LifecycleSchedulerHostSnapshot(
                 capacity: report.capacity, pressure: report.pressure,
-                configDigest: SHA256.hash(data: config).map { String(format: "%02x", $0) }.joined(),
+                configDigest: try configDigest(path: configPath, isControl: control != nil),
                 profileDigest: SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined(),
                 labels: labels, taints: taints, nodeMetadataDigest: nodeMetadataDigest,
                 observedAt: Date()

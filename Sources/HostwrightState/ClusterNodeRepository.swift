@@ -46,6 +46,9 @@ package struct ClusterNodeStatusRecord: Encodable, Sendable {
     package let role: Role
     package let condition: String
     package let cordoned: Bool
+    package let productVersion: String?
+    package let requiresReauthorization: Bool
+    package let revokedAtMilliseconds: Int64?
     package let lastHeartbeatAtMilliseconds: Int64?
     package let capacityReceivedAtMilliseconds: Int64?
     package let capacityStatus: CapacityStatus
@@ -340,6 +343,10 @@ package struct ClusterNodeRepository: Sendable {
               let role = row[2].flatMap(ClusterNodeStatusRecord.Role.init), let condition = row[3] else {
             throw ClusterNodeReportError.invalidReport
         }
+        let revokedAt = row[10].flatMap(Int64.init)
+        guard row[11] == "0" || row[11] == "1", row[10] == nil || revokedAt != nil else {
+            throw ClusterNodeReportError.invalidReport
+        }
         let capacity = try report(for: id, digest: row[7], json: row[8])
         let receivedAt = row[6].flatMap(Int64.init)
         let capacityStatus: ClusterNodeStatusRecord.CapacityStatus
@@ -360,6 +367,8 @@ package struct ClusterNodeRepository: Sendable {
         }
         return ClusterNodeStatusRecord(
             nodeUUID: id, name: name, role: role, condition: condition, cordoned: row[4] == "1",
+            productVersion: role == .control ? HostwrightIdentity.version : capacity?.productVersion,
+            requiresReauthorization: row[11] == "1", revokedAtMilliseconds: revokedAt,
             lastHeartbeatAtMilliseconds: row[5].flatMap(Int64.init), capacityReceivedAtMilliseconds: receivedAt,
             capacityStatus: capacityStatus, capacity: capacity, labels: metadata?.labels, taints: metadata?.taints
         )

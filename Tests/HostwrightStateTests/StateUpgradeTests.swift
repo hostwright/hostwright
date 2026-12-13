@@ -746,6 +746,33 @@ final class StateUpgradeTests: XCTestCase {
         }
     }
 
+    func testNestedLifecycleFencesRetainOuterLeaseAcrossTaskHop() throws {
+        let version = MigrationRunner.latestSchemaVersion
+        try withTemporaryStateStore(prefix: "outer", throughVersion: version) { outer, _ in
+            try withTemporaryStateStore(prefix: "inner", throughVersion: version) { inner, _ in
+                let service = StateUpgradeService(store: outer)
+                let outcome = TaskOutcome()
+                try service.withSerializedLifecycleMutation {
+                    try StateUpgradeService(store: inner).withSerializedLifecycleMutation {
+                        Task {
+                            defer { outcome.finish() }
+                            do {
+                                try await service.withSerializedLifecycleMutation(lockWaitMilliseconds: 50) {
+                                    await Task.yield()
+                                }
+                                outcome.record("success")
+                            } catch {
+                                outcome.record(String(describing: error))
+                            }
+                        }
+                        XCTAssertEqual(outcome.wait(timeout: .now() + 2), .success)
+                    }
+                }
+                XCTAssertEqual(outcome.value, "success")
+            }
+        }
+    }
+
     func testSerializedLifecycleMutationDoesNotBlockOrdinarySharedStateAccess() throws {
         try withTemporaryStateStore(prefix: "hostwright-state-upgrade", throughVersion: MigrationRunner.latestSchemaVersion) { store, _ in
             let readerFinished = expectation(description: "ordinary state reader completes")

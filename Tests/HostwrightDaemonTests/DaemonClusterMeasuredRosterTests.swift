@@ -64,6 +64,9 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         XCTAssertEqual(unreported.nodeUUID, fixture.workerID)
         XCTAssertEqual(unreported.capacityStatus, "unavailable")
         XCTAssertNil(unreported.capacity)
+        XCTAssertNil(unreported.productVersion)
+        XCTAssertFalse(unreported.requiresReauthorization)
+        XCTAssertNil(unreported.revokedAtMilliseconds)
 
         try ClusterControlCapacitySampler(store: controlStore).sample()
         let received = try await fixture.ingestMeasurement(from: workerStore, into: controlStore)
@@ -78,6 +81,7 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         XCTAssertEqual(shown.nodeUUID, fixture.workerID)
         XCTAssertEqual(shown.capacityStatus, "current")
         XCTAssertEqual(shown.capacity, received)
+        XCTAssertEqual(shown.productVersion, HostwrightIdentity.version)
         let listed = try await cli.run(["node", "list", "--json"], as: List.self).nodes
         XCTAssertEqual(listed.count, 2)
         XCTAssertEqual(listed.first { $0.nodeUUID == fixture.workerID }, shown)
@@ -87,6 +91,9 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         let later = try await cli.run(["status", "--cluster", "--after", after, "--json"], as: List.self)
         XCTAssertEqual(later.nodes.map(\.nodeUUID), listed.dropFirst().map(\.nodeUUID))
         let control = try XCTUnwrap(listed.first { $0.nodeUUID == fixture.authority.controlNodeUUID })
+        XCTAssertEqual(control.productVersion, HostwrightIdentity.version)
+        XCTAssertFalse(control.requiresReauthorization)
+        XCTAssertNil(control.revokedAtMilliseconds)
         XCTAssertEqual(control.capacityStatus, "current")
         XCTAssertEqual(control.capacity?.capacity.nodeID, fixture.authority.controlNodeUUID)
         XCTAssertEqual(control.capacity?.pressure.nodeID, fixture.authority.controlNodeUUID)
@@ -98,6 +105,13 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         ))
         XCTAssertEqual(stale.capacityStatus, .stale)
         XCTAssertEqual(stale.capacity, received)
+
+        let removals = ClusterWorkerRemovalRepository(store: controlStore)
+        let removal = try removals.revokeWorker(fixture.workerID, authority: fixture.authority, operationUUID: UUID())
+        let revoked = try await cli.run(["status", "--cluster", "--json"], as: List.self)
+        let worker = try XCTUnwrap(revoked.nodes.first { $0.nodeUUID == fixture.workerID })
+        XCTAssertEqual(worker.revokedAtMilliseconds, removal.revokedAtMilliseconds)
+        XCTAssertNotEqual(worker.capacityStatus, "current")
     }
 
     func testNativePlanSliceRequiresTheAuthenticatedWorkerAndMatchingRelease() async throws {
@@ -981,6 +995,9 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
     private struct Node: Decodable, Equatable, Sendable {
         let nodeUUID: UUID
         let name: String
+        let productVersion: String?
+        let requiresReauthorization: Bool
+        let revokedAtMilliseconds: Int64?
         let capacityStatus: String
         let capacityReceivedAtMilliseconds: Int64?
         let capacity: ClusterNodeCapacityReport?

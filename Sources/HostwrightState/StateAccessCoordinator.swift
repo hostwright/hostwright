@@ -52,7 +52,9 @@ private final class StateLifecycleMutationLease: @unchecked Sendable {
 
 private enum StateAccessExecutionContext {
     @TaskLocal static var lifecycleFence: StateLifecycleFenceLease?
-    @TaskLocal static var lifecycleMutationFence: StateLifecycleMutationLease?
+    // Nested authorization may acquire another path before a child task reenters
+    // the outer mutation. Each lease still expires when its own scope ends.
+    @TaskLocal static var lifecycleMutationFences: [String: StateLifecycleMutationLease] = [:]
     @TaskLocal static var waitTimeoutNanoseconds: UInt64?
 }
 
@@ -285,7 +287,7 @@ struct StateAccessCoordinator {
     ) throws -> T {
         let paths = try configuration.maintenancePaths()
         let lockPath = paths.accessLockPath + ".lifecycle-mutation"
-        if StateAccessExecutionContext.lifecycleMutationFence?.applies(to: lockPath) == true
+        if StateAccessExecutionContext.lifecycleMutationFences[lockPath]?.applies(to: lockPath) == true
             || Thread.current.threadDictionary[Self.lifecycleMutationFenceThreadKey] as? String
                 == lockPath {
             return try body()
@@ -322,8 +324,10 @@ struct StateAccessCoordinator {
         }
         let lease = StateLifecycleMutationLease(lockPath: lockPath)
         defer { lease.invalidate() }
-        return try StateAccessExecutionContext.$lifecycleMutationFence.withValue(
-            lease,
+        var fences = StateAccessExecutionContext.lifecycleMutationFences
+        fences[lockPath] = lease
+        return try StateAccessExecutionContext.$lifecycleMutationFences.withValue(
+            fences,
             operation: body
         )
     }
@@ -334,7 +338,7 @@ struct StateAccessCoordinator {
     ) async throws -> T {
         let paths = try configuration.maintenancePaths()
         let lockPath = paths.accessLockPath + ".lifecycle-mutation"
-        if StateAccessExecutionContext.lifecycleMutationFence?.applies(to: lockPath) == true {
+        if StateAccessExecutionContext.lifecycleMutationFences[lockPath]?.applies(to: lockPath) == true {
             return try await body()
         }
         let effectiveWaitTimeoutNanoseconds = max(
@@ -359,8 +363,10 @@ struct StateAccessCoordinator {
         )
         let lease = StateLifecycleMutationLease(lockPath: lockPath)
         defer { lease.invalidate() }
-        return try await StateAccessExecutionContext.$lifecycleMutationFence.withValue(
-            lease,
+        var fences = StateAccessExecutionContext.lifecycleMutationFences
+        fences[lockPath] = lease
+        return try await StateAccessExecutionContext.$lifecycleMutationFences.withValue(
+            fences,
             operation: body
         )
     }

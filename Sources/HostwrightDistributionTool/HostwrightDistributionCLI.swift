@@ -292,11 +292,7 @@ enum HostwrightDistributionCLI {
             )
             return ToolResult(output: try jsonLine(result), exitCode: 0)
         case "status":
-            let options = try parse(
-                values,
-                required: ["--prefix", "--output"],
-                optional: ["--verify-payload"]
-            )
+            let options = try parse(values, required: ["--prefix", "--output"], optional: ["--verify-payload"])
             try requireJSONOutput(options)
             guard let verifyPayload = Bool(options["--verify-payload"] ?? "false") else {
                 throw DistributionError.invalidArguments("--verify-payload must be true or false.")

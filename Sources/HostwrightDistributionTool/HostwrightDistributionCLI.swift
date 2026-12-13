@@ -292,13 +292,14 @@ enum HostwrightDistributionCLI {
             )
             return ToolResult(output: try jsonLine(result), exitCode: 0)
         case "status":
-            let options = try parse(
-                values,
-                required: ["--prefix", "--output"]
-            )
+            let options = try parse(values, required: ["--prefix", "--output"], optional: ["--verify-payload"])
             try requireJSONOutput(options)
+            guard let verifyPayload = Bool(options["--verify-payload"] ?? "false") else {
+                throw DistributionError.invalidArguments("--verify-payload must be true or false.")
+            }
             let inspection = try DistributionInstalledLifecycle().inspect(
-                prefix: fileURL(options["--prefix"]!)
+                prefix: fileURL(options["--prefix"]!),
+                verifyPayload: verifyPayload
             )
             return ToolResult(output: try jsonLine(inspection), exitCode: 0)
         case "prepare-state":
@@ -692,7 +693,7 @@ enum HostwrightDistributionCLI {
       hostwright-dist package-preflight --candidate-manifest <path> --prefix /usr/local --package-id dev.hostwright.cli --package-version <version> --output json
       hostwright-dist package-apply --staged-root '/Library/Application Support/Hostwright/InstallerPayload' --prefix /usr/local --package-id dev.hostwright.cli --package-version <version> --team-id <10-char> --output json
       hostwright-dist package-uninstall --prefix /usr/local --data-policy preserve --output json
-      hostwright-dist status --prefix <path> --output json
+      hostwright-dist status --prefix <path> [--verify-payload true|false] --output json
       hostwright-dist prepare-state --prefix <path> [--state-db <path>] [--scope local|owner] --output json
       hostwright-dist export-state-challenge --prefix <path> --output json
       hostwright-dist adopt-owner-state --prefix <path> --owner-receipt <path> --output json

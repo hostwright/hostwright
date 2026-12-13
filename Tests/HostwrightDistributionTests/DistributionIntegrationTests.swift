@@ -175,6 +175,22 @@ final class DistributionIntegrationTests: XCTestCase {
             )
             XCTAssertEqual(inspectedJSON["readiness"] as? String, "ready")
 
+            XCTAssertNil(inspectedJSON["payloadVerified"])
+            let statusArguments = ["status", "--prefix", managedPrefix.path, "--output", "json"]
+            for value in ["true", "false"] {
+                let result = try runExecutable(tool, arguments: statusArguments + ["--verify-payload", value])
+                XCTAssertEqual(result.status, 0, result.error)
+                let report = try XCTUnwrap(
+                    JSONSerialization.jsonObject(with: Data(result.output.utf8)) as? [String: Any]
+                )
+                XCTAssertEqual(report["payloadVerified"] as? Bool, value == "true" ? true : nil)
+            }
+            for invalid in [["--verify-payload"], ["--verify-payload", "yes"],
+                            ["--verify-payload", "true", "--verify-payload", "false"]] {
+                let result = try runExecutable(tool, arguments: statusArguments + invalid)
+                XCTAssertEqual(result.status, 64, result.error)
+            }
+
             let duplicateInstall = try runExecutable(tool, arguments: [
                 "install",
                 "--developer-distribution-dir", baselineDirectory.path,

@@ -127,7 +127,7 @@ hostwright-dist --version
 hostwright-dist install <artifact-source> --prefix <path> [--state-db <path>] --output json
 hostwright-dist upgrade <artifact-source> --prefix <path> [--state-db <path>] --output json
 hostwright-dist repair <artifact-source> --prefix <path> [--state-db <path>] --output json
-hostwright-dist status --prefix <path> --output json
+hostwright-dist status --prefix <path> [--verify-payload true|false] --output json
 hostwright-dist adopt-legacy --prefix <path> [--state-db <path>] --output json
 hostwright-dist recover --prefix <path> --output json
 hostwright-dist rollback --prefix <path> --output json

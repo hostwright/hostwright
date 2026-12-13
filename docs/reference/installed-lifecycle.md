@@ -56,7 +56,7 @@ Before upgrading an installation with bound state, follow [prepared owner state 
 hostwright-dist install <artifact-source> --prefix <path> [--state-db <absolute-path>] --output json
 hostwright-dist upgrade <artifact-source> --prefix <path> [--state-db <absolute-path>] --output json
 hostwright-dist repair <artifact-source> --prefix <path> [--state-db <absolute-path>] --output json
-hostwright-dist status --prefix <path> --output json
+hostwright-dist status --prefix <path> [--verify-payload true|false] --output json
 hostwright-dist adopt-legacy --prefix <path> [--state-db <absolute-path>] --output json
 hostwright-dist recover --prefix <path> --output json
 hostwright-dist rollback --prefix <path> --output json
@@ -66,6 +66,8 @@ hostwright-dist uninstall --prefix <path> --data-policy remove --confirmation <p
 hostwright-dist package-apply --staged-root '/Library/Application Support/Hostwright/InstallerPayload' --prefix /usr/local --package-id dev.hostwright.cli --package-version <version> --team-id <10-char> --output json
 hostwright-dist package-uninstall --prefix /usr/local --data-policy preserve --output json
 ```
+
+By default, status checks installation metadata. Pass `--verify-payload true` to verify the installed files against their recorded hashes. Only a successful check of a ready installation returns `payloadVerified: true`.
 
 `package-apply` is the package `postinstall` entrypoint, not a general artifact installer. A package-owned generation must continue through the package lifecycle rather than a generic archive upgrade or uninstall. `package-uninstall` supports only `--data-policy preserve`: it re-verifies lifecycle ownership, the exact receipt, and the staged payload before removing the package-owned generation. After the uninstall commits, it forgets only `dev.hostwright.cli` and removes only the verified staging payload. If that final receipt/staging cleanup is interrupted, durable package-origin state records it and `hostwright-dist recover --prefix /usr/local --output json` retries the exact cleanup. Package remove-data planning and uninstall fail before state or package mutation because the system-wide package cannot safely infer or search for a per-user state database.
 

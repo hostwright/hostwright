@@ -99,30 +99,35 @@ final class NetworkHelperSocketHandoffTests: XCTestCase {
                 try sendLocal(target, dataDescriptor: descriptor, to: channel)
             }
         }
+        let node = UUID()
         let gateways = addresses.map { address in
-            let project = UUID(), node = UUID()
+            let project = UUID(), assignment = UUID()
             let identity = NetworkHelperDNSIdentity(projectUUID: project.uuidString.lowercased(), dnsUUID: UUID().uuidString.lowercased(),
                                                     generation: 1, fencingToken: UUID().uuidString.lowercased())
-            let cluster = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: UUID(), serviceName: "api", nodeUUIDs: [node])
+            let cluster = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [node])
             let binding = ProjectDNSHostAccessBinding(clusterTarget: cluster, listenAddress: address, clientCIDR: "\(address)/32", port: loopback.port)
-            return (identity: identity, binding: binding, node: node)
+            return (identity: identity, binding: binding, assignment: assignment)
         }
         defer { gateways.forEach { broker.remove(identity: $0.identity) } }
         for route in gateways { XCTAssertNotNil(try broker.apply(identity: route.identity, bindings: [route.binding])) }
         let queue = NetworkHelperSocketHandoffQueue()
         let listener = fixture.listener.descriptor
         let pid = getpid()
-        let receiver = Task.detached {
-            for _ in gateways {
-                let channel = try acceptChannel(listener)
-                defer { Darwin.close(channel) }
-                try NetworkHelperSocketHandoff.receive(fromHelper: channel, helperPID: pid, into: queue, authenticator: localAuthenticator) { target in
-                    guard let route = gateways.first(where: { $0.identity.projectUUID == target.projectUUID.uuidString.lowercased() }),
-                          target.gateway?.dnsUUID == UUID(uuidString: route.identity.dnsUUID),
-                          target.gateway?.listenAddress == route.binding.listenAddress, target.nodeUUID == route.node,
-                          target.port == UInt16(loopback.port) else { throw NetworkHelperSocketHandoffError.invalidTarget }
-                }
+        @Sendable func receiveOne() throws {
+            let channel = try acceptChannel(listener)
+            defer { Darwin.close(channel) }
+            try NetworkHelperSocketHandoff.receive(fromHelper: channel, helperPID: pid, into: queue, authenticator: localAuthenticator) { target in
+                guard let route = gateways.first(where: { $0.identity.projectUUID == target.projectUUID.uuidString.lowercased() }),
+                      target.gateway?.dnsUUID == UUID(uuidString: route.identity.dnsUUID),
+                      target.gateway?.listenAddress == route.binding.listenAddress, target.nodeUUID == node,
+                      target.assignmentUUID == route.assignment, target.serviceName == "api",
+                      target.gateway?.generation == route.identity.generation,
+                      target.gateway?.fencingToken == UUID(uuidString: route.identity.fencingToken),
+                      target.port == UInt16(loopback.port) else { throw NetworkHelperSocketHandoffError.invalidTarget }
             }
+        }
+        let receiver = Task.detached {
+            for _ in gateways { try receiveOne() }
         }
         var clients: [Int32] = []
         defer { clients.forEach { Darwin.close($0) } }
@@ -139,6 +144,21 @@ final class NetworkHelperSocketHandoffTests: XCTestCase {
             }
         }
         for (index, client) in clients.enumerated() { XCTAssertEqual(try receiveByte(from: client), UInt8(index + 10)) }
+        XCTAssertNil(queue.pop())
+
+        // Withdrawing one project must leave the other listener usable on the same node and port.
+        broker.remove(identity: gateways[0].identity)
+        XCTAssertNil(broker.sha256(identity: gateways[0].identity))
+        XCTAssertNotNil(broker.sha256(identity: gateways[1].identity))
+        let survivor = try connectTCP(address: addresses[1], port: loopback.port)
+        defer { Darwin.close(survivor) }
+        try await Task.detached { try receiveOne() }.value
+        let socket = try XCTUnwrap(queue.pop())
+        XCTAssertEqual(socket.target.assignmentUUID, gateways[1].assignment)
+        try sendByte(42, to: survivor)
+        try await socket.withDescriptor { @Sendable descriptor in
+            XCTAssertEqual(try receiveByte(from: descriptor), 42)
+        }
         XCTAssertNil(queue.pop())
     }
 

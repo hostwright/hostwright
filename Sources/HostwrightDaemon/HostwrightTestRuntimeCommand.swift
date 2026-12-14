@@ -165,6 +165,12 @@ enum HostwrightTestRuntimeCommand {
             environment.clusterWorkerResetRuntimeMode = .isolatedRecording
             if configuration.clusterSecretDeliveryEnabled {
                 environment.clusterWorkerSecretStorage = recordingSecretStorage()
+                // Allow one local S5 export without enabling general file writes on the recording daemon.
+                environment.recordingDiagnosticsWriter = { path, text in
+                    guard path == home.appendingPathComponent("diagnostics.txt").path,
+                          try validatedHome(home.path) == home else { throw unsupportedHostEffect }
+                    try CLIEnvironment.live.writeNewTextFile(path, text)
+                }
             }
         }
         return Node(

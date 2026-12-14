@@ -266,6 +266,30 @@ and its daemon digest to the manifest's single `bin/hostwrightd` payload
 record. Trusted release verification checks that the installer carries those
 same signed payload bytes.
 
+### Verify installed handoff peers for V3-49
+
+Use a disposable macOS account with a verified signed installation and a running
+worker. Run these commands in that account. Set `prefix` to the installation root,
+`runtime` to its private `run/network-helper` directory, and `daemon_pid` and
+`helper_pid` to the supervised worker and its current helper child. Use absolute
+paths and a private temporary build directory.
+
+```sh
+swiftc -swift-version 6 Sources/HostwrightNetworkHelperCore/NetworkHelperSecurity.swift \
+  scripts/qualification/verify-handoff-peers.swift -o "$scratch/verify-handoff-peers"
+"$scratch/verify-handoff-peers" "$prefix" "$runtime" "$daemon_pid" "$helper_pid"
+```
+
+The probe opens both owner-only sockets without sending requests. It checks
+peer UID, PID, live code identity, executable path and on-disk signature. A
+restarted helper invalidates the recorded PID. Capture the current child PID
+before checking again. Swapping the PIDs or pointing at another prefix must
+fail. Stop the disposable worker and verify both sockets disappear.
+
+Record the signed archive digest with this result. Report descriptor transfer,
+gateway and ingress authorization, receipt handling and queue limits separately
+from the socket tests. The identity probe alone cannot prove a successful transfer.
+
 ### Verify the worker file Keychain for V3-53
 
 Use a disposable worker session with an unlocked file Keychain named

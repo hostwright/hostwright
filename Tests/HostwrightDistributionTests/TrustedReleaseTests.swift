@@ -1,6 +1,7 @@
 import Foundation
 import HostwrightCore
 @testable import HostwrightDistribution
+import Security
 import XCTest
 
 final class TrustedReleaseTests: XCTestCase {
@@ -1371,8 +1372,7 @@ final class TrustedReleaseTests: XCTestCase {
     func testCMSSigningCertificateRequiresExactFingerprintAndCommonName() throws {
         let identity = makeManifest().applicationSigner
         let selected = TrustedCMSSigningCertificate.Record(
-            sha1Fingerprint: identity.sha1Fingerprint,
-            commonName: identity.commonName,
+            sha1Fingerprint: identity.sha1Fingerprint, commonName: identity.commonName,
             subjectKeyIdentifier: Data([0x01, 0xab, 0xff])
         )
         let unrelated = TrustedCMSSigningCertificate.Record(
@@ -1414,8 +1414,7 @@ final class TrustedReleaseTests: XCTestCase {
             ))
         }
         let selected = TrustedCMSSigningCertificate.Record(
-            sha1Fingerprint: identity.sha1Fingerprint,
-            commonName: identity.commonName,
+            sha1Fingerprint: identity.sha1Fingerprint, commonName: identity.commonName,
             subjectKeyIdentifier: Data([0x01])
         )
         let renewedCertificate = TrustedCMSSigningCertificate.Record(
@@ -1432,19 +1431,20 @@ final class TrustedReleaseTests: XCTestCase {
 
     func testCMSDecoderAuthenticatesPublicDetachedFixtureAndReadsActualSubjectKeyIdentifier() throws {
         let fixture = try detachedCMSFixture()
-        let signer = try TrustedCMSSignerInspector.verifiedSigner(
+        let certificate = try TrustedCMSSignerInspector.verifiedSigner(
             signatureData: fixture.signature, contentData: fixture.content
-        )
-        let record = try TrustedCMSSigningCertificate.record(signer.certificate)
+        ).certificate
+        let copy = try XCTUnwrap(SecCertificateCreateWithData(nil, SecCertificateCopyData(certificate)))
+        let records = try TrustedCMSSigningCertificate.distinctRecords([certificate, copy])
+        XCTAssertEqual(records.count, 1)
+        let record = try XCTUnwrap(records.first)
         XCTAssertEqual(record.sha1Fingerprint, "A6CFABEC0AA50ABE00A745BAFA83BC24783AA5DB")
         let identity = TrustedReleaseIdentity(
-            kind: .application,
-            sha1Fingerprint: record.sha1Fingerprint,
-            commonName: try XCTUnwrap(record.commonName),
-            teamIdentifier: "993YC3JY4Q"
+            kind: .application, sha1Fingerprint: record.sha1Fingerprint,
+            commonName: try XCTUnwrap(record.commonName), teamIdentifier: "993YC3JY4Q"
         )
         XCTAssertEqual(try TrustedCMSSigningCertificate.selectSubjectKeyIdentifier(
-            for: identity, certificates: [record]
+            for: identity, certificates: records
         ), "C502C6F9B8148AA6B7D6A2D018787F1DE134569E")
     }
 

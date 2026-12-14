@@ -1570,6 +1570,7 @@ class WorkloadOperationTests(unittest.TestCase):
         self.assertEqual(completed["disposition"], "completed")
         self.assertEqual(completed["nodes"], [{"nodeUUID": WORKER, "status": "executed"}])
         self.assertEqual(self.output.call_args.args[0], self.command + ["--confirm-plan", self.plan])
+        self.assertEqual([call.kwargs["timeout"] for call in self.output.call_args_list], [120, 315])
 
         for confirmation, operation in (("f" * 64, self.operation), (self.plan, WORKER)):
             with self.subTest(confirmation=confirmation, operation=operation), self.assertRaisesRegex(PROOF.Rejected, "preview changed"):
@@ -1597,6 +1598,7 @@ class WorkloadOperationTests(unittest.TestCase):
             self.assertEqual(completed["manifestSHA256"], restart_pin)
             self.assertEqual(completed["disposition"], "completed")
             self.assertEqual(command.call_args.args[0][-2:], ["--confirm-plan", self.plan])
+            self.assertEqual(command.call_args.kwargs["timeout"], 315)
             self.manifest.write_text("version: 3\nproject: changed\n")
             with self.assertRaisesRegex(PROOF.Rejected, "does not match the expected digest"):
                 PROOF.workload_operation("hostwright", self.manifest, config, self.project, self.plan, self.operation,
@@ -1718,6 +1720,7 @@ class WorkloadOperationTests(unittest.TestCase):
                     report = remove(planned_digest, planned_operation)
                     self.assertEqual(report["disposition"], expected)
                     self.assertEqual(confirm.call_args.args[0], command + ["--confirm-plan", planned_digest])
+                    self.assertEqual(confirm.call_args.kwargs["timeout"], 315)
             PROOF.validate_proof_removal(report, down, deployment, CONFIG)
             with (patch.object(PROOF, "command_output", side_effect=[VERSION.encode(), PROOF.encoded(partial)]),
                   patch.object(PROOF, "command_result", return_value=(72, PROOF.encoded({**rm, "completedNodes": [WORKER]})))):

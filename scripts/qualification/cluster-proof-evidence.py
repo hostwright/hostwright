@@ -31,6 +31,10 @@ import warnings
 import zipfile
 
 
+# Allow the full 300-second unary deadline plus authentication and CLI startup.
+# Killing the CLI sooner can interrupt a partially applied operation.
+CONFIRMATION_TIMEOUT_SECONDS = 315
+
 CHECKS = {
     "S1": ("clean-installs", "nodes-ready", "same-release"),
     "S2": ("confirmed-plan", "all-replicas-ready", "placement-explanations"),
@@ -778,7 +782,8 @@ def workload_operation(hostwright, manifest, config, project, confirmation, oper
         if network or ingress:
             started = time.time_ns() // 1_000_000
         confirmed_exit, confirmed_body = command_result(
-            command + ["--confirm-plan", confirmation], timeout=120, label=f"hostwright {verb} --confirm-plan", exit_codes=accepted_exits
+            command + ["--confirm-plan", confirmation], timeout=CONFIRMATION_TIMEOUT_SECONDS,
+            label=f"hostwright {verb} --confirm-plan", exit_codes=accepted_exits
         )
         if network or ingress:
             operation_window = {"startedAtMilliseconds": started, "finishedAtMilliseconds": time.time_ns() // 1_000_000}
@@ -927,7 +932,7 @@ def remove_proof_workload(hostwright, manifest, capture, config, project, confir
                 "removal preview changed. Review the current operation and plan before confirming")
         verified_control_cli(hostwright, config)
         manifest_digest(manifest, "proof removal", pin)
-        status, body = command_result(command + ["--confirm-plan", confirmation], timeout=120,
+        status, body = command_result(command + ["--confirm-plan", confirmation], timeout=CONFIRMATION_TIMEOUT_SECONDS,
                                       label="hostwright rm --confirm-plan", exit_codes=(0, 72))
         manifest_digest(manifest, "proof removal", pin)
         result = normalize_removal(decode(body), down, stopped)

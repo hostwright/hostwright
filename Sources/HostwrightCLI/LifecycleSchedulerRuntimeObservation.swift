@@ -18,7 +18,13 @@ public struct LifecycleSchedulerRuntimeObservation: Sendable {
         expected: SchedulerRuntimeOwnershipBinding,
         inventory: RuntimeInventory
     ) throws -> LifecycleSchedulerRuntimeObservation {
-        let state = classify(expected: expected, inventory: inventory)
+        try observe(expected: expected, inventory: inventory, allowRecording: false)
+    }
+
+    static func observe(
+        expected: SchedulerRuntimeOwnershipBinding, inventory: RuntimeInventory, allowRecording: Bool
+    ) throws -> LifecycleSchedulerRuntimeObservation {
+        let state = classify(expected: expected, inventory: inventory, allowRecording: allowRecording)
         struct Evidence: Encodable {
             let expected: SchedulerRuntimeOwnershipBinding
             let inventorySHA256: String
@@ -33,11 +39,12 @@ public struct LifecycleSchedulerRuntimeObservation: Sendable {
     }
 
     private static func classify(
-        expected: SchedulerRuntimeOwnershipBinding, inventory: RuntimeInventory
+        expected: SchedulerRuntimeOwnershipBinding, inventory: RuntimeInventory, allowRecording: Bool
     ) -> LifecycleSchedulerRuntimeState {
-        let authority: RuntimeInventoryAuthority = expected.providerID == .appleContainerCLI
-            ? .appleContainerCLIRuntimeList : .appleContainerizationRuntimeList
-        guard inventory.authority == authority,
+        let authorized = expected.providerID == .appleContainerCLI
+            ? inventory.authority.allowsAppleContainerCLIObservation(allowRecording: allowRecording)
+            : inventory.authority == .appleContainerizationRuntimeList
+        guard authorized,
               inventory.machine.state == .running,
               inventory.machine.architecture == "arm64",
               !inventory.machine.operatingSystem.isEmpty,
@@ -57,7 +64,8 @@ public struct LifecycleSchedulerRuntimeObservation: Sendable {
                 })
         }
         guard candidates.count <= 1 else { return .unknown }
-        guard let candidate = candidates.first else { return .absent }
+        // A missing rehearsal ledger also reads as empty. It cannot prove absence.
+        guard let candidate = candidates.first else { return inventory.authority.isAuthoritative ? .absent : .unknown }
         let labels = Dictionary(uniqueKeysWithValues: candidate.labels.map { ($0.key, $0.value) })
         let identity = RuntimeManagedResourceIdentity.identity(from: labels)
         guard let ownership = candidate.ownership,
@@ -72,7 +80,7 @@ public struct LifecycleSchedulerRuntimeObservation: Sendable {
               identity?.projectName == expected.projectName,
               identity?.serviceName == expected.serviceName,
               identity?.instanceName == expected.instanceName else { return .unknown }
-        if ownership.resourceGeneration > Int(expected.resourceGeneration) {
+        if inventory.authority.isAuthoritative, ownership.resourceGeneration > Int(expected.resourceGeneration) {
             return .absent
         }
         guard ownership.resourceGeneration == Int(expected.resourceGeneration),
@@ -81,9 +89,33 @@ public struct LifecycleSchedulerRuntimeObservation: Sendable {
         }
         switch candidate.lifecycle {
         case .running: return .running
-        case .created, .stopped, .exited: return .inactive
-        case .missing: return .absent
+        case .stopped: return .inactive
+        case .created, .exited: return inventory.authority.isAuthoritative ? .inactive : .unknown
+        case .missing: return inventory.authority.isAuthoritative ? .absent : .unknown
         case .failed, .unknown: return .unknown
         }
+    }
+}
+
+// The recorder transfers the fence on stop. Match both sides of that mutation before releasing capacity.
+struct RecordedSchedulerStop {
+    let before: RuntimeInventory
+    let fence: String
+
+    func verify(
+        expected: SchedulerRuntimeOwnershipBinding, after: RuntimeInventory
+    ) throws -> LifecycleSchedulerRuntimeObservation? {
+        guard !before.authority.isAuthoritative, before.authority == after.authority,
+              try LifecycleSchedulerRuntimeObservation.observe(
+                  expected: expected, inventory: before, allowRecording: true
+              ).state == .running,
+              let instance = before.containers.first(where: { $0.name == expected.resourceIdentifier })?.runtimeID,
+              after.containers.contains(where: { $0.name == expected.resourceIdentifier && $0.runtimeID == instance })
+        else { return nil }
+        let stopped = try LifecycleSchedulerRuntimeObservation.observe(
+            expected: LifecycleSchedulerOwnershipAuthority.replacingFence(in: expected, with: fence),
+            inventory: after, allowRecording: true
+        )
+        return stopped.state == .inactive ? stopped : nil
     }
 }

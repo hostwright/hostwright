@@ -304,7 +304,7 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
             guard plan.command == .up, plan.planSHA256 == group.planHash, plan.clusterScope == placed.scope else {
                 throw ClusterAssignmentStateError.staleAssignment
             }
-            let (_, preparation) = try restoreAssigned(plan, options: options, input: input, slice: placed.slice)
+            let (_, preparation) = try restoreAssigned(plan, options: options, input: input, slice: placed.slice, forDNSRefresh: true)
             let runtime = try LiveProjectDNSRuntimeDriver(adapter: environment.runtimeAdapterForProvider(preparation.providerID))
             let manifest = try ManifestValidator.validated(assignment.inputs.canonicalManifest)
             let placement = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: project)

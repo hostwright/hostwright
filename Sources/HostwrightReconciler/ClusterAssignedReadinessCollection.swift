@@ -246,7 +246,7 @@ package struct ClusterAssignedReadinessCollection: Sendable {
             throw RuntimeInventoryError.invalidAuthority
         }
         let observedAt = Date()
-        let inventory = try await adapter.inventory()
+        let inventory = try await adapter.routingInventory()
         switch plan.providerID {
         case .appleContainerCLI where inventory.authority.allowsAppleContainerCLIObservation(allowRecording: allowRecordingInventory): break
         case .appleContainerization where inventory.authority == .appleContainerizationRuntimeList: break
@@ -722,7 +722,7 @@ extension ClusterAssignedReadinessCollection {
             snapshot = try await native.passiveInventory(expectedCapabilitySHA256: capability.canonicalSHA256)
             guard snapshot.authority == .appleContainerizationRuntimeList else { throw RuntimeInventoryError.invalidAuthority }
         case .appleContainerCLI:
-            snapshot = try await adapter.inventory()
+            snapshot = try await adapter.routingInventory()
             guard snapshot.authority.allowsAppleContainerCLIObservation(allowRecording: allowRecordingInventory) else {
                 throw RuntimeInventoryError.invalidAuthority
             }

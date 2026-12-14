@@ -6,6 +6,37 @@ import XCTest
 @testable import HostwrightRuntime
 
 final class AppleContainerAdapterInventoryTests: XCTestCase {
+    func testRoutingInventoryPreservesAuthorityAndOwnershipWithoutStats() async throws {
+        let runner = try InventoryRuntimeProcessRunner(version: "1.1.0")
+        let adapter: any RuntimeAdapter = AppleContainerCLIAdapter(
+            executableResolver: DictionaryRuntimeExecutableResolver(executables: [
+                AppleContainerCommand.executableName: "/usr/local/bin/container",
+                "sw_vers": "/usr/bin/sw_vers",
+                "uname": "/usr/bin/uname"
+            ]),
+            processRunner: runner
+        )
+        let routing = try await adapter.routingInventory()
+        let calls = await runner.recordedSpecs()
+        XCTAssertFalse(calls.contains { $0.arguments.first == "stats" })
+        XCTAssertEqual(routing.authority, .appleContainerCLIRuntimeList)
+        let managed = try XCTUnwrap(routing.containers.first { $0.ownership != nil && $0.lifecycle == .running })
+        XCTAssertNil(managed.usage)
+
+        let full = try await adapter.inventory()
+        let fullCalls = await runner.recordedSpecs().dropFirst(calls.count)
+        let requiredReads = fullCalls.filter { $0.arguments.first != "stats" }
+        XCTAssertEqual(calls.map(\.executablePath), requiredReads.map(\.executablePath))
+        XCTAssertEqual(calls.map(\.arguments), requiredReads.map(\.arguments))
+        let current = try XCTUnwrap(full.containers.first { $0.runtimeID == managed.runtimeID })
+        XCTAssertNotNil(current.usage)
+        XCTAssertEqual(managed.ownership, current.ownership)
+        XCTAssertEqual(managed.timestamps, current.timestamps)
+        XCTAssertEqual(managed.health, current.health)
+        XCTAssertEqual(managed.networks, current.networks)
+        XCTAssertEqual(routing.networks, full.networks)
+    }
+
     func testProductionObservationUsesCompleteInventoryAndExactUUIDStateOwnership() async throws {
         let runner = try InventoryRuntimeProcessRunner(version: "1.1.0")
         let adapter = AppleContainerReadOnlyAdapter(
@@ -41,7 +72,11 @@ final class AppleContainerAdapterInventoryTests: XCTestCase {
             ]
         )
 
+        let routing = try await adapter.routingObservation(desiredState: state)
+        let routingCalls = await runner.recordedSpecs()
+        XCTAssertFalse(routingCalls.contains { $0.arguments.first == "stats" })
         let observed = try await adapter.observe(desiredState: state)
+        XCTAssertEqual(routing, observed)
         let inventory = try await adapter.inventory()
 
         XCTAssertEqual(observed.capabilitySHA256?.count, 64)

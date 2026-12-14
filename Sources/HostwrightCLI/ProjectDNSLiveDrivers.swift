@@ -233,7 +233,7 @@ struct LiveProjectDNSRuntimeDriver: ProjectDNSRuntimeDriving {
     }
 
     func inventory() async throws -> RuntimeInventory {
-        try await adapter.inventory()
+        try await adapter.routingInventory()
     }
 
     func mutate(

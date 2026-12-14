@@ -6,10 +6,10 @@ import HostwrightState
 extension ClusterWorkerLifecyclePlanning {
     func restoreAssigned(
         _ plan: LifecyclePlan, options: LifecycleCLIOptions, input: ClusterAssignmentPlanningInput,
-        slice: ClusterPlacementSlice
+        slice: ClusterPlacementSlice, forDNSRefresh: Bool = false
     ) throws -> (LifecycleCompiledCommand, LifecycleCommandPreparation) {
         let driver = LifecycleLiveDriver(environment: environment, options: options)
-        let fresh = try driver.prepare(options: options, assignment: input)
+        let fresh = try driver.prepare(options: options, assignment: input, forDNSRefresh: forDNSRefresh)
         guard fresh.projectID == plan.projectID, fresh.projectResourceUUID == plan.projectResourceUUID,
               fresh.projectGeneration == plan.projectGeneration, fresh.providerID == plan.providerID,
               fresh.providerGeneration == plan.providerGeneration, fresh.capabilitySHA256 == plan.capabilitySHA256,

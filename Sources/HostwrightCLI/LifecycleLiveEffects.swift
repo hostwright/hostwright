@@ -24,6 +24,7 @@ struct LifecycleLiveEffects:
     let store: SQLiteStateStore
     let probeStore: LifecycleProbeCheckpointStore
     let environment: CLIEnvironment
+    let recordingWorker: Bool
     let schedulerActivationValidator: @Sendable (LifecyclePlanNode) throws -> Void
     let interactiveExecutor: any LifecycleProbeInteractiveExecuting
     let probeNetworkClient: any LifecycleProbeNetworkRequesting
@@ -36,6 +37,7 @@ struct LifecycleLiveEffects:
         store: SQLiteStateStore,
         probeStore: LifecycleProbeCheckpointStore,
         environment: CLIEnvironment,
+        recordingWorker: Bool = false,
         schedulerActivationValidator: @escaping @Sendable (LifecyclePlanNode) throws -> Void = { _ in
             throw RuntimeAdapterError.mutationUnavailableByPolicy(lifecycleSchedulerAuthorityUnavailableMessage)
         },
@@ -59,6 +61,7 @@ struct LifecycleLiveEffects:
         self.store = store
         self.probeStore = probeStore
         self.environment = environment
+        self.recordingWorker = recordingWorker
         self.schedulerActivationValidator = schedulerActivationValidator
         self.interactiveExecutor = interactiveExecutor
         self.probeNetworkClient = probeNetworkClient
@@ -236,6 +239,8 @@ struct LifecycleLiveEffects:
         node: LifecyclePlanNode
     ) async throws -> RuntimeEvent {
         try RuntimeActivationAuthority.validate()
+        let beforeStop = recordingWorker && action.kind == .stop && environment.lifecycleScheduler != nil
+            ? try await adapter.inventory() : nil
         let inherited = RuntimeActivationAuthority.validator
         let event = try await RuntimeActivationAuthority.$validator.withValue({
             try inherited?()
@@ -246,7 +251,9 @@ struct LifecycleLiveEffects:
         if environment.lifecycleScheduler != nil, action.kind != .create, let context = confirmation.context {
             try LifecycleSchedulerSession.reconcile(
                 store: store, projectUUID: context.projectResourceUUID, providerID: context.providerID,
-                inventory: await adapter.inventory(), resourceUUID: context.resourceUUID
+                inventory: await adapter.inventory(), resourceUUID: context.resourceUUID,
+                allowRecording: recordingWorker && [.start, .restart].contains(action.kind),
+                recordedStop: beforeStop.map { .init(before: $0, fence: context.fencingToken) }
             )
         }
         return event

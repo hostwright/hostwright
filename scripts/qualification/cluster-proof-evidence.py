@@ -1172,7 +1172,7 @@ def observe_s5_denial(hostwright, manifest, approved_digest, config):
     require(version.decode().strip() == config["verifiedRelease"]["packageVersion"],
             "installed Hostwright version does not match the verified release")
     path = str(manifest.resolve())
-    plan = decode(command_output([hostwright, "plan", path, "--json"], timeout=45, label="S5 manifest plan"))
+    plan = decode(command_output([hostwright, "plan", path, "--output", "json"], timeout=45, label="S5 manifest plan"))
     name = plan.get("project") if isinstance(plan, dict) and plan.get("kind") == "plan" else None
     require(isinstance(name, str) and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", name),
             "S5 plan did not identify its project")

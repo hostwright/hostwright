@@ -382,7 +382,9 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
         projectUUID: String,
         providerID: RuntimeProviderID,
         inventory: RuntimeInventory,
-        resourceUUID: String? = nil
+        resourceUUID: String? = nil,
+        allowRecording: Bool = false,
+        recordedStop: RecordedSchedulerStop? = nil
     ) throws {
         let repository = store.schedulerAdmissions
         for reservation in try repository.activeReservations() {
@@ -391,14 +393,19 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
                   expected.providerID == providerID,
                   expected.lifecycleWorkloadID == reservation.workloadID,
                   resourceUUID == nil || expected.resourceUUID == resourceUUID else { continue }
-            let original = try LifecycleSchedulerRuntimeObservation.observe(expected: expected, inventory: inventory)
+            let original = try LifecycleSchedulerRuntimeObservation.observe(
+                expected: expected, inventory: inventory, allowRecording: allowRecording
+            )
             let observation: LifecycleSchedulerRuntimeObservation
-            if original.state == .absent {
+            if let recordedStop, !inventory.authority.isAuthoritative {
+                guard let stopped = try recordedStop.verify(expected: expected, after: inventory) else { continue }
+                observation = stopped
+            } else if original.state == .absent {
                 observation = original
             } else {
                 guard let current = try LifecycleSchedulerOwnershipAuthority.currentBinding(for: expected, store: store) else { continue }
                 observation = current == expected ? original : try LifecycleSchedulerRuntimeObservation.observe(
-                    expected: current, inventory: inventory
+                    expected: current, inventory: inventory, allowRecording: allowRecording
                 )
             }
             switch observation.state {

@@ -2749,7 +2749,7 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
         cli.write_text(
             "#!/usr/bin/env python3\nimport sys\n"
             f"if sys.argv[1:] == ['--version']:\n    print({VERSION!r})\n    sys.exit(0)\n"
-            f"if sys.argv[1:] == {['plan', str(manifest.resolve()), '--json']!r}:\n"
+            f"if sys.argv[1:] == {['plan', str(manifest.resolve()), '--output', 'json']!r}:\n"
             "    print('{\"kind\":\"plan\",\"project\":\"proof-s5-secret\"}')\n    sys.exit(0)\n"
             f"assert sys.argv[1:] in ({preview_arguments!r}, {preview_arguments + ['--runtime-provider', 'containerization']!r})\n"
             f"sys.stderr.buffer.write({PROOF.encoded(PROOF.S5_POLICY_REFUSAL)!r})\nsys.exit(71)\n"

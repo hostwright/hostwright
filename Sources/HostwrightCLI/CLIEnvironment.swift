@@ -82,6 +82,9 @@ public struct CLIEnvironment: @unchecked Sendable {
         return try readPinnedManifest(path, maximumBytes, sha256)
     }
     public var writeTextFile: (String, String) throws -> Void
+    #if HOSTWRIGHT_TEST_RUNTIME
+    package var recordingDiagnosticsWriter: ((String, String) throws -> Void)?
+    #endif
     public var writeNewTextFile: (String, String) throws -> Void
     public var executablePath: (String) -> String?
     public var localPathResolution: (String?) throws -> HostwrightLocalPathResolution

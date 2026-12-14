@@ -23,11 +23,17 @@ struct DiagnosticsCommandRunner {
                 )
             )
             let bundleText = try export.jsonString()
+            #if HOSTWRIGHT_TEST_RUNTIME
+            var output = environment
+            if let writer = environment.recordingDiagnosticsWriter { output.writeNewTextFile = writer }
+            #else
+            let output = environment
+            #endif
             try hostwrightWriteNewLocalText(
                 path: bundlePath,
                 text: bundleText,
                 role: "diagnostics bundle",
-                environment: environment
+                environment: output
             )
             return CLIRunResult(
                 standardOutput: """

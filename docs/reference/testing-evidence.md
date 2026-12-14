@@ -670,6 +670,12 @@ include its WAL and rollback journal when present as `state.sqlite3-wal` and
 `state.sqlite3-journal`. Keep these raw inputs outside the proof capture
 directory.
 
+On the T3 recording worker with secret delivery enabled, run
+`hostwright diagnostics --bundle "$NODE_HOME/diagnostics.txt"` with the
+absolute private directory passed to `--node-home`. The worker writes only
+this new owner-only file. Move it into the private scan directory before
+another capture. An existing file or symlink causes the export to fail.
+
 Run `cluster-proof-evidence.py scan-s5` with the same release and topology
 options as sealing, plus `--surface-dir <local-directory>`,
 `--scan-node <this-node-uuid>`, and `--scan-project <project-uuid>`. Enter the

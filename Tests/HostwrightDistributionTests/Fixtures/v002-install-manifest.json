@@ -1,0 +1,172 @@
+{
+  "artifactID" : "hostwright-0.0.2-macos-arm64-9df19732120d",
+  "createdDirectories" : [
+    "bin",
+    "libexec",
+    "libexec/hostwright",
+    "libexec/hostwright/Hostwright.app",
+    "libexec/hostwright/Hostwright.app/Contents",
+    "libexec/hostwright/Hostwright.app/Contents/MacOS",
+    "libexec/hostwright/Hostwright.app/Contents/_CodeSignature",
+    "share",
+    "share/doc",
+    "share/doc/hostwright",
+    "share/hostwright",
+    "share/hostwright/containerization",
+    "share/hostwright/containerization/guest",
+    "share/hostwright/containerization/kernel",
+    "share/hostwright/containerization/vminit",
+    "share/hostwright/containerization/vminit/blobs",
+    "share/hostwright/containerization/vminit/blobs/sha256",
+    "share/hostwright/examples"
+  ],
+  "files" : [
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright",
+      "sha256" : "c36b788a4b3e5aa1c89c43d00d4ff97f68e9ddfb1c47ba977a6e92d68ab606a5",
+      "sizeBytes" : 57182320
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright-containerization-helper",
+      "sha256" : "baac7a40171fac7e25cdcf7ac0772cce13b475c4cafdabac4c4c94fdcd8a8e5d",
+      "sizeBytes" : 49672384
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright-control",
+      "sha256" : "544252f372bd355b0a1ba854ce08435433dbea92e0105db8078bc657c4ed97d2",
+      "sizeBytes" : 57478416
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright-dist",
+      "sha256" : "8dd57960f4f67badab09ba78509b13125849a46eda482b31362bf64c689d1891",
+      "sizeBytes" : 33209552
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright-network-helper",
+      "sha256" : "bd622fe7e93184a69db218653d1157009ce920663dc991ca287771eb99b25a2d",
+      "sizeBytes" : 39836256
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright-network-provider-worker",
+      "sha256" : "1c0035b5403aacf0688c7450dd52ce5050cdd723537fd96c53f1674d74ec585c",
+      "sizeBytes" : 3313328
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwright-storage-helper",
+      "sha256" : "7c1a5640a0e2ffaf41f7591f0445c39576d107588bf6c8412ab7e0e4a9f3d52c",
+      "sizeBytes" : 12992368
+    },
+    {
+      "mode" : 493,
+      "path" : "bin/hostwrightd",
+      "sha256" : "d9806da07dba693275680592ba62859b64e1518a519878c28d67b2c1b3111128",
+      "sizeBytes" : 58316080
+    },
+    {
+      "mode" : 420,
+      "path" : "libexec/hostwright/Hostwright.app/Contents/Info.plist",
+      "sha256" : "5fd73dd425c01e03222f525f6387caee27f5ff4bcc9471af9c149e26f288ca2a",
+      "sizeBytes" : 829
+    },
+    {
+      "mode" : 493,
+      "path" : "libexec/hostwright/Hostwright.app/Contents/MacOS/hostwright-desktop",
+      "sha256" : "9d2dfea2b4b4c0fd01d2d74cdd76e7817eb906fee2844250d41833e97b00faab",
+      "sizeBytes" : 58712672
+    },
+    {
+      "mode" : 420,
+      "path" : "libexec/hostwright/Hostwright.app/Contents/_CodeSignature/CodeResources",
+      "sha256" : "6686de10a28a2fe11b36cbb86dcbacc827cfc4ea116b4dabf1845e5aee629e9b",
+      "sizeBytes" : 2200
+    },
+    {
+      "mode" : 420,
+      "path" : "share/doc/hostwright/LICENSE",
+      "sha256" : "01b928a7846acbaad3d17de5ad5c33b463f5133fcfb21ca15ca997c646055f9f",
+      "sizeBytes" : 11356
+    },
+    {
+      "mode" : 420,
+      "path" : "share/doc/hostwright/README.md",
+      "sha256" : "dba617d6cbd3534fbbee82f239b7d36c8cb1036cbb0592f8d08d7d4b42888bd7",
+      "sizeBytes" : 8353
+    },
+    {
+      "mode" : 420,
+      "path" : "share/doc/hostwright/THIRD_PARTY_NOTICES",
+      "sha256" : "39614e215c73df90d4caa4c7f5d714209133c0ddb85b574936cebb3a7dd02549",
+      "sizeBytes" : 7200853
+    },
+    {
+      "mode" : 420,
+      "path" : "share/doc/hostwright/runtime-license-inventory.json",
+      "sha256" : "74fece4f148b8fa68eb98917d03913726bebbbbd39cee49013944a89fb58e607",
+      "sizeBytes" : 25585
+    },
+    {
+      "mode" : 420,
+      "path" : "share/doc/hostwright/third-party-license-inventory.json",
+      "sha256" : "9f4316b2ae94947792d13105089cc53548f40252f8dcd3b39c38fc0044697270",
+      "sizeBytes" : 1058486
+    },
+    {
+      "mode" : 493,
+      "path" : "share/hostwright/containerization/guest/hostwright-netfilter",
+      "sha256" : "eec0f5c4528f87cf89724474c48dc69fa1bec1511f42e06b3ad9e400b19a2fda",
+      "sizeBytes" : 2949246
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/containerization/kernel/vmlinux-6.18.55-186",
+      "sha256" : "f9f44ee7f47457dce364e494633d1056950f22301aeba1c8f01f665d958f3adf",
+      "sizeBytes" : 16151040
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/containerization/vminit/blobs/sha256/2dfd62ec0dadc8639b0d9791290c7f7cbb5bf6c6c8be835a206146f8783b2de0",
+      "sha256" : "2dfd62ec0dadc8639b0d9791290c7f7cbb5bf6c6c8be835a206146f8783b2de0",
+      "sizeBytes" : 67299790
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/containerization/vminit/blobs/sha256/3a5094a64cdef4cf046d2c14c4ddcc7b90b9cb3770557448057963f3bf407ee6",
+      "sha256" : "3a5094a64cdef4cf046d2c14c4ddcc7b90b9cb3770557448057963f3bf407ee6",
+      "sizeBytes" : 406
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/containerization/vminit/blobs/sha256/3fb2ac47d7b42b5021eeb8df651ef59376d21a195ead7e6c06d165b033b01542",
+      "sha256" : "3fb2ac47d7b42b5021eeb8df651ef59376d21a195ead7e6c06d165b033b01542",
+      "sizeBytes" : 151
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/containerization/vminit/index.json",
+      "sha256" : "59846bfa4f0493957ef54a6fecb0d6d80a16f4613a277e7c4c3aaca34894526b",
+      "sizeBytes" : 240
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/containerization/vminit/oci-layout",
+      "sha256" : "18f0797eab35a4597c1e9624aa4f15fd91f6254e5538c1e0d193b2a95dd4acc6",
+      "sizeBytes" : 30
+    },
+    {
+      "mode" : 420,
+      "path" : "share/hostwright/examples/hostwright.yaml",
+      "sha256" : "156e42749344a7fc21f76e027740f11ff5847f1d2815bc8cb911a005b4756a71",
+      "sizeBytes" : 744
+    }
+  ],
+  "packageVersion" : "0.0.2",
+  "schemaVersion" : 4,
+  "sourceCommit" : "9df19732120d8220ed76a05a234177c483d42dff"
+}

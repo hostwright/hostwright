@@ -1000,7 +1000,7 @@ public struct DistributionInstallManifest: Codable, Equatable, Sendable {
             }
             expectedModes = legacyModes
         case 4:
-            expectedModes = DistributionLayout.payloadModes
+            expectedModes = try DistributionUpgradeInventory.installedModes(for: self)
         default:
             throw DistributionError.invalidManifest("install ownership manifest schema is unsupported")
         }

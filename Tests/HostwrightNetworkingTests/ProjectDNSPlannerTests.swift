@@ -68,6 +68,12 @@ final class ProjectDNSPlannerTests: XCTestCase {
         XCTAssertTrue(withdrawn.hostAccessBindings.isEmpty)
         XCTAssertEqual(Set(withdrawn.records.map(\.address)), ["10.0.0.3"])
         XCTAssertFalse(withdrawn.corefile.contains("remote.\(withdrawn.zone)"))
+        if ProcessInfo.processInfo.environment["HOSTWRIGHT_COREDNS_CONTAINER_RELOAD"] == "1" {
+            try await CoreDNSContainerReload.run(
+                localOnly: withdrawn.corefile, withGateway: active.corefile, name: "api.\(active.zone).",
+                remoteName: "remote.\(active.zone).", local: ["10.0.0.3"], routed: ["10.0.0.1", "10.0.0.3"]
+            )
+        }
         if let binary = ProcessInfo.processInfo.environment["HOSTWRIGHT_COREDNS_RELOAD_BINARY"] {
             try await CoreDNSReloadQualification.run(
                 binary: binary, localOnly: withdrawn.corefile, withGateway: active.corefile, name: "api.\(active.zone).",
@@ -180,6 +186,10 @@ final class ProjectDNSPlannerTests: XCTestCase {
         XCTAssertTrue(plan.corefile.contains("denial 1024 7 0"))
         XCTAssertTrue(plan.corefile.contains("forward . 1.1.1.1 9.9.9.9"))
         XCTAssertTrue(plan.corefile.contains("hosts /dev/null \(plan.zone)"))
+        XCTAssertTrue(plan.corefile.contains("fallthrough\n    }\n    forward . 127.0.0.1:1053"))
+        XCTAssertTrue(plan.corefile.contains("\(plan.zone):1053 {\n    bind 127.0.0.1\n    template IN ANY {"))
+        XCTAssertTrue(plan.corefile.contains("rcode NXDOMAIN"))
+        XCTAssertTrue(plan.corefile.contains("\(plan.zone). 7 IN SOA"))
         XCTAssertTrue(plan.corefile.contains("reload 2s"))
         XCTAssertTrue(plan.corefile.contains("reload 0s"))
         XCTAssertTrue(plan.corefile.hasSuffix("\n"))

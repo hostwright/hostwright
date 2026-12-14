@@ -100,8 +100,19 @@ enum TrustedCMSSigningCertificate {
         }
         return try selectSubjectKeyIdentifier(
             for: identity,
-            certificates: certificates.map(record)
+            certificates: distinctRecords(certificates)
         )
+    }
+
+    // CMS verification can import the signer into the default Keychain while
+    // its original is still visible in the signing Keychain. Only coalesce
+    // identical DER so renewals sharing a key still reach the ambiguity checks.
+    static func distinctRecords(_ certificates: [SecCertificate]) throws -> [Record] {
+        var seen = Set<Data>()
+        return try certificates.compactMap { certificate in
+            guard seen.insert(SecCertificateCopyData(certificate) as Data).inserted else { return nil }
+            return try record(certificate)
+        }
     }
 
     static func record(_ certificate: SecCertificate) throws -> Record {

@@ -120,3 +120,27 @@ Use local service networking for UDP. [Cluster security boundary](security-safet
 Record the exact artifact digest, runtime flavor, OS versions and topology.
 Keep direct and relayed measurements separate. The capability matrix defines
 the release targets. [Capability matrix and verification tiers](../roadmap/v0.0.3/IMPLEMENTATION_PLAN.md#capability-matrix-the-definition-of-complete) · [Evidence guide](testing-evidence.md)
+
+## Check CoreDNS reloads in Apple Container
+
+A withdrawn remote-only name should return `NXDOMAIN`. The project zone
+sends misses to an authoritative responder on port 1053 bound to loopback
+inside the DNS container. No host port or upstream DNS access is needed for
+these misses. The negative cache uses the project’s negative TTL.
+
+With Apple Container running and the pinned CoreDNS image available locally,
+run this opt-in check from a clean checkout on an Apple silicon Mac.
+
+```bash
+HOSTWRIGHT_COREDNS_CONTAINER_RELOAD=1 swift test --filter ProjectDNSPlannerTests/testClusterGatewayRecordsAugmentLocalAddressesAndDisappearOnWithdrawal
+```
+
+The check starts one temporary CoreDNS container with a read-only directory
+mounted at `/etc/coredns`. It queries the container IP directly over UDP and
+TCP while publishing and withdrawing a gateway six times. Responses for the
+mixed service must retain the local address. Both transports must see each
+new set and the remote-only name alternate between the gateway and
+`NXDOMAIN`. During all transitions,
+the container start time must stay unchanged. The test prints the container
+ID and image digest and checks the ownership label before cleanup. This
+checks DNS updates. Run S3 separately to verify traffic through the gateway.

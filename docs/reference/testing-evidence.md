@@ -294,7 +294,7 @@ from the socket tests. The identity probe alone cannot prove a successful transf
 
 Use a disposable worker session with an unlocked file Keychain named
 `hostwright-worker-test.keychain-db`. The isolated fixture opens that exact
-file. Run the single case against the reviewed source and keep its output
+file. Run the following cases against the reviewed source and keep their output
 with the source commit and worker macOS build.
 
 ```sh
@@ -306,6 +306,24 @@ HOSTWRIGHT_WORKER_TEST_KEYCHAIN="$worker_fixture_keychain" \
 The case exercises staging, recovery of an interrupted receipt, runtime
 activation, and verified Down using the managed Keychain item. It requires
 the retired binding to be absent and an unrelated managed item to survive.
+For a two-replica scale-down, use a fresh disposable file with the same
+name. Keep its absolute path in `worker_fixture_keychain` and restrict it to
+the current user. Run this only in the isolated rehearsal account.
+
+```sh
+HOSTWRIGHT_TEST_RUNTIME=1 \
+HOSTWRIGHT_RUN_ISOLATED_WORKER_KEYCHAIN=1 \
+HOSTWRIGHT_WORKER_TEST_KEYCHAIN="$worker_fixture_keychain" \
+  swift test --filter 'DaemonClusterRecordedMixedUpTests/testWorkerScaleDownRemovesOnlyDepartingIsolatedKeychainItems$'
+```
+
+The recording worker receives both bindings over an in-memory enrolled
+link. After a lost scale-down reply, replay must preserve the retained
+item and remove the departed one. Teardown must remove both. The test also
+checks remote log refusal and scans the local recorder, events, diagnostics
+and SQLite files for the disposable value. Delete the test Keychain after
+the run. Keep this evidence separate from signed inter-Mac results.
+
 The signed two-node S5 scenario also verifies delivery over the enrolled link
 and scans captured evidence for the canary.
 

@@ -84,9 +84,6 @@ extension HostwrightDaemonControlService {
         }
         project = resolved
       }
-      let configData = try Data(contentsOf: URL(fileURLWithPath: configPath))
-      let configDigest = SHA256.hash(data: configData)
-        .map { String(format: "%02x", $0) }.joined()
       let profileDigest = SHA256.hash(
         data: try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
       ).map { String(format: "%02x", $0) }.joined()
@@ -99,6 +96,7 @@ extension HostwrightDaemonControlService {
       let roster = ClusterNodeRepository(store: store)
       let controlNodeID = try roster.localControlIdentity()?.nodeUUID
       if controlNodeID == nil { try roster.requireStandaloneScheduling() }
+      let configDigest = try LocalLifecycleScheduler.configDigest(path: configPath, isControl: controlNodeID != nil)
       var advisoryCapacity: [UUID: SchedulerNodeCapacitySnapshot] = [:]
       var advisoryMetadataDigests: [UUID: String] = [:]
       let bindings: [SchedulerDecisionWorkloadBinding]

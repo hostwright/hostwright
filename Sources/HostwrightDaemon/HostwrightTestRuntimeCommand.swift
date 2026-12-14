@@ -9,12 +9,14 @@ import HostwrightManifest
 import HostwrightRuntime
 import HostwrightSecrets
 import HostwrightStorage
+import Security
 import Synchronization
 
 enum HostwrightTestRuntimeCommand {
     private static let usage = """
-        Usage: hostwrightd --test-runtime --node-home <private-directory> --foreground --config <hostwright.yaml> [options]
+        Usage: hostwrightd --test-runtime --node-home <private-directory> [--node-keychain] --foreground --config <hostwright.yaml> [options]
         The manifest, daemon state, and recording history belong to this node home.
+        --node-keychain requires an unlocked worker.keychain-db in the worker home (no secret delivery).
         Inbound worker stand-ins use stand-in-services.json (recording-inbound-network-v1).
         Approved proof workloads support loopback readiness (recording-readiness-v1).
         Rehearsal rollout requires two pins in recording-rollout-images.json (recording-rollout-v1).
@@ -29,7 +31,10 @@ enum HostwrightTestRuntimeCommand {
         do {
             let node = try node(arguments: arguments)
             return await node.run(shutdownToken: shutdownToken) {
-                try HostwrightDaemonControlService.make(configuration: $0, commandEnvironment: node.environment)
+                try HostwrightDaemonControlService.make(
+                    configuration: $0, commandEnvironment: node.environment,
+                    clusterKeychain: try node.keychainHome.map { try openWorkerKeychain(in: $0) }
+                )
             }
         } catch {
             let message = RuntimeRedactionPolicy.default.redact(String(describing: error))
@@ -39,6 +44,7 @@ enum HostwrightTestRuntimeCommand {
 
     struct Node: Sendable {
         let configuration: DaemonConfiguration
+        let keychainHome: URL?
         let runtime: HostwrightTestRecordingRuntime
         let environment: CLIEnvironment
         let readConfiguration: @Sendable (
@@ -69,13 +75,14 @@ enum HostwrightTestRuntimeCommand {
             throw DaemonError.invalidConfiguration(usage)
         }
         let home = try validatedHome(arguments[1])
+        let isolated = arguments[2] == "--node-keychain"
         let overrides = [
             HostwrightLocalPathResolver.applicationSupportOverride: home.appendingPathComponent("support").path,
             HostwrightLocalPathResolver.cacheOverride: home.appendingPathComponent("cache").path,
             HostwrightLocalPathResolver.logOverride: home.appendingPathComponent("logs").path
         ]
         let command = try DaemonCommand.parse(
-            arguments: Array(arguments.dropFirst(2)),
+            arguments: Array(arguments.dropFirst(isolated ? 3 : 2)),
             homeDirectory: home.path,
             environment: overrides
         )
@@ -84,6 +91,11 @@ enum HostwrightTestRuntimeCommand {
             throw DaemonError.invalidConfiguration(usage)
         }
 
+        // The injected Keychain would also change the recording secret backend.
+        // Keep this option specific to membership on isolated loopback workers.
+        if isolated && (configuration.role != .worker || configuration.clusterSecretDeliveryEnabled) {
+            throw DaemonError.invalidConfiguration(usage)
+        }
         let manifestPath = try HostwrightLocalPathResolver.normalizedAbsolutePath(
             configuration.configPath, role: "rehearsal manifest"
         )
@@ -157,10 +169,28 @@ enum HostwrightTestRuntimeCommand {
         }
         return Node(
             configuration: configuration,
+            keychainHome: isolated ? home : nil,
             runtime: runtime,
             environment: environment,
             readConfiguration: read
         )
+    }
+
+    static func openWorkerKeychain(in home: URL) throws -> SecKeychain {
+        let path = home.appendingPathComponent("worker.keychain-db").path
+        var metadata = stat()
+        guard lstat(path, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
+              metadata.st_uid == geteuid(), metadata.st_nlink == 1, metadata.st_mode & 0o777 == 0o600 else {
+            throw DaemonError.invalidConfiguration("Expected a private, single-link worker.keychain-db.")
+        }
+        var opened: SecKeychain?
+        var status: SecKeychainStatus = 0
+        guard path.withCString({ SecKeychainOpen($0, &opened) }) == errSecSuccess, let opened,
+              SecKeychainGetStatus(opened, &status) == errSecSuccess,
+              status & UInt32(kSecUnlockStateStatus) != 0 else {
+            throw DaemonError.invalidConfiguration("The worker Keychain must already be unlocked.")
+        }
+        return opened
     }
 
     private static func recordingSecretStorage() -> ClusterWorkerSecretInstallation.Storage {

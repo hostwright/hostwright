@@ -235,6 +235,16 @@ assignment can use `hostwright-local` named volumes inside that worker's
 private node home. This exercises storage lifecycle and placement without
 mounting a volume in a native guest container.
 
+For a T2 worker sharing the control Mac, keep the worker's cluster identity
+in a separate Keychain. In an isolated test account, provision and unlock
+`worker.keychain-db` directly in the private worker home. Keep the home at
+mode 0700 and the file at 0600 with one link, both owned by the worker.
+Pass `--node-keychain` immediately after `--node-home <directory>` in
+`hostwrightd --test-runtime`. The worker refuses a missing, locked, or linked
+file. This option leaves the account default unchanged. It cannot be combined
+with `--cluster-secret-delivery`, which has a separate recording backend.
+Stop the daemon before retiring the disposable Keychain.
+
 Before copying the test-flavor daemon into the T3 worker, pass the binary and
 its approved build digest to `preflight --tier T3 --recording-worker-daemon
 <path> --recording-worker-sha256 <sha256>`. The preflight verifies the

@@ -1,6 +1,6 @@
 import HostwrightCore
 
-public struct AppleContainerReadOnlyAdapter: RuntimeAdapter {
+public struct AppleContainerReadOnlyAdapter: RuntimeAdapter, RoutingInventoryProviding {
     public let executableResolver: RuntimeExecutableResolving
     public let processRunner: RuntimeProcessRunning
     public let redactionPolicy: RuntimeRedactionPolicy
@@ -48,14 +48,22 @@ public struct AppleContainerReadOnlyAdapter: RuntimeAdapter {
     }
 
     public func observe(desiredState: DesiredRuntimeState) async throws -> ObservedRuntimeState {
-        let evidence = try await readInventoryEvidence()
+        try await observe(desiredState: desiredState, includeUsage: true, adapterMetadata: await metadata())
+    }
+
+    var readOnlyAdapter: AppleContainerReadOnlyAdapter { self }
+
+    func observe(
+        desiredState: DesiredRuntimeState, includeUsage: Bool, adapterMetadata: RuntimeAdapterMetadata
+    ) async throws -> ObservedRuntimeState {
+        let evidence = try await readInventoryEvidence(includeUsage: includeUsage)
         return ObservedRuntimeState(
             projectName: desiredState.projectName,
             services: try observedServices(
                 from: evidence.inventory,
                 desiredState: desiredState
             ),
-            adapterMetadata: await metadata(),
+            adapterMetadata: adapterMetadata,
             capabilitySHA256: evidence.capabilitySnapshot.canonicalSHA256
         )
     }
@@ -192,7 +200,11 @@ public struct AppleContainerReadOnlyAdapter: RuntimeAdapter {
         let inventory: RuntimeInventory
     }
 
-    private func readInventoryEvidence() async throws -> InventoryEvidence {
+    func inventoryWithoutUsage() async throws -> RuntimeInventory {
+        try await readInventoryEvidence(includeUsage: false).inventory
+    }
+
+    private func readInventoryEvidence(includeUsage: Bool = true) async throws -> InventoryEvidence {
         do {
             try Task.checkCancellation()
             guard let executable = try executableResolver.resolveExecutable(
@@ -264,7 +276,7 @@ public struct AppleContainerReadOnlyAdapter: RuntimeAdapter {
             )
 
             var statsByContainerID: [String: String] = [:]
-            for container in baseInventory.containers where
+            for container in baseInventory.containers where includeUsage &&
                 container.lifecycle == .running &&
                 container.ownership?.providerID == .appleContainerCLI &&
                 RuntimeManagedResourceIdentity.isCurrentIdentifier(container.runtimeID) {

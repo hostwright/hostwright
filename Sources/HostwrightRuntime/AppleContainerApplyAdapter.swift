@@ -2,11 +2,11 @@ import Foundation
 import HostwrightCore
 import HostwrightNetworking
 
-public struct AppleContainerApplyAdapter: RuntimeAdapter {
+public struct AppleContainerApplyAdapter: RuntimeAdapter, RoutingInventoryProviding {
     public let executableResolver: RuntimeExecutableResolving
     public let processRunner: RuntimeProcessRunning
     public let redactionPolicy: RuntimeRedactionPolicy
-    private let readOnlyAdapter: AppleContainerReadOnlyAdapter
+    let readOnlyAdapter: AppleContainerReadOnlyAdapter
 
     public init(
         executableResolver: RuntimeExecutableResolving = RuntimeExecutableResolver(),

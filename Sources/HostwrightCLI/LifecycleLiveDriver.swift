@@ -111,7 +111,7 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
     }
 
     func prepare(
-        options: LifecycleCLIOptions, assignment: ClusterAssignmentPlanningInput?
+        options: LifecycleCLIOptions, assignment: ClusterAssignmentPlanningInput?, forDNSRefresh: Bool = false
     ) throws -> LifecycleCommandPreparation {
         let manifestText = try assignment?.inputs.canonicalManifest ?? hostwrightReadManifestText(
             path: options.manifestPath, environment: environment
@@ -221,7 +221,8 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
         )
         let adapter = selectedProvider.adapter
         let inventory = try hostwrightWaitForAsync {
-            try await adapter.inventory()
+            if forDNSRefresh { return try await adapter.routingInventory() }
+            return try await adapter.inventory()
         }
         let exposureEnvironment = try NetworkHostEnvironmentProbe.current()
         let plannedDesiredState =
@@ -267,7 +268,8 @@ struct LifecycleLiveDriver: LifecycleCommandDriving {
             }
         )
         let observedState = try hostwrightWaitForAsync {
-            try await adapter.observe(desiredState: desiredState)
+            if forDNSRefresh { return try await adapter.routingObservation(desiredState: desiredState) }
+            return try await adapter.observe(desiredState: desiredState)
         }
         guard let observedMetadata = observedState.adapterMetadata,
               observedMetadata.providerID == providerID,

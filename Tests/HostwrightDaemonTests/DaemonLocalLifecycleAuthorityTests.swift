@@ -290,7 +290,7 @@ final class DaemonLocalLifecycleAuthorityTests: XCTestCase {
     }
 }
 
-private final class LocalAuthorityFixture {
+final class LocalAuthorityFixture {
     static let manifestText = """
     version: 3
     project: demo
@@ -321,7 +321,7 @@ private final class LocalAuthorityFixture {
     private(set) var initialPlan: LifecyclePlan!
     private var sequence = 0
 
-    init(directory: URL, manifestText: String) throws {
+    init(directory: URL, manifestText: String, commitReservation: Bool = true) throws {
         store = SQLiteStateStore(path: directory.appendingPathComponent("state.sqlite").path)
         try store.migrate()
         sourceText = manifestText
@@ -392,6 +392,7 @@ private final class LocalAuthorityFixture {
                 lifecyclePlanDigest: initialPlan.planSHA256, expectedNodeEpoch: 1
             )
         )
+        guard commitReservation else { return }
         try store.schedulerAdmissions.commit(
             reservationID: reservation.reservationID, expectedToken: reservation.fencingToken, updatedAt: timestamp
         )

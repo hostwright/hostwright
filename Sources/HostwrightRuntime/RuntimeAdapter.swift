@@ -383,6 +383,34 @@ public enum RuntimeCreateSubsetPolicy {
     }
 }
 
+// Readiness and DNS need fresh ownership and lifecycle evidence. Serial stats
+// sampling can exhaust a gateway lease before the observation reaches its peer.
+protocol RoutingInventoryProviding: Sendable {
+    var readOnlyAdapter: AppleContainerReadOnlyAdapter { get }
+}
+
+package extension RuntimeAdapter {
+    func routingInventory() async throws -> RuntimeInventory {
+        guard let routing = self as? any RoutingInventoryProviding else {
+            return try await inventory()
+        }
+        return try await routing.readOnlyAdapter.inventoryWithoutUsage()
+    }
+
+    func routingObservation(desiredState: DesiredRuntimeState) async throws -> ObservedRuntimeState {
+        guard let routing = self as? any RoutingInventoryProviding else {
+            return try await observe(desiredState: desiredState)
+        }
+        return try await routing.readOnlyAdapter.observe(
+            desiredState: desiredState, includeUsage: false, adapterMetadata: await metadata()
+        )
+    }
+}
+
+extension AppleContainerCLIAdapter: RoutingInventoryProviding {
+    var readOnlyAdapter: AppleContainerReadOnlyAdapter { applyAdapter.readOnlyAdapter }
+}
+
 public struct AppleContainerCLIAdapter: RuntimeImageLifecycleProviding {
     private let applyAdapter: AppleContainerApplyAdapter
     private let imageAdapter: AppleContainerImageLifecycleAdapter

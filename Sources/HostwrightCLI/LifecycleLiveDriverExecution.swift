@@ -330,6 +330,7 @@ extension LifecycleLiveDriver {
             store: store,
             probeStore: probeStore,
             environment: environment,
+            recordingWorker: cluster?.workerAssignment != nil && environment.clusterWorkerResetRuntimeMode.allowsRecordingInventory,
             schedulerActivationValidator: { node in
                 if let assignment = cluster?.workerAssignment, validated.manifest.imageTrust != nil {
                     let name = compiled.desiredServicesByNodeKey[node.key]?.logicalServiceName ?? node.serviceName

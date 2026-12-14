@@ -47,7 +47,7 @@ package struct ClusterWorkerProjectDNS: Sendable {
                 command: .up, stateDatabasePath: store.path, dryRun: true, runtimeProvider: provider, parallelism: plan.parallelism
             )
             let driver = LifecycleLiveDriver(environment: environment, options: options)
-            let prepared = try driver.prepare(options: options, assignment: .init(accepted: current))
+            let prepared = try driver.prepare(options: options, assignment: .init(accepted: current), forDNSRefresh: true)
             guard prepared.projectID == plan.projectID, prepared.projectResourceUUID == project,
                   prepared.projectGeneration == plan.projectGeneration, prepared.manifestSHA256 == plan.manifestSHA256,
                   prepared.providerID == plan.providerID, prepared.providerGeneration == plan.providerGeneration,

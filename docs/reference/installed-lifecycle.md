@@ -50,6 +50,18 @@ An Apple Installer package uses a narrower bridge into the same lifecycle. Its p
 
 ## Commands
 
+For an in-place upgrade from the published v0.0.2 archive, use the
+candidate's verified `hostwright-dist` executable outside the installed
+prefix. Keep the old payload intact through preparation. The installer
+recognizes the three historical vminit blobs only for the published
+v0.0.2 source commit and checks their names, sizes, modes and SHA-256
+digests. A mixed inventory or a pre-existing unowned destination stops
+the transition. Do not rename blobs or edit the ownership manifest.
+
+Back up state before the schema change. A completed upgrade from audited
+schema 24 to schema 28 cannot use one-generation rollback to restore the
+older schema. Interrupted upgrade recovery has its own revision checks.
+
 Before upgrading an installation with bound state, follow [prepared owner state and one-generation rollback](#prepared-owner-state-and-one-generation-rollback). A bare `--state-db` argument does not replace the required owner-state preparation and signature binding.
 
 ```bash

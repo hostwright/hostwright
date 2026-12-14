@@ -1963,6 +1963,7 @@ public struct DistributionInstalledLifecycle: Sendable {
         packageOrigin: DistributionPackageOrigin?,
         cancellation: SecureSubprocessCancellation
     ) throws -> DistributionInstallationStatus {
+        try DistributionUpgradeInventory.checkNewPaths(from: fromManifest, to: toManifest, prefix: prefix)
         if operation == .rollback {
             guard let stateDatabasePath else {
                 guard targetStateSnapshot == nil else {
@@ -2210,7 +2211,8 @@ public struct DistributionInstalledLifecycle: Sendable {
                 try requireNotCancelled(cancellation, operation: "publish installed lifecycle payload")
                 try atomicMoveReplacing(
                     from: staged.appendingPathComponent(file.path),
-                    to: prefix.appendingPathComponent(file.path)
+                    to: prefix.appendingPathComponent(file.path),
+                    replace: fromManifest?.files.contains(where: { $0.path == file.path }) == true
                 )
             }
             if let fromManifest {
@@ -3578,11 +3580,13 @@ public struct DistributionInstalledLifecycle: Sendable {
         }
     }
 
-    private func atomicMoveReplacing(from source: URL, to destination: URL) throws {
+    private func atomicMoveReplacing(from source: URL, to destination: URL, replace: Bool = true) throws {
         guard try DistributionFileSystem.isRegularNonSymlink(source) else {
             throw DistributionError.invalidArtifact("atomic lifecycle source is not a regular file")
         }
-        guard Darwin.rename(source.path, destination.path) == 0 else {
+        let result = replace ? Darwin.rename(source.path, destination.path)
+            : renamex_np(source.path, destination.path, UInt32(RENAME_EXCL))
+        guard result == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         try synchronizeDirectory(destination.deletingLastPathComponent())
@@ -3706,16 +3710,7 @@ public struct DistributionInstalledLifecycle: Sendable {
               try DistributionFileSystem.mode(of: transaction) == 0o700 else {
             throw DistributionError.unsafePath("Lifecycle transaction is not an owned private directory.")
         }
-        let allowedFiles = Set(
-            [
-                "\(DistributionLayout.lifecycleRollbackFileName)",
-                "\(DistributionLayout.lifecycleBackupInventoryFileName)",
-                "state/state.sqlite", "owner-session-v1.json", "owner-helper/bin/hostwright-dist"
-            ] + ["staged", "backup"].flatMap { root in
-                DistributionLayout.payloadModes.keys.map { "\(root)/\($0)" }
-                    + ["\(root)/\(DistributionLayout.installManifestFileName)"]
-            }
-        )
+        let allowedFiles = DistributionUpgradeInventory.transactionFiles
         let entries = try FileManager.default.subpathsOfDirectory(atPath: transaction.path)
         let allowedDirectories = Set(
             ["staged", "backup", "state"] + allowedFiles.flatMap { path -> [String] in
@@ -3735,7 +3730,9 @@ public struct DistributionInstalledLifecycle: Sendable {
             }
             let url = transaction.appendingPathComponent(entry)
             if try DistributionFileSystem.isRegularNonSymlink(url) {
-                guard allowedFiles.contains(entry) else {
+                if let blob = DistributionUpgradeInventory.historicalBlob(for: entry) {
+                    guard try fileMatches(blob, at: url) else { throw DistributionError.installOwnershipMismatch(entry) }
+                } else if !allowedFiles.contains(entry) {
                     throw DistributionError.unsafePath("Lifecycle transaction contains an unmanaged file.")
                 }
             } else if try DistributionFileSystem.isDirectoryNonSymlink(url) {

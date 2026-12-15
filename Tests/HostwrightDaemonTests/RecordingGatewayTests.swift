@@ -104,7 +104,13 @@ extension TestRuntimeFlavorTests {
             let serving = Task { await outbound.run(gateway) }
             defer { serving.cancel() }
             try await waitForRecord(true)
-            try await Task.detached { try Self.probeGateway(port: entry.port) }.value
+            // The blocking TCP client waits for a relay running on the cooperative pool.
+            // Keep its socket calls off that pool even on a single-thread executor.
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(with: Result { try Self.probeGateway(port: entry.port) })
+                }
+            }
             try await session.publishGatewayReadiness(update(2, []), timeout: timeout, authorize: {})
             XCTAssertThrowsError(try route.authorize())
             try await waitForRecord(false)
@@ -136,11 +142,32 @@ extension TestRuntimeFlavorTests {
               setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &one, 4) == 0,
               setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size)) == 0
         else { throw POSIXError(.ECONNREFUSED) }
-        var bytes = [UInt8](repeating: 0, count: 5)
-        guard Darwin.recv(client, &bytes, 5, MSG_WAITALL) == 5, bytes == Array("hello".utf8),
-              Darwin.send(client, bytes, 5, 0) == 5, Darwin.shutdown(client, SHUT_WR) == 0,
-              Darwin.recv(client, &bytes, 2, MSG_WAITALL) == 2, bytes.prefix(2).elementsEqual("ok".utf8)
-        else { throw POSIXError(.EBADMSG) }
+        func expect(_ text: String) throws {
+            let expected = Array(text.utf8)
+            var received: [UInt8] = []
+            while received.count < expected.count {
+                var buffer = [UInt8](repeating: 0, count: expected.count - received.count)
+                let count = buffer.withUnsafeMutableBytes { Darwin.recv(client, $0.baseAddress, $0.count, 0) }
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else {
+                    throw POSIXError(count == 0 ? .ECONNRESET : POSIXErrorCode(rawValue: errno) ?? .EIO)
+                }
+                received.append(contentsOf: buffer.prefix(count))
+            }
+            guard received == expected else { throw POSIXError(.EBADMSG) }
+        }
+        try expect("hello")
+        try Data("hello".utf8).withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let count = Darwin.send(client, bytes.baseAddress?.advanced(by: sent), bytes.count - sent, 0)
+                if count < 0 && errno == EINTR { continue }
+                guard count > 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                sent += count
+            }
+        }
+        guard Darwin.shutdown(client, SHUT_WR) == 0 else { throw POSIXError(.EPIPE) }
+        try expect("ok")
     }
 }
 #endif

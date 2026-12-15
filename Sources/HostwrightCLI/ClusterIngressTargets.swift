@@ -13,6 +13,20 @@ struct ClusterIngressTargets: Sendable {
 
     private let targets: [Route: ProjectClusterServiceTarget]
 
+    // A remote-only route must remain resolvable with zero ready backends
+    // while a lifecycle command starts or withdraws its assignment.
+    static func holding(
+        command: LifecycleCommand, assignment: ClusterAcceptedAssignment?
+    ) throws -> Self? {
+        guard let assignment else { return nil }
+        switch command {
+        case .up, .start, .stop, .down:
+            return try Self(assignment: assignment, ready: [])
+        default:
+            return nil
+        }
+    }
+
     init(assignment: ClusterAcceptedAssignment, ready: Set<UUID>) throws {
         guard assignment.binding.manifestSHA256 == assignment.inputs.manifestSHA256,
               assignment.binding.placementMapSHA256 == assignment.inputs.placementMapSHA256 else {

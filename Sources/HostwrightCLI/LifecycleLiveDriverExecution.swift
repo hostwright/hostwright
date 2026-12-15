@@ -198,8 +198,8 @@ extension LifecycleLiveDriver {
         let projectDNSReconciliation:
             ProjectDNSLifecycleReconciliationResult?
         let ingressTargets: ClusterIngressTargets?
-        if compiled.plan.command == .up, let cluster, !preparation.ingress.isEmpty {
-            ingressTargets = try ClusterIngressTargets(assignment: cluster.assignment, ready: [])
+        if !preparation.ingress.isEmpty {
+            ingressTargets = try ClusterIngressTargets.holding(command: compiled.plan.command, assignment: cluster?.assignment)
         } else {
             ingressTargets = nil
         }

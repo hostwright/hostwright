@@ -252,7 +252,7 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
 
         let originalInstance = UUID()
         let created = "2026-07-26T23:10:00Z"
-        let originalLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: created))
+        let originalLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: created, startedAt: "2026-07-26T23:10:01Z"))
         let replacementLifetime = try XCTUnwrap(RuntimeContainerTimestamps(createdAt: "2026-07-26T23:10:00.123456Z"))
         let health: RuntimeInventoryHealth = usesConfiguredName ? .init(availability: .unsupported) : .init(availability: .available, state: .healthy)
         let recorded = try inventory(identifier: identifier, runtimeID: usesConfiguredName ? identifier : originalInstance.uuidString.lowercased(),
@@ -377,6 +377,12 @@ final class DaemonClusterReplicaInventoryTests: XCTestCase {
         XCTAssertEqual(observed.readiness, hasReadinessProbe ? nil : usesConfiguredName ? .runningWithoutHealthChecks : .nativeHealth)
         XCTAssertEqual(observed.resourceUUID, resource)
         XCTAssertEqual(observed.runtimeInstanceUUID, usesConfiguredName ? nil : originalInstance)
+        XCTAssertEqual(observed.appleInstance?.identifier, usesConfiguredName ? identifier : nil)
+        XCTAssertEqual(observed.appleInstance?.timestamps, usesConfiguredName ? originalLifetime : nil)
+        XCTAssertEqual(try JSONDecoder().decode(ClusterReplicaObservation.Native.self,
+            from: JSONEncoder().encode(observed)), observed)
+        XCTAssertNil(ClusterReplicaObservation.Native.AppleInstance(
+            container: try XCTUnwrap(replacement.containers.first), ownedIdentifier: identifier))
         if hasReadinessProbe {
             let probing = ClusterAssignedReadinessCollection(store: store, runtime: { _ in adapter }, probe: { _ in
                 adapter.inventoryChanged.withLock { $0 = true }

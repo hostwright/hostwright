@@ -388,7 +388,9 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
         let binding = try offer.confirmed(nodePlanSHA256: dnsTestDigest("d"))
         let assignment = ClusterAcceptedAssignment(binding: binding, inputs: inputs, nodeUUID: source,
             controlNodeUUID: control, clusterOperationUUID: UUID())
-        let holding = try ClusterIngressTargets(assignment: assignment, ready: [])
+        let holding = try XCTUnwrap(ClusterIngressTargets.holding(command: .up, assignment: assignment))
+        XCTAssertNil(try ClusterIngressTargets.holding(command: .down, assignment: nil))
+        XCTAssertNil(try ClusterIngressTargets.holding(command: .remove, assignment: assignment))
         let readyID = try XCTUnwrap(UUID(uuidString: readyReplica.placementID(projectUUID: project)))
         let ready = try ClusterIngressTargets(assignment: assignment, ready: [readyID, UUID()])
         XCTAssertNil(ready.target(service: "remote", port: 8081))
@@ -413,16 +415,32 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
             )
         }
         XCTAssertEqual(try fixture.store.projectDNS.list(), [before])
-        for (projection, nodes) in [(ready, [worker]), (holding, [])] {
+        let nextOffer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 2,
+            fencingToken: UUID(), inputs: inputs)
+        let next = try nextOffer.confirmed(nodePlanSHA256: dnsTestDigest("e"))
+        let successor = ClusterAcceptedAssignment(binding: next, inputs: inputs, nodeUUID: source,
+            controlNodeUUID: control, clusterOperationUUID: UUID())
+        let down = try XCTUnwrap(ClusterIngressTargets.holding(command: .down, assignment: successor))
+        for command in [LifecycleCommand.start, .stop] {
+            let targets = try XCTUnwrap(ClusterIngressTargets.holding(command: command, assignment: successor))
+            XCTAssertEqual(targets.target(service: "remote", port: 8080)?.nodeUUIDs, [])
+        }
+        await XCTAssertThrowsErrorAsync {
             try await ProjectDNSLifecycleCoordinator.refresh(
-                preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: binding.nodePlanSHA256,
+                preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: next.nodePlanSHA256,
+                store: fixture.store, helper: fixture.helper, runtime: fixture.runtime, ingressTargets: nil
+            )
+        }
+        for (projection, nodes, expected) in [(ready, [worker], binding), (down, [], next)] {
+            try await ProjectDNSLifecycleCoordinator.refresh(
+                preparation: fixture.preparation, observedState: fixture.readyObservedState, planSHA256: expected.nodePlanSHA256,
                 store: fixture.store, helper: fixture.helper, runtime: fixture.runtime, ingressTargets: projection
             )
             let bindings = await fixture.helper.currentIngressBindings()
             let route = try XCTUnwrap(bindings.first?.routes.first)
             XCTAssertEqual(route.clusterTarget?.nodeUUIDs, nodes)
             XCTAssertEqual(route.clusterTarget?.projectUUID, project)
-            XCTAssertEqual(route.clusterTarget?.assignmentUUID, binding.assignmentUUID)
+            XCTAssertEqual(route.clusterTarget?.assignmentUUID, expected.assignmentUUID)
             XCTAssertTrue(route.backends.isEmpty)
         }
         let after = try XCTUnwrap(fixture.store.projectDNS.list().first)

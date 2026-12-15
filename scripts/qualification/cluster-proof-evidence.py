@@ -1199,6 +1199,35 @@ def observe_s5_denial(hostwright, manifest, approved_digest, config):
             "projectUUID": project, "manifestSHA256": approved_digest, "diagnostic": diagnostic}
 
 
+def apple_instant(value):
+    # Preserve nanoseconds for comparisons even when the native clock includes a fraction.
+    match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.]([0-9]{1,9}))?Z",
+                         value) if isinstance(value, str) else None
+    require(match, "S4 needs a UTC Apple container timestamp")
+    return utc_timestamp_milliseconds(match[1] + "Z", "S4 lifetime") * 1_000_000 + int((match[2] or "").ljust(9, "0"))
+
+
+def replica_instance(sample, scenario):
+    # Apple CLI reports a managed name that survives restarts. Require the full
+    # lifetime for ingress and keep UUID-only contracts for other scenarios.
+    if scenario != "S4" or "appleInstance" not in sample:
+        return reported_uuid(sample.get("runtimeInstanceUUID"))
+    apple = sample["appleInstance"]
+    require("runtimeInstanceUUID" not in sample and isinstance(apple, dict)
+            and apple.keys() == {"identifier", "timestamps"}, "S4 needs one unambiguous native identity")
+    identifier, times = apple["identifier"], apple["timestamps"]
+    segment = r"[a-z0-9](?:[a-z0-9-]{0,5}[a-z0-9])?"
+    require(isinstance(identifier, str) and len(identifier) <= 63
+            and re.fullmatch(rf"hostwright-v2-{segment}-{segment}-[a-f0-9]{{32}}", identifier)
+            and isinstance(times, dict) and times.keys() == {"createdAt", "startedAt"},
+            "S4 needs a managed Apple container name and both lifetime timestamps")
+    created, started = times["createdAt"], times["startedAt"]
+    observed = sample.get("observedAtMilliseconds")
+    require(type(observed) is int and 0 < apple_instant(created) <= apple_instant(started) < (observed + 1) * 1_000_000,
+            "S4 Apple container lifetime must precede observation")
+    return identifier, created, started
+
+
 def exact_running_status(page, project, nodes, scenario):
     require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
             and reported_uuid(page.get("projectUUID")) == project and reported_uuid(page.get("operationUUID"))
@@ -1220,7 +1249,7 @@ def exact_running_status(page, project, nodes, scenario):
                 and observation.get("lifecycle") == "running"
                 and reported_uuid(observation.get("resourceUUID")) == placement,
                 f"{scenario} needs exact running assignments")
-        instance = reported_uuid(observation.get("runtimeInstanceUUID"))
+        instance = replica_instance(observation, scenario)
         observed_at = observation.get("observedAtMilliseconds")
         require(instance is not None and instance != placement and type(observed_at) is int and observed_at > 0,
                 f"{scenario} needs a time and native instance for every observation")
@@ -1334,6 +1363,8 @@ def s4_running_status(page, project, config):
     require(len(replicas) == 2 and replicas.get(anchor, {}).get("node") == control
             and len(workers) == 1 and workers[0][0] != "control-anchor" and workers[0][1] == 0,
             "S4 needs one running control anchor and one running worker replica")
+    if config["tier"] == "T3":
+        require(isinstance(replicas[workers[0]]["instance"], str), "S4 recording worker needs a native UUID")
     return operation, replicas, workers[0]
 
 
@@ -2000,7 +2031,7 @@ def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_re
                         and type(sample.get("observedAtMilliseconds")) is int and 0 < sample["observedAtMilliseconds"] < 2**64
                         and (not require_readiness or has_replica_readiness(sample)),
                         f"{scenario} requires a running observation{' with readiness evidence' if require_readiness else ''} for each confirmed replica")
-                instance = reported_uuid(sample.get("runtimeInstanceUUID"))
+                instance = replica_instance(sample, scenario)
                 if require_native_instance:
                     require(instance is not None and instance != placement_id,
                             f"{scenario} requires a verified native instance for each running replica")

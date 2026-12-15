@@ -25,7 +25,16 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
     let project = try XCTUnwrap(UUID(uuidString: identity.projectUUID))
     let node = UUID(), assignment = UUID()
     let cluster = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [node])
-    let route = binding(port: port, backendPort: backend.port, clusterTarget: cluster)
+    let mixed = binding(port: port, backendPort: backend.port, clusterTarget: cluster)
+    let health = ProjectIngressRouteBinding(
+      hostname: "api.internal", pathPrefix: "/health", methods: ["GET"], protocolName: .http,
+      targetServiceName: "api", targetServiceUUIDs: [projectUUID], targetPort: backend.port,
+      backends: try XCTUnwrap(mixed.routes.first).backends
+    )
+    let route = ProjectIngressListenerBinding(
+      name: mixed.name, bindAddress: mixed.bindAddress, port: port, exposure: .localhost,
+      certificate: nil, routes: mixed.routes + [health]
+    )
     let allowed = Mutex(false)
     let broker = NetworkHelperIngressBroker(runtimeDirectoryURL: runtime.directoryURL) { target, descriptor, _, timeout in
       try runtime.withConnectedSocket(timeoutMilliseconds: Int32(timeout)) { channel in
@@ -42,6 +51,13 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
     XCTAssertEqual(finished.wait(timeout: .now()), .timedOut)
     allowed.withLock { $0 = true }
     XCTAssertTrue(try request(port: port, request: wire).hasSuffix("\r\n\r\nlocal"))
+    XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+    XCTAssertFalse(waitForReadable(listener, milliseconds: 0))
+
+    // A single-backend request on the same listener must not reset the mixed route's next selection.
+    serveOnce(backend.descriptor, response: scopedIngressResponse("healthy"), finished: finished)
+    let probe = wire.replacingOccurrences(of: "/v1", with: "/health")
+    XCTAssertTrue(try request(port: port, request: probe).hasSuffix("\r\n\r\nhealthy"))
     XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
     XCTAssertFalse(waitForReadable(listener, milliseconds: 0))
 
@@ -76,8 +92,8 @@ final class NetworkHelperIngressBrokerTests: XCTestCase {
     let response = Result { try request(port: port, request: wire) }
     try await receiver.value
     XCTAssertTrue(try response.get().hasSuffix("\r\n\r\nremote"))
-    XCTAssertEqual(broker.accessLog(identity: identity).map(\.outcome), [.rejected, .forwarded, .forwarded])
-    XCTAssertEqual(broker.accessLog(identity: identity).compactMap(\.targetServiceUUID), [projectUUID])
+    XCTAssertEqual(broker.accessLog(identity: identity).map(\.outcome), [.rejected, .forwarded, .forwarded, .forwarded])
+    XCTAssertEqual(broker.accessLog(identity: identity).compactMap(\.targetServiceUUID), [projectUUID, projectUUID])
 
     let pending = ProjectClusterServiceTarget(projectUUID: project, assignmentUUID: assignment, serviceName: "api", nodeUUIDs: [])
     _ = try broker.apply(identity: identity, bindings: [binding(port: port, backendPort: backend.port, backends: [], clusterTarget: pending)])

@@ -930,7 +930,8 @@ final class NetworkHelperIngressListener:
   private var forceClosing = false
   private var activeConnections = 0
   private var activeDescriptors: [Int32: Set<Int32>] = [:]
-  private var nextBackend = 0
+  // Slot keys are bounded by the validated listener route count, never by incoming request paths.
+  private var nextBackendByRoute: [Int: Int] = [:]
   private let accessLogger: @Sendable (NetworkHelperIngressAccessLogEntry) -> Void
 
   init(
@@ -1176,12 +1177,7 @@ final class NetworkHelperIngressListener:
       )
       return
     }
-    guard
-      let route = matchingRoute(
-        request,
-        routes: binding.routes
-      )
-    else {
+    guard let routeIndex = matchingRouteIndex(request, routes: binding.routes) else {
       Self.writeError(client, status: 404, reason: "Not Found")
       record(
         listenerName: listenerName,
@@ -1193,6 +1189,7 @@ final class NetworkHelperIngressListener:
       )
       return
     }
+    let route = binding.routes[routeIndex]
     if snapshot.policyProvider.isEnabled {
       let peer = snapshot.policyProvider.peerSelectors(
         identity: peerIdentity
@@ -1240,7 +1237,7 @@ final class NetworkHelperIngressListener:
       )
       return
     }
-    let ordered = orderedBackends(backends)
+    let ordered = orderedBackends(backends, routeIndex: routeIndex)
     let connectionDeadline =
       Self.monotonicMilliseconds()
       + Self.connectTimeoutMilliseconds
@@ -1359,35 +1356,30 @@ final class NetworkHelperIngressListener:
       ))
   }
 
-  private func matchingRoute(
+  private func matchingRouteIndex(
     _ request: NetworkHelperIngressHTTPRequest,
     routes: [ProjectIngressRouteBinding]
-  ) -> ProjectIngressRouteBinding? {
-    return routes.filter {
-      $0.hostname == request.hostname && $0.methods.contains(request.method)
-        && (request.isWebSocket
-          ? $0.protocolName == .websocket
-          : $0.protocolName == .http)
-        && Self.path(
-          request.path,
-          matchesPrefix: $0.pathPrefix
-        )
-    }.sorted {
-      if $0.pathPrefix.utf8.count != $1.pathPrefix.utf8.count {
-        return $0.pathPrefix.utf8.count > $1.pathPrefix.utf8.count
+  ) -> Int? {
+    routes.indices.filter { index in
+      let route = routes[index]
+      return route.hostname == request.hostname && route.methods.contains(request.method)
+        && route.protocolName == (request.isWebSocket ? .websocket : .http)
+        && Self.path(request.path, matchesPrefix: route.pathPrefix)
+    }.min {
+      let lhs = routes[$0], rhs = routes[$1]
+      if lhs.pathPrefix.utf8.count != rhs.pathPrefix.utf8.count {
+        return lhs.pathPrefix.utf8.count > rhs.pathPrefix.utf8.count
       }
-      return
-        ProjectIngressRouteBinding
-        .canonicalPrecedes($0, $1)
-    }.first
+      return ProjectIngressRouteBinding.canonicalPrecedes(lhs, rhs)
+    }
   }
 
   private func orderedBackends(
-    _ backends: [NetworkHelperIngressUpstream]
+    _ backends: [NetworkHelperIngressUpstream], routeIndex: Int
   ) -> [NetworkHelperIngressUpstream] {
     lock.lock()
-    let start = nextBackend % backends.count
-    nextBackend = (nextBackend + 1) % backends.count
+    let start = nextBackendByRoute[routeIndex, default: 0] % backends.count
+    nextBackendByRoute[routeIndex] = (start + 1) % backends.count
     lock.unlock()
     return Array(backends[start...]) + Array(backends[..<start])
   }

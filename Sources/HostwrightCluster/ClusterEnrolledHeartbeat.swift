@@ -618,6 +618,15 @@ package enum ClusterEnrolledHeartbeat {
                                 }
                                 return
                             }
+                            if let marker, ClusterOperationSelector.planSlice.matches(marker) || ClusterOperationSelector.planOffer.matches(marker) {
+                                guard purpose == .heartbeat, let planSlice else { throw ClusterEnrolledLinkError.invalidHandshake }
+                                try await withQUICTimeout(ClusterWorkerPlanSliceRequest.maximumPlanningTime) {
+                                    try await ClusterWorkerPlanSliceWire.serve(
+                                        on: stream, header: marker, link: link, session: session, receiveTimeout: timeout,
+                                        recorder: executionAuditRecorder, planner: planSlice)
+                                }
+                                return
+                            }
                             let deadline: Duration = switch marker {
                             case let header? where ClusterWorkerExecuteSliceWire.selector.matches(header) || ClusterWorkerRollingUpdateExecuteWire.selector.matches(header):
                                 .seconds(300)
@@ -631,7 +640,7 @@ package enum ClusterEnrolledHeartbeat {
                             try await withQUICTimeout(deadline) {
                                 try await serveRequest(
                                     on: stream, marker: marker, link: link, session: session, purpose: purpose, sample: sample,
-                                    removal: removal, rotation: rotation, planSlice: planSlice, planRollingUpdate: planRollingUpdate,
+                                    removal: removal, rotation: rotation, planRollingUpdate: planRollingUpdate,
                                     prepareRollingUpdate: prepareRollingUpdate, executeRollingUpdate: executeRollingUpdate,
                                     executeSlice: executeSlice, executeRun: executeRun, previewRun: previewRun,
                                     deliverReadiness: deliverReadiness, collectReadiness: collectReadiness,
@@ -657,7 +666,6 @@ package enum ClusterEnrolledHeartbeat {
         on stream: ClusterQUICStream, marker: Data?, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
         purpose: ClusterEnrolledLinkHandshake.Purpose, sample: @escaping @Sendable () async throws -> ClusterNodeCapacityReport,
         removal: ClusterWorkerRemovalHandler?, rotation: WorkerRotation?,
-        planSlice: (@Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String)?,
         planRollingUpdate: ClusterWorkerRollingUpdatePlanWire.Handler?,
         prepareRollingUpdate: ClusterWorkerRollingUpdatePlanWire.PrepareHandler?,
         executeRollingUpdate: ClusterWorkerRollingUpdateExecuteWire.Handler?,
@@ -683,12 +691,6 @@ package enum ClusterEnrolledHeartbeat {
         case let request? where purpose == .heartbeat && [capacityRequest, versionedCapacityRequest].contains(request):
             try await serveReport(on: stream, session: session, versioned: request == versionedCapacityRequest,
                                   sample: sample, recordLinkState: recordLinkState)
-        case let header? where ClusterOperationSelector.planSlice.matches(header) || ClusterOperationSelector.planOffer.matches(header):
-            guard purpose == .heartbeat, let planSlice else { throw ClusterEnrolledLinkError.invalidHandshake }
-            try await ClusterWorkerPlanSliceWire.serve(
-                on: stream, header: header, link: link, session: session,
-                recorder: executionAuditRecorder, planner: planSlice
-            )
         case let header? where purpose == .heartbeat && ClusterOperationSelector.rolloutPlan.matches(header):
             guard let planRollingUpdate else { throw ClusterEnrolledLinkError.invalidHandshake }
             try await ClusterWorkerRollingUpdatePlanWire.serve(

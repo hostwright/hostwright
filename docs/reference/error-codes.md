@@ -102,5 +102,12 @@ Read the per-node condition, assignment outcome, and observation status.
 | `HW-SECURITY-001` | 71 | Current node or volume ownership makes the requested placement unsafe. |
 | `HW-DAEMON-103`, `HW-DAEMON-105`, `HW-DAEMON-106` | 72 | The daemon reported a conflict, cancellation, or partial effect. Inspect current status before retrying. |
 
+If the worker link closes or times out during a cluster lifecycle preview,
+the CLI returns `HW-DAEMON-102` (69). Check `hostwright node list --json`
+and preview again once the worker is ready. A lost reply during confirmation
+returns `HW-DAEMON-106` (72) when the outcome is unknown. Inspect
+`hostwright status --cluster --project <uuid> --json` before retrying.
+Keep the original operation ID and confirmation digest for recovery.
+
 See the [cluster command reference](cli.md#cluster-node-status) and
 [cluster setup and recovery guide](cluster.md) for exact command syntax.

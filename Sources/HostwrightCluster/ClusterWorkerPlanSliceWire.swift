@@ -197,6 +197,12 @@ package struct ClusterWorkerPlanRefusal: Error, Encodable, Equatable, Sendable {
     }
 }
 
+extension ClusterWorkerPlanSliceRequest {
+    // Planning includes signed audit writes and local runtime inspection on both peers.
+    package static let maximumPlanningTime = Duration.seconds(30)
+    package var planningTimeout: Duration { min(.seconds(timeoutSeconds), Self.maximumPlanningTime) }
+}
+
 enum ClusterWorkerPlanSliceWire {
     private static let maximumRequestBytes = 65_536
     private static let maximumResponseBytes = 512
@@ -270,18 +276,22 @@ enum ClusterWorkerPlanSliceWire {
 
     static func serve(
         on stream: ClusterQUICStream, header: Data, link: ClusterQUICLink, session: ClusterLinkWorkerSession,
+        receiveTimeout: Duration,
         recorder: (any ControlSecurityAuditRecording)?,
         planner: @Sendable (ClusterWorkerPlanSliceRequest, ClusterSessionHandoff) async throws -> String
     ) async throws {
         _ = try await session.verifiedHandoff(nowMilliseconds: ClusterEnrolledLinkHandshake.milliseconds())
         let isOffer = ClusterOperationSelector.planOffer.matches(header)
         let selector: ClusterOperationSelector = isOffer ? .planOffer : .planSlice
-        try await selector.acknowledge(header, on: stream)
-        guard let bytes = try await stream.receiveFrame(
-                  maximumPayloadBytes: isOffer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
-              ),
-              try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
-            throw ClusterEnrolledLinkError.invalidHandshake
+        // A stalled sender still gets only the heartbeat exchange window to submit a complete frame.
+        let bytes = try await withQUICTimeout(receiveTimeout) {
+            try await selector.acknowledge(header, on: stream)
+            guard let frame = try await stream.receiveFrame(
+                maximumPayloadBytes: isOffer ? ClusterLinkFrame.maximumPayloadBytes : maximumRequestBytes
+            ), try await stream.receiveFrame(maximumPayloadBytes: 1) == nil else {
+                throw ClusterEnrolledLinkError.invalidHandshake
+            }
+            return frame
         }
         let request = try decodeRequest(bytes, isOffer: isOffer)
         try selector.requireOperation(request.operationUUID, in: header)

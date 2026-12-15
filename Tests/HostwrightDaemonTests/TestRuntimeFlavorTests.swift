@@ -357,6 +357,22 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let network = try XCTUnwrap(inventory.networks.first)
         XCTAssertEqual(inventory.containers.count, 1)
         let container = try XCTUnwrap(inventory.containers.first)
+        XCTAssertEqual(container.imageID, "sha256:" + String(repeating: "a", count: 64))
+        let recorded = ["--node-home", home.path, "--inspect-recorded-placement"]
+        let owner = try XCTUnwrap(container.ownership)
+        let observation = await HostwrightTestRuntimeCommand.run(
+            arguments: recorded + [owner.resourceUUID], shutdownToken: DaemonShutdownToken())
+        XCTAssertEqual(observation.exitCode, 0, observation.standardError)
+        let parsed = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(observation.standardOutput.utf8)) as? [String: Any])
+        XCTAssertEqual(parsed["providerID"] as? String, "hostwright-test-recording-v1")
+        XCTAssertEqual(parsed["inventorySHA256"] as? String, inventory.semanticSHA256)
+        let row = try XCTUnwrap(parsed["container"] as? [String: Any])
+        XCTAssertEqual(row["runtimeID"] as? String, container.runtimeID)
+        XCTAssertEqual(row["imageID"] as? String, container.imageID)
+        let missing = await HostwrightTestRuntimeCommand.run(
+            arguments: recorded + [UUID().uuidString], shutdownToken: DaemonShutdownToken())
+        XCTAssertEqual(missing.exitCode, 64)
+        XCTAssertTrue(missing.standardOutput.isEmpty)
         XCTAssertEqual(container.networks.map(\.networkID), [network.runtimeID])
         XCTAssertEqual(network.ownership?.projectUUID, project.uuidString.lowercased())
         let replay = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,

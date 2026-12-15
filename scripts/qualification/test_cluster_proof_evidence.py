@@ -641,6 +641,23 @@ class RestartEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(PROOF.Rejected, "requires the preview"):
             PROOF.validate_restart(receipt, {key: value for key, value in docs.items() if key != PROOF.S11_BEFORE}, self.config)
 
+    def test_restart_capture_requires_the_same_control_lifetime_on_t3(self):
+        receipt, docs = self.restart_fixture()
+        for key in (PROOF.S11_BEFORE, PROOF.S11_AFTER):
+            row = next(r for r in docs[key]["statusPages"][0]["replicas"] if r["nodeUUID"] == CONTROL)
+            sample = row["observation"]
+            del sample["runtimeInstanceUUID"]
+            sample["appleInstance"] = {
+                "identifier": "hostwright-v2-proof-db-" + "a" * 32,
+                "timestamps": {"createdAt": "1970-01-01T00:00:00.010Z", "startedAt": "1970-01-01T00:00:00.020Z"},
+            }
+        PROOF.validate_restart(receipt, docs, self.config)
+        sample["appleInstance"]["timestamps"]["startedAt"] = "1970-01-01T00:00:00.120Z"
+        with self.assertRaisesRegex(PROOF.Rejected, "replaced a replica"):
+            PROOF.validate_restart(receipt, docs, self.config)
+        with self.assertRaisesRegex(PROOF.Rejected, "only on the T3 control"):
+            PROOF.replica_instance(sample, "S11", node=WORKER, recording_control=CONTROL)
+
     def test_restart_capture_requires_the_same_native_instance_for_an_already_running_replica(self):
         receipt, docs = self.restart_fixture()
         prior = docs[PROOF.S11_BEFORE]["statusPages"][0]["replicas"][0]["observation"]
@@ -2758,6 +2775,19 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
         finally:
             connection.close()
 
+    def test_refuses_join_token_in_base64_diagnostic_at_every_alignment(self):
+        token = b"hwjoin1." + b"sample_token-body" * 4
+        log = self.root / PROOF.S5_SURFACES["diagnostics"]
+        for width in range(3):
+            for encode in (base64.b64encode, base64.urlsafe_b64encode):
+                with self.subTest(width=width, encoder=encode.__name__):
+                    payload = encode(b"\xff" * width + token).rstrip(b"=")
+                    log.write_bytes(b"x" * (PROOF.CHUNK - 10) + payload)
+                    with self.assertRaisesRegex(PROOF.Rejected, "credential found"):
+                        self.scan()
+        log.write_bytes(base64.b64encode(b"hwjoin1. [redacted] sample only") + b" aHdqb2lu!!")
+        self.scan()
+
     def test_refuses_utf16_canary_across_scan_chunks(self):
         needle = self.canary.encode("utf-16-le")
         (self.root / PROOF.S5_SURFACES["diagnostics"]).write_bytes(b"x" * (PROOF.CHUNK - 7) + needle)
@@ -3067,6 +3097,15 @@ class WorkerImageTrustEvidenceTests(unittest.TestCase):
         entries.update({"transcript.txt": b"local capture fixture", "screen.mp4": b"reviewed video fixture"})
         outcome, _ = PROOF.collect_scenario(CONFIG, "S6", entries.keys(), lambda member: io.BytesIO(entries[member.split("/")[1]]), ())
         self.assertEqual(outcome, "passed")
+        recording = {**image, "providerID": "hostwright-test-recording-v1",
+                     "container": {**container, "ownership": {**ownership, "providerID": "apple-container-cli"}}}
+        recorded = {**documents, PROOF.S6_IMAGE: recording}
+        PROOF.validate_worker_image_trust(receipt, recorded, CONFIG)
+        with self.assertRaisesRegex(PROOF.Rejected, "only evidence for a T3"):
+            PROOF.validate_worker_image_trust(receipt, recorded, {**CONFIG, "mode": "live", "tier": "T4"})
+        with self.assertRaisesRegex(PROOF.Rejected, "Hostwright-owned"):
+            PROOF.validate_worker_image_trust(receipt, {**documents, PROOF.S6_IMAGE: {
+                **image, "providerID": "hostwright-test-recording-v1"}}, CONFIG)
         for name, replacement, message in (
             (PROOF.S6_DENIAL, {**denial, "diagnostic": {**diagnostic, "message": diagnostic["message"].replace(WORKER, CONTROL)}},
              "exact unsigned digest, policy, project, service and worker"),
@@ -3198,6 +3237,26 @@ class DrainEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(PROOF.Rejected, "running observation of the exact placement and runtime instance"):
             self.collect(documents)
 
+    def test_s9_native_lifetime_is_limited_to_the_t3_control_destination(self):
+        documents = self.captures()
+        after = documents[PROOF.S9_AFTER]
+        sample = after["replicas"][0]["observation"]
+        sample["appleInstance"] = {
+            "identifier": "hostwright-v2-proof-api-" + "a" * 32,
+            "timestamps": {"createdAt": "1970-01-01T00:00:00.110Z", "startedAt": "1970-01-01T00:00:00.130Z"},
+        }
+        with self.assertRaisesRegex(PROOF.Rejected, "unambiguous"):
+            self.collect(documents)
+        del sample["runtimeInstanceUUID"]
+        self.assertEqual(self.collect(documents)[0], "passed")
+        with self.assertRaisesRegex(PROOF.Rejected, "T3 control destination"):
+            PROOF.validate_drain(documents["scenario.json"], documents, {**CONFIG, "tier": "T4", "mode": "live"})
+        with self.assertRaisesRegex(PROOF.Rejected, "T3 control destination"):
+            PROOF.drain_status(after, after["projectUUID"].lower(), recording_control=WORKER)
+        sample["appleInstance"]["timestamps"]["startedAt"] = "1970-01-01T00:00:00.201Z"
+        with self.assertRaisesRegex(PROOF.Rejected, "lifetime"):
+            self.collect(documents)
+
     def test_s9_requires_new_placement_on_the_uncordoned_worker(self):
         documents = self.captures()
         scheduling = documents[PROOF.S9_SCHEDULING]
@@ -3322,6 +3381,22 @@ class PartitionEvidenceTests(unittest.TestCase):
 
         outcome, members = collect(documents)
         self.assertEqual(outcome, "passed")
+        named = copy.deepcopy(documents)
+        for stage in ("partition-unknown.json", "partition-recovered.json"):
+            sample = named[stage]["status"]["replicas"][0]["observation"]
+            del sample["runtimeInstanceUUID"]
+            sample["appleInstance"] = {
+                "identifier": "hostwright-v2-proof-web-" + "a" * 32,
+                "timestamps": {"createdAt": "1970-01-01T00:00:26Z", "startedAt": "1970-01-01T00:00:27Z"},
+            }
+        if replacement_on_control:
+            self.assertEqual(collect(named)[0], "passed")
+            sample["appleInstance"]["timestamps"]["startedAt"] = "1970-01-01T00:00:36Z"
+            with self.assertRaisesRegex(PROOF.Rejected, "retain the replacement"):
+                collect(named)
+        else:
+            with self.assertRaisesRegex(PROOF.Rejected, "only on the T3 control"):
+                collect(named)
         self.assertEqual(members["S10/partition-recovered.json"].get("captureWindow"),
                          {"startedAtMilliseconds": 10_000, "finishedAtMilliseconds": 41_000})
         skewed = PROOF.decode(PROOF.encoded(documents))
@@ -3561,6 +3636,21 @@ class WorkerRemovalEvidenceTests(unittest.TestCase):
 
 
 class OperatorObservabilityEvidenceTests(unittest.TestCase):
+    def test_capture_audit_uses_owner_cli_and_bounds_only_audit_attachments(self):
+        socket = "/private/tmp/rehearsal/control-v2.sock"
+        args = [PROOF.__file__, "capture-audit", "--tier", "T3", "--audit-socket", socket,
+                "--hostwright", "pinned-hostwright"]
+        original = PROOF.encoded({"verification": {"health": "healthy"}})
+        with (patch.object(sys, "argv", args), patch.object(PROOF, "command_result", return_value=(0, original)) as command,
+              io.TextIOWrapper(io.BytesIO()) as stdout, patch.object(sys, "stdout", stdout)):
+            self.assertEqual(PROOF.main(), 0)
+            self.assertEqual(stdout.buffer.getvalue(), original)
+            self.assertEqual(command.call_args.args[0], ["pinned-hostwright", "audit", "export", "--socket", socket])
+            self.assertEqual(command.call_args.kwargs["output_limit"], PROOF.AUDIT_LIMIT)
+        self.assertEqual(PROOF.attachment_limit("S7", "control-audit.json"), PROOF.AUDIT_LIMIT)
+        self.assertEqual(PROOF.attachment_limit("S7", "scenario.json"), PROOF.TEXT_LIMIT)
+        self.assertEqual(PROOF.attachment_limit("S1", "control-audit.json"), PROOF.TEXT_LIMIT)
+
     def test_capture_audit_requests_authenticated_export_and_retains_original_bytes(self):
         socket = Path("/private/tmp/rehearsal/control-v2.sock")
         original = b'{"schemaVersion":1,"verification":{"health":"healthy"}}'
@@ -3783,7 +3873,7 @@ class StarRelayEvidenceTests(unittest.TestCase):
         binding = {"scenarioID": "S15", **self.config}
         source_operation = "11111111-2222-3333-4444-555555555556"
         destination_operation = "11111111-2222-3333-4444-555555555558"
-        request = "11111111-2222-3333-4444-555555555557"
+        request = "a1111111-2222-3333-4444-555555555557"
         heads = {CONTROL: "c" * 64, WORKER: "d" * 64, self.destination: "e" * 64}
         receipt = fixture_receipt("S15", "passed", {"worker-to-worker-via-control": PROOF.S15_OBSERVATION}, {
             node: {"eventCursor": 1, "auditHeadSHA256": head, "stateSHA256": "a" * 64} for node, head in heads.items()
@@ -3843,6 +3933,17 @@ class StarRelayEvidenceTests(unittest.TestCase):
         outcome, members = self.collect(self.captures())
         self.assertEqual(outcome, "passed")
         self.assertIn(f"S15/{PROOF.S15_RESPONSE}", members)
+
+    def test_s15_handles_unrelated_local_request_ids_but_checks_matching_phases(self):
+        documents = self.captures()
+        audit = documents[PROOF.S15_CONTROL_AUDIT]
+        local = {"record": {"requestID": "docs-examples-web", "action": "request"}}
+        audit["records"].insert(0, local)
+        audit["verification"]["recordCount"] += 1
+        self.assertEqual(self.collect(documents)[0], "passed")
+        local["record"]["requestID"] = documents[PROOF.S15_OBSERVATION]["requestUUID"].upper()
+        with self.assertRaisesRegex(PROOF.Rejected, "audit phases"):
+            self.collect(documents)
 
     def test_s15_refuses_changed_scope_or_phases(self):
         changes = [

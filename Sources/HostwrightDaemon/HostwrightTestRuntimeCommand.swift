@@ -15,6 +15,7 @@ import Synchronization
 enum HostwrightTestRuntimeCommand {
     private static let usage = """
         Usage: hostwrightd --test-runtime --node-home <private-directory> [--node-keychain] --foreground --config <hostwright.yaml> [options]
+        hostwrightd --test-runtime --node-home <private-directory> --inspect-recorded-placement <placement-uuid>
         The manifest, daemon state, and recording history belong to this node home.
         --node-keychain requires an unlocked worker.keychain-db in the worker home (no secret delivery).
         Inbound worker stand-ins use stand-in-services.json (recording-inbound-network-v1).
@@ -29,6 +30,12 @@ enum HostwrightTestRuntimeCommand {
             return DaemonProcessResult(standardOutput: usage)
         }
         do {
+            if arguments.count == 4, arguments[0] == "--node-home", arguments[2] == "--inspect-recorded-placement",
+               let placement = UUID(uuidString: arguments[3]) {
+                let home = try validatedHome(arguments[1])
+                let runtime = HostwrightTestRecordingRuntime(homeDirectory: home, useLifecycleBinding: true)
+                return try await runtime.inspectRecording(placement)
+            }
             let node = try node(arguments: arguments)
             return await node.run(shutdownToken: shutdownToken) {
                 try HostwrightDaemonControlService.make(

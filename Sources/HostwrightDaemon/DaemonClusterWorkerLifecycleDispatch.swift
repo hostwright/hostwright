@@ -105,7 +105,7 @@ struct DaemonClusterWorkerLifecycleDispatch: Sendable {
                 continue
             }
             let link = try currentLink(node: request.targetNodeUUID, authority: authority)
-            let hash = try await planRemoteSlice(request, on: link, authority: authority, subject: subject, timeout: .seconds(5))
+            let hash = try await planRemoteSlice(request, on: link, authority: authority, subject: subject, timeout: request.planningTimeout)
             guard try currentLink(node: request.targetNodeUUID, authority: authority).id == link.id else {
                 throw DispatchError.workerUnavailable(request.targetNodeUUID)
             }

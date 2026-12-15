@@ -79,6 +79,40 @@ final class OCIReferrerFetchTests: XCTestCase {
         XCTAssertEqual(transport.requests.count, 4)
     }
 
+    func testStagedBlobsStillRequireLiveManifestAndExactContents() throws {
+        let root = FileManager.default.temporaryDirectory.resolvingSymlinksInPath().appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let content = Data("local-public-config".utf8)
+        let digest = try OCIContentDigest.sha256(of: content)
+        let manifest = try manifestData(subject: subject, config: descriptor(
+            mediaType: "application/vnd.example.config.v1+json", digest: digest.canonicalValue, size: content.count),
+            layers: [])
+        let rootDigest = try OCIContentDigest.sha256(of: manifest)
+        let file = root.appendingPathComponent(digest.encoded)
+        func fetch() throws -> OCIReferrerGraph {
+            let transport = RecordingRegistryTransport([
+                discoveryResponse(manifestDigest: rootDigest, manifestBytes: manifest.count),
+                objectResponse(manifest, mediaType: OCIReferrerDescriptor.manifestMediaType, digest: rootDigest)
+            ])
+            defer { XCTAssertEqual(transport.requests.count, 2) }
+            return try makeClient(transport).fetch(endpoint: RegistryEndpoint("registry.example.com"),
+                repository: OCIRepositoryName("team/app"), subjectDigest: OCIContentDigest(subject), blobDirectory: root.path)
+        }
+        XCTAssertThrowsError(try fetch())
+        try Data(repeating: 0, count: content.count).write(to: file)
+        XCTAssertThrowsError(try fetch()) { XCTAssertEqual($0 as? OCIReferrerRegistryError, .digestMismatch) }
+        try content.write(to: file)
+        XCTAssertEqual(try fetch().objects.count, 2)
+        let other = root.appendingPathComponent("other")
+        try FileManager.default.moveItem(at: file, to: other)
+        try FileManager.default.createSymbolicLink(at: file, withDestinationURL: other)
+        XCTAssertThrowsError(try fetch())
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: root.path)
+        XCTAssertThrowsError(try OCIReferrerBlobDirectory(path: root.path))
+    }
+
     func testFetchRejectsGenericContentTypeForManifest() throws {
         let config = Data("{}".utf8)
         let configDigest = try OCIContentDigest.sha256(of: config)

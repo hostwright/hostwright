@@ -113,15 +113,22 @@ struct DaemonClusterRemoteEvents: Sendable {
         let node = link.target.nodeUUID
         let leaf = link.session.worker.certificateSHA256
         let operation = ClusterOperationContext(clusterOperationUUID: link.session.clusterOperationUUID)
+        if let query {
+            try Task.checkCancellation()
+            guard links.areCurrent([link]) else { throw ClusterRemoteEventError.unauthorizedNode }
+            guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
+            try requireEnrolledWorker(link)
+            guard query.targetNodeUUID == node, query.after == cursor else { throw ClusterRemoteEventError.cursorConflict }
+            // The receipt describes the wire reply. Persisting it can verify a long audit
+            // chain, so let heartbeats and revocation proceed while the append runs.
+            try Self.recordPageExchange(reply, query: query, operation: operation.clusterOperationUUID,
+                control: link.authority.controlNodeUUID, side: .control, recorder: auditRecorder)
+            try link.session.requireUnfenced()
+        }
         let recorded = try links.recordIfCurrent(link, requiring: [link]) {
             try Task.checkCancellation()
             guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }
             try requireEnrolledWorker(link)
-            if let query {
-                guard query.targetNodeUUID == node, query.after == cursor else { throw ClusterRemoteEventError.cursorConflict }
-                try Self.recordPageExchange(reply, query: query, operation: operation.clusterOperationUUID,
-                    control: link.authority.controlNodeUUID, side: .control, recorder: auditRecorder)
-            }
             try Task.checkCancellation()
             try link.session.requireUnfenced()
             guard ContinuousClock.now < deadline else { throw ClusterQUICLinkError.timedOut }

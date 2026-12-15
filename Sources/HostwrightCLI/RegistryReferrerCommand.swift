@@ -32,14 +32,14 @@ struct RegistryReferrerCommandRunner {
                 let repository,
                 let subjectDigest,
                 let artifactType,
-                let offline
+                let offline, let blobDirectory
             ):
                 return try fetch(
                     server: server,
                     repository: repository,
                     subjectDigest: subjectDigest,
                     artifactType: artifactType,
-                    offline: offline
+                    offline: offline, blobDirectory: blobDirectory
                 )
             case .publish(
                 let discoveryID,
@@ -189,7 +189,7 @@ struct RegistryReferrerCommandRunner {
         repository: String,
         subjectDigest: String,
         artifactType: String?,
-        offline: Bool
+        offline: Bool, blobDirectory: String?
     ) throws -> CLIRunResult {
         let endpoint = try RegistryEndpoint(server)
         let repository = try OCIRepositoryName(repository)
@@ -226,7 +226,7 @@ struct RegistryReferrerCommandRunner {
             server: server,
             repository: repository.value,
             subjectDigest: subject.canonicalValue,
-            artifactType: artifact?.value
+            artifactType: artifact?.value, blobDirectory: blobDirectory
         )
         return renderGraph(
             operation: "fetch",
@@ -240,7 +240,7 @@ struct RegistryReferrerCommandRunner {
         server: String,
         repository: String,
         subjectDigest: String,
-        artifactType: String?
+        artifactType: String?, blobDirectory: String? = nil
     ) throws -> (
         graph: OCIReferrerGraph,
         record: OCIReferrerDiscoveryRecord
@@ -256,7 +256,7 @@ struct RegistryReferrerCommandRunner {
             subjectDigest: subject,
             artifactType: artifact,
             credential: credential.credential,
-            credentialKind: credential.kind
+            credentialKind: credential.kind, blobDirectory: blobDirectory
         )
         let record = try migratedStore().ociReferrers.saveGraph(
             graph,

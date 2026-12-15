@@ -116,6 +116,9 @@ public enum HostwrightCommandRunner {
         arguments: [String],
         environment: HostwrightCommandTransportEnvironment = .live
     ) -> CLIRunResult {
+        if arguments.starts(with: ["audit", "export"]) {
+            return auditExport(arguments: arguments, environment: environment)
+        }
         let output = CLICommand.outputFormatHint(arguments: arguments) ?? .text
         var route: CLIControlRoute
         do {

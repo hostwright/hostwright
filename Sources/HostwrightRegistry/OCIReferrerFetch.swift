@@ -8,9 +8,11 @@ public extension OCIReferrerRegistryClient {
         artifactType: OCIArtifactType? = nil,
         credential: RegistryCredential? = nil,
         credentialKind: RegistryCredentialAuthorizationKind = .basic,
+        blobDirectory: String? = nil,
         cancellation: RegistryTransportCancellation =
             RegistryTransportCancellation()
     ) throws -> OCIReferrerGraph {
+        let staged = try blobDirectory.map { try OCIReferrerBlobDirectory(path: $0) }
         let discovery = try discover(
             endpoint: endpoint,
             repository: repository,
@@ -22,6 +24,7 @@ public extension OCIReferrerRegistryClient {
         )
         var fetcher = try OCIReferrerGraphFetcher(
             authenticationClient: authenticationClient,
+            staged: staged,
             endpoint: endpoint,
             repository: repository,
             credential: credential,
@@ -52,6 +55,7 @@ public extension OCIReferrerRegistryClient {
 }
 
 private struct OCIReferrerGraphFetcher {
+    let staged: OCIReferrerBlobDirectory?
     let authenticationClient: RegistryAuthenticationClient
     let endpoint: RegistryEndpoint
     let repository: OCIRepositoryName
@@ -69,12 +73,14 @@ private struct OCIReferrerGraphFetcher {
 
     init(
         authenticationClient: RegistryAuthenticationClient,
+        staged: OCIReferrerBlobDirectory?,
         endpoint: RegistryEndpoint,
         repository: OCIRepositoryName,
         credential: RegistryCredential?,
         credentialKind: RegistryCredentialAuthorizationKind,
         cancellation: RegistryTransportCancellation
     ) throws {
+        self.staged = staged
         self.authenticationClient = authenticationClient
         self.endpoint = endpoint
         self.repository = repository
@@ -150,43 +156,15 @@ private struct OCIReferrerGraphFetcher {
         }
 
         let kind = objectKind(for: descriptor.mediaType)
-        let response = try send(
-            RegistryTransportRequest(
-                url: try objectURL(
-                    digest: descriptor.digest,
-                    kind: kind
-                ),
-                method: .get,
-                headers: ["Accept": descriptor.mediaType],
-                timeoutMilliseconds:
-                    RegistryAuthenticationClient.timeoutMilliseconds
-            )
-        )
-        guard response.statusCode == 200 else {
-            throw OCIReferrerRegistryError.unexpectedStatus(
-                response.statusCode
-            )
+        let bytes: Data
+        if kind == .blob, let staged {
+            bytes = try staged.read(descriptor)
+        } else {
+            bytes = try fetchBytes(descriptor, kind: kind)
         }
-        guard response.body.count == descriptor.size,
-              try descriptor.digest.matches(response.body) else {
+        guard bytes.count == descriptor.size,
+              try descriptor.digest.matches(bytes) else {
             throw OCIReferrerRegistryError.digestMismatch
-        }
-        if let observedDigest = header(
-            "docker-content-digest",
-            response: response
-        ) {
-            guard observedDigest == descriptor.digest.canonicalValue else {
-                throw OCIReferrerRegistryError.digestMismatch
-            }
-        }
-        if let observedMediaType = header(
-            "content-type",
-            response: response
-        )?.split(separator: ";", maxSplits: 1).first?
-            .trimmingCharacters(in: .whitespacesAndNewlines),
-           observedMediaType != descriptor.mediaType,
-           !(kind == .blob && observedMediaType.lowercased() == "application/octet-stream") {
-            throw OCIReferrerRegistryError.invalidResponse
         }
 
         let children: [OCIContentDescriptor]
@@ -195,7 +173,7 @@ private struct OCIReferrerGraphFetcher {
         } else {
             let document: OCIParsedDocument
             do {
-                document = try OCIParsedDocument.parse(response.body)
+                document = try OCIParsedDocument.parse(bytes)
             } catch let error as OCIReferrerContractError
                 where error == .limitExceeded {
                 throw OCIReferrerRegistryError.limitExceeded
@@ -225,7 +203,7 @@ private struct OCIReferrerGraphFetcher {
                 mediaType: descriptor.mediaType,
                 size: descriptor.size,
                 kind: kind,
-                payload: response.body,
+                payload: bytes,
                 childDescriptors: children
             )
         } catch {
@@ -247,6 +225,44 @@ private struct OCIReferrerGraphFetcher {
                 expectedArtifactType: nil
             )
         }
+    }
+
+    private func fetchBytes(_ descriptor: OCIContentDescriptor, kind: OCIReferrerObjectKind) throws -> Data {
+        let response = try send(
+            RegistryTransportRequest(
+                url: try objectURL(
+                    digest: descriptor.digest,
+                    kind: kind
+                ),
+                method: .get,
+                headers: ["Accept": descriptor.mediaType],
+                timeoutMilliseconds:
+                    RegistryAuthenticationClient.timeoutMilliseconds
+            )
+        )
+        guard response.statusCode == 200 else {
+            throw OCIReferrerRegistryError.unexpectedStatus(
+                response.statusCode
+            )
+        }
+        if let observedDigest = header(
+            "docker-content-digest",
+            response: response
+        ) {
+            guard observedDigest == descriptor.digest.canonicalValue else {
+                throw OCIReferrerRegistryError.digestMismatch
+            }
+        }
+        if let observedMediaType = header(
+            "content-type",
+            response: response
+        )?.split(separator: ";", maxSplits: 1).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           observedMediaType != descriptor.mediaType,
+           !(kind == .blob && observedMediaType.lowercased() == "application/octet-stream") {
+            throw OCIReferrerRegistryError.invalidResponse
+        }
+        return response.body
     }
 
     private func objectKind(

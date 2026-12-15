@@ -320,6 +320,20 @@ final class RegistryCommandTests: XCTestCase {
         }
     }
 
+    func testOnlyOnlineReferrerFetchAcceptsAnAbsoluteBlobDirectory() throws {
+        let args = ["registry", "referrers", "fetch", "registry.example.com", "--repository", "team/api",
+                    "--subject", "sha256:" + String(repeating: "a", count: 64), "--blob-directory"]
+        let valid = args + ["/private/blobs"]
+        guard case .registry(let options) = try CLICommand.parse(arguments: valid),
+              case .referrers(.fetch(_, _, _, _, false, let path)) = options.action else { return XCTFail() }
+        XCTAssertEqual(path, "/private/blobs")
+        var discover = valid
+        discover[2] = "discover"
+        for invalid in [discover, args + ["relative"], valid + ["--offline"], valid + ["--blob-directory", "/other"]] {
+            XCTAssertThrowsError(try CLICommand.parse(arguments: invalid))
+        }
+    }
+
     func testReferrerFetchParserUsesExactBoundedFields() throws {
         XCTAssertEqual(
             try CLICommand.parse(arguments: [

@@ -2522,6 +2522,39 @@ class IngressEvidenceTests(unittest.TestCase):
             return PROOF.collect_scenario(CONFIG, "S4", set(files), lambda member: io.BytesIO(files[member[3:]]), ())
 
         self.assertEqual(collect(report)[0], "passed")
+        named = copy.deepcopy(report)
+        for page in ("statusBefore", "statusAfter"):
+            sample = named[page]["replicas"][1]["observation"]
+            del sample["runtimeInstanceUUID"]
+            sample["appleInstance"] = {
+                "identifier": "hostwright-v2-hostwri-control-" + "a" * 32,
+                "timestamps": {"createdAt": "2026-01-01T00:00:00Z", "startedAt": "2026-01-01T00:00:01Z"},
+            }
+        self.assertEqual(collect(named)[0], "passed")
+        self.assertIsNone(PROOF.replica_instance(sample, "S5"))
+        self.assertLess(PROOF.apple_instant("2026-01-01T00:00:01.000000001Z"),
+                        PROOF.apple_instant("2026-01-01T00:00:01.000000002Z"))
+        wrong_provider = copy.deepcopy(report)
+        for page in ("statusBefore", "statusAfter"):
+            worker = wrong_provider[page]["replicas"][0]["observation"]
+            del worker["runtimeInstanceUUID"]
+            worker["appleInstance"] = sample["appleInstance"]
+        with self.assertRaisesRegex(PROOF.Rejected, "recording worker needs a native UUID"):
+            collect(wrong_provider)
+        for field, value in (("identifier", "hostwright-v2-hostwri-control-" + "b" * 32),
+                             ("identifier", "unmanaged"), ("startedAt", "2026-01-01T00:00:02Z"),
+                             ("createdAt", "2026-01-01T00:00:03Z"), ("startedAt", None),
+                             ("startedAt", "2100-01-01T00:00:00Z"), ("runtimeInstanceUUID", instance)):
+            with self.subTest(field=field, value=value), self.assertRaises(PROOF.Rejected):
+                changed = copy.deepcopy(named)
+                sample = changed["statusAfter"]["replicas"][1]["observation"]
+                if field == "runtimeInstanceUUID":
+                    sample[field] = value
+                elif field == "identifier":
+                    sample["appleInstance"][field] = value
+                else:
+                    sample["appleInstance"]["timestamps"][field] = value
+                collect(changed)
         with self.assertRaisesRegex(PROOF.Rejected, "ingress observation for both"):
             collect(report, check_attachment="transcript.txt")
         with self.assertRaisesRegex(PROOF.Rejected, "control node and the observed worker"):

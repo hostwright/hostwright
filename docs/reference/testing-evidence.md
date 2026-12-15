@@ -637,6 +637,13 @@ header. It verifies the WebSocket upgrade and both nonce-bound responses.
 Fresh status observations must bracket the probes and identify the same
 running native worker replica, allowing up to one second of worker clock skew.
 Include the control and observed worker in `nodeEvidence`.
+S4 compares each native instance across the two observations. For Apple
+`container`, the daemon reports the ownership-checked managed name plus its
+creation and start timestamps. A name alone cannot distinguish a restart.
+Both timestamps must be present, ordered, and unchanged. The T3 recording
+worker still requires its runtime UUID. Older status pages without either
+form of identity cannot establish continuity.
+
 For T4, capture both audit exports immediately after the probes. On each Mac
 run `capture-audit --tier T4 --audit-socket <absolute-local-control-socket>`
 through the proof runner. Save the outputs as `S4/control-audit.json` and

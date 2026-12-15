@@ -586,7 +586,9 @@ extension ClusterAssignedReadinessCollection {
             }
             let observation = ClusterReplicaObservation(target: target, observation: .init(
                 lifecycle: native.lifecycle, resourceUUID: resource, health: native.health,
-                observedAtMilliseconds: observedAt, runtimeInstanceUUID: UUID(uuidString: native.runtimeID), readiness: readiness
+                observedAtMilliseconds: observedAt, runtimeInstanceUUID: UUID(uuidString: native.runtimeID), readiness: readiness,
+                appleInstance: plan.providerID == .appleContainerCLI
+                    ? .init(container: native, ownedIdentifier: owner.resourceIdentifier) : nil
             ))
             samples.append(ReplicaSample(observation: observation, instance: ClusterNativeReplicaInstance(native), ownership: native.ownership))
         }

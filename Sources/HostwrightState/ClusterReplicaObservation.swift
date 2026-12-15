@@ -9,6 +9,20 @@ package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
             case configuredProbe = "configured-probe"
         }
 
+        package struct AppleInstance: Codable, Equatable, Sendable {
+            package let identifier: String
+            package let timestamps: RuntimeContainerTimestamps
+
+            package init?(container: RuntimeInventoryContainer, ownedIdentifier: String) {
+                guard container.lifecycle == .running, container.runtimeID == ownedIdentifier,
+                      container.name == ownedIdentifier, RuntimeManagedResourceIdentity.isCurrentIdentifier(ownedIdentifier),
+                      let timestamps = container.timestamps, timestamps.startedAt != nil else { return nil }
+                identifier = ownedIdentifier
+                self.timestamps = timestamps
+            }
+        }
+
+        package let appleInstance: AppleInstance?
         package let lifecycle: RuntimeInventoryLifecycleState
         package let resourceUUID: UUID
         package let health: RuntimeInventoryHealth
@@ -18,8 +32,10 @@ package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
 
         package init(
             lifecycle: RuntimeInventoryLifecycleState, resourceUUID: UUID, health: RuntimeInventoryHealth,
-            observedAtMilliseconds: Int64, runtimeInstanceUUID: UUID?, readiness: Readiness? = nil
+            observedAtMilliseconds: Int64, runtimeInstanceUUID: UUID?, readiness: Readiness? = nil,
+            appleInstance: AppleInstance? = nil
         ) {
+            self.appleInstance = appleInstance
             self.lifecycle = lifecycle
             self.resourceUUID = resourceUUID
             self.health = health
@@ -43,6 +59,11 @@ package struct ClusterReplicaObservation: Codable, Equatable, Sendable {
         if let unavailableAtMilliseconds { return observation == nil && unavailableAtMilliseconds > 0 }
         guard let observation else { return true }
         guard observation.observedAtMilliseconds > 0 else { return false }
+        if let apple = observation.appleInstance {
+            guard observation.lifecycle == .running, observation.runtimeInstanceUUID == nil,
+                  apple.timestamps.startedAt != nil,
+                  RuntimeManagedResourceIdentity.isCurrentIdentifier(apple.identifier) else { return false }
+        }
         guard let readiness = observation.readiness else { return true }
         guard observation.lifecycle == .running else { return false }
         switch readiness {

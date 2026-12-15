@@ -63,6 +63,11 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
         try await runMixedLifecycle(dependent: false, scaleDown: true)
     }
 
+    func testWorkerScaleDownRemovesOnlyDepartingIsolatedKeychainItems() async throws {
+        let secrets = try IsolatedScaleDownSecrets()
+        try await runMixedLifecycle(dependent: false, scaleDown: true, isolatedSecrets: secrets)
+    }
+
     func testWorkerStopsTheSupersededRecordedInstanceAcrossLostReply() async throws {
         try await runMixedLifecycle(dependent: false, supersede: true)
     }
@@ -72,7 +77,8 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
     private func runMixedLifecycle(
         dependent: Bool, removalMode: RemovalMode? = nil, stopOnly: Bool = false, startWorker: Bool = false,
         startControl: Bool = false, startCluster: Bool = false, restartCluster: Bool = false,
-        fileSecret: Bool = false, scaleDown: Bool = false, supersede: Bool = false
+        fileSecret: Bool = false, scaleDown: Bool = false, supersede: Bool = false,
+        isolatedSecrets: IsolatedScaleDownSecrets? = nil
     ) async throws {
         let root = FileManager.default.homeDirectoryForCurrentUser
             .appendingPathComponent("hw-recorded-mixed-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -154,7 +160,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                     rbac: RBACAuthorizationEngine(repository: workerStore.rbac),
                     admission: AdmissionPolicyEngine(repository: workerStore.admission))
                 _ = HostwrightDaemonControlService.configureClusterControl(
-                    role: .worker, secretDeliveryEnabled: true, store: workerStore, clusterKeychain: nil,
+                    role: .worker, secretDeliveryEnabled: true, store: workerStore, clusterKeychain: isolatedSecrets?.keychain,
                     links: DaemonClusterControlLinks(), authorization: authorization, environment: &configured
                 )
             }
@@ -544,6 +550,32 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 }
                 XCTAssertEqual(try phase(retainedID), "installed")
                 XCTAssertEqual(try phase(departedID), "installed")
+                let activated = try XCTUnwrap(journal.assignments[fixture.workerID])
+                let scan = ScaleDownSecretScan(value: secretValue)
+                let observed = try await worker.runtime.observe(desiredState: .init(projectName: "mixed-recording", services: []))
+                XCTAssertEqual(observed.services.count, 2)
+                for replica in preview.placement.replicas {
+                    let placementID = try XCTUnwrap(UUID(uuidString: replica.placementID(projectUUID: preview.projectUUID)))
+                    let target = try ClusterDependencyTarget(
+                        projectUUID: preview.projectUUID, nodeUUID: fixture.workerID, placementID: placementID,
+                        placementEpoch: replica.epoch, assignmentGeneration: activated.generation
+                    )
+                    let logs = try await workerStatus.replicaLogs(
+                        target, binding: activated, operationUUID: preview.operationUUID, lineLimit: 20,
+                        authority: workerAuthority, authorize: {}
+                    )
+                    XCTAssertEqual(logs, .exactRedactionUnavailable)
+                    // Check the local recorder without exposing a secret-bearing workload through remote logs.
+                    let service = try XCTUnwrap(observed.services.first {
+                        $0.ownership?.resourceUUID == placementID.uuidString.lowercased()
+                    })
+                    let localLogs = try await worker.runtime.logs(for: service, tail: 20)
+                    scan.check(Data(localLogs.text.utf8))
+                }
+                try scan.checkStores([controlStore, workerStore])
+                let items = try isolatedSecrets?.installedItems(
+                    in: workerStore, retained: retainedID, departing: departedID, expected: secretValue
+                )
                 let reduced = manifest.replacingOccurrences(of: "replicas: 2", with: "replicas: 1")
                 let planned = try await recordedLifecycle(path: path, text: reduced)
                 XCTAssertEqual(planned.exitCode, 0, planned.standardError + planned.standardOutput)
@@ -559,6 +591,10 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 XCTAssertEqual(after.containers, [retained])
                 XCTAssertEqual(try phase(retainedID), "installed")
                 XCTAssertEqual(try phase(departedID), "revoked")
+                if let items {
+                    try items.requireRetainedValue(secretValue)
+                    try items.requireDepartedAbsent()
+                }
                 let actions = try await worker.runtime.recordedActions()
                 XCTAssertEqual(actions.dropFirst(remote.count).map { $0.kind }, ["stop", "remove"])
                 for command: LifecycleCommandKind in [.down, .rm] {
@@ -571,6 +607,8 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 let cleaned = try await worker.runtime.inventory()
                 XCTAssertTrue(cleaned.containers.isEmpty)
                 XCTAssertEqual(try phase(retainedID), "revoked")
+                try items?.requireBothAbsent()
+                try scan.checkStores([controlStore, workerStore])
                 return
             }
             XCTAssertEqual(local.map { $0.service }, ["bound", "bound"])

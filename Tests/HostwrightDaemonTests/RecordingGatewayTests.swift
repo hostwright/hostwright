@@ -78,6 +78,10 @@ extension TestRuntimeFlavorTests {
                 try await stream.send(Data("hello".utf8), priority: .bulk)
                 let echo = try await stream.receive(minimumBytes: 5, maximumBytes: 5)
                 XCTAssertEqual(echo, Data("hello".utf8))
+                // The relay task cancels its stream on return. Consume the client's FIN
+                // before replying so that cleanup cannot reset the last response.
+                let end = try await stream.receive()
+                XCTAssertNil(end)
                 try await stream.send(Data("ok".utf8), priority: .bulk)
                 try await stream.finishSending()
             }
@@ -168,6 +172,13 @@ extension TestRuntimeFlavorTests {
         }
         guard Darwin.shutdown(client, SHUT_WR) == 0 else { throw POSIXError(.EPIPE) }
         try expect("ok")
+        var trailing: UInt8 = 0
+        while true {
+            let count = Darwin.recv(client, &trailing, 1, 0)
+            if count < 0 && errno == EINTR { continue }
+            guard count == 0 else { throw POSIXError(count < 0 ? POSIXErrorCode(rawValue: errno) ?? .EIO : .EBADMSG) }
+            break
+        }
     }
 }
 #endif

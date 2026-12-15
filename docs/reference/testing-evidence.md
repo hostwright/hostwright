@@ -723,11 +723,13 @@ scale-down preview and confirmation. Save the confirmed JSON response as
 `secret-scale-down.json` and reference it for
 `removed-on-scale-down`. Capture a local `hostwright cluster events --output json`
 page on the worker as `secret-worker-events.json` for
-`delivered-after-grant`. Include the delivery event for the original
+`delivered-after-grant`. Include both delivery events for the original
 operation and the revocation event for the scale-down operation. The verifier
-matches the worker and secret name and requires delivery to precede revocation
-in the worker's forward ledger page. It also checks that the original peer is
-still running and that the replica count fell.
+checks the project operations and worker, counts one delivery of the same
+canary name for each original worker replica, and requires exactly one later
+revocation per retired worker replica in the forward ledger page. Keep the
+entire sequence on the page with distinct event IDs. The verifier also checks
+that the original peer is still running and that the replica count fell.
 
 After capturing S5, run `teardown --secret-workload --capture <capture-root>`
 against the **reduced** manifest and the same project and proof binding.

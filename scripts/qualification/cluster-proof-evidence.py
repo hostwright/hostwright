@@ -1721,8 +1721,11 @@ def validate_secret_scale_down(receipt, documents, config, worker):
             and page.get("mode") == "cursor-page" and page.get("status") == "ready"
             and isinstance(page.get("nextCursor"), str) and entries[-1].get("cursor") == page["nextCursor"],
             "S5 requires a bounded local worker event page")
-    delivered = set()
+    delivered = []
     revoked = []
+    event_ids = set()
+    original_count = sum(row["node"] == worker for row in before.values())
+    remaining_count = sum(reported_uuid(row["nodeUUID"]) == worker for row in documents[S5_AFTER]["replicas"])
     previous_position = 0
     cursors = set()
     for entry in entries:
@@ -1736,6 +1739,9 @@ def validate_secret_scale_down(receipt, documents, config, worker):
         kind, operation = entry.get("type"), reported_uuid(entry.get("clusterOperationUUID"))
         if (kind, operation) not in {("cluster.secret.delivered", before_operation), ("cluster.secret.revoked", after_operation)}:
             continue
+        event_id = reported_uuid(entry.get("id"))
+        require(event_id is not None and event_id not in event_ids, "S5 needs distinct secret event IDs")
+        event_ids.add(event_id)
         raw = entry.get("payloadJSONRedacted")
         require(isinstance(raw, str) and len(raw.encode()) <= 2048, "S5 needs the redacted event payload")
         event = decode(raw.encode())
@@ -1744,11 +1750,18 @@ def validate_secret_scale_down(receipt, documents, config, worker):
                 and isinstance(event.get("name"), str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", event["name"]),
                 "S5 secret event does not identify the exact worker, operation, and secret name")
         if kind == "cluster.secret.delivered":
-            delivered.add(event["name"])
-        elif event["name"] in delivered:
-            revoked.append(utc_timestamp_milliseconds(entry.get("timestamp"), "S5 worker revocation"))
-    require(revoked, "S5 needs matching delivery before scale-down revocation")
-    return deployment, max(row["observedAt"] for row in before.values() if row["node"] == worker), min(revoked)
+            delivered.append((position, event["name"]))
+        else:
+            revoked.append((position, event["name"], utc_timestamp_milliseconds(entry.get("timestamp"), "S5 worker revocation")))
+    names = {name for _, name in delivered}
+    require(delivered and revoked and delivered[-1][0] < revoked[0][0]
+            and all(name in names for _, name, _ in revoked),
+            "S5 needs matching delivery before scale-down revocation")
+    require(len(delivered) == original_count and len(names) == 1 and len(revoked) == original_count - remaining_count,
+            "S5 needs one canary delivery per worker replica and one revocation per retired replica")
+    observed = max(row["observedAt"] for row in before.values() if row["node"] == worker)
+    return deployment, observed, min(timestamp for _, _, timestamp in revoked)
+
 
 def validate_scenario(scenario, receipt, names, config):
     fields = {"receiptBinding", "outcome", "durationMilliseconds", "checks", "nodeEvidence"}

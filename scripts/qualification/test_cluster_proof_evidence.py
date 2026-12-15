@@ -2854,8 +2854,8 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
                     ]}
 
         def event(kind, operation):
-            return {"type": "cluster.secret." + kind, "clusterOperationUUID": operation, "cursor": kind,
-                    "position": 1 if kind == "delivered" else 2, "source": "cluster",
+            return {"id": str(uuid.uuid4()), "type": "cluster.secret." + kind, "clusterOperationUUID": operation, "cursor": kind,
+                    "position": 1 if kind == "delivered" else 3, "source": "cluster",
                     "timestamp": "1970-01-01T00:00:02Z" if kind == "delivered" else "1970-01-01T00:00:06Z",
                     "payloadJSONRedacted": PROOF.encoded({
                         "nodeUUID": WORKER, "clusterOperationUUID": operation, "name": "API_TEST_VALUE",
@@ -2868,7 +2868,9 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
                                  "nodes": [{"nodeUUID": WORKER, "outcome": {"status": "executed"}}]},
             PROOF.S5_WORKER_EVENTS: {"kind": "cluster.events", "schemaVersion": 1, "status": "ready",
                                     "cursorSchemaVersion": 1, "mode": "cursor-page", "nextCursor": "revoked",
-                                    "events": [event("delivered", original), event("revoked", reduced)]},
+                                    "events": [event("delivered", original),
+                                               {**event("delivered", original), "cursor": "second", "position": 2},
+                                               event("revoked", reduced)]},
         })
 
         cleanup_receipt = {"schemaVersion": 1, "receiptBinding": self.config, "projectUUID": self.project,
@@ -2970,6 +2972,16 @@ class SecretSurfaceEvidenceTests(unittest.TestCase):
         self.assertEqual(collect()[0], "passed")
         page = documents[PROOF.S5_WORKER_EVENTS]
         ordered = page["events"]
+        with patch.dict(ordered[1], {"id": ordered[0]["id"]}):
+            with self.assertRaisesRegex(PROOF.Rejected, "distinct secret event IDs"):
+                collect()
+        for invalid in (ordered[1:],
+                        [*ordered, {**ordered[-1], "id": str(uuid.uuid4()), "cursor": "duplicate", "position": 4}],
+                        [ordered[0], {**ordered[1], "payloadJSONRedacted":
+                            ordered[1]["payloadJSONRedacted"].replace("API_TEST_VALUE", "OTHER")}, ordered[2]]):
+            with patch.dict(page, {"events": invalid, "nextCursor": invalid[-1]["cursor"]}):
+                with self.assertRaisesRegex(PROOF.Rejected, "one canary delivery per worker replica"):
+                    collect()
         page["events"] = list(reversed(ordered))
         page["nextCursor"] = "delivered"
         with self.assertRaisesRegex(PROOF.Rejected, "forward worker event positions"):

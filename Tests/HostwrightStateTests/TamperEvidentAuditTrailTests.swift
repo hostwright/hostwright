@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Security
 import XCTest
@@ -6,6 +7,40 @@ import XCTest
 @testable import HostwrightState
 
 final class TamperEvidentAuditTrailTests: XCTestCase {
+  func testAppendRejectsChangedSignatureInPreviouslyVerifiedPrefix() throws {
+    try withTrail { trail, store, _ in
+      for id in 1...3 { _ = try trail.append(input(requestID: "r-\(id)", action: .request)) }
+      try store.withValidatedConnection { connection in
+        try connection.run("""
+          UPDATE audit_segments SET signature_der_base64 =
+            (SELECT signature_der_base64 FROM audit_segments WHERE ordinal = 2) WHERE ordinal = 1
+          """)
+      }
+      XCTAssertThrowsError(try trail.append(input(requestID: "r-4", action: .request)))
+      XCTAssertEqual(trail.verify().health, .tampered)
+    }
+  }
+
+  func testSignatureReuseBindsAllInputsAndNeverAcceptsAFailedCheck() throws {
+    let first = P256.Signing.PrivateKey()
+    let other = P256.Signing.PrivateKey()
+    let digest = Data(repeating: 7, count: 32)
+    let changed = Data(repeating: 8, count: 32)
+    let signature = try first.signature(for: digest).derRepresentation
+    let otherSignature = try other.signature(for: digest).derRepresentation
+    let verifier = AuditSegmentSignatures(limit: 1)
+    for index in [0, 1] {
+      for _ in 0..<2 {
+        XCTAssertTrue(verifier.accepts(index: index, key: first.publicKey, digest: digest, signature: signature))
+        XCTAssertFalse(verifier.accepts(index: index, key: other.publicKey, digest: digest, signature: signature))
+        XCTAssertFalse(verifier.accepts(index: index, key: first.publicKey, digest: changed, signature: signature))
+        XCTAssertFalse(verifier.accepts(index: index, key: first.publicKey, digest: digest, signature: otherSignature))
+        XCTAssertFalse(verifier.accepts(index: index, key: first.publicKey, digest: digest, signature: Data()))
+      }
+      XCTAssertTrue(verifier.accepts(index: index, key: other.publicKey, digest: digest, signature: otherSignature))
+    }
+  }
+
   func testAppendVerifyAndExportHappyPath() throws {
     try withTrail { trail, _, _ in
       let first = try trail.append(input(requestID: "request-1", action: .request))
@@ -41,6 +76,44 @@ final class TamperEvidentAuditTrailTests: XCTestCase {
       XCTAssertThrowsError(
         try TamperEvidentAuditTrail.verifyExport(Data(tampered.utf8))
       )
+    }
+  }
+
+  func testAuditTimestampCodecAcceptsMixedHistoricalPrecision() {
+    let timestamps = AuditTimestampCodec()
+    let epoch = Date(timeIntervalSince1970: 0)
+    XCTAssertEqual(timestamps.parse("1970-01-01T00:00:00Z"), epoch)
+    XCTAssertEqual(timestamps.parse("1970-01-01T00:00:00.125Z"), epoch.addingTimeInterval(0.125))
+    XCTAssertNil(timestamps.parse("invalid"))
+    XCTAssertEqual(timestamps.encode(epoch), "1970-01-01T00:00:00.000Z")
+  }
+
+  func testExportBindsPresentedTimestampToSignedFractionalTimestamp() throws {
+    try withTrail(now: { Date(timeIntervalSince1970: 1_754_166_400.125) }) { trail, _, _ in
+      _ = try trail.append(input(requestID: "fractional", action: .request))
+      let original = try trail.exportVerified()
+      XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(original).health, .healthy)
+      let bundle = try JSONDecoder().decode(AuditExportBundle.self, from: original)
+      let exported = try XCTUnwrap(bundle.records.first)
+      let record = exported.record
+      let changed = AuditRecord(
+        identifier: record.identifier, segmentID: record.segmentID, sequence: record.sequence,
+        timestamp: record.timestamp.addingTimeInterval(1), previousDigest: record.previousDigest,
+        subjectID: record.subjectID, requestID: record.requestID, target: record.target, action: record.action,
+        outcome: record.outcome, reasonCode: record.reasonCode, policyRef: record.policyRef, planRef: record.planRef,
+        approvalRef: record.approvalRef, operationRef: record.operationRef, pluginRef: record.pluginRef,
+        payloadDigest: record.payloadDigest, recordDigest: record.recordDigest, signingKeyID: record.signingKeyID)
+      let altered = AuditExportBundle(
+        schemaVersion: bundle.schemaVersion, generatedAt: bundle.generatedAt, verification: bundle.verification,
+        keys: bundle.keys, segments: bundle.segments,
+        records: [AuditRecordExport(record: changed, canonicalPreimageBase64: exported.canonicalPreimageBase64)],
+        retentionCheckpoints: bundle.retentionCheckpoints)
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      XCTAssertEqual(try encoder.encode(bundle), original)
+      let rewritten = try encoder.encode(altered)
+      XCTAssertNotEqual(rewritten, original)
+      XCTAssertThrowsError(try TamperEvidentAuditTrail.verifyExport(rewritten))
     }
   }
 
@@ -86,6 +159,22 @@ final class TamperEvidentAuditTrailTests: XCTestCase {
       XCTAssertEqual(export.retentionCheckpoints.count, 1)
       XCTAssertEqual(export.records.map(\.record.sequence), [3, 4])
       XCTAssertEqual(export.segments.map(\.ordinal), [3, 4])
+      let encoder = JSONEncoder()
+      encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+      XCTAssertEqual(try TamperEvidentAuditTrail.verifyExport(encoder.encode(export)).health, .healthy)
+      let retained = try XCTUnwrap(export.retentionCheckpoints.first)
+      let changed = AuditRetentionCheckpoint(
+        removedThroughSegmentID: checkpoint.removedThroughSegmentID, priorAnchorDigest: checkpoint.priorAnchorDigest,
+        newAnchorDigest: checkpoint.newAnchorDigest, approver: checkpoint.approver, reason: checkpoint.reason,
+        timestamp: checkpoint.timestamp.addingTimeInterval(1), p256Signature: checkpoint.p256Signature, keyID: checkpoint.keyID)
+      let altered = AuditExportBundle(
+        schemaVersion: export.schemaVersion, generatedAt: export.generatedAt, verification: export.verification,
+        keys: export.keys, segments: export.segments, records: export.records,
+        retentionCheckpoints: [AuditRetentionExport(
+          checkpointID: retained.checkpointID, removedThroughOrdinal: retained.removedThroughOrdinal,
+          checkpoint: changed, canonicalPreimageBase64: retained.canonicalPreimageBase64)])
+      let rewritten = try encoder.encode(altered)
+      XCTAssertThrowsError(try TamperEvidentAuditTrail.verifyExport(rewritten))
     }
   }
 

@@ -1,3 +1,4 @@
+import HostwrightCluster
 import HostwrightCore
 import HostwrightManifest
 
@@ -14,7 +15,18 @@ func runLifecycleCommand(_ options: LifecycleCLIOptions, environment: CLIEnviron
         path: options.manifestPath, maximumBytes: ManifestParser.maximumUTF8Bytes, environment: environment,
         expectedSHA256: options.manifestSHA256
     )
-    return try hostwrightWaitForAsync { try await run(options, manifest, subject, environment.clusterLifecycleCaller) }
+    do {
+        return try hostwrightWaitForAsync { try await run(options, manifest, subject, environment.clusterLifecycleCaller) }
+    } catch ClusterQUICLinkError.timedOut, ClusterQUICLinkError.closed {
+        if options.dryRun {
+            throw HostwrightDiagnostic(
+                code: .daemonUnavailable,
+                message: "The worker connection closed or timed out during planning. Check node status and preview again.")
+        }
+        throw HostwrightDiagnostic(
+            code: .daemonPartialEffect,
+            message: "The worker connection closed or timed out. The operation may have taken effect. Check status --cluster before retrying.")
+    }
 }
 
 func hostwrightReadBoundedManifestText(

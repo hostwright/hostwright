@@ -85,6 +85,27 @@ final class DaemonClusterMixedPlacementJournalTests: XCTestCase {
             input: SchedulerEngineInput(pendingWorkloads: [], nodes: []), identity: identity,
             provider: "unreported", runtime: "unreported", now: Date(), refreshControl: false
         ).input.nodes
+        let spread = try ManifestValidator.validated("""
+            version: 3
+            project: spread
+            services:
+              web:
+                image: local/web:latest
+                replicas: 2
+                resources:
+                  requests: {cpus: 1, memory: 256MiB}
+                  limits: {cpus: 1, memory: 256MiB}
+                scheduling:
+                  topologySpread:
+                    - {topologyKey: hostwright.io/node, maxSkew: 1, whenUnsatisfiable: do-not-schedule}
+            """)
+        let replicas = try ManifestSchedulerAdmissionBridge.map(manifest: spread, subjectID: "operator",
+            controlHostNodeID: controlNode)
+        for order in [candidates, Array(candidates.reversed())] {
+            let result = try DaemonClusterLifecycleCommand.makePlacement(project: UUID(), admissions: replicas,
+                workloads: replicas.map(\.workload), candidates: order)
+            XCTAssertEqual(Set(result.replicas.map(\.nodeUUID)), [controlNode, worker.workerID])
+        }
         let placement = try DaemonClusterLifecycleCommand.makePlacement(project: project, admissions: admissions,
             workloads: admissions.map(\.workload), candidates: candidates)
         XCTAssertEqual(Dictionary(uniqueKeysWithValues: placement.replicas.map { ($0.serviceName, $0.nodeUUID) }),

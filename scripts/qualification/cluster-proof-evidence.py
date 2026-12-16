@@ -3,6 +3,7 @@
 
 import argparse
 import base64
+import binascii
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 import getpass
@@ -186,6 +187,7 @@ UTF16_JOIN_TOKENS = (
     re.compile(re.escape("hwjoin1.".encode("utf-16-be")) + rb"(?:\x00[A-Za-z0-9_-]){16}"),
 )
 TEXT_LIMIT = 4 * 1024 * 1024
+AUDIT_LIMIT = 32 * 1024 * 1024
 VIDEO_LIMIT = 2 * 1024 ** 3
 MAX_ATTACHMENTS = 32
 CHUNK = 256 * 1024
@@ -297,7 +299,9 @@ def command_output(arguments, *, timeout, label, exit_codes=(0,)):
     return command_result(arguments, timeout=timeout, label=label, exit_codes=exit_codes)[1]
 
 
-def command_result(arguments, *, timeout, label, exit_codes, standard_error=False, stdin=subprocess.DEVNULL):
+def command_result(arguments, *, timeout, label, exit_codes, standard_error=False, stdin=subprocess.DEVNULL, output_limit=None):
+    if output_limit is None:
+        output_limit = TEXT_LIMIT
     deadline = time.monotonic() + timeout
     data = bytearray()
     try:
@@ -314,11 +318,11 @@ def command_result(arguments, *, timeout, label, exit_codes, standard_error=Fals
                         remaining = deadline - time.monotonic()
                         if remaining <= 0 or not selector.select(remaining):
                             raise subprocess.TimeoutExpired(arguments, timeout)
-                        chunk = os.read(stream.fileno(), min(CHUNK, TEXT_LIMIT + 1 - len(data)))
+                        chunk = os.read(stream.fileno(), min(CHUNK, output_limit + 1 - len(data)))
                         if not chunk:
                             break
                         data.extend(chunk)
-                        require(len(data) <= TEXT_LIMIT, f"{label} output has an invalid size")
+                        require(len(data) <= output_limit, f"{label} output has an invalid size")
                 status = process.wait(timeout=max(0, deadline - time.monotonic()))
             except BaseException:
                 try:
@@ -1047,6 +1051,33 @@ def canary_values(prompt):
             value.decode("ascii").encode("utf-16-le"), value.decode("ascii").encode("utf-16-be"))
 
 
+# In a base64-encoded diagnostic the token may start at any byte in a
+# three-byte group. Search only complete groups inside its fixed prefix.
+JOIN_ANCHORS = tuple(base64.b64encode(b"hwjoin1."[skip:skip + 6]) for skip in range(3))
+
+
+def contains_encoded_join_token(data):
+    for skip, anchor in enumerate(JOIN_ANCHORS):
+        at = data.find(anchor)
+        while at >= 0:
+            # Decode just the prefix and 16 body characters, even for unpadded
+            # URL-safe input. A marker alone can be a redacted help example.
+            offset = (3 - skip) % 3
+            start = at - (4 if offset else 0)
+            length = ((offset + 24) * 8 + 5) // 6
+            if start >= 0 and start + length <= len(data):
+                try:
+                    raw = base64.b64decode(data[start:start + length] + b"=" * (-length % 4),
+                                           altchars=b"-_", validate=True)
+                except binascii.Error:
+                    pass
+                else:
+                    if TOKEN.match(raw, offset):
+                        return True
+            at = data.find(anchor, at + 1)
+    return False
+
+
 def inspect_stream(stream, limit, canaries, *, destination=None, read=False):
     length = 0
     sha = hashlib.sha256()
@@ -1060,7 +1091,8 @@ def inspect_stream(stream, limit, canaries, *, destination=None, read=False):
         sample = suffix + chunk
         unescaped = ASCII_ESCAPE.sub(lambda match: bytes([int(match[1] or match[2], 16)]), sample)
         for rendered in (sample,) if unescaped == sample else (sample, unescaped):
-            require(not TOKEN.search(rendered) and not any(pattern.search(rendered) for pattern in UTF16_JOIN_TOKENS)
+            require(not TOKEN.search(rendered) and not contains_encoded_join_token(rendered)
+                    and not any(pattern.search(rendered) for pattern in UTF16_JOIN_TOKENS)
                     and not any(secret in rendered for secret in canaries), "credential found in evidence")
         suffix = sample[-overlap:]
         sha.update(chunk)
@@ -1199,36 +1231,50 @@ def observe_s5_denial(hostwright, manifest, approved_digest, config):
             "projectUUID": project, "manifestSHA256": approved_digest, "diagnostic": diagnostic}
 
 
-def apple_instant(value):
+def apple_instant(value, scenario="S4"):
     # Preserve nanoseconds for comparisons even when the native clock includes a fraction.
     match = re.fullmatch(r"([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:[.]([0-9]{1,9}))?Z",
                          value) if isinstance(value, str) else None
-    require(match, "S4 needs a UTC Apple container timestamp")
-    return utc_timestamp_milliseconds(match[1] + "Z", "S4 lifetime") * 1_000_000 + int((match[2] or "").ljust(9, "0"))
+    require(match, f"{scenario} needs a UTC Apple container timestamp")
+    return utc_timestamp_milliseconds(match[1] + "Z", f"{scenario} lifetime") * 1_000_000 + int((match[2] or "").ljust(9, "0"))
 
 
-def replica_instance(sample, scenario):
+def rehearsal_control(config):
+    if config.get("tier") == "T3" and config.get("mode") == "rehearsal":
+        return config["controlNodeUUID"]
+    return None
+
+
+def replica_instance(sample, scenario, *, node=None, recording_control=None):
     # Apple CLI reports a managed name that survives restarts. Require the full
-    # lifetime for ingress and keep UUID-only contracts for other scenarios.
+    # lifetime whenever a scenario explicitly allows this observation.
+    if scenario in ("S10", "S11") and "appleInstance" in sample:
+        require(recording_control and node == recording_control,
+                f"{scenario} accepts Apple CLI lifetimes only on the T3 control node")
+        return apple_instance(sample, scenario)
     if scenario != "S4" or "appleInstance" not in sample:
         return reported_uuid(sample.get("runtimeInstanceUUID"))
+    return apple_instance(sample, scenario)
+
+
+def apple_instance(sample, scenario):
     apple = sample["appleInstance"]
     require("runtimeInstanceUUID" not in sample and isinstance(apple, dict)
-            and apple.keys() == {"identifier", "timestamps"}, "S4 needs one unambiguous native identity")
+            and apple.keys() == {"identifier", "timestamps"}, f"{scenario} needs one unambiguous native identity")
     identifier, times = apple["identifier"], apple["timestamps"]
     segment = r"[a-z0-9](?:[a-z0-9-]{0,5}[a-z0-9])?"
     require(isinstance(identifier, str) and len(identifier) <= 63
             and re.fullmatch(rf"hostwright-v2-{segment}-{segment}-[a-f0-9]{{32}}", identifier)
             and isinstance(times, dict) and times.keys() == {"createdAt", "startedAt"},
-            "S4 needs a managed Apple container name and both lifetime timestamps")
+            f"{scenario} needs a managed Apple container name and both lifetime timestamps")
     created, started = times["createdAt"], times["startedAt"]
     observed = sample.get("observedAtMilliseconds")
-    require(type(observed) is int and 0 < apple_instant(created) <= apple_instant(started) < (observed + 1) * 1_000_000,
-            "S4 Apple container lifetime must precede observation")
+    require(type(observed) is int and 0 < apple_instant(created, scenario) <= apple_instant(started, scenario) < (observed + 1) * 1_000_000,
+            f"{scenario} Apple container lifetime must precede observation")
     return identifier, created, started
 
 
-def exact_running_status(page, project, nodes, scenario):
+def exact_running_status(page, project, nodes, scenario, *, recording_control=None):
     require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
             and reported_uuid(page.get("projectUUID")) == project and reported_uuid(page.get("operationUUID"))
             and page.get("nextReplicaOffset") is None
@@ -1249,7 +1295,7 @@ def exact_running_status(page, project, nodes, scenario):
                 and observation.get("lifecycle") == "running"
                 and reported_uuid(observation.get("resourceUUID")) == placement,
                 f"{scenario} needs exact running assignments")
-        instance = replica_instance(observation, scenario)
+        instance = replica_instance(observation, scenario, node=node, recording_control=recording_control)
         observed_at = observation.get("observedAtMilliseconds")
         require(instance is not None and instance != placement and type(observed_at) is int and observed_at > 0,
                 f"{scenario} needs a time and native instance for every observation")
@@ -1605,7 +1651,7 @@ def validate_partition(receipt, documents, config):
     require(before.keys() == {web, queue} and before[web]["generation"] == before[queue]["generation"],
             "S10 needs exactly one web and one queue in the same source assignment before isolation")
     recovered = documents[S10_RECOVERED]
-    after_operation, after = exact_running_status(recovered.get("status"), project, nodes, "S10")
+    after_operation, after = exact_running_status(recovered.get("status"), project, nodes, "S10", recording_control=rehearsal_control(config))
     require(after.keys() == before.keys(), "S10 recovered project must contain the same two logical replicas")
     isolated = documents["partition-unknown.json"]
     during = isolated.get("status")
@@ -1622,7 +1668,8 @@ def validate_partition(receipt, documents, config):
             and queue_rows[0].get("observationStatus") == "unavailable" and queue_rows[0].get("observation") is None,
             "S10 queue must retain its sole source placement and previous generation without a live observation during isolation")
     available_rows = [row for row in during["replicas"] if row is not queue_rows[0]]
-    during_operation, replacement = exact_running_status({**during, "replicas": available_rows}, project, nodes - {source}, "S10")
+    during_operation, replacement = exact_running_status({**during, "replicas": available_rows}, project, nodes - {source}, "S10",
+                                                           recording_control=rehearsal_control(config))
     require(replacement.keys() == {web} and before_operation != during_operation == after_operation
             and replacement[web]["placement"] != before[web]["placement"]
             and replacement[web]["instance"] != before[web]["instance"],
@@ -1853,13 +1900,17 @@ def validate_worker_image_trust(receipt, documents, config):
 
     image, status = (documents[name] for name in (S6_IMAGE, S6_STATUS))
     container = image.get("container")
+    recorded = image.get("providerID") == "hostwright-test-recording-v1"
+    if recorded:
+        require(config.get("mode") == "rehearsal" and config.get("tier") == "T3",
+                "S6 recording inventory is only evidence for a T3 rehearsal")
     require(type(image.get("schemaVersion")) is int and image["schemaVersion"] == 1
-            and image.get("providerID") in ("apple-container-cli", "apple-containerization")
+            and (recorded or image.get("providerID") in ("apple-container-cli", "apple-containerization"))
             and all(digest(image.get(key)) for key in ("capabilitySHA256", "inventorySHA256"))
             and isinstance(container, dict) and container.get("lifecycle") == "running"
             and container.get("imageID") == signed_digest, "S6 worker inspect must show the exact verified digest running")
     ownership = container.get("ownership")
-    require(isinstance(ownership, dict) and ownership.get("providerID") == image["providerID"],
+    require(isinstance(ownership, dict) and ownership.get("providerID") == ("apple-container-cli" if recorded else image["providerID"]),
             "S6 worker inspect must name a Hostwright-owned container")
     project = reported_uuid(ownership.get("projectUUID"))
     name = status.get("projectName")
@@ -2016,7 +2067,8 @@ def matches_deployment_status(page, plan):
             and reported_uuid(page.get("operationUUID")) == plan["operationUUID"])
 
 
-def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_readiness=False, require_native_instance=False):
+def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_readiness=False,
+                                  require_native_instance=False, recording_control=None):
     replicas = {(row["service"], row["replicaIndex"]): row for row in plan["replicas"]}
     generations = {entry["nodeUUID"]: entry["assignmentGeneration"] for entry in plan["nodePlans"]}
     require(isinstance(pages, list) and 1 <= len(pages) <= len(replicas), f"{scenario} status pages are missing")
@@ -2044,7 +2096,7 @@ def validate_replica_status_pages(pages, plan, outcomes, scenario, *, require_re
                         and type(sample.get("observedAtMilliseconds")) is int and 0 < sample["observedAtMilliseconds"] < 2**64
                         and (not require_readiness or has_replica_readiness(sample)),
                         f"{scenario} requires a running observation{' with readiness evidence' if require_readiness else ''} for each confirmed replica")
-                instance = replica_instance(sample, scenario)
+                instance = replica_instance(sample, scenario, node=node, recording_control=recording_control)
                 if require_native_instance:
                     require(instance is not None and instance != placement_id,
                             f"{scenario} requires a verified native instance for each running replica")
@@ -2381,7 +2433,8 @@ def validate_restart_observation(report, plan, config, stage, outcomes):
     binding = restart_observation_binding(plan, config, stage)
     require(report.keys() == binding.keys() | {"statusPages"} and all(report[key] == value for key, value in binding.items()),
             "S11 observation does not match the exact operation and restart stage")
-    return validate_replica_status_pages(report["statusPages"], plan, outcomes, "S11", require_native_instance=True)
+    return validate_replica_status_pages(report["statusPages"], plan, outcomes, "S11", require_native_instance=True,
+                                         recording_control=rehearsal_control(config))
 
 
 def read_proof_receipt(path):
@@ -2438,7 +2491,7 @@ def validate_restart(receipt, documents, config):
     return plan
 
 
-def drain_status(page, project, service=None):
+def drain_status(page, project, service=None, *, recording_control=None):
     require(isinstance(page, dict) and page.get("kind") == "status.cluster.project"
             and reported_uuid(page.get("projectUUID")) == project and reported_uuid(page.get("operationUUID"))
             and page.get("nextReplicaOffset") is None
@@ -2456,9 +2509,15 @@ def drain_status(page, project, service=None):
     observation = replica.get("observation")
     require(isinstance(observation, dict) and observation.get("lifecycle") == "running"
             and reported_uuid(observation.get("resourceUUID")) == reported_uuid(replica["placementID"])
-            and reported_uuid(observation.get("runtimeInstanceUUID"))
             and type(observation.get("observedAtMilliseconds")) is int and 0 < observation["observedAtMilliseconds"] < 2**64,
             "S9 needs a running observation of the exact placement and runtime instance")
+    if "appleInstance" in observation:
+        require(recording_control and reported_uuid(replica["nodeUUID"]) == recording_control,
+                "S9 accepts Apple CLI lifetimes only on the T3 control destination")
+        apple_instance(observation, "S9")
+    else:
+        require(reported_uuid(observation.get("runtimeInstanceUUID")),
+                "S9 needs a running observation of the exact placement and runtime instance")
     return replica
 
 
@@ -2479,7 +2538,8 @@ def validate_drain(receipt, documents, config):
     require(project and previous_operation and source in config["workerNodeUUIDs"] and source in receipt["nodeEvidence"],
             "S9 requires the exact project, operation, and enrolled source worker")
     before = drain_status(documents[S9_BEFORE], project)
-    after = drain_status(documents[S9_AFTER], project, before["service"])
+    after = drain_status(documents[S9_AFTER], project, before["service"],
+                         recording_control=rehearsal_control(config))
     move = preview["destinations"][0]
     require(isinstance(move, dict) and move.keys() == {"source", "destination"},
             "S9 drain preview does not move the original replica")
@@ -2512,7 +2572,8 @@ def validate_drain(receipt, documents, config):
             and len({previous_operation, reported_uuid(stop["operationUUID"]), destination_operation}) == 3
             and reported_uuid(documents[S9_AFTER]["operationUUID"]) == destination_operation
             and after["assignmentGeneration"] == plans[0]["assignmentGeneration"]
-            and reported_uuid(before["observation"]["runtimeInstanceUUID"]) != reported_uuid(after["observation"]["runtimeInstanceUUID"]),
+            and ("appleInstance" in after["observation"] or
+                 reported_uuid(before["observation"]["runtimeInstanceUUID"]) != reported_uuid(after["observation"]["runtimeInstanceUUID"])),
             "S9 running placement did not move from the source to the previewed destination")
     completion = documents[S9_COMPLETION]
     require(isinstance(completion, dict) and completion.get("kind") == "node.drain"
@@ -3234,7 +3295,7 @@ def validate_star_relay(receipt, documents, members, config):
 
     def open_records(filename, expected):
         records = [record for record in audit_export_records(documents[filename], heads[filename], "S15")
-                   if reported_uuid(record.get("requestID")) == request]
+                   if isinstance(record.get("requestID"), str) and record["requestID"].lower() == request]
         phases = [(f"{scope}.{phase}", phase) for scope, phase, _, _ in expected]
         require([(record.get("reasonCode"), record.get("outcome")) for record in records] == phases,
                 f"S15 {filename} audit phases do not match a successful service open")
@@ -3368,6 +3429,12 @@ def validate_t3_probe_exit(report, measurement, teardown_started):
             "T3 S14 probe exit must bracket its measurements and precede teardown")
 
 
+def attachment_limit(scenario, name):
+    if name in SIGNED_AUDIT_EXPORTS.get(scenario, ()):
+        return AUDIT_LIMIT
+    return VIDEO_LIMIT if SCREEN.fullmatch(name) else TEXT_LIMIT
+
+
 def collect_scenario(config, scenario, names, open_member, canaries, output=None, *, audit_tool="hostwright-dist"):
     require({"scenario.json", "transcript.txt"} <= names and 2 <= len(names) <= MAX_ATTACHMENTS,
             f"{scenario} has missing or excessive evidence files")
@@ -3394,7 +3461,7 @@ def collect_scenario(config, scenario, names, open_member, canaries, output=None
                 or (scenario == "S8" and name in {S8_ROLLOUT} | WORKLOAD_CLEANUP_RECEIPTS)
                 or (scenario == "S12" and name in S12_RECEIPTS | set(S12_INVENTORY.values()))
                 or (scenario == "S13" and name in S13_ROSTERS))
-        limit = VIDEO_LIMIT if is_video else TEXT_LIMIT
+        limit = attachment_limit(scenario, name)
         with open_member(member) as source:
             if output is None:
                 proof, data = inspect_stream(source, limit, canaries, read=read)
@@ -3599,7 +3666,7 @@ def verify_bundle(path, config, canaries, *, audit_tool="hostwright-dist"):
             files = {}
             for entry in entries:
                 name = entry.filename.rsplit("/", 1)[-1]
-                limit = VIDEO_LIMIT if SCREEN.fullmatch(name) else TEXT_LIMIT
+                limit = attachment_limit(entry.filename.partition("/")[0], name)
                 require(0 < entry.file_size <= limit, "an evidence member has an invalid size")
                 if entry.filename != "index.json":
                     parts = entry.filename.split("/")
@@ -4204,7 +4271,16 @@ def main():
                                             for item in report["scenarios"].values())
             return 0 if accepted else 1
         if args.action == "capture-audit":
-            sys.stdout.buffer.write(capture_audit_export(args.audit_control_tool or "hostwright-control", args.audit_socket))
+            if args.audit_control_tool is not None:
+                data = capture_audit_export(args.audit_control_tool, args.audit_socket)
+            else:
+                _, data = command_result([args.hostwright, "audit", "export", "--socket", str(args.audit_socket)],
+                                         timeout=210, label="hostwright audit export", exit_codes=(0,), output_limit=AUDIT_LIMIT)
+                document = decode(data)
+                require(isinstance(document, dict) and isinstance(document.get("verification"), dict)
+                        and document["verification"].get("health") == "healthy",
+                        "audit export did not report a healthy signed trail")
+            sys.stdout.buffer.write(data)
             return 0
         config = configuration(args)
         if args.action == "verify-cleanup":

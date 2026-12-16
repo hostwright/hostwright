@@ -1533,6 +1533,38 @@ final class HostwrightDaemonControlServiceTests: XCTestCase {
     guard status == errSecSuccess else { throw NSError(domain: NSOSStatusErrorDomain, code: Int(status)) }
   }
 
+  func testOwnerAuditExportTraversesAuthenticatedPagesWhileTrailAdvances() throws {
+    try withPrivateHome { home in
+      let keys = InMemoryAuditSigningKeyStore()
+      let fixture = try makeService(home: home, auditSigningKeyStore: keys)
+      let trail = TamperEvidentAuditTrail(store: SQLiteStateStore(configuration: fixture.stateConfiguration), keyStore: keys)
+      for index in 0..<350 {
+        _ = try trail.append(.init(subjectID: "daemon-control-test-owner", requestID: "seed-\(index)",
+          target: "cluster", action: .operation, outcome: "accepted", reasonCode: "accepted",
+          payloadDigest: "sha256:" + String(repeating: "a", count: 64)))
+      }
+      try fixture.service.start()
+      defer { fixture.service.stop() }
+      let identity = try DarwinCurrentControlCodeIdentity.inspect()
+      let socket = fixture.socketPath
+      let trust = PersistentControlServerTrustPolicy(pinnedAdHocCodeDirectoryHashes: [identity.codeDirectoryHash])
+      var environment = HostwrightCommandTransportEnvironment.live
+      environment.socketPath = { socket }
+      environment.persistentSend = { path, request in
+        let reply = try PersistentControlClient(socketPath: path, serverTrustPolicy: trust).send(request)
+        XCTAssertEqual(reply.status, .completed, "Unexpected audit export result: \(reply.reasonCode)")
+        return reply
+      }
+      let result = HostwrightCommandRunner.run(arguments: ["audit", "export", "--socket", socket], environment: environment)
+      XCTAssertEqual(result.exitCode, 0, result.standardError)
+      let bytes = Data(result.standardOutput.utf8)
+      XCTAssertGreaterThan(bytes.count, AuditExportLimits.chunkBytes)
+      let report = try TamperEvidentAuditTrail.verifyExport(bytes)
+      XCTAssertGreaterThanOrEqual(report.recordCount, 350)
+      XCTAssertGreaterThan(trail.verify().recordCount, report.recordCount)
+    }
+  }
+
   func testPersistentPluginReadTraversesAuthenticationRBACAndAuditPipeline() throws {
     try withPrivateHome { home in
       let fixture = try makeService(home: home)

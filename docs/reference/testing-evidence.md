@@ -740,9 +740,10 @@ manifest and save the completed result as `S5/removal.json`. Both commands
 bind the cleanup to the saved scale-down result and the exact reduced digest.
 Finish S5 cleanup before revoking the worker in S12.
 
-For T4 scenarios that select the Containerization provider, stage the
-approved OCI layouts together on each node before its first native helper
-startup. Apple Container CLI image storage is separate. Use the
+Stage the approved OCI layouts together before the first native
+Containerization helper startup, including any dry run. Do this on the T3
+control Mac for S8 and on both Macs for T4. Apple Container CLI image
+storage is separate. Use the
 `hostwright-runtime-conformance` qualification binary built from the
 reviewed release source, with the node's private helper configuration.
 The configuration must identify a fresh Containerization data root whose
@@ -764,8 +765,12 @@ hostwright-runtime-conformance sdk-seed \
 
 The tool validates every layout and imports them into a private staging
 directory. It publishes the new data root only after all image references
-and platform digests match. Include every image needed by the selected
-scenarios, including both rollout versions and both S6 trust cases.
+and platform digests match. Include both S8 rollout versions and every
+other image needed by that helper, including both S6 trust cases on T4.
+Check the returned image references and variant digests against the approved
+image set before starting the daemon. If the helper already initialized the
+data root, prepare a fresh disposable installation. Never overwrite an
+existing store to make the seed command pass.
 
 For S6, use one service and the same image trust policy for both digests. Pin
 the platform-specific image manifest in each case and pre-stage both images
@@ -775,7 +780,15 @@ provider. The Containerization observation reports the native workload's
 platform manifest digest, which the verifier matches to the trust receipt.
 Keep the authority material on control. On control, run
 `registry referrers fetch <registry> --repository <name> --subject <signed-digest>
---json` to cache the complete graph. Use its discovery UUID with
+--json` to cache the complete graph. If the registry redirects blob downloads
+to another origin, stage the config and layer blobs in a private directory
+you own (mode 0700). Name each regular file with the hexadecimal digest
+without the algorithm prefix. Add `--blob-directory <absolute-path>` to
+the fetch command. Discovery and manifests still come from the registry.
+Missing files or mismatched sizes or digests stop the fetch. Staging does
+not replace signature verification.
+
+Use the resulting discovery UUID with
 `registry trust verify <discovery-uuid> --manifest <signed-manifest>
 --subject-manifest <raw-oci-manifest> --cosign <absolute-cosign-path>
 --service <service> --json`. The raw OCI manifest bytes must hash to the
@@ -788,6 +801,14 @@ worker, save the normalized `hostwright inspect <service> --manifest <path>
 --output json` result as `worker-image.json`. Use that file for
 `signed-worker-image`. The verifier matches the image digest, placement UUID,
 and native instance UUID across the trust and runtime evidence.
+
+For a T3 recording worker only, use the flagged daemon to read the running
+placement from its private ledger. Save the output of
+`hostwrightd --test-runtime --node-home <absolute-path> --inspect-recorded-placement <placement-uuid>`
+as `worker-image.json`. The placement UUID comes from the running worker
+replica in cluster status. The recording reports the digest pinned at creation
+under `hostwright-test-recording-v1`. It cannot establish which image a native
+runtime executed. T4 rejects this provider and requires native inspection.
 
 On the control Mac, save `registry trust status <unsigned-manifest> --service
 <service> --json` as `unsigned-trust.json`. Use the same project and service
@@ -809,6 +830,12 @@ control daemon's retained `hostwright cluster events --node <worker-uuid>
 `worker-events.json`. Run `capture-audit --tier <tier> --audit-socket
 <absolute-local-control-socket>` through the proof runner on the control and
 worker and save their outputs as `control-audit.json` and `worker-audit.json`.
+Use the installed operator CLI on each node. The default capture path calls
+`hostwright audit export` and checks the socket against that node's local
+configuration. Each page requires audit read access. The CLI verifies the
+complete signed snapshot before writing any bytes. If the snapshot expires,
+discard the partial result and start a fresh export. Only designated audit
+attachments have a 32 MiB limit. Other text retains its 4 MiB limit.
 Set the logs, events, and correlated audit check
 references to `replica-logs.json`, `worker-events.json`, and `control-audit.json`,
 respectively. Run `hostwright exec <service> --cluster --project <project-uuid>
@@ -842,8 +869,14 @@ Verify audit signatures with Hostwright before capture.
 
 For S8, use a fresh project with two `web` replicas on distinct nodes.
 Prepare the baseline and desired manifests with identical settings and
-different digest-pinned image references. Load both reviewed OCI archives on
-both nodes and verify their Linux ARM64 manifest digests before deployment.
+different digest-pinned image references. Verify both Linux ARM64 manifests
+in the reviewed OCI archives. Use their exact digest-pinned references from
+the SDK seed receipt. Apple Container may wrap a platform manifest in a
+local index. Substituting that index digest can cause an image lookup failure
+even when the Apple Container CLI lists the image.
+Set a topology spread rule with `topologyKey: hostwright.io/node`,
+`maxSkew: 1` and `whenUnsatisfiable: do-not-schedule`. Check that both
+enrolled node names match any required affinity terms in both manifests.
 Configure an exec readiness probe that tests the workload inside each
 container. Set `scheduling.disruption.minAvailable: 1` for the service
 and configure rolling update with `maxSurge: 0` and `maxUnavailable: 1`.
@@ -953,6 +986,12 @@ destination. Confirm the initial Up preview places both replicas on the
 source and record its approved manifest digest. Record the cluster's automatic
 replacement setting, enable it with `hostwright cluster policy auto-replacement
 enable` for the scenario, and restore the original setting after teardown.
+When the T3 control Mac hosts the replacement using Apple Container CLI,
+preserve its managed name and both lifetime timestamps. They must match
+while the source is Unknown and after recovery. The queue and original
+web instance on the source still require runtime UUIDs. Use Containerization
+on T4 to capture runtime UUIDs on both Macs.
+
 From the control Mac, run `observe-s10 --project <project-uuid>
 --partition-worker <worker-uuid> --partition-stage <stage>` with the same
 release and topology arguments as preflight. Collect the four stages in order:
@@ -1036,17 +1075,21 @@ project and verify that the helper supports observation and lifecycle.
 For T4, `deploy --restart-workload` passes `--runtime-provider containerization`
 on preview and confirmation. Use the same provider for every retry of the
 confirmed Up. The plan binds the selected provider across daemon restarts.
-The verifier requires a live `runtimeInstanceUUID` from cluster status for every running
-replica. Each already-running replica must report the same native instance
-afterward with a newer observation timestamp. T3 records the stable instance
-ID from its test-flavor worker.
+Every running replica on T4 needs a `runtimeInstanceUUID` in cluster status.
+T3 requires that UUID on its recording worker. For a T3 control replica
+managed by Apple Container CLI, keep the full `appleInstance` from both
+status pages. The managed name, creation time and start time must all match.
+Every surviving instance needs a newer observation after the restart.
 
 For S9 use two existing projects on the same enrolled worker. Place one
 portable replica with an explicit disruption budget allowing its move in one
 project. Place a single `queue` replica backed by a worker-owned named volume
 in the other. For T4, use the Containerization provider so project status can
-show each native runtime instance UUID. Keep the worker cordoned for both
-drain attempts.
+show each native runtime instance UUID. On T3, when the destination is the
+control Mac running Apple Container CLI, retain the complete `appleInstance`
+observation with its managed identifier, creation time and start time.
+The recording worker must still supply the source and queue instance UUIDs.
+Keep the worker cordoned for both drain attempts.
 
 | Capture under `S9/` | Operator command or result |
 | --- | --- |
@@ -1170,7 +1213,8 @@ the same tier, release, and topology inputs to each command. Sealing and
 verification both prompt for the same disposable S5 canary. Before
 publishing the bundle, it scans the entire ZIP, including filenames and the
 generated index, for known credential markers and the canary. The scan covers
-UTF-16, JSON ASCII escapes, and percent escapes. Pause capture for token
+UTF-16, JSON ASCII escapes, and percent escapes. It also checks for join
+tokens inside unbroken standard or URL-safe base64 diagnostics. Pause capture for token
 issuance and handoff, and review recordings for visible secrets before
 sealing. The script checks evidence files and records outcomes. Operators run the scenarios and
 review the observations. Synthetic fixtures exercise the verifier and are

@@ -358,7 +358,15 @@ final class DaemonClusterRemoteEventsTests: XCTestCase {
 
                 try spool.events.appendClusterEvent(.assignmentAccepted, operation: operation, nodeUUID: worker.workerID)
                 let fencedAudit = ClusterReadAuditHook(trail: controlAudit) { event in
-                    if event.reasonCode == "cluster.link.event-page.received" { current.session.fence() }
+                    guard event.reasonCode == "cluster.link.event-page.received" else { return }
+                    let acquired = DispatchSemaphore(value: 0)
+                    DispatchQueue.global().async {
+                        _ = links.snapshot()
+                        acquired.signal()
+                    }
+                    XCTAssertEqual(acquired.wait(timeout: .now() + 1), .success,
+                                   "Audit persistence must not hold the control link registry lock")
+                    current.session.fence()
                 }
                 let fenced = DaemonClusterRemoteEvents(store: reopened, links: links, auditRecorder: fencedAudit)
                 do {

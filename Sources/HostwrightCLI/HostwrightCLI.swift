@@ -50,7 +50,6 @@ public enum HostwrightCLI {
           - "6379:6379"
 
     """
-
     public static func run(arguments: [String], environment: CLIEnvironment = .live) -> CLIRunResult {
         let generatedCorrelationID = environment.observabilityCorrelationID()
         let correlationID = (try? HostwrightLogRecord(
@@ -602,7 +601,7 @@ public enum HostwrightCLI {
       hostwright registry login <registry> --username <name> [--state-db <path>] [--json|--output text|json]
       hostwright registry logout <registry> [--state-db <path>] [--json|--output text|json]
       hostwright registry status <registry> [--repository <name> [--action pull|push]...] [--json|--output text|json]
-      hostwright registry referrers discover|fetch <registry> --repository <name> --subject <digest> [--artifact-type <media-type>] [--offline] [--state-db <path>] [--json|--output text|json]
+      hostwright registry referrers discover|fetch <registry> --repository <name> --subject <digest> [--artifact-type <media-type>] [--offline | --blob-directory <absolute-path> (fetch only)] [--state-db <path>] [--json|--output text|json]
       hostwright registry referrers publish <discovery-uuid> --target-server <registry> --target-repository <name> [--state-db <path>] [--json|--output text|json]
       hostwright registry referrers copy <registry> --repository <name> --subject <digest> [--artifact-type <media-type>] --target-server <registry> --target-repository <name> [--state-db <path>] [--json|--output text|json]
       hostwright registry referrers retain <discovery-uuid> --owner <id> --expires-at <timestamp> [--state-db <path>] [--json|--output text|json]
@@ -668,6 +667,7 @@ public enum HostwrightCLI {
       hostwright plan-stack-update <current> <desired> [--output text|json]
       hostwright validate [path] [--team-profile <path>]
       hostwright plan [path] [--output text|json] [--team-profile <path>]
+      hostwright audit export [--socket <configured-local-socket>]
       hostwright status [path] [--state-db <path>] [--output text|json] [--runtime-provider auto|apple-cli|containerization]
       hostwright apply [path] [--state-db <path>] --confirm-plan <hash> [--runtime-provider auto|apple-cli|containerization] [--team-profile <path> --approval-record <path>]
       hostwright scheduler status|plan|simulate|explain|apply|release (--request <path>|--stdin) [--json|--output text|json]

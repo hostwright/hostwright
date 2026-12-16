@@ -130,6 +130,7 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
                 runtimeID: resource.runtimeInstanceUUID?.uuidString.lowercased() ??
                     HostwrightResourceUUID.legacy(kind: "recording-runtime-instance", identifier: identifier),
                 name: identifier,
+                imageID: Self.recordedDigest(resource.image),
                 imageReference: resource.image,
                 lifecycle: resource.lifecycle,
                 health: RuntimeInventoryHealth(availability: .notConfigured),
@@ -202,10 +203,15 @@ actor HostwrightTestRecordingRuntime: RuntimeAdapter {
 
     func runtimeVersion() async throws -> String { "1.1.0" }
 
+    private static func recordedDigest(_ reference: String) -> String? {
+        let parts = reference.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, !parts[0].isEmpty, parts[1].utf8.count == 71,
+              parts[1].range(of: "^sha256:[a-f0-9]{64}$", options: .regularExpression) != nil else { return nil }
+        return String(parts[1])
+    }
+
     func localImageEvidence(for imageReference: String) async throws -> RuntimeLocalImageEvidence {
-        guard let digest = imageReference.split(separator: "@").last,
-              digest.range(of: "^sha256:[a-f0-9]{64}$", options: .regularExpression) != nil,
-              imageReference.contains("@") else {
+        guard let digest = Self.recordedDigest(imageReference) else {
             throw RuntimeAdapterError.mutationUnavailableByPolicy(
                 "The recording runtime requires a digest-pinned image."
             )

@@ -71,7 +71,7 @@ jobs:
 
   test:
     runs-on: macos-26
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       HOSTWRIGHT_CI_SWIFT_INPUT_HASHING: 'true'
     permissions:

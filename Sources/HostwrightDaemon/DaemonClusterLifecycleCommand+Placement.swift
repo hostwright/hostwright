@@ -26,12 +26,16 @@ extension DaemonClusterLifecycleCommand {
         guard !workloads.isEmpty, !candidates.isEmpty else {
             throw HostwrightDiagnostic(code: .daemonUnavailable, message: "No enrolled worker is available for this project.")
         }
-        for candidate in candidates {
-            let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: workloads, nodes: [candidate]))
-            if plan.workloadDecisions.allSatisfy({ $0.chosenNodeID == candidate.nodeID }) {
-                return ClusterPlacementMap(projectUUID: project, replicas: admissions.map {
-                    ClusterReplicaPlacement(serviceName: $0.serviceName, replicaIndex: $0.replicaIndex, nodeUUID: candidate.nodeID, epoch: 1)
-                })
+        // A one-node plan hides the other domains, so even a hard skew
+        // limit can appear satisfied when every replica lands on one node.
+        if workloads.allSatisfy({ $0.requirements.affinity.topologySpreads.isEmpty }) {
+            for candidate in candidates {
+                let plan = try SchedulerEngine().plan(SchedulerEngineInput(pendingWorkloads: workloads, nodes: [candidate]))
+                if plan.workloadDecisions.allSatisfy({ $0.chosenNodeID == candidate.nodeID }) {
+                    return ClusterPlacementMap(projectUUID: project, replicas: admissions.map {
+                        ClusterReplicaPlacement(serviceName: $0.serviceName, replicaIndex: $0.replicaIndex, nodeUUID: candidate.nodeID, epoch: 1)
+                    })
+                }
             }
         }
 

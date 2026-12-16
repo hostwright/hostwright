@@ -150,6 +150,7 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
   private let keyStore: any AuditSigningKeyStoring
   private let now: @Sendable () -> Date
   private let lock = NSLock()
+  private let appendSignatures = AuditSegmentSignatures(limit: 8192)
 
   public init(
     store: SQLiteStateStore,
@@ -165,7 +166,7 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
     try Self.validate(input)
     lock.lock()
     defer { lock.unlock() }
-    try assertExternalHeadAligned()
+    try assertExternalHeadAligned(signatures: appendSignatures)
     let timestamp = Self.timestamp(now())
     let descriptor = try keyStore.activeKey()
     let result = try store.withValidatedConnection { connection in
@@ -454,7 +455,7 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
       keys.contains(where: { $0.keyID == priorID && $0.status == "active" })
     else { throw AuditTrailError.keyRotationFailed }
     var findings: [String] = []
-    try Self.verifyKeys(keys, findings: &findings)
+    _ = try Self.verifyKeys(keys, findings: &findings)
     let configured = try keyStore.configuredActiveKey()
     if configured?.keyID == priorID {
       try keyStore.activate(keyID: next.keyID)
@@ -616,11 +617,15 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
         sealedAt: $0.sealedAt
       )
     }
+    let timestamps = AuditTimestampCodec()
     let records = try bundle.records.map { exported in
       guard let canonicalData = Data(base64Encoded: exported.canonicalPreimageBase64),
         canonicalData.base64EncodedString() == exported.canonicalPreimageBase64
       else { throw AuditTrailError.chainCorrupt("audit export record encoding changed") }
       let preimage = try JSONDecoder().decode(AuditRecordPreimage.self, from: canonicalData)
+      guard timestamps.parse(preimage.timestamp) == exported.record.timestamp else {
+        throw AuditTrailError.chainCorrupt("audit export record timestamp changed")
+      }
       return StoredRecord(
         sequence: exported.record.sequence,
         timestamp: preimage.timestamp,
@@ -635,6 +640,9 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
         canonicalData.base64EncodedString() == exported.canonicalPreimageBase64
       else { throw AuditTrailError.chainCorrupt("audit export retention encoding changed") }
       let preimage = try JSONDecoder().decode(AuditRetentionPreimage.self, from: canonicalData)
+      guard timestamps.parse(preimage.timestamp) == exported.checkpoint.timestamp else {
+        throw AuditTrailError.chainCorrupt("audit export checkpoint timestamp changed")
+      }
       return StoredRetention(
         checkpointID: exported.checkpointID,
         removedThroughOrdinal: exported.removedThroughOrdinal,
@@ -645,14 +653,13 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
       )
     }
     var findings: [String] = []
-    try verifyKeys(keys, findings: &findings)
-    try verifyRetention(retention, keys: keys, findings: &findings)
+    let publicKeys = try verifyKeys(keys, findings: &findings)
+    try verifyRetention(retention, keys: publicKeys)
     try verifyChain(
       segments: segments,
       records: records,
       retention: retention,
-      keys: keys,
-      findings: &findings
+      keys: publicKeys
     )
     let head = segments.last.map {
       AuditChainHeadAnchor(
@@ -682,7 +689,7 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
     )
   }
 
-  private func verifyLocked(compatibleMigrationSchema: Bool = false) throws -> AuditVerificationReport {
+  private func verifyLocked(compatibleMigrationSchema: Bool = false, signatures: AuditSegmentSignatures = .init()) throws -> AuditVerificationReport {
     let externalHead = try keyStore.loadHead(), configuredKey = try keyStore.configuredActiveKey()
     let verifyDatabase: (SQLiteConnection) throws -> AuditVerificationReport = { connection in
       let keys = try Self.loadKeys(connection)
@@ -690,20 +697,19 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
       let records = try Self.loadRecords(connection)
       let retention = try Self.loadRetention(connection)
       var findings: [String] = []
-      try Self.verifyKeys(keys, findings: &findings)
+      let publicKeys = try Self.verifyKeys(keys, findings: &findings)
       if let active = keys.first(where: { $0.status == "active" }) {
         guard configuredKey?.keyID == active.keyID,
           configuredKey?.publicKeyX963Base64 == active.publicKeyX963Base64,
           configuredKey?.publicKeySHA256 == active.publicKeySHA256
         else { throw AuditTrailError.chainCorrupt("active audit key changed") }
       }
-      try Self.verifyRetention(retention, keys: keys, findings: &findings)
+      try Self.verifyRetention(retention, keys: publicKeys)
       try Self.verifyChain(
         segments: segments,
         records: records,
         retention: retention,
-        keys: keys,
-        findings: &findings
+        keys: publicKeys, signatures: signatures
       )
       let databaseHead = segments.last.map {
         AuditChainHeadAnchor(
@@ -743,8 +749,8 @@ public final class TamperEvidentAuditTrail: @unchecked Sendable {
     return try compatibleMigrationSchema ? store.withCompatibleAuditConnection(verifyDatabase)
       : store.withValidatedConnection(readOnly: true, verifyDatabase)
   }
-  private func assertExternalHeadAligned() throws {
-    let report = try verifyLocked()
+  private func assertExternalHeadAligned(signatures: AuditSegmentSignatures = .init()) throws {
+    let report = try verifyLocked(signatures: signatures)
     guard report.health == .healthy else { throw AuditTrailError.anchorMismatch }
   }
 
@@ -1033,16 +1039,11 @@ private extension TamperEvidentAuditTrail {
   }
 
   static func timestamp(_ date: Date) -> String {
-    let formatter = ISO8601DateFormatter()
-    formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    return formatter.string(from: date)
+    AuditTimestampCodec().encode(date)
   }
 
   static func date(_ value: String) -> Date {
-    let fractional = ISO8601DateFormatter()
-    fractional.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    if let date = fractional.date(from: value) { return date }
-    return ISO8601DateFormatter().date(from: value) ?? .distantPast
+    AuditTimestampCodec().parse(value) ?? .distantPast
   }
 
   static func binding(_ value: String?) -> SQLiteValue {
@@ -1117,7 +1118,8 @@ private extension TamperEvidentAuditTrail {
   }
 
   static func loadRecords(_ connection: SQLiteConnection, latestOnly: Bool = false, deduplicationKey: String? = nil) throws -> [StoredRecord] {
-    try connection.query(
+    let timestamps = AuditTimestampCodec()
+    return try connection.query(
       """
       SELECT record_id, segment_id, sequence, timestamp, previous_digest, subject_id,
              request_id, target, action, outcome, reason_code, policy_ref, plan_ref,
@@ -1129,7 +1131,7 @@ private extension TamperEvidentAuditTrail {
       bindings: deduplicationKey.map { [.text($0)] } ?? []
     ).map { row in
       guard row.count == 21, let recordID = row[0], let segmentID = row[1],
-        let sequence = row[2].flatMap(UInt64.init), let timestamp = row[3], let subject = row[5],
+        let sequence = row[2].flatMap(UInt64.init), let timestamp = row[3], let parsed = timestamps.parse(timestamp), let subject = row[5],
         let actionRaw = row[8], let action = AuditAction(rawValue: actionRaw), let outcome = row[9],
         let reason = row[10], let payload = row[16], let recordDigest = row[17],
         let keyID = row[18], let canonical = row[20]
@@ -1142,7 +1144,7 @@ private extension TamperEvidentAuditTrail {
         deduplicationKey: row[19],
         record: AuditRecord(
           identifier: recordID, segmentID: segmentID, sequence: sequence,
-          timestamp: date(timestamp), previousDigest: row[4], subjectID: subject,
+          timestamp: parsed, previousDigest: row[4], subjectID: subject,
           requestID: row[6], target: row[7], action: action, outcome: outcome,
           reasonCode: reason, policyRef: row[11], planRef: row[12], approvalRef: row[13],
           operationRef: row[14], pluginRef: row[15], payloadDigest: payload,
@@ -1181,7 +1183,10 @@ private extension TamperEvidentAuditTrail {
     }
   }
 
-  static func verifyKeys(_ keys: [StoredKey], findings: inout [String]) throws {
+  typealias VerificationKeys = [String: P256.Signing.PublicKey]
+
+  static func verifyKeys(_ keys: [StoredKey], findings: inout [String]) throws -> VerificationKeys {
+    var verified: VerificationKeys = [:]
     let active = keys.filter { $0.status == "active" }
     let pending = keys.filter { $0.status == "pending" }
     guard keys.isEmpty || active.count == 1 else {
@@ -1203,7 +1208,8 @@ private extension TamperEvidentAuditTrail {
         let publicData = Data(base64Encoded: key.publicKeyX963Base64),
         rawDigest(publicData).map({ String(format: "%02x", $0) }).joined() == key.publicKeySHA256,
         "p256:\(key.publicKeySHA256)" == key.keyID,
-        (try? P256.Signing.PublicKey(x963Representation: publicData)) != nil
+        let publicKey = try? P256.Signing.PublicKey(x963Representation: publicData),
+        verified[key.keyID] == nil
       else { throw AuditTrailError.chainCorrupt("audit key metadata changed") }
       switch key.status {
       case "active", "pending":
@@ -1232,8 +1238,7 @@ private extension TamperEvidentAuditTrail {
           let signatureText = key.transitionSignature,
           let signatureData = Data(base64Encoded: signatureText),
           let signature = try? P256.Signing.ECDSASignature(derRepresentation: signatureData),
-          let priorPublicData = Data(base64Encoded: prior.publicKeyX963Base64),
-          let priorPublic = try? P256.Signing.PublicKey(x963Representation: priorPublicData),
+          let priorPublic = verified[prior.keyID],
           let transition = try? canonical(
             AuditKeyTransitionPreimage(
               schemaVersion: 1, generation: key.generation, priorKeyID: prior.keyID,
@@ -1243,16 +1248,16 @@ private extension TamperEvidentAuditTrail {
           priorPublic.isValidSignature(signature, for: rawDigest(transition))
         else { throw AuditTrailError.chainCorrupt("audit key transition changed") }
       }
+      verified[key.keyID] = publicKey
       if key.status == "pending" { findings.append("audit key rotation is pending recovery") }
     }
+    return verified
   }
 
   static func verifyRetention(
     _ checkpoints: [StoredRetention],
-    keys: [StoredKey],
-    findings: inout [String]
+    keys: VerificationKeys
   ) throws {
-    let byID = Dictionary(uniqueKeysWithValues: keys.map { ($0.keyID, $0) })
     var priorAnchor = genesisRetentionAnchor
     var priorOrdinal: UInt64 = 0
     var priorTimestamp = Date.distantPast
@@ -1261,9 +1266,7 @@ private extension TamperEvidentAuditTrail {
       guard stored.removedThroughOrdinal > priorOrdinal,
         date(stored.timestamp) >= priorTimestamp,
         checkpoint.priorAnchorDigest == priorAnchor,
-        let key = byID[checkpoint.keyID],
-        let publicData = Data(base64Encoded: key.publicKeyX963Base64),
-        let publicKey = try? P256.Signing.PublicKey(x963Representation: publicData),
+        let publicKey = keys[checkpoint.keyID],
         let signatureData = Data(base64Encoded: checkpoint.p256Signature),
         let signature = try? P256.Signing.ECDSASignature(derRepresentation: signatureData),
         let expectedCanonical = try? canonical(
@@ -1292,13 +1295,11 @@ private extension TamperEvidentAuditTrail {
     segments: [StoredSegment],
     records: [StoredRecord],
     retention: [StoredRetention],
-    keys: [StoredKey],
-    findings: inout [String]
+    keys: VerificationKeys, signatures: AuditSegmentSignatures = .init()
   ) throws {
     guard segments.count == records.count else {
       throw AuditTrailError.chainCorrupt("segment and record counts differ")
     }
-    let byID = Dictionary(uniqueKeysWithValues: keys.map { ($0.keyID, $0) })
     let retainedThrough = retention.last?.removedThroughOrdinal ?? 0
     let retainedDigest = retention.last?.newAnchorDigest
     var priorSegmentDigest = retainedDigest
@@ -1315,12 +1316,8 @@ private extension TamperEvidentAuditTrail {
         segment.priorSegmentDigest == priorSegmentDigest,
         segment.segmentID == record.record.segmentID,
         record.record.previousDigest == priorRecordDigest || (index == 0 && retainedThrough > 0),
-        let key = byID[segment.keyID],
-        key.keyID == record.record.signingKeyID,
-        let publicData = Data(base64Encoded: key.publicKeyX963Base64),
-        let publicKey = try? P256.Signing.PublicKey(x963Representation: publicData),
-        let signatureData = Data(base64Encoded: segment.signature),
-        let signature = try? P256.Signing.ECDSASignature(derRepresentation: signatureData)
+        segment.keyID == record.record.signingKeyID, let publicKey = keys[segment.keyID],
+        let signatureData = Data(base64Encoded: segment.signature)
       else { throw AuditTrailError.chainCorrupt("audit chain changed") }
       let expectedRecord = AuditRecordPreimage(
         schemaVersion: record.record.schemaVersion,
@@ -1359,9 +1356,9 @@ private extension TamperEvidentAuditTrail {
       )
       let rawSegment = rawDigest(try canonical(segmentPreimage))
       guard tagged(rawSegment) == segment.segmentDigest,
-        publicKey.isValidSignature(signature, for: rawSegment)
+        signatures.accepts(index: index, key: publicKey, digest: rawSegment, signature: signatureData)
       else { throw AuditTrailError.chainCorrupt("audit segment signature changed") }
-      let currentDate = date(record.timestamp)
+      let currentDate = record.record.timestamp
       if let priorTimestamp, currentDate < priorTimestamp {
         throw AuditTrailError.chainCorrupt("audit clock moved backwards")
       }

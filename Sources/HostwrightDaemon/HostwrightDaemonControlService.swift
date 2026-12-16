@@ -427,6 +427,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       path: resolution.layout.controlSocket,
       recoverStaleSocket: true
     )
+    let auditExport = DaemonAuditExport()
     let server = try PersistentControlConnectionServer(
       authenticator: authenticator,
       requestRepository: requestRepository,
@@ -488,7 +489,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
             }
           )
         }
-        return try PersistentControlPreparedRequest(request: request)
+        return try PersistentControlPreparedRequest(request: request, retainsTerminalResponse: request.operation != "audit.export")
       },
       unaryRequestCoordinator: { request, operation in
         let lockWaitMilliseconds = min(request.timeoutMilliseconds ?? 30_000, 30_000)
@@ -570,7 +571,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
         return try Self.handle(
           peer: peer, request: request, localAPI: localAPI,
           commandEnvironment: commandEnvironment, streamSources: streamSources,
-          auditTrail: auditTrail,
+          auditTrail: auditTrail, auditExport: auditExport,
           rbacRepository: store.rbac, rbacAdministration: rbacAdministration,
           rbacAuthorizer: rbacAuthorizer, admissionRepository: store.admission,
           admissionAdministration: admissionAdministration,
@@ -772,7 +773,7 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
     localAPI: LocalControlAPI,
     commandEnvironment: CLIEnvironment,
     streamSources: DaemonControlStreamSourceFactory,
-    auditTrail: TamperEvidentAuditTrail,
+    auditTrail: TamperEvidentAuditTrail, auditExport: DaemonAuditExport,
     rbacRepository: RBACRepository,
     rbacAdministration: RBACAdministrationService,
     rbacAuthorizer: RBACAuthorizationEngine,
@@ -870,16 +871,9 @@ final class HostwrightDaemonControlService: DaemonControlServing, @unchecked Sen
       )
     }
     if request.operation == "audit.export" {
-      let exported = try auditTrail.exportVerified()
-      return ControlResponseEnvelope(
-        requestID: request.requestID,
-        status: .completed,
-        reasonCode: .completed,
-        result: .object([
-          "encoding": .string("base64"),
-          "payload": .string(exported.base64EncodedString()),
-        ])
-      )
+      return try auditExport.response(request: request, subject: peer.binding.subject) {
+        try auditTrail.exportVerified()
+      }
     }
     var payload: [String: ControlPlaneJSONValue] = [
       "apiVersion": .integer(Int64(request.apiVersion)),

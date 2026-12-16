@@ -989,14 +989,27 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                             XCTAssertEqual($0 as? ClusterDisruptionPermitError, .stalePermit)
                         }
                     }
-                    func verifyCompletedWaves() throws {
+                    func verifyCompletedWaves() async throws {
+                        // This fixture has no daemon heartbeat loop. Keep both workers current
+                        // while exercising expiry, confirmation and replay on slow runners.
+                        func refreshWorkers() async throws {
+                            for worker in workers {
+                                let link = try XCTUnwrap(links.link(for: worker.workerID))
+                                _ = try await DaemonClusterHeartbeats.receiveHeartbeat(
+                                    link, roster: roster, links: links, events: control.events, timeout: timeout)
+                            }
+                        }
                         for (index, worker) in workers.enumerated() {
+                            try await refreshWorkers()
                             let (fresh, _) = try executePreview()
                             let report = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(fresh.standardOutput.utf8)) as? [String: Any])
                             let confirmation = try XCTUnwrap(report["confirmationPlanSHA256"] as? String)
                             for _ in 0..<2 {
+                                try await refreshWorkers()
                                 let applied = try confirm(confirmation)
-                                XCTAssertEqual(applied.exitCode, 0, applied.standardError)
+                                guard applied.exitCode == 0 else {
+                                    return XCTFail("Wave \(index + 1) failed: \(applied.standardError)")
+                                }
                                 let proof = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(applied.standardOutput.utf8)) as? [String: Any])
                                 XCTAssertEqual(proof["status"] as? String, "completed")
                                 XCTAssertEqual((proof["projectUUID"] as? String).flatMap(UUID.init(uuidString:)), project)
@@ -1009,6 +1022,7 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                             XCTAssertTrue(executedNodes.withLock { $0.contains(worker.workerID) })
                             XCTAssertEqual(executedNodes.withLock { $0.count }, index + 1)
                         }
+                        try await refreshWorkers()
                         let (finished, finishedWave) = try executePreview()
                         XCTAssertEqual(finished.exitCode, 0, finished.standardOutput)
                         XCTAssertEqual(finishedWave["status"] as? String, "unchanged", finished.standardOutput)
@@ -1069,11 +1083,11 @@ final class DaemonClusterRollingUpdatePreviewTests: XCTestCase {
                                 collectReadiness: observe(workers[1]), pressureProbe: RolloutPreviewPressure(), workerExecutionAudit: workerAudits[1]
                             ) { refreshedSecond, timeout in
                                 _ = try await register(workers[1], session: refreshedSecond, timeout: timeout)
-                                try verifyCompletedWaves()
+                                try await verifyCompletedWaves()
                             }
                         }
                     } else {
-                        try verifyCompletedWaves()
+                        try await verifyCompletedWaves()
                     }
                 }
             }

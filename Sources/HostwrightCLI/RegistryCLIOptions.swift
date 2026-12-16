@@ -899,7 +899,7 @@ public enum RegistryReferrerCLIAction: Equatable, Sendable {
         repository: String,
         subjectDigest: String,
         artifactType: String?,
-        offline: Bool
+        offline: Bool, blobDirectory: String? = nil
     )
     case publish(
         discoveryID: String,
@@ -1194,7 +1194,7 @@ enum RegistryReferrerCLIParser {
 
         var repository: String?
         var subjectDigest: String?
-        var artifactType: String?
+        var artifactType: String?, blobDirectory: String?
         var targetServer: String?
         var targetRepository: String?
         var ownerID: String?
@@ -1211,14 +1211,11 @@ enum RegistryReferrerCLIParser {
         while index < arguments.count {
             let flag = arguments[index]
             switch flag {
+            case "--blob-directory":
+                guard operation == "fetch" else { throw invalidCombination(operation) }
+                blobDirectory = try uniqueValue(blobDirectory, arguments: arguments, index: &index, flag: flag, maximumBytes: 4096)
             case "--repository":
-                repository = try uniqueValue(
-                    repository,
-                    arguments: arguments,
-                    index: &index,
-                    flag: flag,
-                    maximumBytes: 255
-                )
+                repository = try uniqueValue(repository, arguments: arguments, index: &index, flag: flag, maximumBytes: 255)
             case "--subject":
                 subjectDigest = try uniqueValue(
                     subjectDigest,
@@ -1347,7 +1344,7 @@ enum RegistryReferrerCLIParser {
         let action: RegistryReferrerCLIAction
         switch operation {
         case "discover", "fetch":
-            guard let repository, let subjectDigest,
+            guard blobDirectory == nil || (!offline && blobDirectory?.hasPrefix("/") == true), let repository, let subjectDigest,
                   (try? RegistryEndpoint(target)) != nil,
                   (try? OCIRepositoryName(repository)) != nil,
                   (try? OCIContentDigest(subjectDigest)) != nil,
@@ -1374,7 +1371,7 @@ enum RegistryReferrerCLIParser {
                     repository: repository,
                     subjectDigest: subjectDigest,
                     artifactType: artifactType,
-                    offline: offline
+                    offline: offline, blobDirectory: blobDirectory
                 )
             }
         case "publish":

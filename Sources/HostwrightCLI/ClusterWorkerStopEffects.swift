@@ -7,6 +7,7 @@ import HostwrightState
 
 struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValidating, LifecycleSagaFinalizing {
     private struct Match {
+        let inventory: RuntimeInventory
         let owner: OwnershipRecord
         let container: RuntimeInventoryContainer
         let identity: RuntimeServiceIdentity
@@ -78,6 +79,17 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
                             clusterNodeUUID: assignment.nodeUUID
                         )
                     )
+                )
+            }
+            // Scale-down stops bypass LifecycleLiveEffects. Recheck the same witnessed
+            // instance before retirement removes the ownership and runtime evidence.
+            let stopped = try await read(node, plan: context.plan)
+            if stopped.container.lifecycle != .running {
+                try requireCurrent()
+                try LifecycleSchedulerSession.reconcile(
+                    store: store, projectUUID: context.plan.projectResourceUUID, providerID: context.plan.providerID,
+                    inventory: stopped.inventory, resourceUUID: node.resourceUUID,
+                    recordedStop: allowRecording ? .init(before: target.inventory, fence: context.fencingToken) : nil
                 )
             }
             return .accepted
@@ -336,7 +348,7 @@ struct ClusterWorkerStopEffects: LifecycleSagaEffects, LifecycleSagaContextValid
               identity.projectName == plan.projectName,
               RuntimeManagedResourceIdentity.labelsMatch(labels, identity: identity, resourceIdentifier: owner.resourceIdentifier)
         else { throw ClusterAssignmentStateError.staleAssignment }
-        return Match(owner: owner, container: container, identity: identity)
+        return Match(inventory: inventory, owner: owner, container: container, identity: identity)
     }
 
     private func failure(_ context: LifecycleSagaContext, _ diagnostic: String) -> RuntimeNormalizedFailure {

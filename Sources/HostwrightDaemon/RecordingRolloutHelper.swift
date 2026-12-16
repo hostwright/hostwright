@@ -104,8 +104,12 @@ actor RecordingRolloutHelper: ContainerizationHelperBackend {
                 initConfiguration: .init(executable: "recording-rollout-v1", arguments: [], environment: []),
                 ports: [], mounts: [], networks: [], services: [])
         }
+        // A missing ledger also reads as empty. Only verified replicas establish a live recorder.
+        let services = containers.isEmpty ? [] : [
+            RuntimeInventoryService(identifier: "recording-rollout", state: .running, required: true)
+        ]
         return try .init(inventory: RuntimeInventoryBuilder.build(
-            machine: .init(state: .running, operatingSystem: "macos", architecture: "arm64", runtimeVersion: "recording-rollout-v1", services: []),
+            machine: .init(state: .running, operatingSystem: "macos", architecture: "arm64", runtimeVersion: "recording-rollout-v1", services: services),
             containers: containers, images: [], networks: [], volumes: []))
     }
 

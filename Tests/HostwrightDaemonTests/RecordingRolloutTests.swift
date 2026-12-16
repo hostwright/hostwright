@@ -151,6 +151,8 @@ extension TestRuntimeFlavorTests {
         let result = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
             requireLiveSession: {})
         XCTAssertEqual(result.status, .succeeded)
+        let reservations = try store.schedulerAdmissions.activeReservations()
+        XCTAssertEqual(reservations.map(\.status), [.committed])
         let binding = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: store).current(project: project)?.binding)
         let placement = try XCTUnwrap(placements.replicas.first { $0.nodeUUID == worker })
         let target = try ClusterDependencyTarget(projectUUID: project, nodeUUID: worker,
@@ -269,6 +271,7 @@ extension TestRuntimeFlavorTests {
         XCTAssertEqual(retry.status, .alreadySucceeded)
         let final = try await reopened.environment.runtimeAdapterForProvider(.appleContainerization).inventory()
         XCTAssertTrue(final.containers.isEmpty)
+        XCTAssertTrue(try store.schedulerAdmissions.activeReservations().isEmpty)
     }
 }
 #endif

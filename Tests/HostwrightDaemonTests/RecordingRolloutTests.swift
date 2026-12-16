@@ -186,9 +186,25 @@ extension TestRuntimeFlavorTests {
         let authorization = try ClusterWorkerRolloutPreparation.Authorization(wave: wave, dispatch: dispatch)
         let prepared = try await ClusterWorkerRollingUpdatePlanning.prepare(preparedRequest, authorization: authorization,
             authority: authority, store: store, runtime: node.environment.runtimeAdapterForProvider, requireLiveSession: {})
-        let stop = try await ClusterWorkerRolloutNativeExecution(store: store, environment: node.environment)
-            .stop(authorization, authority: authority, requireLiveSession: {})
+        let runtime = try node.environment.runtimeAdapterForProvider(.appleContainerization)
+        let execution = ClusterWorkerRolloutNativeExecution(store: store, environment: node.environment)
+        async let stopping = execution.stop(authorization, authority: authority, requireLiveSession: {})
+        let deadline = ContinuousClock.now + .seconds(6)
+        var observedStop: ContinuousClock.Instant?
+        while ContinuousClock.now < deadline {
+            let snapshot = try await runtime.inventory()
+            if snapshot.containers.contains(where: {
+                $0.runtimeID == prepared.nativePredecessorUUID.uuidString.lowercased() && $0.lifecycle == .stopped
+            }) {
+                observedStop = .now
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        let stop = try await stopping
         XCTAssertEqual(stop, .stopped)
+        let observed = try XCTUnwrap(observedStop)
+        XCTAssertGreaterThanOrEqual(observed.duration(to: .now), .seconds(1))
         let reopened = try HostwrightTestRuntimeCommand.node(arguments: arguments)
         let recovered = DaemonWorkerLifecycleExecution(store: SQLiteStateStore(configuration: store.configuration), environment: reopened.environment)
         let resume = try ClusterWorkerRollingUpdateExecuteRequest(authorization, intent: .resumeOpened)

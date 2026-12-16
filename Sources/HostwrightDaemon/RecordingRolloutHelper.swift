@@ -196,8 +196,12 @@ actor RecordingRolloutHelper: ContainerizationHelperBackend {
     func startExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) throws -> MutationResult {
         try change(request.resourceIdentifier, context: context, target: .running, exact: request)
     }
-    func stopExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) throws -> MutationResult {
-        try change(request.resourceIdentifier, context: context, target: .stopped, exact: request)
+    func stopExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) async throws -> MutationResult {
+        let result = try change(request.resourceIdentifier, context: context, target: .stopped, exact: request)
+        // Model shutdown latency in the recording worker. Suspend after persisting the stop
+        // so a concurrent cluster status request can inspect the predecessor before replacement.
+        try await Task.sleep(for: .seconds(4))
+        return result
     }
     func deleteExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) throws -> MutationResult {
         try change(request.resourceIdentifier, context: context, target: .missing, exact: request)

@@ -122,7 +122,7 @@ public struct OperationGroupRepository: Sendable {
         }
     }
 
-    public func finishExactLease(
+    func finishLeaseTransaction(
         groupID: String,
         expectedFencingToken: String,
         expectedLockOwner: String,
@@ -132,7 +132,8 @@ public struct OperationGroupRepository: Sendable {
         manualRecoveryHintRedacted: String,
         updatedAt: String,
         metadataJSONRedacted: String,
-        clusterAssignmentNode: UUID? = nil
+        clusterAssignmentNode: UUID? = nil,
+        beforeCommit: (SQLiteConnection) throws -> Void
     ) throws {
         guard status != .active,
               HostwrightResourceUUID.isValid(expectedFencingToken),
@@ -146,12 +147,8 @@ public struct OperationGroupRepository: Sendable {
                 "Exact operation-group finish requires a terminal state, fence, finite lease, checkpoint, and metadata object."
             )
         }
-        let owner = RuntimeRedactionPolicy.default.redact(
-            expectedLockOwner
-        )
-        let hint = RuntimeRedactionPolicy.default.redact(
-            manualRecoveryHintRedacted
-        )
+        let owner = RuntimeRedactionPolicy.default.redact(expectedLockOwner)
+        let hint = RuntimeRedactionPolicy.default.redact(manualRecoveryHintRedacted)
         let metadata = try StateJSON.redactedJSON(metadataJSONRedacted)
         try store.withValidatedConnection { connection in
             try connection.transaction {
@@ -219,6 +216,7 @@ public struct OperationGroupRepository: Sendable {
                         groupID: groupID, node: clusterAssignmentNode, updatedAt: updatedAt, on: connection
                     )
                 }
+                try beforeCommit(connection)
             }
         }
     }

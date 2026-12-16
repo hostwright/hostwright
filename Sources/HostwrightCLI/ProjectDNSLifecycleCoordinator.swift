@@ -1177,9 +1177,8 @@ enum ProjectDNSLifecycleCoordinator {
             replacing: version(deleting),
             authority: authority
         )
-        _ = try store.projectDNS.removeDeleted(
-            id: deleted.id,
-            expected: version(deleted)
+        try store.operationGroups.finishCompensatedDNSCreate(
+            group: group, deleted: deleted, updatedAt: hostwrightTimestamp()
         )
     }
 
@@ -2490,6 +2489,13 @@ enum ProjectDNSLifecycleCoordinator {
             history.append((group, intent))
         }
 
+        if let latest = history.last, latest.intent.action == "create",
+           latest.group.status == .failed, latest.group.checkpoint == "create-compensated" {
+            // Creation, deleting and released consumed three consecutive generations.
+            let (next, overflow) = latest.intent.stateGeneration.addingReportingOverflow(3)
+            guard !overflow, next >= 4 else { throw conflict("Invalid compensated DNS generation.") }
+            return next
+        }
         guard let latest = history.last,
               latest.group.status == .succeeded,
               latest.group.checkpoint == "state-committed",
@@ -2497,22 +2503,13 @@ enum ProjectDNSLifecycleCoordinator {
               let priorStateGeneration =
                 latest.intent.priorStateGeneration,
               let priorFence = latest.intent.priorFence,
-              priorStateGeneration >= 1,
+              priorStateGeneration >= 1, latest.intent.stateGeneration >= 2,
               HostwrightResourceUUID.isValid(priorFence),
-              priorStateGeneration + 1 ==
-                latest.intent.stateGeneration else {
-            throw conflict(
-                "Missing project DNS state is not backed by one exact committed deletion."
-            )
+              priorStateGeneration == latest.intent.stateGeneration - 1 else {
+            throw conflict("Missing project DNS state is not backed by one exact committed deletion.")
         }
-        let (nextGeneration, overflow) =
-            latest.intent.stateGeneration
-                .addingReportingOverflow(2)
-        guard !overflow else {
-            throw conflict(
-                "Project DNS generation cannot advance safely."
-            )
-        }
+        let (nextGeneration, overflow) = latest.intent.stateGeneration.addingReportingOverflow(2)
+        guard !overflow else { throw conflict("Project DNS generation cannot advance safely.") }
         return nextGeneration
     }
 

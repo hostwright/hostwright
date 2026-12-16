@@ -523,10 +523,7 @@ public struct ProjectDNSStateRepository: Sendable {
               rows[0][2] == OperationGroupStatus.active.rawValue,
               rows[0][3] == "intent-persisted",
               rows[0][4] == record.fencingToken,
-              rows[1][1] == "delete",
-              rows[1][2] ==
-                OperationGroupStatus.succeeded.rawValue,
-              rows[1][3] == "state-committed",
+              rows[1][4] != record.fencingToken,
               let currentJSON = rows[0][5],
               let priorJSON = rows[1][5],
               let current = try? decodeRecreateIntent(
@@ -548,20 +545,23 @@ public struct ProjectDNSStateRepository: Sendable {
               current.desiredSHA256 ==
                 record.desiredSHA256,
               prior.schemaVersion == 1,
-              prior.action == "delete",
+              prior.action == rows[1][1],
               prior.projectUUID == record.projectUUID,
               prior.dnsUUID == record.id,
               prior.providerID == record.providerID,
-              prior.providerGeneration ==
-                Int(record.providerGeneration),
+              prior.providerGeneration == Int(record.providerGeneration), record.generation >= 4 else {
+            throw StateStoreError.invalidRecord("Project DNS recreate requires matching operation history.")
+        }
+        if prior.action == "create", rows[1][2] == OperationGroupStatus.failed.rawValue,
+           rows[1][3] == "create-compensated", prior.stateGeneration == record.generation - 3,
+           prior.priorStateGeneration == nil, prior.priorFence == nil { return }
+        guard prior.action == "delete", rows[1][2] == OperationGroupStatus.succeeded.rawValue,
+              rows[1][3] == "state-committed",
               let priorStateGeneration =
                 prior.priorStateGeneration,
               let priorFence = prior.priorFence,
-              record.generation >= 4,
-              prior.stateGeneration ==
-                record.generation - 2,
-              priorStateGeneration ==
-                record.generation - 3 else {
+              prior.stateGeneration == record.generation - 2,
+              priorStateGeneration == record.generation - 3 else {
             throw StateStoreError.invalidRecord(
                 "Project DNS recreate requires the exact active successor of one committed delete."
             )

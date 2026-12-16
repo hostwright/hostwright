@@ -316,6 +316,25 @@ final class ProjectDNSStateRepositoryTests: XCTestCase {
         }
     }
 
+    func testCompensationRequiresReleasedDNSRowAndRollsBackLeaseOnMismatch() throws {
+        try withStore { store in
+            try seedProject(store)
+            let create = try projectDNSOperationGroup(store, suffix: "41", action: "create", stateGeneration: 1)
+            let group = try XCTUnwrap(try store.operationGroups.load(id: create.id))
+            let creating = record(generation: 1, fence: create.fence, operationGroupID: create.id)
+            try store.projectDNS.save(creating, authority: authority(create))
+            let released = record(
+                generation: 3, fence: create.fence, lifecycle: .deleted, finalizer: .released,
+                observedSHA256: digest("e"), operationGroupID: create.id
+            )
+            XCTAssertThrowsError(try store.operationGroups.finishCompensatedDNSCreate(
+                group: group, deleted: released, updatedAt: group.updatedAt
+            ))
+            XCTAssertEqual(try store.operationGroups.load(id: create.id), group)
+            XCTAssertEqual(try store.projectDNS.load(id: dnsID), creating)
+        }
+    }
+
     func testCommittedDeletePermitsExactMonotonicRecreate()
         throws
     {

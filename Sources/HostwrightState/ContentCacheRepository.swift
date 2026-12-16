@@ -1241,13 +1241,11 @@ public struct ContentCacheRepository: Sendable {
     }
 
     private static func validateProviderScope(_ value: String) throws {
-        let allowed = CharacterSet(
-            charactersIn:
-                "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:/-"
-        )
-        guard (1...256).contains(value.utf8.count),
-              value.unicodeScalars.allSatisfy(allowed.contains),
-              value.first?.isLetter == true || value.first?.isNumber == true else {
+        let alphanumeric = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        let allowed = (alphanumeric + "._:/-").utf8
+        let bytes = value.utf8
+        guard bytes.count <= 256, let first = bytes.first, alphanumeric.utf8.contains(first),
+              bytes.dropFirst().allSatisfy({ allowed.contains($0) }) else {
             throw StateStoreError.invalidRecord(
                 "Provider scope must be a bounded explicit identifier."
             )

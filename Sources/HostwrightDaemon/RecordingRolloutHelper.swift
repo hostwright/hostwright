@@ -104,8 +104,12 @@ actor RecordingRolloutHelper: ContainerizationHelperBackend {
                 initConfiguration: .init(executable: "recording-rollout-v1", arguments: [], environment: []),
                 ports: [], mounts: [], networks: [], services: [])
         }
+        // A missing ledger also reads as empty. Only verified replicas establish a live recorder.
+        let services = containers.isEmpty ? [] : [
+            RuntimeInventoryService(identifier: "recording-rollout", state: .running, required: true)
+        ]
         return try .init(inventory: RuntimeInventoryBuilder.build(
-            machine: .init(state: .running, operatingSystem: "macos", architecture: "arm64", runtimeVersion: "recording-rollout-v1", services: []),
+            machine: .init(state: .running, operatingSystem: "macos", architecture: "arm64", runtimeVersion: "recording-rollout-v1", services: services),
             containers: containers, images: [], networks: [], volumes: []))
     }
 
@@ -196,8 +200,12 @@ actor RecordingRolloutHelper: ContainerizationHelperBackend {
     func startExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) throws -> MutationResult {
         try change(request.resourceIdentifier, context: context, target: .running, exact: request)
     }
-    func stopExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) throws -> MutationResult {
-        try change(request.resourceIdentifier, context: context, target: .stopped, exact: request)
+    func stopExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) async throws -> MutationResult {
+        let result = try change(request.resourceIdentifier, context: context, target: .stopped, exact: request)
+        // Model shutdown latency in the recording worker. Suspend after persisting the stop
+        // so a concurrent cluster status request can inspect the predecessor before replacement.
+        try await Task.sleep(for: .seconds(4))
+        return result
     }
     func deleteExact(_ request: ContainerizationHelperInstancePayload, context: RuntimeMutationContext) throws -> MutationResult {
         try change(request.resourceIdentifier, context: context, target: .missing, exact: request)

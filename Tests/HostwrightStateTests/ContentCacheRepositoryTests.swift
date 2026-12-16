@@ -405,6 +405,18 @@ final class ContentCacheRepositoryTests: XCTestCase {
         )
     }
 
+    func testProviderScopeRequiresBoundedASCIIWithAlphanumericPrefix() throws {
+        let store = try makeStore()
+        defer { removeStore(store) }
+        let maximum = String(repeating: "a", count: 256)
+        for scope in ["oci-referrer-cache", "apple-container-cli", "0", "X9._:/-z", maximum] {
+            XCTAssertNoThrow(try store.contentCache.listContent(providerScope: scope), scope)
+        }
+        for scope in ["", maximum + "a", ".x", "_x", ":x", "/x", "-x", "a b", "a@b", "aé", "a\n", "a\0"] {
+            XCTAssertThrowsError(try store.contentCache.listContent(providerScope: scope), scope)
+        }
+    }
+
     func testRejectsInvalidBoundaryInputs() throws {
         let store = try makeStore()
         defer { removeStore(store) }

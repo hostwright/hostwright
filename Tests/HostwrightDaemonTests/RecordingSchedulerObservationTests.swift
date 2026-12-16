@@ -19,7 +19,7 @@ final class RecordingSchedulerObservationTests: XCTestCase {
         let capability = try await runtime.capabilitySnapshot()
         let identity = RuntimeServiceIdentity(projectName: binding.projectName, serviceName: binding.serviceName)
         let desired = DesiredRuntimeService(identity: identity, image: "local/api@sha256:" + String(repeating: "a", count: 64))
-        func execute(_ kind: PlannedRuntimeActionKind, fence: String) async throws {
+        func execute(_ kind: PlannedRuntimeActionKind, fence: String, witness: RuntimeStopWitness? = nil) async throws {
             let context = RuntimeMutationContext(
                 providerID: .appleContainerCLI, capabilitySHA256: capability.canonicalSHA256,
                 operationID: UUID().uuidString.lowercased(), resourceUUID: binding.resourceUUID,
@@ -28,7 +28,7 @@ final class RecordingSchedulerObservationTests: XCTestCase {
             )
             _ = try await runtime.execute(.init(
                 kind: kind, identity: identity, resourceIdentifier: binding.resourceIdentifier,
-                isDestructive: kind == .stop || kind == .remove, summary: kind.rawValue, desiredService: desired
+                isDestructive: kind == .stop || kind == .remove, stopWitness: witness, summary: kind.rawValue, desiredService: desired
             ), confirmation: .init(confirmed: true, reason: "rehearsal", context: context))
         }
         func reconcile(_ inventory: RuntimeInventory, start: Bool = false, stop: RecordedSchedulerStop? = nil) throws {
@@ -48,8 +48,15 @@ final class RecordingSchedulerObservationTests: XCTestCase {
 
         let fence = UUID().uuidString.lowercased()
         let stop = RecordedSchedulerStop(before: running, fence: fence)
-        try await execute(.stop, fence: fence)
+        let instance = try XCTUnwrap(running.containers.first?.runtimeID)
+        let witness = RuntimeStopWitness(runtimeInstanceID: instance, sourceFencingToken: binding.fencingToken)
+        try await execute(.stop, fence: fence, witness: witness)
         let stopped = try await runtime.inventory()
+        try LifecycleSchedulerSession.reconcile(
+            store: fixture.store, projectUUID: binding.projectUUID, providerID: .appleContainerCLI,
+            inventory: stopped, resourceUUID: UUID().uuidString.lowercased(), recordedStop: stop
+        )
+        XCTAssertEqual(try repository.activeReservations().count, 1)
         try reconcile(stopped)
         try reconcile(stopped, stop: .init(before: running, fence: binding.fencingToken))
         try reconcile(stopped, stop: .init(before: stopped, fence: fence))

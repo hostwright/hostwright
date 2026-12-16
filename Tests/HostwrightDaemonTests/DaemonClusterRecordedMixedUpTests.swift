@@ -550,6 +550,10 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 }
                 XCTAssertEqual(try phase(retainedID), "installed")
                 XCTAssertEqual(try phase(departedID), "installed")
+                func activeResources() throws -> [String] {
+                    try workerStore.schedulerAdmissions.activeReservations().compactMap { $0.runtimeOwnership?.resourceUUID }.sorted()
+                }
+                XCTAssertEqual(try activeResources(), [retainedID, departedID].sorted())
                 let activated = try XCTUnwrap(journal.assignments[fixture.workerID])
                 let scan = ScaleDownSecretScan(value: secretValue)
                 let observed = try await worker.runtime.observe(desiredState: .init(projectName: "mixed-recording", services: []))
@@ -591,6 +595,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 XCTAssertEqual(after.containers, [retained])
                 XCTAssertEqual(try phase(retainedID), "installed")
                 XCTAssertEqual(try phase(departedID), "revoked")
+                XCTAssertEqual(try activeResources(), [retainedID])
                 if let items {
                     try items.requireRetainedValue(secretValue)
                     try items.requireDepartedAbsent()
@@ -607,6 +612,7 @@ final class DaemonClusterRecordedMixedUpTests: XCTestCase {
                 let cleaned = try await worker.runtime.inventory()
                 XCTAssertTrue(cleaned.containers.isEmpty)
                 XCTAssertEqual(try phase(retainedID), "revoked")
+                XCTAssertTrue(try activeResources().isEmpty)
                 try items?.requireBothAbsent()
                 try scan.checkStores([controlStore, workerStore])
                 return

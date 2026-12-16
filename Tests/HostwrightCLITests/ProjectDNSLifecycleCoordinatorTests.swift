@@ -239,6 +239,35 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
         XCTAssertEqual(conflictAudit.kinds, [])
     }
 
+    func testCompensatedCreateRetriesWithFreshFenceAfterLostObservation() async throws {
+        let fixture = try makeDNSFixture()
+        defer { fixture.cleanup() }
+        // Plan and initial discovery succeed. Lose the first post-start observation.
+        await fixture.runtime.failInventory(afterSuccessfulCalls: 2)
+        func reconcile() async throws -> ProjectDNSLifecycleReconciliationResult {
+            try await ProjectDNSLifecycleCoordinator.reconcile(
+                preparation: fixture.preparation,
+                planSHA256: dnsTestDigest("d"),
+                store: fixture.store,
+                helper: fixture.helper,
+                runtime: fixture.runtime
+            )
+        }
+        await XCTAssertThrowsErrorAsync { _ = try await reconcile() }
+        let removed = await fixture.runtime.currentContainer()
+        XCTAssertNil(removed)
+        XCTAssertTrue(try fixture.store.projectDNS.list().isEmpty)
+        let first = try XCTUnwrap(try fixture.store.operationGroups.loadAll().last)
+        XCTAssertEqual(first.status, .failed)
+        XCTAssertEqual(first.checkpoint, "create-compensated")
+        let retry = try await reconcile()
+        XCTAssertEqual(retry.newlyCreatedDNSUUIDs.count, 1)
+        let available = try XCTUnwrap(try fixture.store.projectDNS.list().first)
+        XCTAssertEqual(available.lifecycleState, .available)
+        XCTAssertGreaterThan(available.generation, 3)
+        XCTAssertNotEqual(available.fencingToken, first.fencingToken)
+    }
+
     func testInterruptedAbsentCreateResumesFromPersistedIntent()
         async throws
     {

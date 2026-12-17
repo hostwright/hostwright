@@ -400,6 +400,57 @@ final class ClusterWorkerOfflineRestartTests: XCTestCase {
         }
     }
 
+    func testDrainStopsLastReplicaWithoutGrantingReadinessAuthorityOnDestination() throws {
+        try withFixture { fixture in
+            let offline = try OfflineRestartFixture(fixture: fixture, manifest: """
+            version: 3
+            project: demo
+            services:
+              api:
+                image: local/demo:latest
+                restart: {policy: on-failure}
+                resources:
+                  requests: {cpus: 1, memory: 512MiB}
+                  limits: {cpus: 1, memory: 512MiB}
+            """)
+            XCTAssertTrue(try fixture.wait { try await offline.reconcile() })
+            let journal = ClusterWorkerAssignmentJournal(store: fixture.store)
+            let prior = try XCTUnwrap(journal.current(project: offline.project))
+            let replacement = ClusterPlacementMap(projectUUID: offline.project, replicas: [
+                ClusterReplicaPlacement(serviceName: "api", replicaIndex: 0, nodeUUID: prior.controlNodeUUID, epoch: 2)
+            ])
+            let inputs = try ClusterAssignmentRecoveryInputs(
+                canonicalManifest: prior.inputs.canonicalManifest,
+                canonicalPlacementMapJSON: String(decoding: try ControlPlaneCanonicalJSON.encode(replacement), as: UTF8.self)
+            )
+            let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: offline.project, generation: 2,
+                                                   fencingToken: UUID(), inputs: inputs)
+            let operation = UUID()
+            let worker = ClusterWorkerSupersededStop(store: fixture.store, environment: offline.environment)
+            let plan = try fixture.wait {
+                try await worker.preview(offer, operation: operation, predecessor: prior.binding,
+                                         previousOperation: prior.clusterOperationUUID, timeoutSeconds: 30, authority: offline.authority)
+            }
+            XCTAssertEqual(plan.nodes.map(\.resourceUUID), [offline.exactOwner.resourceUUID])
+            for expected in [LifecycleSagaExecutionStatus.succeeded, .alreadySucceeded] {
+                let result = try fixture.wait {
+                    let reopened = ClusterWorkerSupersededStop(
+                        store: SQLiteStateStore(configuration: fixture.store.configuration), environment: offline.environment
+                    )
+                    return try await reopened.execute(offer, operation: operation, predecessor: prior.binding,
+                        previousOperation: prior.clusterOperationUUID, timeoutSeconds: 30, confirmation: plan.planSHA256,
+                        authority: offline.authority, requireLiveSession: {})
+                }
+                XCTAssertEqual(result.status, expected)
+            }
+            XCTAssertEqual(try fixture.wait { await offline.helper.stops().count }, 1)
+            let current = try XCTUnwrap(journal.current(project: offline.project))
+            XCTAssertThrowsError(try ClusterDependencyFactScope(assignment: current, targets: [])) {
+                XCTAssertEqual($0 as? ClusterDependencyFactError, .unauthorizedSource)
+            }
+        }
+    }
+
     func testReconnectStopReusesExactReceiptWhenTheHelperReplyWasLost() throws {
         try withFixture { fixture in
             let offline = try OfflineRestartFixture(fixture: fixture, loseStopReply: true)
@@ -796,7 +847,7 @@ private struct OfflineRestartFixture: Sendable {
     let environment: CLIEnvironment
 
     init(
-        fixture: LifecycleLiveDriverFixture, startReply: OfflineRestartHelper.StartReply = .received,
+        fixture: LifecycleLiveDriverFixture, manifest: String? = nil, startReply: OfflineRestartHelper.StartReply = .received,
         withRemoteDependency: Bool = false, steadyExited: Bool = false, loseStopReply: Bool = false, foreignOwnershipMatches: Bool = false,
         steadyServicePort: Bool = false, scaleDownReplicas: Bool = false, afterStart: @escaping @Sendable () -> Void = {}
     ) throws {
@@ -835,7 +886,7 @@ private struct OfflineRestartFixture: Sendable {
             clusterUUID: cluster, nodeUUID: node, controlNodeUUID: control, caSHA256: fingerprint,
             certificateGeneration: 1, membershipEpoch: 1, controlRelease: HostwrightIdentity.version, expiresAt: expiry
         )
-        var source = Self.manifest
+        var source = manifest ?? Self.manifest
         if scaleDownReplicas {
             source += "\n    replicas: 2\n    secretEnv: {TOKEN: 'keychain://fixture/scale-down'}\n"
         }

@@ -43,6 +43,39 @@ final class DaemonClusterMeasuredRosterTests: XCTestCase {
         )
     }
 
+    func testMeasuredTransportReleasesWorkerRelayBeforeReturningOrRethrowing() async throws {
+        enum Probe: Error { case stop }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("hw-relay-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let control = SQLiteStateStore(path: root.appendingPathComponent("control.sqlite").path)
+        let worker = SQLiteStateStore(path: root.appendingPathComponent("worker.sqlite").path)
+        try control.migrate()
+        try worker.migrate()
+        let fixture = try MeasuredWorkerLink(controlStore: control)
+        for shouldThrow in [false, true] {
+            let releases = Mutex(0)
+            do {
+                try await fixture.withTransport(workerStore: worker, registerWorkerRelay: { _, _, requireLive in
+                    try requireLive()
+                    return {
+                        // Model a slow relay unregister that outlives native port release.
+                        Thread.sleep(forTimeInterval: 0.1)
+                        releases.withLock { $0 += 1 }
+                    }
+                }) { session, timeout, _, _ in
+                    _ = try await session.readCompatibleCapacity(timeout: timeout)
+                    XCTAssertEqual(releases.withLock { $0 }, 0)
+                    if shouldThrow { throw Probe.stop }
+                }
+                XCTAssertFalse(shouldThrow)
+            } catch Probe.stop {
+                XCTAssertTrue(shouldThrow)
+            }
+            XCTAssertEqual(releases.withLock { $0 }, 1)
+        }
+    }
+
     func testAuthenticatedWorkerMeasurementReachesAuthorizedShowAndList() async throws {
         let requestedRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("hw-502-\(UUID().uuidString.prefix(8))", isDirectory: true)
@@ -1371,6 +1404,7 @@ struct MeasuredWorkerLink: Sendable {
         let sampler = ClusterControlCapacitySampler(store: workerStore)
         let epoch = ClusterMembershipEpoch(try XCTUnwrap(UInt64(exactly: authority.membershipEpoch)))
         let (listener, port) = try await ClusterQUICListener.listenLoopbackForTests(adapter: worker)
+        var workerTask: Task<Void, Error>?
         let result: Result
         do {
             async let accepted = withQUICTimeout(timeout) {
@@ -1429,15 +1463,18 @@ struct MeasuredWorkerLink: Sendable {
                     }
                 )
             }
+            workerTask = serving
             defer { serving.cancel() }
             let session = try await ClusterEnrolledHeartbeat.establishControl(
                 on: link, controlIdentity: control.localIdentity, membershipEpoch: epoch, timeout: timeout
             )
             result = try await body(session, timeout, link, serving)
         } catch {
+            _ = await workerTask?.result
             await listener.shutdown()
             throw error
         }
+        _ = await workerTask?.result
         await listener.shutdown()
         return result
     }

@@ -40,6 +40,25 @@ OPTIONAL_FAST_XCTEST = {
 }
 
 
+# These cases need an isolated host, a parent test process, or two interfaces.
+# Only reuse their explicit prerequisite skips alongside passing portable coverage.
+CONDITIONAL_FAST_XCTEST = {
+    'HostwrightCLITests.ClusterWorkerSecretStagingTests/testConfirmedWorkerSecretDeliveryInIsolatedKeychain': (
+        'Run only in an isolated worker session with a disposable file Keychain.',
+        'testConfirmedWorkerSecretDeliveryActivatesAndRevokesExactGeneration',
+    ),
+    'HostwrightDaemonTests.HostwrightDaemonControlServiceTests/testProtectedNodeAddTerminalChild': (
+        'Launched by the native terminal delivery test.',
+        'testNodeAddDeliversOnePrivateInvitationThroughAnAuthenticatedTerminal',
+    ),
+    'HostwrightNetworkHelperTests.NetworkHelperSocketHandoffTests/'
+    'testHostAccessSamePortOnTwoProjectGatewaysTransfersBothAcceptedSockets': (
+        'Two active non-loopback IPv4 addresses are required.',
+        'testConnectedTCPIsTransferredAcrossPrivateUnixSocketWithIndependentOwnership',
+    ),
+}
+
+
 def require(condition, message):
     if not condition:
         raise ValueError(message)
@@ -132,7 +151,15 @@ def completed_suites(contents):
     fast_text = text[:progress[0].start()]
     fast = xctest(fast_text)
     skipped = {case for case, outcome in fast.items() if outcome == 'skipped'}
-    require(skipped <= OPTIONAL_FAST_XCTEST, 'unexpected fast XCTest skip')
+    for case in sorted(skipped - OPTIONAL_FAST_XCTEST):
+        require(case in CONDITIONAL_FAST_XCTEST, f'unexpected fast XCTest skip: {case}')
+        reason, companion = CONDITIONAL_FAST_XCTEST[case]
+        suite, method = case.split('/')
+        prefix = f': -[{suite} {method}] : Test skipped - '
+        diagnostics = [line.split(prefix, 1)[1] for line in fast_text.splitlines() if prefix in line]
+        require(diagnostics == [reason], f'unverified fast XCTest skip reason: {case}')
+        require(fast.get(f'{suite}/{companion}') == 'passed',
+                f'missing passing companion for skipped XCTest: {case}')
     require(SWIFT.findall(fast_text) == [(str(len(swift)), 'passed')],
             'fast Swift Testing log and XML disagree')
     sentinels = xctest(text[progress[-1].end():])

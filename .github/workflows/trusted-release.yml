@@ -266,7 +266,11 @@ jobs:
           test ! -L "$archive"
           test "$(find "$download" -mindepth 1 -maxdepth 1 | wc -l | tr -d ' ')" = 1
           assets="$RUNNER_TEMP/runtime-assets-$RELEASE_COMMIT-$RELEASE_RUNTIME_PROVENANCE_RUN-$attempt"
-          python3 scripts/release/materialize-runtime-assets.py \
+          materializer=scripts/release/materialize-runtime-assets.py
+          if [[ -f scripts/materialize_release_assets.py ]]; then
+            materializer=scripts/materialize_release_assets.py
+          fi
+          python3 "$materializer" \
             --archive "$archive" --output "$assets" --source-commit "$RELEASE_COMMIT" \
             --run-id "$RELEASE_RUNTIME_PROVENANCE_RUN" --attempt "$attempt"
           echo "archive=$archive" >> "$GITHUB_OUTPUT"

@@ -3,11 +3,16 @@ set -euo pipefail
 
 readonly qualification_filter='(DistributionIntegrationTests|DistributionDurableLifecycleTests|ReleaseQualificationRegistryTests|Phase07ContainerizationNetworkLiveTests|Phase07LANExposureLiveTests|LifecycleGate05LiveTests|Phase07LocalNetworkForwardingLiveTests|Phase07NetworkGate01LiveTests)/'
 readonly nightly_homebrew_filter='TrustedReleaseTests/testRenderedHomebrewFormulaPassesRealRubyAndHomebrewStyle$'
+# Use a fresh XCTest process for each loopback roster and worker removal case.
+# Keep the private terminal child and its invoking test together in pr-fast.
+readonly worker_removal_filter='HostwrightDaemonControlServiceTests/(testProtectedNodeJoinThroughWorkerAndControlDaemons|'\
+'testRemovingConnectedWorkerFencesLiveStreamAndRejectsReconnect|testRevokedWorkerAcceptsCleanupWithoutAnOrdinaryConnection|'\
+'testReachableRevokedWorkerAutomaticallyStopsOnlyItsOwnedWorkload)$'
 readonly pr_parallel_xctest_filter='(LifecycleLiveDriverTests|TrustedReleaseTests|'\
 'ReleaseQualificationCLITests|MutationCheckpointQualificationScriptTests|DaemonLocalLifecycleAuthorityTests|'\
 'NetworkHelperIngressBrokerTests|HostwrightDaemonCoreTests|PersistentControlStreamIntegrationTests|'\
 'SecureSubprocessTests|SchedulerAdmissionRepositoryTests|HostwrightCLITests|PluginControlOperationsTests|'\
-'LifecycleSchedulerSDKFenceTests|LocalSchedulerDaemonLifecycleTests)/'
+'LifecycleSchedulerSDKFenceTests|LocalSchedulerDaemonLifecycleTests|DaemonClusterMeasuredRosterTests)/|'"$worker_removal_filter"
 readonly durable_lifecycle_sentinel_filter='DistributionDurableLifecycleTests/(testLegacyRollbackPostRestoreCancellationAndInterruptionRecoverCurrentGeneration|testPackageLifecycleUsesExistingRepairUpgradeRollbackAndDowngradeRules|testInterruptedUpgradeRecoversThenUpgradeAndVerifiedRollbackRestoreBinaryAndState|testRequiredOperationRejectsLockedStateMismatchWithoutMutation|testRemoveDataRequiresCurrentPlanAndInterruptedRemovalRestoresPayloadAndState|testManagedServiceSymlinkExecutableIsRejectedBeforeLifecycleMutation)$'
 
 usage() {
@@ -43,6 +48,7 @@ run_cheap_checks() {
   python3 scripts/release/test-homebrew-cask.py
   python3 scripts/release/test-staged-release.py
   python3 scripts/test-reuse-ci-regressions.py
+  python3 scripts/test-materialize-release-assets.py
   python3 scripts/release/test-validate-run.py
   python3 scripts/release/test-assemble-qualification.py
   python3 scripts/release/test-swift-test-results.py

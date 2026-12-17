@@ -28,6 +28,9 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         let scope = try Self.requireScope(plan, assignment: assignment)
         let journal = ClusterWorkerAssignmentJournal(store: store)
         if let stop = scope.supersededStop {
+            guard plan.command == .stop, scope.down == nil, scope.remoteGates.isEmpty else {
+                throw ClusterAssignmentStateError.invalidBinding
+            }
             let prior = try journal.predecessorForSupersededStop(successor: assignment, authority: session)
             guard stop.assignmentUUID == assignment.binding.assignmentUUID,
                   stop.predecessor == prior.binding.assignmentUUID, stop.predecessorOperation == prior.clusterOperationUUID,
@@ -38,6 +41,11 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
                     throw ClusterAssignmentStateError.invalidBinding
                 }
             }
+            // The last replica can move off this worker. Its predecessor authorizes the stop,
+            // but the replacement placement grants no readiness authority to the departing worker.
+            factScope = nil
+        } else {
+            factScope = try ClusterDependencyFactScope(assignment: assignment, targets: Set(scope.remoteGates.map(\.required)))
         }
         if let downWave {
             guard let down = scope.down, down.assignmentUUID == binding.assignmentUUID,
@@ -60,7 +68,6 @@ struct ClusterAssignedLifecycleAuthority: Sendable {
         }
         validateCurrent = { try journal.requireCurrent(assignment, authority: session) }
         facts = ClusterDependencyFactRepository(store: store)
-        factScope = try ClusterDependencyFactScope(assignment: assignment, targets: Set(scope.remoteGates.map(\.required)))
         controlEvidence = nil
     }
 

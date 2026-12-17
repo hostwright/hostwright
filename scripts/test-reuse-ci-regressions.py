@@ -9,7 +9,9 @@ import textwrap
 import unittest
 import zipfile
 
-from reuse_ci_regressions import REPO, WORKFLOW, completed_suites, exact_job, sentinel_identities, trusted_run
+from reuse_ci_regressions import (
+    CONDITIONAL_FAST_XCTEST, REPO, WORKFLOW, completed_suites, exact_job, sentinel_identities, trusted_run,
+)
 
 
 COMMIT = '1' * 40
@@ -136,6 +138,26 @@ class EvidenceTests(unittest.TestCase):
             'with 0 failures', 'with 1 test skipped and 0 failures')
         with self.assertRaisesRegex(ValueError, 'unexpected fast XCTest skip'):
             completed_suites(archive(log=skipped + PARALLEL + SENTINELS))
+
+    def test_conditional_skips_need_one_exact_diagnostic_and_passing_companion(self):
+        self.assertEqual(len(CONDITIONAL_FAST_XCTEST), 3)
+        for case, (reason, companion) in CONDITIONAL_FAST_XCTEST.items():
+            suite, method = case.split('/')
+            diagnostic = f"Tests.swift:25: -[{suite} {method}] : Test skipped - {reason}\n"
+            skipped = f"Test Case '-[{suite} {method}]' skipped (0.001 seconds).\n"
+            fast = FAST.replace('FastTests testGood', f'{suite} {companion}').replace(
+                'Executed 1 test, with 0 failures', 'Executed 2 tests, with 1 test skipped and 0 failures')
+            log = diagnostic + skipped + fast + PARALLEL + SENTINELS
+            with self.subTest(case=case):
+                self.assertEqual(completed_suites(archive(log=log))['fastXCTestSkipped'], 1)
+                for invalid in (
+                    log.replace(diagnostic, ''), diagnostic + log,
+                    log.replace(reason, 'Unexpected runtime failure.'),
+                    log.replace(f'{suite} {method}] :', f'{suite} testOther] :'),
+                    log.replace(companion, 'testOther'),
+                ):
+                    with self.assertRaisesRegex(ValueError, 'skip reason|passing companion'):
+                        completed_suites(archive(log=invalid))
 
     def test_passing_sibling_cannot_replace_a_selected_sentinel(self):
         method = SENTINEL_IDS[0].split('/')[1]

@@ -11,6 +11,7 @@ struct RecordingServiceMap: Sendable {
         let service: String
         let port: UInt16
         var localPort: UInt16? = nil
+        var destinationNodeUUID: UUID? = nil
         var destination: UInt16 { localPort ?? port }
     }
 
@@ -38,6 +39,8 @@ struct RecordingServiceMap: Sendable {
               let objects = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]],
               objects.allSatisfy({
                   Set($0.keys) == ["projectUUID", "service", "port"] ||
+                      (outbound && Set($0.keys) == ["projectUUID", "service", "port", "destinationNodeUUID"] &&
+                          !($0["destinationNodeUUID"] is NSNull)) ||
                       (!outbound && Set($0.keys) == ["projectUUID", "service", "port", "localPort"] &&
                           !($0["localPort"] is NSNull))
               }),

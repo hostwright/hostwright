@@ -801,6 +801,10 @@ python3 scripts/qualification/aws-mac-teardown.py \
 
 On Proof Day, after verifying the schedule and approving termination of that
 instance, add `--profile "$profile" --execute` to keep the watcher active.
+The watcher checks the profile's account at startup and again immediately
+before each termination or release request. If the account changes, the
+watcher stops. Restore the approved profile and check the host and instance
+state before restarting it.
 It terminates the instance by the hour-19 deadline and releases the empty
 host once EC2 reports it available at or after hour 24. Keep the separate
 termination and release alarms. After an AWS CLI timeout, the watcher reads

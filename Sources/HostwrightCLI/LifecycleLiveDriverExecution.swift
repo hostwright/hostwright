@@ -505,33 +505,15 @@ extension LifecycleLiveDriver {
                         )
                 }
             }
-            if compiled.plan.command == .remove, cluster == nil || recordedNetwork {
-                try cluster?.requireRecoveryAuthority?()
-                try cluster?.requireCurrent(store: store)
-                if let projectDNSHelper,
-                   let projectDNSRuntime {
-                    try hostwrightWaitForAsync {
-                        try await ProjectDNSLifecycleCoordinator
-                            .remove(
-                                preparation: preparation,
-                                planSHA256:
-                                    compiled.plan.planSHA256,
-                                store: store,
-                                helper: projectDNSHelper,
-                                runtime: projectDNSRuntime
-                            )
-                    }
-                }
+            if compiled.plan.command == .remove {
                 try hostwrightWaitForAsync {
-                    try await NetworkLifecycleCoordinator
-                        .removeNetworks(
-                            networkUUIDs: nil,
-                            preparation: preparation,
-                            planSHA256:
-                                compiled.plan.planSHA256,
-                            store: store,
-                            environment: environment
-                        )
+                    try await LifecycleProjectNetworkRemoval.finish(
+                        preparation: preparation, planSHA256: compiled.plan.planSHA256, store: store,
+                        environment: environment, helper: projectDNSHelper, runtime: projectDNSRuntime
+                    ) {
+                        try cluster?.requireRecoveryAuthority?()
+                        try cluster?.requireCurrent(store: store)
+                    }
                 }
             }
         } else if result.status == .compensated,

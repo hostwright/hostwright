@@ -281,6 +281,9 @@ confirmation covering Stop and Start of the current replicas. The command
 reports `stopping`, `starting`, or `completed`. If interrupted, rerun the
 reported confirmation and options to resume the same Restart.
 
+To remove stopped replicas, follow the [cluster removal runbook](cluster-operations.md#verify-cleanup-after-cluster-removal).
+Check the provider inventory separately for retained project DNS and network resources.
+
 ## Run a one-off container in the cluster
 
 From the control Mac, use a fresh project manifest or the manifest from a

@@ -467,6 +467,28 @@ requires the same roster authorization state and the same worker and
 revocation timestamp as the S12 removal receipt. The operator reviews the
 cause of each refusal against the transcript and recording.
 
+#### Interrupted DNS publication during teardown
+
+A worker gateway refresh can reach the network helper before the controller
+commits its DNS record. Keep the operation journal and helper state together.
+Replay the same confirmed command after checking the node outcomes. The
+controller checks which interrupted refresh owns the active helper generation.
+An exact replay keeps that fence. A withdrawal advances from the active
+generation even if the saved SQLite records already show the service absent.
+An unknown fence, a broken sequence of receipts or quarantined helper state
+requires investigation. Preserve the state for diagnosis and keep the
+teardown receipt incomplete.
+
+#### Reset after a recorded Down
+
+If a recording worker was revoked after Down, keep its original home,
+assignment journal and reset confirmation together. The stopped replica can
+carry the Down fence while the ownership record retains the Up fence. Reset
+accepts that difference only for an already stopped recording with the same
+owner and a verified successor Down containing the exact successful stop.
+A running replica or an unrelated fence still blocks cleanup. Preserve the
+receipts on failure. Do not edit the recording ledger to force a match.
+
 #### T3 worker gateway for S2 and S3
 
 In the dedicated VM, use the recording worker with a private IPv4 cluster
@@ -495,6 +517,13 @@ Use `stand-in-gateway.json` for the two control destinations.
   {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"db","port":8082}
 ]
 ```
+
+For a three-node relay rehearsal, add `destinationNodeUUID` to each outbound
+row for a service placed on another worker. Use that worker's enrolled UUID.
+Omitting the field pins the service to control. All replicas of a service
+must be on the pinned remote node. The source opens its stream to control,
+which relays it to the destination worker. Inbound rows reject this field.
+This test runtime exercise alone cannot establish physical S15 evidence.
 
 The gateway permits up to eight TCP ports for one project. It checks port
 availability at startup. A listener opens only after verified Up and a fresh
@@ -1207,6 +1236,22 @@ outcomes before it authorizes Down. If a reply was lost, replay the saved Up
 confirmation to recover it and then preview Down. Preserve available receipts
 when cleanup itself is interrupted.
 
+On each Mac using Apple `container`, add `--check-local-inventory` to
+`verify-cleanup` and run it as the account that operated the workload.
+After checking the receipts, the command checks all local containers
+(including stopped ones) and networks against the proof project UUIDs.
+A residual workload, DNS container or network fails verification. So does
+an unavailable inventory or a Hostwright resource with no usable project UUID.
+If all Hostwright labels are missing but the identifier exactly matches a
+generated v2 container or network ID, verification stops for investigation.
+A name alone never authorizes deletion. Check the original project and
+ownership records before taking action.
+Only the local scope, timestamps and zero match counts are added to the
+report. This check cannot attest another account, another Mac or a different
+runtime. Keep a separate [provider inventory check](cluster-operations.md#verify-cleanup-after-cluster-removal)
+for those contexts. Record manual cleanup separately and keep raw inventories
+outside the bundle.
+
 Use `rehearse --capture` to check partial captures, `seal --capture --bundle` to
 write the archive, and `verify --bundle` to recheck it on the control Mac. Pass
 the same tier, release, and topology inputs to each command. Sealing and
@@ -1254,6 +1299,8 @@ and record `tier`, `artifactSHA256`, `sourceCommit`, `proofManifestSHA256`,
 also include the approved `recordingWorkerDaemonSHA256` carried by both bundles.
 Record every attempt
 in the `attempts` array in order, including failed or interrupted attempts.
+A failed or incomplete attempt invalidates earlier pairs for readiness.
+Keep the full log and verify two consecutive passes after the last interruption or failure.
 Each entry has a sequential `attempt` starting at 1, Unix
 `startedAtMilliseconds` and `finishedAtMilliseconds`, `outcome` of
 `passed`, `failed`, or `incomplete`, and the sealed `bundleSHA256`

@@ -3,7 +3,7 @@ import HostwrightCore
 import HostwrightManifest
 import HostwrightNetworking
 import HostwrightReconciler
-import HostwrightRuntime
+@testable import HostwrightRuntime
 import HostwrightState
 import XCTest
 @testable import HostwrightCLI
@@ -489,6 +489,125 @@ final class NetworkLifecycleCoordinatorTests: XCTestCase {
         XCTAssertEqual(group.checkpoint, "ownership-quarantined")
     }
 
+    func testProjectRemovalRechecksAuthorityBetweenNetworksAndResumesOnlyRemainingResource() async throws {
+        let fixture = try makeFixture(networkNames: ["backend", "frontend"])
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        let project = fixture.preparation.projectResourceUUID
+        _ = try await NetworkLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: digest("d"), store: store, environment: fixture.environment
+        )
+        await fixture.runtime.clearAudit()
+        XCTAssertTrue(try LifecycleProjectNetworkRemoval.pending(projectUUID: project, store: store))
+        XCTAssertFalse(try LifecycleProjectNetworkRemoval.pending(projectUUID: UUID().uuidString.lowercased(), store: store))
+
+        func finish(authorize: @escaping @Sendable () throws -> Void) async throws {
+            try await LifecycleProjectNetworkRemoval.finish(
+                preparation: fixture.preparation, planSHA256: digest("e"), store: store,
+                environment: fixture.environment, helper: nil, runtime: nil, authorize: authorize
+            )
+        }
+        do {
+            try await finish {
+                if try store.networks.listNetworks(projectUUID: project).count < 2 {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }
+            XCTFail("Revoked assignment must not remove the second network.")
+        } catch is RuntimeActivationAuthorityRejection {}
+        let interrupted = await fixture.runtime.audit()
+        XCTAssertEqual(interrupted.operations, [.delete("frontend")])
+        XCTAssertTrue(try LifecycleProjectNetworkRemoval.pending(projectUUID: project, store: store))
+        try await finish {}
+        try await finish {}
+        let completed = await fixture.runtime.audit()
+        XCTAssertEqual(completed.operations, [.delete("frontend"), .delete("backend")])
+        XCTAssertFalse(try LifecycleProjectNetworkRemoval.pending(projectUUID: project, store: store))
+    }
+
+    func testNetworkRemovalResumesAfterAuthorityLossBetweenIntentAndProviderDelete() async throws {
+        let fixture = try makeFixture(networkNames: ["backend"])
+        defer { fixture.cleanup() }
+        try await interruptNetworkDeletion(fixture)
+        let store = SQLiteStateStore(path: fixture.store.path)
+        try await XCTAssertThrowsErrorAsync {
+            try await NetworkLifecycleCoordinator.removeNetworks(
+                networkUUIDs: nil, preparation: fixture.preparation, planSHA256: digest("f"),
+                store: store, environment: fixture.environment
+            )
+        }
+        let held = await fixture.runtime.audit()
+        XCTAssertTrue(held.operations.isEmpty)
+        try await NetworkLifecycleCoordinator.removeNetworks(
+            networkUUIDs: nil, preparation: fixture.preparation, planSHA256: digest("e"),
+            store: store, environment: fixture.environment
+        )
+        let audit = await fixture.runtime.audit()
+        XCTAssertEqual(audit.operations, [.delete("backend")])
+        XCTAssertEqual(audit.deleteIntentChecks, [true])
+        XCTAssertTrue(try store.networks.listNetworks().isEmpty)
+    }
+
+    func testInterruptedNetworkRemovalRefusesReplacedRuntimeIdentity() async throws {
+        let fixture = try makeFixture(networkNames: ["backend"])
+        defer { fixture.cleanup() }
+        try await interruptNetworkDeletion(fixture)
+        let network = try XCTUnwrap(fixture.preparation.desiredState.networks.first)
+        await fixture.runtime.seedUnmanagedCollision(identity: network.identity)
+        try await XCTAssertThrowsErrorAsync {
+            try await NetworkLifecycleCoordinator.removeNetworks(
+                networkUUIDs: nil, preparation: fixture.preparation, planSHA256: digest("e"),
+                store: fixture.store, environment: fixture.environment
+            )
+        }
+        let held = await fixture.runtime.audit()
+        XCTAssertTrue(held.operations.isEmpty)
+        XCTAssertEqual(try fixture.store.networks.listNetworks().first?.lifecycleState, .deleting)
+    }
+
+    func testInterruptedNetworkRemovalRequiresAuthoritativeAbsenceAndDoesNotRepeatDelete() async throws {
+        let fixture = try makeFixture(networkNames: ["backend"])
+        defer { fixture.cleanup() }
+        try await interruptNetworkDeletion(fixture)
+        let store = SQLiteStateStore(path: fixture.store.path)
+        func resume() async throws {
+            try await NetworkLifecycleCoordinator.removeNetworks(
+                networkUUIDs: nil, preparation: fixture.preparation, planSHA256: digest("e"),
+                store: store, environment: fixture.environment
+            )
+        }
+        await fixture.runtime.simulateMissingNetwork(authoritative: false)
+        try await XCTAssertThrowsErrorAsync { try await resume() }
+        XCTAssertEqual(try store.networks.listNetworks().first?.lifecycleState, .deleting)
+        await fixture.runtime.simulateMissingNetwork(authoritative: true)
+        try await resume()
+        XCTAssertTrue(try store.networks.listNetworks().isEmpty)
+        let audit = await fixture.runtime.audit()
+        XCTAssertTrue(audit.operations.isEmpty)
+    }
+
+    private func interruptNetworkDeletion(_ fixture: NetworkCoordinatorFixture) async throws {
+        let store = fixture.store
+        _ = try await NetworkLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: digest("d"), store: store, environment: fixture.environment
+        )
+        await fixture.runtime.clearAudit()
+        do {
+            try await RuntimeActivationAuthority.$validator.withValue({
+                if try store.networks.listNetworks().first?.lifecycleState == .deleting {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }) {
+                try await NetworkLifecycleCoordinator.removeNetworks(
+                    networkUUIDs: nil, preparation: fixture.preparation, planSHA256: digest("e"),
+                    store: store, environment: fixture.environment
+                )
+            }
+            XCTFail("Expected the provider delete to be fenced.")
+        } catch is RuntimeActivationAuthorityRejection {}
+        XCTAssertEqual(try store.networks.listNetworks().first?.lifecycleState, .deleting)
+    }
+
     func testDeleteUsesReverseExactOrderAndRemovesOwnedState()
         async throws
     {
@@ -858,8 +977,15 @@ private actor NetworkCoordinatorRuntime:
         capability
     }
 
+    private var authoritativeInventory = false
+
+    func simulateMissingNetwork(authoritative: Bool) {
+        networks.removeAll()
+        authoritativeInventory = authoritative
+    }
+
     func inventory() async throws -> RuntimeInventory {
-        try RuntimeInventoryBuilder.build(
+        let snapshot = try RuntimeInventoryBuilder.build(
             machine: RuntimeInventoryMachine(
                 state: .running,
                 operatingSystem: "macOS 26.0",
@@ -872,6 +998,9 @@ private actor NetworkCoordinatorRuntime:
             networks: Array(networks.values),
             volumes: []
         )
+        return authoritativeInventory ? try RuntimeInventoryBuilder.markRuntimeListAuthoritative(
+            snapshot, source: .appleContainerCLIRuntimeList
+        ) : snapshot
     }
 
     func observe(

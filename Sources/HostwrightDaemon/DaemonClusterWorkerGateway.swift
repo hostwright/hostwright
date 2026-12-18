@@ -255,7 +255,7 @@ final class DaemonClusterWorkerGateway: Sendable {
 #if HOSTWRIGHT_TEST_RUNTIME
 extension DaemonClusterWorkerGateway {
     /// A private VM listener has no native DNS reservation. Require the verified local Up
-    /// receipt and the control's live readiness grant for the approved control service.
+    /// receipt and the control's live readiness grant for the pinned remote service.
     func recordingRoute(_ entry: RecordingGateway.Entry) throws -> RecordingGateway.Route {
         let journal = ClusterWorkerAssignmentJournal(store: store)
         guard let assignment = try journal.current(project: entry.projectUUID),
@@ -275,8 +275,12 @@ extension DaemonClusterWorkerGateway {
               scope.placementMapSHA256 == assignment.binding.placementMapSHA256,
               scope.assignmentGeneration == assignment.binding.generation,
               scope.fencingToken == assignment.binding.fencingToken else { throw ClusterEnrolledLinkError.unauthorizedPeer }
+        let map = try ClusterSupersededStopPlan.placementMap(assignment.inputs, project: entry.projectUUID)
+        guard let destination = entry.approvedDestination(for: assignment, in: map) else {
+            throw ClusterEnrolledLinkError.unauthorizedPeer
+        }
         let target = try NetworkHelperSocketHandoffTarget(projectUUID: entry.projectUUID,
-            assignmentUUID: assignment.binding.assignmentUUID, nodeUUID: assignment.controlNodeUUID,
+            assignmentUUID: assignment.binding.assignmentUUID, nodeUUID: destination,
             serviceName: entry.service, port: entry.port)
         guard let placement = try destinations(for: target, assignment: assignment, ready: placements).first else {
             throw ClusterEnrolledLinkError.unauthorizedPeer

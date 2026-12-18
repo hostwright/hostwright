@@ -116,7 +116,16 @@ def teardown_action(args, request, now, submitted=None):
     return "release" if now >= args.allocated_at + RELEASE_AFTER else "wait"
 
 
+def require_approved_account(args, request):
+    if request("sts", "get-caller-identity")["Account"] != args.account:
+        raise RuntimeError("AWS profile does not resolve to the approved account.")
+
+
 def submit_teardown(args, request, action):
+    if action not in ("terminate", "release"):
+        raise RuntimeError("Unknown teardown action.")
+    # A named profile can change during the hours between startup and release.
+    require_approved_account(args, request)
     if action == "terminate":
         result = request("ec2", "terminate-instances", "--instance-ids", args.instance_id)["TerminatingInstances"]
         if [entry["InstanceId"] for entry in result] != [args.instance_id]:
@@ -130,8 +139,7 @@ def submit_teardown(args, request, action):
 
 
 def watch(args, request, clock, sleep):
-    if request("sts", "get-caller-identity")["Account"] != args.account:
-        raise RuntimeError("AWS profile does not resolve to the approved account.")
+    require_approved_account(args, request)
     submitted = None
     timeouts = {}
     retry_after = args.allocated_at

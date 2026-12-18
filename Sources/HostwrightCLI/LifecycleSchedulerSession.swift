@@ -65,9 +65,8 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
         entries: [LifecycleSchedulerWorkload], plan: LifecyclePlan, project: StateProjectRecord
     ) throws -> LifecycleSchedulerSession {
         try context.authorize(plan)
-        let snapshot = try context.refresh()
+        let snapshot = try validatedSnapshot(context: context, store: store, admissionRequired: !entries.isEmpty)
         let repository = store.schedulerAdmissions
-        try validate(snapshot: snapshot, context: context, store: store, admissionRequired: !entries.isEmpty)
         if !entries.isEmpty {
             try validateActiveProviderCharges(repository: repository, nodeID: snapshot.capacity.nodeID)
         }
@@ -171,8 +170,7 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
         guard [.create, .start, .restart].contains(node.action) else { return }
         try lock.withLock {
             try context.authorize(plan)
-            let fresh = try context.refresh()
-            try Self.validate(snapshot: fresh, context: context, store: store)
+            let fresh = try Self.validatedSnapshot(context: context, store: store)
             guard fresh.capacity == snapshot.capacity,
                   fresh.configDigest == snapshot.configDigest,
                   fresh.profileDigest == snapshot.profileDigest,
@@ -217,8 +215,7 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
         context: LifecycleSchedulerContext, store: SQLiteStateStore,
         plan: LifecyclePlan, node: LifecyclePlanNode, environment: CLIEnvironment
     ) throws {
-        let snapshot = try context.refresh()
-        try validate(snapshot: snapshot, context: context, store: store)
+        let snapshot = try validatedSnapshot(context: context, store: store)
         var selectedPrevious: SchedulerReservationRecord?
         let workloadID = UUID(uuidString: HostwrightResourceUUID.legacy(
             kind: "local-scheduler-workload", identifier: "\(node.resourceUUID):\(node.resourceGeneration)"
@@ -435,15 +432,22 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
         )
     }
 
+    static func validatedSnapshot(
+        context: LifecycleSchedulerContext, store: SQLiteStateStore, admissionRequired: Bool = true
+    ) throws -> LifecycleSchedulerHostSnapshot {
+        let snapshot = try context.refresh()
+        return try validate(snapshot, context: context, store: store, admissionRequired: admissionRequired, refreshAllowed: true)
+    }
+
     private static func validate(
-        snapshot: LifecycleSchedulerHostSnapshot, context: LifecycleSchedulerContext, store: SQLiteStateStore,
-        admissionRequired: Bool = true
-    ) throws {
+        _ snapshot: LifecycleSchedulerHostSnapshot, context: LifecycleSchedulerContext, store: SQLiteStateStore,
+        admissionRequired: Bool, refreshAllowed: Bool
+    ) throws -> LifecycleSchedulerHostSnapshot {
         guard let identity = try store.controlIdentities.loadIdentity(context.subjectID),
               identity.revokedAt == nil else {
             throw SchedulerAdmissionError.invalidBinding(field: "lifecycle-subject-authority")
         }
-        guard admissionRequired else { return }
+        guard admissionRequired else { return snapshot }
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         let observedAt = formatter.date(from: snapshot.pressure.observedAt)
@@ -455,7 +459,7 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
               Date().timeIntervalSince(snapshot.observedAt) <= 5,
               snapshot.capacity.nodeID == snapshot.pressure.nodeID,
               try store.schedulerAdmissions.nodeCapacity(nodeID: snapshot.capacity.nodeID) == snapshot.capacity,
-              try store.schedulerAdmissions.hostPressure(nodeID: snapshot.capacity.nodeID) == snapshot.pressure else {
+              let current = try store.schedulerAdmissions.hostPressure(nodeID: snapshot.capacity.nodeID) else {
             throw SchedulerAdmissionError.staleInput(field: "lifecycle-host-authority")
         }
         guard [.nominal, .elevated].contains(snapshot.pressure.posture.pressure) else {
@@ -465,6 +469,23 @@ final class LifecycleSchedulerSession: @unchecked Sendable {
                 "scheduler-pressure-deferred: posture=\(posture); reasons=\(reasons)"
             )
         }
+        if current == snapshot.pressure { return snapshot }
+
+        // A heartbeat can publish a newer sample between measurement and validation.
+        // Resample once before any effect, only when the admission policy is unchanged.
+        guard refreshAllowed, current.generation > snapshot.pressure.generation,
+              current.posture == snapshot.pressure.posture, current.policyState == snapshot.pressure.policyState else {
+            throw SchedulerAdmissionError.staleInput(field: "lifecycle-host-authority")
+        }
+        let next = try context.refresh()
+        guard next.pressure.nodeID == current.nodeID, next.pressure.generation >= current.generation,
+              next.pressure.posture == current.posture, next.pressure.policyState == current.policyState,
+              next.capacity == snapshot.capacity, next.configDigest == snapshot.configDigest,
+              next.profileDigest == snapshot.profileDigest, next.nodeMetadataDigest == snapshot.nodeMetadataDigest,
+              next.labels == snapshot.labels, next.taints == snapshot.taints else {
+            throw SchedulerAdmissionError.staleInput(field: "lifecycle-host-authority")
+        }
+        return try validate(next, context: context, store: store, admissionRequired: true, refreshAllowed: false)
     }
 
     private static func requirePlacements(_ decision: SchedulerDecision) throws {

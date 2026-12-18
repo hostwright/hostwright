@@ -467,6 +467,18 @@ requires the same roster authorization state and the same worker and
 revocation timestamp as the S12 removal receipt. The operator reviews the
 cause of each refusal against the transcript and recording.
 
+#### Interrupted DNS publication during teardown
+
+A worker gateway refresh can reach the network helper before the controller
+commits its DNS record. Keep the operation journal and helper state together.
+Replay the same confirmed command after checking the node outcomes. The
+controller checks which interrupted refresh owns the active helper generation.
+An exact replay keeps that fence. A withdrawal advances from the active
+generation even if the saved SQLite records already show the service absent.
+An unknown fence, a broken sequence of receipts or quarantined helper state
+requires investigation. Preserve the state for diagnosis and keep the
+teardown receipt incomplete.
+
 #### T3 worker gateway for S2 and S3
 
 In the dedicated VM, use the recording worker with a private IPv4 cluster

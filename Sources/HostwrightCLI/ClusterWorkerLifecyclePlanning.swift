@@ -558,7 +558,10 @@ package struct ClusterWorkerLifecyclePlanning: Sendable {
                 imageTrustPolicySHA256: savedPlan?.clusterScope?.imageTrustPolicySHA256, start: savedPlan?.clusterScope?.start,
                 endpointSlice: endpointSlice, namedVolumeSources: namedVolumeSources
             )
-            if let group = existing, let plan = savedPlan, group.status == .succeeded {
+            if let group = existing, let plan = savedPlan, group.status == .succeeded,
+               try options.command != .rm || !LifecycleProjectNetworkRemoval.pending(
+                   projectUUID: binding.projectUUID.uuidString.lowercased(), store: store
+               ) {
                 guard group.operationID == operationUUID.uuidString.lowercased(),
                       group.fencingToken == binding.fencingToken.uuidString.lowercased(),
                       group.planHash == binding.nodePlanSHA256, plan.planSHA256 == binding.nodePlanSHA256,

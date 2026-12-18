@@ -530,6 +530,83 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
         XCTAssertEqual(audit.kinds, [.create, .start])
     }
 
+    func testWithdrawalSupersedesInterruptedGatewayPublicationEvenWhenStoredReadinessMatches() async throws {
+        let fixture = try makeDNSFixture()
+        defer { fixture.cleanup() }
+        _ = try await ProjectDNSLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: dnsTestDigest("d"),
+            store: fixture.store, helper: fixture.helper, runtime: fixture.runtime)
+        let project = try XCTUnwrap(UUID(uuidString: fixture.preparation.projectResourceUUID))
+        let binding = ProjectDNSHostAccessBinding(
+            clusterTarget: .init(projectUUID: project, assignmentUUID: UUID(), serviceName: "api", nodeUUIDs: [UUID()]),
+            listenAddress: "192.168.70.1", clientCIDR: "192.168.70.0/24", port: 8080)
+        func refresh(_ hash: String, _ bindings: [ProjectDNSHostAccessBinding]) async throws {
+            try await ProjectDNSLifecycleCoordinator.refresh(
+                preparation: fixture.preparation, observedState: fixture.readyObservedState,
+                planSHA256: hash, store: fixture.store, helper: fixture.helper,
+                runtime: fixture.runtime, gatewayBindings: bindings)
+        }
+        try await refresh(dnsTestDigest("a"), [])
+        let before = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        // Two plans can leave receipts for the same generation. Only the
+        // helper's exact active fence identifies the one actually published.
+        await fixture.helper.failNextApply()
+        await XCTAssertThrowsErrorAsync { try await refresh(dnsTestDigest("b"), [binding]) }
+        await fixture.runtime.failInventory(afterSuccessfulCalls: 2)
+        await XCTAssertThrowsErrorAsync { try await refresh(dnsTestDigest("e"), [binding]) }
+        let active = await fixture.helper.activeIdentity()
+        let published = try XCTUnwrap(active)
+        XCTAssertEqual(published.generation, before.generation + 1)
+        XCTAssertEqual(try fixture.store.projectDNS.list(), [before])
+
+        let reserved = try XCTUnwrap(fixture.store.networkPorts.loadProject(projectUUID: before.projectUUID).first)
+        XCTAssertEqual(reserved.fencingToken, published.fencingToken)
+        await fixture.helper.replaceFence(UUID().uuidString.lowercased())
+        await XCTAssertThrowsErrorAsync { try await refresh(dnsTestDigest("f"), []) }
+        XCTAssertEqual(try fixture.store.projectDNS.list(), [before])
+        await fixture.helper.replaceFence(published.fencingToken)
+        try await refresh(dnsTestDigest("f"), [])
+        let after = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        XCTAssertEqual(after.generation, published.generation + 1)
+        XCTAssertEqual(after.desiredSHA256, before.desiredSHA256)
+        XCTAssertEqual(after.lastReadyRecordSHA256, before.lastReadyRecordSHA256)
+        let finalIdentity = await fixture.helper.activeIdentity()
+        XCTAssertEqual(finalIdentity?.fencingToken, after.fencingToken)
+        let predecessors = await fixture.helper.appliedPredecessorFencingTokens()
+        XCTAssertEqual(predecessors.last ?? nil, published.fencingToken)
+        let released = try XCTUnwrap(fixture.store.networkPorts.load(id: reserved.id))
+        XCTAssertEqual(released.lifecycleState, .released)
+        XCTAssertTrue(try fixture.store.networkPorts.loadProject(projectUUID: before.projectUUID).isEmpty)
+        try await refresh(dnsTestDigest("f"), [])
+        XCTAssertEqual(try fixture.store.projectDNS.list(), [after])
+    }
+
+    func testSecondInterruptedRefreshReplaysItsOwnFenceAcrossUncommittedPredecessor() async throws {
+        let fixture = try makeDNSFixture()
+        defer { fixture.cleanup() }
+        _ = try await ProjectDNSLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: dnsTestDigest("d"),
+            store: fixture.store, helper: fixture.helper, runtime: fixture.runtime)
+        let before = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        func refresh(_ hash: String) async throws {
+            try await ProjectDNSLifecycleCoordinator.refresh(
+                preparation: fixture.preparation, observedState: fixture.readyObservedState,
+                planSHA256: hash, store: fixture.store, helper: fixture.helper, runtime: fixture.runtime)
+        }
+        for hash in [dnsTestDigest("a"), dnsTestDigest("b")] {
+            await fixture.runtime.failInventory(afterSuccessfulCalls: 2)
+            await XCTAssertThrowsErrorAsync { try await refresh(hash) }
+            XCTAssertEqual(try fixture.store.projectDNS.list(), [before])
+        }
+        let active = await fixture.helper.activeIdentity()
+        let published = try XCTUnwrap(active)
+        XCTAssertEqual(published.generation, before.generation + 2)
+        try await refresh(dnsTestDigest("b"))
+        let final = try XCTUnwrap(fixture.store.projectDNS.list().first)
+        XCTAssertEqual(final.generation, published.generation)
+        XCTAssertEqual(final.fencingToken, published.fencingToken)
+    }
+
     func testInterruptedRefreshAfterHelperApplyResumesWithoutFenceMismatch()
         async throws
     {
@@ -617,6 +694,40 @@ final class ProjectDNSLifecycleCoordinatorTests: XCTestCase {
             )?.status,
             .succeeded
         )
+    }
+
+    func testRemovalLosingAuthorityAfterDNSIntentDoesNotStopRuntimeUntilAuthorizedReplay() async throws {
+        let fixture = try makeDNSFixture()
+        defer { fixture.cleanup() }
+        let store = fixture.store
+        _ = try await ProjectDNSLifecycleCoordinator.reconcile(
+            preparation: fixture.preparation, planSHA256: dnsTestDigest("d"),
+            store: store, helper: fixture.helper, runtime: fixture.runtime
+        )
+        func remove() async throws {
+            try await ProjectDNSLifecycleCoordinator.remove(
+                preparation: fixture.preparation, planSHA256: dnsTestDigest("e"),
+                store: store, helper: fixture.helper, runtime: fixture.runtime
+            )
+        }
+        do {
+            try await RuntimeActivationAuthority.$validator.withValue({
+                if try store.projectDNS.list().first?.lifecycleState == .deleting {
+                    throw ClusterAssignmentStateError.staleAssignment
+                }
+            }) {
+                try await remove()
+            }
+            XCTFail("A stale assignment must not stop project DNS.")
+        } catch is RuntimeActivationAuthorityRejection {}
+        let held = await fixture.runtime.audit()
+        XCTAssertEqual(held.kinds, [.create, .start])
+        let active = await fixture.helper.snapshot()
+        XCTAssertNotNil(active)
+        try await remove()
+        let finished = await fixture.runtime.audit()
+        XCTAssertEqual(finished.kinds, [.create, .start, .stop, .remove])
+        XCTAssertTrue(try store.projectDNS.list().isEmpty)
     }
 
     func testRemoveDeletesExactRuntimeAndHelperBeforeState()
@@ -1867,6 +1978,12 @@ private actor DNSHelperDriver: ProjectDNSHelperDriving {
 
     func snapshot() -> ProjectDNSHelperObservation? {
         active?.observation
+    }
+
+    func replaceFence(_ token: String) {
+        guard let identity = active?.identity else { return }
+        active?.identity = .init(projectUUID: identity.projectUUID, dnsUUID: identity.dnsUUID,
+                                 generation: identity.generation, fencingToken: token)
     }
 
     func activeIdentity() -> ProjectDNSHelperIdentity? {

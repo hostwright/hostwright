@@ -24,6 +24,7 @@ private struct NetworkLifecycleOperationIntent:
     let capabilitySHA256: String
     let desiredSHA256: String
     let runtimeResourceGeneration: Int
+    var deleteOwnership: RuntimeInventoryOwnershipEvidence?
 }
 
 private struct NetworkCreateGeneration: Equatable, Sendable {
@@ -815,51 +816,82 @@ enum NetworkLifecycleCoordinator {
         adapter: any RuntimeAdapter,
         store: SQLiteStateStore
     ) async throws {
-        guard record.lifecycleState == .available,
-              record.finalizerState == .active,
-              record.projectUUID ==
-                preparation.projectResourceUUID,
-              record.providerID ==
-                preparation.providerID.rawValue,
-              record.providerGeneration ==
-                Int64(preparation.providerGeneration) else {
-            throw conflict(
-                "Network deletion requires one exact available provider-bound record."
-            )
-        }
-        guard try store.networks.listAttachments(
-            networkUUID: record.id
-        ).isEmpty else {
-            throw conflict(
-                "Network deletion requires every exact attachment record to be released first."
-            )
+        let resuming = record.lifecycleState == .deleting && record.finalizerState == .releasing
+        let terminal = record.lifecycleState == .deleted && record.finalizerState == .released
+        guard (record.lifecycleState == .available && record.finalizerState == .active) || resuming || terminal,
+              record.projectUUID == preparation.projectResourceUUID,
+              record.providerID == preparation.providerID.rawValue,
+              record.providerGeneration == Int64(preparation.providerGeneration),
+              try store.networks.listAttachments(networkUUID: record.id).isEmpty else {
+            throw conflict("Network deletion requires an exact provider-bound record without attachments.")
         }
         let identity = try RuntimeNetworkIdentity(
-            logicalName: record.name,
-            resourceUUID: record.id,
-            projectUUID: record.projectUUID,
-            runtimeIdentifier: record.runtimeName
+            logicalName: record.name, resourceUUID: record.id,
+            projectUUID: record.projectUUID, runtimeIdentifier: record.runtimeName
         )
         let inventory = try await adapter.inventory()
-        guard exactNetwork(
-            identity,
-            in: inventory,
-            providerID: preparation.providerID,
-            providerGeneration: preparation.providerGeneration,
-            projectGeneration: preparation.projectGeneration,
-            resourceGeneration: Int(record.generation),
-            fencingToken: record.fencingToken
-        ) != nil,
-        inventory.containers.allSatisfy({
-            !$0.networks.contains(where: {
-                $0.networkID == record.runtimeName ||
-                    $0.networkID == record.id
-            })
+        guard inventory.containers.allSatisfy({ container in
+            !container.networks.contains { $0.networkID == record.runtimeName || $0.networkID == record.id }
         }) else {
-            throw conflict(
-                "Network deletion requires exact ownership and zero observed workload attachments."
+            throw conflict("Network deletion requires zero observed workload attachments.")
+        }
+        let absent = collision(identity, in: inventory) == nil
+        let ownership: RuntimeInventoryOwnershipEvidence
+        if resuming || terminal {
+            // The deleting row carries the new operation fence. Only the original
+            // intent can authorize removing the previous runtime generation.
+            let offset: Int64 = terminal ? 2 : 1
+            guard record.generation > offset,
+                  let saved = try store.operationGroups.load(id: record.operationGroupID),
+                  saved.groupKind == "network-resource", saved.plannedActionType == "delete",
+                  saved.projectID == preparation.projectID, saved.planHash == planSHA256,
+                  saved.fencingToken == record.fencingToken,
+                  let intent = try? JSONDecoder().decode(NetworkLifecycleOperationIntent.self, from: Data(saved.intentJSONRedacted.utf8)),
+                  intent.schemaVersion == 1, intent.action == "delete", intent.networkUUID == record.id,
+                  intent.projectUUID == record.projectUUID, intent.providerID == record.providerID,
+                  intent.providerGeneration == preparation.providerGeneration, saved.operationID == saved.id,
+                  let prior = intent.deleteOwnership, saved.groupIdempotencyKey == (try digest(intent)),
+                  prior.resourceUUID == record.id, prior.projectUUID == record.projectUUID,
+                  prior.resourceGeneration == Int(record.generation - offset),
+                  prior.providerID == preparation.providerID, prior.providerGeneration == preparation.providerGeneration,
+                  prior.projectGeneration == preparation.projectGeneration,
+                  intent.runtimeResourceGeneration == prior.resourceGeneration + 1,
+                  intent.runtimeName == record.runtimeName, intent.desiredSHA256 == record.desiredSHA256,
+                  intent.capabilitySHA256 == preparation.capabilitySHA256,
+                  saved.id == HostwrightResourceUUID.legacy(
+                      kind: "network-operation", identifier: "\(planSHA256):delete:\(record.id):\(intent.runtimeResourceGeneration)"
+                  ) else {
+                throw conflict("Network deletion cannot resume without its confirmed plan and original runtime ownership.")
+            }
+            ownership = prior
+            if absent {
+                guard (preparation.providerID == .appleContainerCLI && inventory.authority == .appleContainerCLIRuntimeList) ||
+                        (preparation.providerID == .appleContainerization && inventory.authority == .appleContainerizationRuntimeList) else {
+                    throw conflict("Network deletion recovery requires authoritative provider absence.")
+                }
+            }
+            if terminal {
+                guard absent else { throw conflict("A deleted network has reappeared in the runtime.") }
+                try RuntimeActivationAuthority.validate()
+                if saved.status == .succeeded {
+                    _ = try store.networks.removeDeletedNetwork(id: record.id, expected: version(record))
+                    return
+                }
+            }
+        } else {
+            guard record.generation < Int64.max - 1 else { throw conflict("Network generation exhausted.") }
+            ownership = RuntimeInventoryOwnershipEvidence(
+                resourceUUID: record.id, projectUUID: record.projectUUID, resourceGeneration: Int(record.generation),
+                projectGeneration: preparation.projectGeneration, providerID: preparation.providerID,
+                providerGeneration: preparation.providerGeneration, fencingToken: record.fencingToken
             )
         }
+        guard (absent && (resuming || terminal)) || exactNetwork(
+            identity, in: inventory, providerID: preparation.providerID,
+            providerGeneration: preparation.providerGeneration, projectGeneration: preparation.projectGeneration,
+            resourceGeneration: ownership.resourceGeneration, fencingToken: ownership.fencingToken
+        ) != nil else { throw conflict("Network deletion requires exact runtime ownership.") }
+        try RuntimeActivationAuthority.validate()
         let desired = DesiredRuntimeNetwork(
             identity: identity,
             mode: runtimeMode(record.driver),
@@ -867,48 +899,36 @@ enum NetworkLifecycleCoordinator {
             ipv6: runtimeAddress(record.requestedIPv6)
         )
         let group = try acquireOperation(
-            action: "delete",
-            desired: desired,
-            desiredSHA256: record.desiredSHA256,
-            runtimeResourceGeneration:
-                Int(record.generation + 1),
-            preparation: preparation,
-            planSHA256: planSHA256,
-            fencingToken: nil,
-            store: store
+            action: "delete", desired: desired, desiredSHA256: record.desiredSHA256,
+            runtimeResourceGeneration: ownership.resourceGeneration + 1, preparation: preparation,
+            planSHA256: planSHA256, fencingToken: nil, store: store, deleteOwnership: ownership
         )
-        let authority = try await mutationAuthority(
-            group: group,
-            preparation: preparation,
-            adapter: adapter
-        )
-        let deleting = NetworkStateResourceRecord(
-            id: record.id,
-            projectUUID: record.projectUUID,
-            name: record.name,
-            runtimeName: record.runtimeName,
-            generation: record.generation + 1,
-            providerID: record.providerID,
-            providerGeneration: record.providerGeneration,
-            fencingToken: group.fencingToken,
-            driver: record.driver,
-            requestedIPv4: record.requestedIPv4,
-            requestedIPv6: record.requestedIPv6,
-            observedIPv4: record.observedIPv4,
-            observedIPv6: record.observedIPv6,
-            desiredSHA256: record.desiredSHA256,
-            observedSHA256: record.observedSHA256,
-            lifecycleState: .deleting,
-            finalizerState: .releasing,
-            operationGroupID: group.id,
-            createdAt: record.createdAt,
-            updatedAt: hostwrightTimestamp()
-        )
-        try store.networks.saveNetwork(
-            deleting,
-            replacing: version(record),
-            authority: authority
-        )
+        if terminal {
+            try finish(group, status: .succeeded, checkpoint: "state-committed", store: store)
+            _ = try store.networks.removeDeletedNetwork(id: record.id, expected: version(record))
+            return
+        }
+        let authority = try await mutationAuthority(group: group, preparation: preparation, adapter: adapter)
+        let deleting: NetworkStateResourceRecord
+        if resuming {
+            deleting = record
+        } else {
+            deleting = NetworkStateResourceRecord(
+                id: record.id, projectUUID: record.projectUUID, name: record.name, runtimeName: record.runtimeName,
+                generation: record.generation + 1, providerID: record.providerID, providerGeneration: record.providerGeneration,
+                fencingToken: group.fencingToken, driver: record.driver, requestedIPv4: record.requestedIPv4,
+                requestedIPv6: record.requestedIPv6, observedIPv4: record.observedIPv4, observedIPv6: record.observedIPv6,
+                desiredSHA256: record.desiredSHA256, observedSHA256: record.observedSHA256, lifecycleState: .deleting,
+                finalizerState: .releasing, operationGroupID: group.id, createdAt: record.createdAt, updatedAt: hostwrightTimestamp()
+            )
+            try RuntimeActivationAuthority.validate()
+            try store.networks.saveNetwork(deleting, replacing: version(record), authority: authority)
+        }
+        if absent {
+            try RuntimeActivationAuthority.validate()
+            try commitDeleted(deleting, group: group, absenceSHA256: inventory.semanticSHA256, authority: authority, store: store)
+            return
+        }
         do {
             try await validateProvider(
                 provider,
@@ -916,40 +936,19 @@ enum NetworkLifecycleCoordinator {
                 preparation: preparation,
                 requiredOperation: .delete
             )
+            if resuming {
+                try checkpoint(group, name: "intent-persisted",
+                    verification: try encoded(["networkUUID": record.id, "observationSHA256": inventory.semanticSHA256]),
+                    store: store)
+            }
+            try RuntimeActivationAuthority.validate()
             _ = try await provider.networkDelete(
-                RuntimeNetworkDeleteRequest(
-                    identity: identity,
-                    expectedOwnership:
-                        RuntimeInventoryOwnershipEvidence(
-                            resourceUUID: record.id,
-                            projectUUID: record.projectUUID,
-                            resourceGeneration:
-                                Int(record.generation),
-                            projectGeneration:
-                                preparation.projectGeneration,
-                            providerID:
-                                preparation.providerID,
-                            providerGeneration:
-                                preparation.providerGeneration,
-                            fencingToken:
-                                record.fencingToken
-                        )
-                ),
+                RuntimeNetworkDeleteRequest(identity: identity, expectedOwnership: ownership),
                 context: RuntimeMutationContext(
-                    providerID: preparation.providerID,
-                    capabilitySHA256:
-                        preparation.capabilitySHA256,
-                    operationID: group.operationID,
-                    resourceUUID: record.id,
-                    resourceGeneration:
-                        Int(record.generation + 1),
-                    projectResourceUUID:
-                        preparation.projectResourceUUID,
-                    projectGeneration:
-                        preparation.projectGeneration,
-                    providerGeneration:
-                        preparation.providerGeneration,
-                    fencingToken: group.fencingToken
+                    providerID: preparation.providerID, capabilitySHA256: preparation.capabilitySHA256,
+                    operationID: group.operationID, resourceUUID: record.id, resourceGeneration: Int(deleting.generation),
+                    projectResourceUUID: preparation.projectResourceUUID, projectGeneration: preparation.projectGeneration,
+                    providerGeneration: preparation.providerGeneration, fencingToken: group.fencingToken
                 )
             )
             let after = try await adapter.inventory()
@@ -1246,7 +1245,8 @@ enum NetworkLifecycleCoordinator {
         preparation: LifecycleCommandPreparation,
         planSHA256: String,
         fencingToken: String?,
-        store: SQLiteStateStore
+        store: SQLiteStateStore,
+        deleteOwnership: RuntimeInventoryOwnershipEvidence? = nil
     ) throws -> OperationGroupRecord {
         let id = HostwrightResourceUUID.legacy(
             kind: "network-operation",
@@ -1270,8 +1270,7 @@ enum NetworkLifecycleCoordinator {
             capabilitySHA256:
                 preparation.capabilitySHA256,
             desiredSHA256: desiredSHA256,
-            runtimeResourceGeneration:
-                runtimeResourceGeneration
+            runtimeResourceGeneration: runtimeResourceGeneration, deleteOwnership: deleteOwnership
         )
         let now = hostwrightTimestamp()
         let group = OperationGroupRecord(

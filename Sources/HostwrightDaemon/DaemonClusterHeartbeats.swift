@@ -132,6 +132,24 @@ enum DaemonClusterHeartbeats {
         try? await rotation.requestIfDue(on: worker.session)
     }
 
+    // Heartbeats share the worker's state writer with lifecycle execution. Allow a short
+    // write to finish without losing the session that owns an in-flight assignment.
+    static func sampleWorkerCapacity(
+        store: SQLiteStateStore, measure: () throws -> ClusterNodeCapacityReport
+    ) throws -> ClusterNodeCapacityReport {
+        try StateUpgradeService(store: store).withBoundedStateAccessWait(lockWaitMilliseconds: 1_000) {
+            try Task.checkCancellation()
+            do {
+                return try measure()
+            } catch SchedulerPressureAuthorityError.staleGeneration {
+                // A concurrent admission can advance pressure after the sampler reads it.
+                // Measure again once, including the new generation and observation time.
+                try Task.checkCancellation()
+                return try measure()
+            }
+        }
+    }
+
     static func receiveHeartbeat(
         _ worker: DaemonClusterControlLinks.Link, roster: ClusterNodeRepository, links: DaemonClusterControlLinks,
         events: EventLedger, timeout: Duration, sampleAt: ContinuousClock.Instant? = nil
@@ -500,7 +518,11 @@ enum DaemonClusterHeartbeats {
                     guard epoch.value >= minimumEpoch else { throw ClusterEnrolledLinkError.unauthorizedPeer }
                     return try authorize(epoch)
                 },
-                sample: { try sampler.measure(nodeID: credential.nodeUUID) }, removal: removal,
+                sample: {
+                    try sampleWorkerCapacity(store: store) {
+                        try sampler.measure(nodeID: credential.nodeUUID)
+                    }
+                }, removal: removal,
                 rotation: .init(
                     service: rotation, localWorker: credential.nodeUUID, localMembershipEpoch: credential.membershipEpoch,
                     localServerSHA256: transport.adapter.localIdentity.certificateSHA256, proofOnly: transport.proofRotation != nil

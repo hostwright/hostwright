@@ -967,6 +967,14 @@ python3 scripts/qualification/cluster-proof-evidence.py capture-s8-wave \
   --rollout-base-manifest-sha256 "$s8_base_manifest_sha256" > "$raw_s8/wave-1.json"
 ```
 
+If confirmation exits 72, capture fails without emitting a successful wave.
+A held wave has a pending placement. Keep its preview and approval, inspect
+the project status and the surviving replica, and resolve the hold before
+continuing. An approval that expired before execution requires a fresh
+preview and review. An unmatched receipt cannot establish either outcome.
+Do not infer a stopped predecessor from a failed command or replace missing
+in-flight samples with later status reads.
+
 Preview again for the second wave and use its approval and `wave-2.json`.
 After both confirmations, preview the same desired manifest again and save
 the result as `final-preview.json`. If capture exits after submitting the

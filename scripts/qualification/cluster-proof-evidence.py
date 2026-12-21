@@ -2916,6 +2916,44 @@ def require_s8_placement(plan):
             "S8 requires two web replicas on distinct enrolled nodes")
 
 
+def s8_target(preview):
+    wave = preview.get("wave")
+    workers = wave.get("workers") if isinstance(wave, dict) else None
+    require(isinstance(workers, list) and len(workers) == 1 and isinstance(workers[0], dict) and wave.get("status") == "planned",
+            "S8 each wave must target exactly one node")
+    targets = workers[0].get("replicas")
+    require(isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict),
+            "S8 each wave must target exactly one replica")
+    target = targets[0]
+    return workers, target
+
+
+def confirm_s8_wave(arguments, preview, plan, placement_id):
+    # The daemon returns both held and expired approvals on stdout with exit 72.
+    code, output = command_result(arguments, timeout=315, label="S8 wave confirmation", exit_codes=(0, 72))
+    invalid = "S8 wave confirmation did not match the approved wave"
+    try:
+        result = decode(output)
+        require(result.get("kind") == "cluster.update.wave-result"
+                and reported_uuid(result.get("projectUUID")) == plan["projectUUID"]
+                and reported_uuid(result.get("baseOperationUUID")) == plan["operationUUID"]
+                and result.get("confirmationPlanSHA256") == preview["confirmationPlanSHA256"], invalid)
+        completed, pending = result.get("completedPlacementIDs"), result.get("pendingPlacementIDs")
+        require(isinstance(completed, list) and isinstance(pending, list) and len(completed) + len(pending) <= 1, invalid)
+        done = [reported_uuid(value) for value in completed]
+        remaining = [reported_uuid(value) for value in pending]
+    except (ValueError, RecursionError):
+        raise Rejected(invalid) from None
+    if code == 72:
+        if result.get("status") == "held" and not done and remaining == [placement_id]:
+            raise Rejected("S8 wave held (exit 72). Preserve the approval and inspect the pending replica before recovery.")
+        if result.get("status") == "expiredUnopened" and not done and not remaining:
+            raise Rejected("S8 approval expired before execution (exit 72). Review a fresh wave preview.")
+        raise Rejected(invalid)
+    require(result.get("status") == "completed" and done == [placement_id] and not remaining, invalid)
+    return result
+
+
 def validate_rolling_update(receipt, report, config):
     checks = receipt.get("checks")
     require(isinstance(checks, dict) and checks == dict.fromkeys(CHECKS["S8"], S8_ROLLOUT) and isinstance(report, dict),
@@ -2974,14 +3012,7 @@ def validate_rolling_update(receipt, report, config):
         approvals.add(approval)
         desired = manifest
 
-        wave = preview.get("wave")
-        workers = wave.get("workers") if isinstance(wave, dict) else None
-        require(isinstance(workers, list) and len(workers) == 1 and isinstance(workers[0], dict) and wave.get("status") == "planned",
-                "S8 each wave must target exactly one node")
-        targets = workers[0].get("replicas")
-        require(isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict),
-                "S8 each wave must target exactly one replica")
-        target = targets[0]
+        workers, target = s8_target(preview)
         reported_floor = target.get("minimumAvailable")
         require(type(reported_floor) is int and 1 <= reported_floor <= len(placements)
                 and (minimum_available is None or reported_floor == minimum_available),
@@ -3079,6 +3110,21 @@ def capture_s8_wave(hostwright, manifest, capture, config, approval, approved_ma
             and preview.get("confirmationPlanSHA256") == approval,
             "S8 live preview differs from the approved wave or captured deployment")
 
+    workers, target = s8_target(preview)
+    placement = target.get("placement")
+    require(isinstance(placement, dict) and type(placement.get("replicaIndex")) is int
+            and type(placement.get("epoch")) is int and placement.get("serviceName") == "web",
+            "S8 preview needs an exact web placement")
+    node = reported_uuid(placement.get("nodeUUID"))
+    index = placement["replicaIndex"]
+    require(node == reported_uuid(workers[0].get("nodeUUID"))
+            and any(r["service"] == "web" and r["replicaIndex"] == index and r["nodeUUID"] == node
+                    and r["epoch"] == placement["epoch"] for r in plan["replicas"]),
+            "S8 preview differs from the deployed placement")
+    placement_id = s2_placement_id(plan["projectUUID"], "web", index, node, placement["epoch"])
+    require(reported_uuid(target.get("observedResourceUUID")) == placement_id,
+            "S8 preview differs from the deployed predecessor")
+
     def status():
         page = read_project_status(hostwright, plan["projectUUID"], 0)
         require(matches_deployment_status(page, plan) and page.get("nextReplicaOffset") is None,
@@ -3088,7 +3134,7 @@ def capture_s8_wave(hostwright, manifest, capture, config, approval, approved_ma
     def confirm():
         verified_control_cli(hostwright, config)
         manifest_digest(manifest, "S8 rollout", approved_manifest)
-        return command_output([*update, "--confirm-plan", approval], timeout=315, label="S8 wave confirmation")
+        return confirm_s8_wave([*update, "--confirm-plan", approval], preview, plan, placement_id)
 
     samples = []
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -3104,13 +3150,7 @@ def capture_s8_wave(hostwright, manifest, capture, config, approval, approved_ma
                 break
             samples.append(page)
             time.sleep(0.1)
-        confirmation = decode(result.result())
-    require(confirmation.get("kind") == "cluster.update.wave-result"
-            and reported_uuid(confirmation.get("projectUUID")) == plan["projectUUID"]
-            and reported_uuid(confirmation.get("baseOperationUUID")) == plan["operationUUID"]
-            and confirmation.get("confirmationPlanSHA256") == approval
-            and confirmation.get("status") == "completed" and confirmation.get("pendingPlacementIDs") == [],
-            "S8 wave confirmation did not complete the approved wave")
+        confirmation = result.result()
     require(samples, "S8 wave completed without an in-flight status sample")
     after = status()
     verified_control_cli(hostwright, config)

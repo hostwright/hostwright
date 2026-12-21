@@ -1075,13 +1075,50 @@ class RollingUpdateEvidenceTests(unittest.TestCase):
                 recorded.set()
                 self.assertTrue(finished.wait(5))
 
-            with patch.object(PROOF, "command_output", side_effect=reply), patch.object(PROOF.time, "sleep", sample_interval):
+            with patch.object(PROOF, "command_output", side_effect=reply), patch.object(PROOF.time, "sleep", sample_interval), \
+                 patch.object(PROOF, "command_result", side_effect=lambda args, **kw: (0, reply(args, **kw))) as confirm:
                 output = PROOF.capture_s8_wave(str(executable), manifest, capture, config, approval, manifest_pin)
+                confirm.assert_called_once_with([*update, "--confirm-plan", approval], timeout=315,
+                                                label="S8 wave confirmation", exit_codes=(0, 72))
+            wrong = copy.deepcopy(wave["preview"])
+            wrong["wave"]["workers"][0]["replicas"][0]["observedResourceUUID"] = CONTROL
+            with patch.object(PROOF, "command_output", return_value=PROOF.encoded(wrong)), \
+                 patch.object(PROOF, "command_result") as confirm:
+                with self.assertRaisesRegex(PROOF.Rejected, "deployed predecessor"):
+                    PROOF.capture_s8_wave(str(executable), manifest, capture, config, approval, manifest_pin)
+                confirm.assert_not_called()
             captured = PROOF.decode(output)
             self.assertEqual(captured["manifestSHA256"], manifest_pin)
             self.assertEqual(captured["during"][0], wave["during"][0])
             self.assertEqual({key: captured[key] for key in ("preview", "confirmation", "after")},
                              {key: wave[key] for key in ("preview", "confirmation", "after")})
+
+    def test_partial_wave_reports_only_bound_recovery_states(self):
+        _, report = self.fixture()
+        wave = report["waves"][0]
+        preview, completed = wave["preview"], wave["confirmation"]
+        plan = report["deploymentPreview"]
+        target = completed["completedPlacementIDs"][0].lower()
+        held = dict(completed, status="held", pendingPlacementIDs=[target.upper()], completedPlacementIDs=[])
+        expired = dict(held, status="expiredUnopened", pendingPlacementIDs=[])
+        for status, data, message in [
+            (72, held, "wave held"), (72, expired, "expired before execution"),
+            (0, held, "did not match"), (72, completed, "did not match"),
+            (72, dict(held, pendingPlacementIDs=[CONTROL]), "did not match"),
+            (72, dict(held, confirmationPlanSHA256="0" * 64), "did not match"),
+            (72, dict(held, projectUUID=CONTROL), "did not match"),
+            (72, dict(held, baseOperationUUID=CONTROL), "did not match"),
+            (72, dict(held, status="private-value"), "did not match"),
+            (72, dict(expired, pendingPlacementIDs=[target]), "did not match"),
+            (0, dict(completed, completedPlacementIDs=[CONTROL]), "did not match"),
+        ]:
+            with self.subTest(status=status, message=message), patch.object(
+                PROOF, "command_result", return_value=(status, PROOF.encoded(dict(data, diagnostic="private-value")))
+            ) as command:
+                with self.assertRaisesRegex(PROOF.Rejected, message) as failure:
+                    PROOF.confirm_s8_wave(["hostwright"], preview, plan, target)
+                self.assertNotIn("private-value", str(failure.exception))
+                command.assert_called_once()
 
     def test_rejects_reused_approval_stale_peer_wrong_assignment_and_incomplete_revision(self):
         receipt, report = self.fixture()

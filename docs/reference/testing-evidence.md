@@ -801,6 +801,52 @@ image set before starting the daemon. If the helper already initialized the
 data root, prepare a fresh disposable installation. Never overwrite an
 existing store to make the seed command pass.
 
+### Transfer native proof inputs and bind the live roster
+
+Run the following from the reviewed checkout. Use the approved SHA-256 of
+the rehearsal input directory's `SHA256SUMS`. The supplemental archive carries
+the baseline, rollout and network OCI archives plus the proof tools from
+this checkout. It excludes the recording worker. Record the printed digest
+independently before transferring the archive alongside the signed release,
+manifest directory and S6 trust fixtures. Keep these files private.
+
+```sh
+python3 scripts/qualification/proof_staging.py pack \
+  --inputs "$rehearsal_inputs" --inputs-sha256 "$input_inventory_sha256" \
+  --output extra.tar
+```
+
+On the destination, verify the archive against that recorded digest before
+extracting it into a fresh private directory. Verify the extracted checksums.
+Import the OCI images separately for Apple Container when needed. This
+archive does not initialize the native SDK store.
+
+After enrollment, use the actual node UUIDs from the roster. Supply the
+reviewed digests of the source manifest `SHA256SUMS`, trust `SHA256SUMS`
+and original `binding.json`. The source contains `manifest-index/` and
+`binding.json` with the previous control and worker UUIDs under `nodes`
+and scenario file names and digests under `pins`. Use the final location
+of the trust directory on the Mac running the proof.
+
+```sh
+printf '%s  extra.tar\n' "$archive_sha256" | shasum -a 256 -c - || exit 1
+tar xf extra.tar || exit 1
+shasum -a 256 -c extra.sha256 || exit 1
+python3 scripts/qualification/proof_staging.py bind \
+  --source "$manifest_directory" --trust "$trust_directory" \
+  --manifest-sha256 "$manifest_inventory_sha256" --trust-sha256 "$trust_inventory_sha256" \
+  --binding-sha256 "$binding_sha256" --control "$control_uuid" --worker "$worker_uuid" \
+  --output bound-t4
+```
+
+Check the returned digest of `bound-t4/SHA256SUMS` and review the new S14
+probe argument, both S6 trust paths and the unchanged workload pins.
+Approve the exact bytes before using `bound-t4/approved-index.json` and
+`bound-t4/manifest-index/` for T4 preflight. The tool refuses an existing
+output directory. Neither staging nor preflight counts as live evidence.
+
+### S6 image trust
+
 For S6, use one service and the same image trust policy for both digests. Pin
 the platform-specific image manifest in each case and pre-stage both images
 on the worker. On T4, use `--runtime-provider containerization` for the signed

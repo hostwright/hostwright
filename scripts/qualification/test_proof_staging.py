@@ -110,11 +110,14 @@ class ProofStagingTests(unittest.TestCase):
             for entry in bundle:
                 self.assertTrue(entry.isfile())
                 self.assertEqual(entry.mode, 0o600)
-                data = bundle.extractfile(entry).read()
-                if entry.name.endswith("proof_staging.py"):
-                    script = self.root / "tool.py"
-                    script.write_bytes(data)
-        subprocess.run([sys.executable, script, "bind", "--help"], check=True, capture_output=True)
+                if entry.name.startswith("scripts/qualification/"):
+                    (self.root / Path(entry.name).name).write_bytes(bundle.extractfile(entry).read())
+        for tool in stage.TOOLS:
+            if tool == "sdk_qualification_observer.py":
+                continue
+            with self.subTest(tool=tool):
+                subprocess.run([sys.executable, "-E", "-B", self.root / tool, "--help"],
+                               cwd=self.root, check=True, capture_output=True)
         with self.assertRaises(FileExistsError):
             stage.pack(self.root, pin, archive)
 

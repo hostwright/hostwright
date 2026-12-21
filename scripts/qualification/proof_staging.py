@@ -14,7 +14,8 @@ import uuid
 
 
 TOOLS = ("authenticated-lifecycle.py", "cluster-network-measurement.py",
-         "cluster-proof-evidence.py", "cluster-proof-workload.py", "proof_staging.py")
+         "cluster-proof-evidence.py", "cluster-proof-workload.py", "proof_staging.py",
+         "sdk_qualification_observer.py")
 IMAGES = ("hostwright-proof-workload-linux-arm64.oci.tar",
           "hostwright-proof-workload-s8-linux-arm64.oci.tar",
           "hostwright-proof-network-probe-linux-arm64-final.oci.tar")

@@ -94,7 +94,7 @@ jobs:
           mkdir "$RUNNER_TEMP/accepted"
           python3 scripts/release/accept-qualification.py --commit "$RELEASE_COMMIT" --version "$RELEASE_VERSION" --run "$STAGE_RUN" --attempt "$STAGE_ATTEMPT" --stage "$RUNNER_TEMP/stage" --evidence "$RUNNER_TEMP/evidence" --producer "$GITHUB_ACTOR" --acceptance-run "$GITHUB_RUN_ID" --output "$RUNNER_TEMP/accepted/promotion-receipt.json"
       - name: Attest protected aggregate acceptance
-        uses: actions/attest-build-provenance@0f67c3f4856b2e3261c31976d6725780e5e4c373 # v4.1.1
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-path: ${{ runner.temp }}/accepted/promotion-receipt.json
       - name: Retain aggregate and all accepted raw evidence

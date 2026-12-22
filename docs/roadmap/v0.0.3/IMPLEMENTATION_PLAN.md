@@ -6,7 +6,7 @@ Companion: [READINESS_REVIEW.md](READINESS_REVIEW.md) (CI timing, cluster-code t
 
 This plan turns Hostwright from a single-Mac control plane into a cluster of Macs: one control Mac plus worker Macs. Containers can run on any Mac and reach each other's services. The target is a complete product. Once it runs, we use it to find what it still cannot do, and that list seeds v0.0.4.
 
-The hard limits are a **$60 one-time** budget for rented hardware, one physical Mac plus one macOS VM in the lab, and a solo maintainer.
+The hard limits are a **$70 one-time** budget for rented hardware, one physical Mac plus one macOS VM in the lab, and a solo maintainer.
 
 ## Contents
 
@@ -89,7 +89,7 @@ The hard limits are a **$60 one-time** budget for rented hardware, one physical 
 
 | Constraint | Consequence |
 |---|---|
-| $60 one-time rental budget | One planned 24-hour AWS `mac-m4.metal` day, subject to the current all-in estimate. See section 8 for other options. |
+| $70 one-time rental budget | Two 24-hour AWS `mac-m4.metal` rentals, subject to the current all-in estimate. See section 8 for other options. |
 | Lab: one M4 Pro Mac, one macOS VM | The VM can run the node agent and network tests, but not containers. Apple `container` needs bare-metal macOS 26. |
 | Apple `container` needs macOS 26 on bare metal | Rented workers must be bare metal (EC2 Mac or Scaleway Mac mini), never a macOS VM |
 | No privileged helper (`docs/architecture/daemon.md`, `networking-boundary.md`) | All networking stays in user space, inside the existing per-user network helper |
@@ -678,7 +678,7 @@ Every phase ends with a demo that runs at test tier T2 or T3 (section 7) and a s
 | T2 | Multi-process cluster on one Mac: `hostwrightd` binaries with separate homes, state, Keychains, and ports; real TLS over loopback; the test-flavor runtime (D19) on extra nodes, real Apple `container` on one | Nightly and locally | free | Process boundaries, Keychain, restart recovery, real TLS |
 | T2b | Two macOS users on the host Mac, each with a GUI session, Apple `container`, and the signed `hostwrightd` (only if V3-92 succeeds) | Locally, before proof day | free | Real containers on both ends of a real link. Cannot prove cross-host networking: both nodes share one host. |
 | T3 | Host plus macOS VM: the VM runs the test-flavor worker (D19); PF in the VM blocks VM-to-host connections to simulate NAT; host processes stand in for containers | Locally, before each phase exit | free | Real network path, NAT direction, partitions, cross-Mac tunnels. The Local Network prompt is checked separately with the signed binary (V3-14). |
-| T4 | Proof day on rented bare-metal Macs with real Apple `container` on every node | Once, section 8 | $60 at most | The full product on real hardware |
+| T4 | Proof day on rented bare-metal Macs with real Apple `container` on every node | Once, section 8 | $70 at most | The full product on real hardware |
 
 T1 is the backbone. Every bug found in T2 to T4 gets a T1 reproduction before the fix (CLAUDE.md: "write a test that reproduces the failure").
 
@@ -712,15 +712,15 @@ Every scenario writes to one evidence bundle: commands, outputs, state digests, 
 
 ### Options
 
-| Option | Nodes | Cost per attempt | Attempts within $60 | Covers |
+| Option | Nodes | Cost per attempt | Attempts within $70 | Covers |
 |---|---|---|---|---|
-| A. AWS `mac-m4.metal`, 1 host | 2 (home control plus 1 worker) | about $30: $1.23/h for 24 h, plus about $0.50 for IP address and storage, plus any sales tax | One planned if the current estimate fits. For a second, confirm that the first bill plus the new estimate fits under $60. | S1–S14. With 2 nodes the control Mac must also run workloads, so traffic crosses Macs in both directions. S15 needs three nodes. |
+| A. AWS `mac-m4.metal`, 1 host | 2 (home control plus 1 worker) | about $30: $1.23/h for 24 h, plus about $0.50 for IP address and storage, plus any sales tax | One planned if the current estimate fits. For a second, confirm that the first bill plus the new estimate fits under $70. | S1–S14. With 2 nodes the control Mac must also run workloads, so traffic crosses Macs in both directions. S15 needs three nodes. |
 | B. Scaleway Mac mini M4, 2 machines | 3 | about €11: €0.22/h each for 24 h | about 4 | S1–S15 |
 | C. Funded (section 9) | more | $0 out of pocket | more | Repeat runs, longer soak |
 
 The table shows historical prices from third-party trackers and Scaleway's pricing page as of 2026-11-20. Use current provider rates for the allocation decision. Sales tax may apply. Option B depends on Scaleway offering macOS 26, which V3-15 checks without renting.
 
-**Proof-day baseline:** use option A after the free rehearsals pass. Option B remains available if two Tahoe hosts and their GUI workflow are confirmed before booking. One rented AWS worker and the home control Mac cover S1–S14. Record S15 as unproved unless a third physical node is available.
+**Proof-day baseline:** use two AWS M4 hosts as control and worker after the free rehearsals pass. Verify tax and credit coverage and arm a separate guard per host before either allocation. Option A is a fallback with operator approval. Option B remains available if two Tahoe hosts and their GUI workflow are confirmed before booking. One rented AWS worker and the home control Mac cover S1–S14. Record S15 as unproved unless a third physical node is available.
 
 ### Cloud Mac desk preflight (V3-15)
 
@@ -755,9 +755,9 @@ approved inputs and exact resource identifiers in the private run record.
    and hourly rate. Calculate the minimum cost for all hosts as
    `host count × 24 × hourly rate`. Add instance storage, public IPv4,
    transfer, and applicable tax. Check which charges the available credit
-   covers and leave room for delayed release. Keep the $60 ceiling,
-   including uncovered costs. The two-node baseline uses one rented worker
-   and a local control Mac. A second rental needs its own budget approval.
+   covers and leave room for delayed release. Keep the $70 ceiling,
+   including uncovered costs. The two-node baseline uses two rented Macs.
+   No replacement rental is authorized.
 5. Confirm a $40 AWS Budgets notification reaches the operator after AWS
    account access is authorized. Use the cost estimate in step 4 for the
    allocation decision. AWS billing and notification data can lag.
@@ -773,7 +773,7 @@ approved inputs and exact resource identifiers in the private run record.
    billable leftovers, including any separately allocated volumes,
    snapshots, and public IP addresses.
 
-### Day timeline (one rented worker)
+### Day timeline (apply separately to each rented Mac)
 
 | Hour | Step |
 |---|---|
@@ -786,6 +786,11 @@ approved inputs and exact resource identifiers in the private run record.
 | 24 | Release the Dedicated Host as soon as it is available and the minimum 24-hour allocation period has elapsed. Confirm release and check for remaining resources and charges. An unavailable host remains an active cleanup incident. |
 
 See [AWS Mac instance termination and host release](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/mac-instance-stop.html).
+
+Before allocating, arm and verify the [AWS-side Mac teardown guard](../../reference/aws-mac-guard.md)
+for each approved rental. Tag the host and instance at creation with that
+stack's run UUID. The guard operates independently of the control Mac.
+Keep the following local procedure as a fallback if cloud automation fails.
 
 Run the [Mac teardown script](../../../scripts/qualification/aws-mac-teardown.py)
 from a control Mac that will stay awake through host release. Before arming it,
@@ -814,7 +819,7 @@ any other error, or an unconfirmed release at hour 26 require operator
 follow-up.
 Verify separately allocated storage and IP addresses.
 
-**Abort rule:** if a GUI session with an unlocked Keychain cannot be held by hour 2, collect diagnostics and stop. The signed worker has no test runtime (D19), so no partial scenarios run. A second attempt happens only after the cause is fixed and rehearsed on T3, and only if the first bill, tax included, leaves room under $60.
+**Abort rule:** if a GUI session with an unlocked Keychain cannot be held by hour 2, collect diagnostics and stop. The signed worker has no test runtime (D19), so no partial scenarios run. A second attempt happens only after the cause is fixed and rehearsed on T3, and only if the first bill, tax included, leaves room under $70.
 
 ---
 
@@ -848,7 +853,7 @@ Funding is a bonus, not a dependency. The maintainer submits every application. 
 | R7 | Control Mac loss | Low | High | Documented re-enrollment; store backups; v0.0.4 HA | none (accepted) |
 | R8 | Scope too large for one maintainer | High | High | Vertical slices; phases ship behind flags; matrix allows Partial | A phase overruns by 2x |
 | R9 | CI time grows with cluster tests | Medium | Medium | T1 in PR under 3 min; T2 nightly; Phase 0 targets | PR CI p50 over 15 min |
-| R10 | Rental overspend | Low | Medium | Budget alert; scripted teardown; allocate only when the current all-in estimate fits the remaining $60 budget | Alert fires |
+| R10 | Rental overspend | Low | Medium | Budget alert; scripted teardown; allocate only when the current all-in estimate fits the remaining $70 budget | Alert fires |
 | R11 | Secret exposure on a worker | Low | High | Default deny; Keychain binding; deletion; V3-57 tests | Any value found in logs or state |
 | R12 | Clock skew breaks certificates or leases | Medium | Medium | Skew check in preflight; tolerance; control-side monotonic timers | Skew over 2 s |
 | R13 | macOS point-release differences between Macs | Medium | Low | Exact versions in preflight; capability snapshot per node | Capability mismatch |

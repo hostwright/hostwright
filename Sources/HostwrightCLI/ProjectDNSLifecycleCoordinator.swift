@@ -358,26 +358,26 @@ enum ProjectDNSLifecycleCoordinator {
             )
         )
         let readySHA256 = try digest(plan.records)
-        guard existing.desiredSHA256 != desiredSHA256 ||
-                existing.lastReadyRecordSHA256 != readySHA256 else {
-            return
-        }
+        let recovery = try await DNSRefreshRecovery.resolve(existing: existing, store: store, helper: helper,
+            capability: preparation.capabilitySHA256, planHash: planSHA256, desiredSHA256: desiredSHA256)
+        guard recovery.requiresRefresh || existing.desiredSHA256 != desiredSHA256 ||
+                existing.lastReadyRecordSHA256 != readySHA256 else { return }
 
         try authorize()
         let group = try acquireOperation(
             action: "refresh",
             desiredSHA256: desiredSHA256,
-            stateGeneration: existing.generation + 1,
+            stateGeneration: recovery.predecessor.generation + 1,
             preparation: preparation,
             planSHA256: planSHA256,
             fencingToken: nil,
-            priorRecord: existing,
+            priorPublication: recovery.predecessor,
             store: store
         )
         let helperIdentity = ProjectDNSHelperIdentity(
             projectUUID: existing.projectUUID,
             dnsUUID: existing.id,
-            generation: existing.generation + 1,
+            generation: recovery.predecessor.generation + 1,
             fencingToken: group.fencingToken
         )
         let networkPolicyPlan = try policyPlan(
@@ -401,8 +401,7 @@ enum ProjectDNSLifecycleCoordinator {
                 ingressBindings: plan.ingressBindings,
                 certificateBindings: plan.certificateBindings,
                 policyPlan: networkPolicyPlan,
-                predecessorFencingToken:
-                    existing.fencingToken
+                predecessorFencingToken: recovery.predecessor.fencingToken
             )
             try validateHelper(
                 applied,
@@ -453,7 +452,7 @@ enum ProjectDNSLifecycleCoordinator {
             let refreshed = ProjectDNSStateRecord(
                 id: existing.id,
                 projectUUID: existing.projectUUID,
-                generation: existing.generation + 1,
+                generation: recovery.predecessor.generation + 1,
                 providerID: existing.providerID,
                 providerGeneration:
                     existing.providerGeneration,
@@ -466,11 +465,7 @@ enum ProjectDNSLifecycleCoordinator {
                 operationGroupID: group.id
             )
             try authorize()
-            try store.projectDNS.save(
-                refreshed,
-                replacing: version(existing),
-                authority: authority
-            )
+            try store.projectDNS.saveRefresh(refreshed, replacing: version(existing), authority: authority, after: recovery.publication)
             try finish(
                 group,
                 status: .succeeded,
@@ -496,13 +491,8 @@ enum ProjectDNSLifecycleCoordinator {
         runtime: any ProjectDNSRuntimeDriving
     ) async throws {
         try validateProvider(preparation)
-        try await validatePreMutation(
-            preparation: preparation,
-            runtime: runtime
-        )
-        let id = dnsUUID(
-            projectUUID: preparation.projectResourceUUID
-        )
+        try await validatePreMutation(preparation: preparation, runtime: runtime)
+        let id = dnsUUID(projectUUID: preparation.projectResourceUUID)
         guard let existing = try store.projectDNS.load(id: id) else {
             return
         }
@@ -617,6 +607,7 @@ enum ProjectDNSLifecycleCoordinator {
                 existing.lastReadyRecordSHA256,
             operationGroupID: group.id
         )
+        try RuntimeActivationAuthority.validate()
         try store.projectDNS.save(
             deleting,
             replacing: version(existing),
@@ -711,6 +702,7 @@ enum ProjectDNSLifecycleCoordinator {
             )
             switch helperStatus.disposition {
             case .active:
+                try RuntimeActivationAuthority.validate()
                 let removed = try await helper.remove(
                     identity: helperIdentity
                 )
@@ -1197,6 +1189,7 @@ enum ProjectDNSLifecycleCoordinator {
             )
         }
         if candidate.lifecycle == .running {
+            try RuntimeActivationAuthority.validate()
             try await runtime.mutate(
                 .stop(
                     identity: infrastructureIdentity(
@@ -1228,6 +1221,7 @@ enum ProjectDNSLifecycleCoordinator {
             candidate = stopped
             expectedOwnership = stoppedOwnership
         }
+        try RuntimeActivationAuthority.validate()
         try await runtime.mutate(
             .remove(
                 identity: infrastructureIdentity(
@@ -2334,7 +2328,7 @@ enum ProjectDNSLifecycleCoordinator {
         preparation: LifecycleCommandPreparation,
         planSHA256: String,
         fencingToken: String?,
-        priorRecord: ProjectDNSStateRecord? = nil,
+        priorRecord: ProjectDNSStateRecord? = nil, priorPublication: NetworkStateExpectedVersion? = nil,
         priorRuntimeOwnership:
             RuntimeInventoryOwnershipEvidence? = nil,
         store: SQLiteStateStore
@@ -2365,8 +2359,8 @@ enum ProjectDNSLifecycleCoordinator {
             capabilitySHA256:
                 preparation.capabilitySHA256,
             desiredSHA256: desiredSHA256,
-            priorStateGeneration: priorRecord?.generation,
-            priorFence: priorRecord?.fencingToken,
+            priorStateGeneration: priorPublication?.generation ?? priorRecord?.generation,
+            priorFence: priorPublication?.fencingToken ?? priorRecord?.fencingToken,
             priorRuntimeGeneration:
                 priorRuntimeOwnership?.resourceGeneration,
             priorRuntimeFence:

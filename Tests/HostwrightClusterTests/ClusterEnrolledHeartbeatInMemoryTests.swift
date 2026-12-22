@@ -833,6 +833,7 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
         }
         let report = fixture.report
         let streamTracePending = AsyncStream<Void>.makeStream()
+        let currentReplyAccepted = AsyncStream<Void>.makeStream()
         let serving = Task {
             defer { streamTracePending.continuation.finish() }
             try await withQUICTimeout(.seconds(15)) {
@@ -954,11 +955,12 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
                 defer { delayedStreamTrace.cancel() }
                 streamTracePending.continuation.yield(())
                 try await serveEvent(frameMarker)
-                // The control opens this stream only after accepting the current-format reply.
-                let barrier = try await eventStream(frameMarker)
-                defer { barrier.cancel() }
+                // Wait for control-side validation without requiring more QUIC stream credit
+                // while the older request is still held open.
+                var acceptedReplies = currentReplyAccepted.stream.makeAsyncIterator()
+                guard await acceptedReplies.next() != nil else { throw CancellationError() }
                 try await ClusterWorkerEventsWire.serve(on: delayedStreamTrace, marker: streamMarker, session: session, handler: reply)
-                try await ClusterWorkerEventsWire.serve(on: barrier, marker: frameMarker, session: session, handler: reply)
+                try await serveEvent(frameMarker)
 
                 try await omitReply(frameMarker)
                 try await serveEvent(frameMarker)
@@ -1006,17 +1008,26 @@ final class ClusterEnrolledHeartbeatInMemoryTests: XCTestCase {
             XCTFail("The older traced response must preserve the exact worker integrity result.")
         }
         async let delayed = session.collectEvents(query, timeout: timeout)
+        // Unblock the worker before Swift joins the delayed request on early exit.
+        defer { currentReplyAccepted.continuation.finish() }
         let pending = try await withQUICTimeout(timeout) {
             var pending = streamTracePending.stream.makeAsyncIterator()
             return await pending.next()
         }
-        XCTAssertNotNil(pending)
-        _ = try await session.collectEvents(query, timeout: timeout)
-        _ = try await session.collectEvents(query, timeout: timeout)
+        guard pending != nil else {
+            try await serving.value
+            return XCTFail("The worker ended before holding the legacy reply.")
+        }
+        let currentQuery = ClusterWorkerEventsQuery(targetNodeUUID: report.capacity.nodeID, after: nil)
+        guard case .cursorIntegrityMismatch = try await session.collectEvents(currentQuery, timeout: timeout) else {
+            return XCTFail("The current-format response must preserve the worker integrity result.")
+        }
+        currentReplyAccepted.continuation.yield(())
         do {
             _ = try await delayed
             XCTFail("A delayed older reply must be refused after the session verifies the current format.")
         } catch ClusterWorkerEventsWire.TraceUnavailable.noReply {}
+        _ = try await session.collectEvents(query, timeout: timeout)
         do {
             _ = try await session.collectEvents(query, timeout: timeout)
             XCTFail("A session with a verified current format cannot fall back on a missing reply.")

@@ -1075,13 +1075,50 @@ class RollingUpdateEvidenceTests(unittest.TestCase):
                 recorded.set()
                 self.assertTrue(finished.wait(5))
 
-            with patch.object(PROOF, "command_output", side_effect=reply), patch.object(PROOF.time, "sleep", sample_interval):
+            with patch.object(PROOF, "command_output", side_effect=reply), patch.object(PROOF.time, "sleep", sample_interval), \
+                 patch.object(PROOF, "command_result", side_effect=lambda args, **kw: (0, reply(args, **kw))) as confirm:
                 output = PROOF.capture_s8_wave(str(executable), manifest, capture, config, approval, manifest_pin)
+                confirm.assert_called_once_with([*update, "--confirm-plan", approval], timeout=315,
+                                                label="S8 wave confirmation", exit_codes=(0, 72))
+            wrong = copy.deepcopy(wave["preview"])
+            wrong["wave"]["workers"][0]["replicas"][0]["observedResourceUUID"] = CONTROL
+            with patch.object(PROOF, "command_output", return_value=PROOF.encoded(wrong)), \
+                 patch.object(PROOF, "command_result") as confirm:
+                with self.assertRaisesRegex(PROOF.Rejected, "deployed predecessor"):
+                    PROOF.capture_s8_wave(str(executable), manifest, capture, config, approval, manifest_pin)
+                confirm.assert_not_called()
             captured = PROOF.decode(output)
             self.assertEqual(captured["manifestSHA256"], manifest_pin)
             self.assertEqual(captured["during"][0], wave["during"][0])
             self.assertEqual({key: captured[key] for key in ("preview", "confirmation", "after")},
                              {key: wave[key] for key in ("preview", "confirmation", "after")})
+
+    def test_partial_wave_reports_only_bound_recovery_states(self):
+        _, report = self.fixture()
+        wave = report["waves"][0]
+        preview, completed = wave["preview"], wave["confirmation"]
+        plan = report["deploymentPreview"]
+        target = completed["completedPlacementIDs"][0].lower()
+        held = dict(completed, status="held", pendingPlacementIDs=[target.upper()], completedPlacementIDs=[])
+        expired = dict(held, status="expiredUnopened", pendingPlacementIDs=[])
+        for status, data, message in [
+            (72, held, "wave held"), (72, expired, "expired before execution"),
+            (0, held, "did not match"), (72, completed, "did not match"),
+            (72, dict(held, pendingPlacementIDs=[CONTROL]), "did not match"),
+            (72, dict(held, confirmationPlanSHA256="0" * 64), "did not match"),
+            (72, dict(held, projectUUID=CONTROL), "did not match"),
+            (72, dict(held, baseOperationUUID=CONTROL), "did not match"),
+            (72, dict(held, status="private-value"), "did not match"),
+            (72, dict(expired, pendingPlacementIDs=[target]), "did not match"),
+            (0, dict(completed, completedPlacementIDs=[CONTROL]), "did not match"),
+        ]:
+            with self.subTest(status=status, message=message), patch.object(
+                PROOF, "command_result", return_value=(status, PROOF.encoded(dict(data, diagnostic="private-value")))
+            ) as command:
+                with self.assertRaisesRegex(PROOF.Rejected, message) as failure:
+                    PROOF.confirm_s8_wave(["hostwright"], preview, plan, target)
+                self.assertNotIn("private-value", str(failure.exception))
+                command.assert_called_once()
 
     def test_rejects_reused_approval_stale_peer_wrong_assignment_and_incomplete_revision(self):
         receipt, report = self.fixture()
@@ -1439,6 +1476,35 @@ class LocalRehearsalTests(unittest.TestCase):
 
 
 class CommandCaptureTests(unittest.TestCase):
+    def test_missing_receipt_reports_only_recognized_error_identity(self):
+        error = {"kind": "error", "exitCode": 72, "code": "HW-STORAGE-003", "message": "private volume"}
+        for allowed in ((0,), (0, 72)):
+            with self.assertRaises(PROOF.Rejected) as failure:
+                PROOF.command_result(
+                    [sys.executable, "-c", "import sys; print(sys.argv[1], file=sys.stderr); sys.exit(72)",
+                     json.dumps(error)], timeout=5, label="up", exit_codes=allowed)
+            self.assertEqual(str(failure.exception), "up did not pass (exit 72): HW-STORAGE-003 (storage conflict)")
+
+    def test_untrusted_error_text_never_reaches_the_recording(self):
+        error = {"kind": "error", "exitCode": 72, "code": "HW-STORAGE-003"}
+        for data in (b"private", b"\xff", b"[" * 4000, PROOF.encoded(dict(error, exitCode=1)),
+                     PROOF.encoded(dict(error, code=["private"])), PROOF.encoded(dict(error, code="HW-PRIVATE-999")),
+                     PROOF.encoded(error) + b" " * PROOF.DIAGNOSTIC_LIMIT,
+                     b'{"kind":"error","exitCode":72,"code":"private","code":"HW-STORAGE-003"}'):
+            self.assertEqual(PROOF.command_failure("up", 72, data), "up did not pass (exit 72)")
+
+    def test_noisy_stderr_does_not_block_or_replace_a_receipt(self):
+        script = "import sys; sys.stderr.write('x' * 1000000); print('receipt'); sys.exit(72)"
+        result = PROOF.command_result([sys.executable, "-c", script], timeout=5, label="up",
+                                      exit_codes=(0, 72), output_limit=8)
+        self.assertEqual(result, (72, b"receipt\n"))
+
+    def test_expected_stderr_is_still_the_only_selected_stream(self):
+        script = "import sys; print('ignore'); print('refused', file=sys.stderr); sys.exit(71)"
+        result = PROOF.command_result([sys.executable, "-c", script], timeout=5, label="preview",
+                                      exit_codes=(71,), standard_error=True)
+        self.assertEqual(result, (71, b"refused\n"))
+
     def test_command_output_is_bounded_while_the_child_runs(self):
         with patch.object(PROOF, "TEXT_LIMIT", 16):
             status, data = PROOF.command_result(
@@ -1478,6 +1544,61 @@ class CommandCaptureTests(unittest.TestCase):
             self.assertTrue(started.is_file())
             time.sleep(1.5)
             self.assertFalse(survived.exists())
+
+
+class CleanupInventoryTests(unittest.TestCase):
+    workloads = {"S2": {"projectUUID": CONTROL}, "S14": {"projectUUID": WORKER}}
+
+    def test_residual_stopped_workload_dns_or_network_fails_without_exposing_configuration(self):
+        for kind in ("container", "project-dns", "network"):
+            with self.subTest(kind=kind):
+                network = kind == "network"
+                labels = {"dev.hostwright.project-uuid": WORKER.upper(), "dev.hostwright.resource-kind": kind}
+                row = {"id": "private-name", "status": {"state": "stopped"},
+                       "configuration": {"name" if network else "id": "private-name", "labels": labels,
+                                         "environment": ["PRIVATE=never-print"]}}
+                outputs = [b"[]", PROOF.encoded([row])] if network else [PROOF.encoded([row])]
+                with patch.object(PROOF, "command_output", side_effect=outputs):
+                    with self.assertRaisesRegex(PROOF.Rejected, "S14 still owns") as error:
+                        PROOF.check_local_cleanup_inventory(self.workloads)
+                self.assertNotIn("private-name", str(error.exception))
+                self.assertNotIn("never-print", str(error.exception))
+
+    def test_generated_identifiers_without_ownership_cannot_pass_cleanup(self):
+        for network, name in ((False, "hostwright-v2-project-web-" + "a" * 32),
+                              (False, "hostwright-v2-a-b-" + "0" * 32),
+                              (True, "hw-" + "b" * 32)):
+            row = {"id": name, "configuration": {"name" if network else "id": name,
+                                                 "labels": {"example.org/tag": "unrelated"}}}
+            outputs = [b"[]", PROOF.encoded([row])] if network else [PROOF.encoded([row]), b"[]"]
+            with self.subTest(name=name), patch.object(PROOF, "command_output", side_effect=outputs):
+                with self.assertRaisesRegex(PROOF.Rejected, "unattributed") as failure:
+                    PROOF.check_local_cleanup_inventory(self.workloads)
+                self.assertNotIn(name, str(failure.exception))
+
+    def test_ordinary_unmanaged_resources_with_similar_prefixes_remain_out_of_scope(self):
+        containers = [{"id": name, "configuration": {"id": name, "labels": {}}}
+                      for name in ("hostwright-v2-demo", "hostwright-v2-a-b-" + "a" * 31)]
+        networks = [{"id": name, "configuration": {"name": name, "labels": {}}}
+                    for name in ("default", "hw-staging", "hw-" + "a" * 33)]
+        with patch.object(PROOF, "command_output", side_effect=[PROOF.encoded(containers), PROOF.encoded(networks)]):
+            result = PROOF.check_local_cleanup_inventory(self.workloads)
+        self.assertEqual(result["matchingContainers"], 0)
+        self.assertEqual(result["matchingNetworks"], 0)
+
+    def test_ambiguous_unattributed_or_unavailable_inventory_cannot_pass(self):
+        item = {"id": "id", "configuration": {"id": "id", "labels": {}}}
+        for data in (b"not-json", b"{}", b'[{"id":"a","id":"b"}]', PROOF.encoded([item, item]),
+                     PROOF.encoded([{"id": "other", "configuration": item["configuration"]}]),
+                     PROOF.encoded([{"id": "id", "configuration": {"id": "id"}}]),
+                     PROOF.encoded([{"id": "id", "configuration": {"id": "id", "labels": {
+                         "dev.hostwright.managed": "true"}}}])):
+            with self.subTest(data=data), patch.object(PROOF, "command_output", return_value=data):
+                with self.assertRaises(PROOF.Rejected):
+                    PROOF.check_local_cleanup_inventory(self.workloads)
+        with patch.object(PROOF, "command_output", side_effect=[b"[]", PROOF.Rejected("unavailable")]):
+            with self.assertRaisesRegex(PROOF.Rejected, "unavailable"):
+                PROOF.check_local_cleanup_inventory(self.workloads)
 
 
 class WorkloadOperationTests(unittest.TestCase):
@@ -2294,6 +2415,20 @@ class CleanupVerificationTests(unittest.TestCase):
                 by_scenario[scenario] = removal
 
             report = PROOF.verify_cleanup(capture, rollout, config)
+            self.assertNotIn("localInventory", report)
+            unrelated = {"id": "private", "configuration": {"id": "private",
+                         "labels": {"dev.hostwright.project-uuid": str(uuid.uuid4())}}}
+            default = {"id": "default", "configuration": {"name": "default", "labels": {}}}
+            with patch.object(PROOF, "command_output", side_effect=[PROOF.encoded([unrelated]), PROOF.encoded([default])]) as invoke:
+                checked = PROOF.verify_cleanup(capture, rollout, config, check_local_inventory=True)
+            self.assertEqual([call.args[0] for call in invoke.call_args_list],
+                             [["container", "list", "--all", "--format", "json"],
+                              ["container", "network", "list", "--format", "json"]])
+            summary = checked.pop("localInventory")
+            self.assertEqual(checked, report)
+            self.assertEqual(summary["scope"], "local-apple-container")
+            self.assertEqual((summary["matchingContainers"], summary["matchingNetworks"]), (0, 0))
+            self.assertNotIn(b"private", PROOF.encoded(summary))
             self.assertEqual(report["workloads"].keys(), assignments.keys())
             self.assertEqual(report["workloads"]["S8"]["manifestSHA256"], config["rolloutBaseManifestSHA256"])
             self.assertEqual(report["workloads"]["S4"]["completedNodes"], [row["nodeUUID"] for row in outcomes])
@@ -4040,6 +4175,24 @@ class BundleTests(unittest.TestCase):
             revocation["revokedAtMilliseconds"] = 299
             with self.assertRaisesRegex(PROOF.Rejected, "S14 Down must finish before S12 revokes"):
                 PROOF.collect(CONFIG, files, None, ())
+
+    def test_failed_or_interrupted_attempt_resets_the_passing_streak(self):
+        config = {**CONFIG, "proofManifestSHA256": "9" * 64}
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "rehearsal-log.json"
+            for outcome in ("failed", "incomplete"):
+                with self.subTest(outcome=outcome):
+                    attempts = [
+                        {"attempt": n, "startedAtMilliseconds": n * 100, "finishedAtMilliseconds": n * 100 + 50,
+                         "outcome": result, "bundleSHA256": str(n) * 64 if result == "passed" else None}
+                        for n, result in enumerate(("passed", "passed", outcome, "passed", "passed"), start=1)
+                    ]
+                    for count in (3, 4, 5):
+                        path.write_bytes(PROOF.encoded({**PROOF.rehearsal_log_binding(config), "attempts": attempts[:count]}))
+                        with self.assertRaisesRegex(PROOF.Rejected, "later failed or incomplete attempt"):
+                            PROOF.rehearsal_log_pair(path, config, ["1" * 64, "2" * 64], ())
+                    recovered = PROOF.rehearsal_log_pair(path, config, ["4" * 64, "5" * 64], ())
+                    self.assertEqual(recovered["attempts"], [4, 5])
 
     def test_rehearsal_pair_requires_two_green_distinct_runs_of_the_same_artifact(self):
         first_config = {**CONFIG, "recordingWorkerDaemonSHA256": "1a" * 32,

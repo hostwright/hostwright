@@ -91,6 +91,48 @@ class TeardownTests(unittest.TestCase):
             teardown.watch(self.args, self.request, lambda: self.at(19), self.fail)
         self.assertEqual(self.mutations, [])
 
+    def test_account_change_before_either_mutation_blocks_submission(self):
+        for action in ("terminate", "release"):
+            with self.subTest(action=action):
+                self.instance = None if action == "release" else self.instance
+                if action == "release":
+                    self.host["Instances"] = []
+
+                def request(service, operation, *parameters):
+                    result = self.request(service, operation, *parameters)
+                    if operation == "describe-instances":
+                        self.account = "000000000000"
+                    return result
+
+                self.account = self.args.account
+                with self.assertRaisesRegex(RuntimeError, "approved account"):
+                    teardown.watch(self.args, request, lambda: self.at(24), self.fail)
+                self.assertEqual(self.mutations, [])
+
+    def test_unrecognized_action_cannot_release_a_host(self):
+        with self.assertRaisesRegex(RuntimeError, "action"):
+            teardown.submit_teardown(self.args, self.request, "wait")
+        self.assertEqual(self.mutations, [])
+
+    def test_identity_timeout_does_not_authorize_release_or_skip_revalidation(self):
+        self.instance = None
+        self.host["Instances"] = []
+        times = iter(self.at(24, seconds) for seconds in (0, 60, 120, 180, 240))
+        sleeps = []
+        attempts = []
+
+        def request(service, operation, *parameters):
+            if service == "sts":
+                attempts.append(len(sleeps))
+                if len(attempts) == 2:
+                    raise subprocess.TimeoutExpired(operation, 90)
+            return self.request(service, operation, *parameters)
+
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            teardown.watch(self.args, request, lambda: next(times), sleeps.append)
+        self.assertEqual(attempts, [0, 0, 3])
+        self.assertEqual(self.mutations, [("release-hosts", ("--host-ids", self.args.host_id))])
+
     def test_watch_terminates_and_confirms_exact_host_release(self):
         times = iter((self.at(19), self.at(24), self.at(24, 60), self.at(24, 120)))
         sleeps = []

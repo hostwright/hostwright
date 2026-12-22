@@ -3,6 +3,7 @@ import Foundation
 import HostwrightCLI
 import HostwrightCluster
 import HostwrightControlPlane
+import HostwrightHealth
 import HostwrightReconciler
 import HostwrightState
 
@@ -11,7 +12,11 @@ struct DaemonWorkerLifecycleExecution: Sendable {
     let environment: CLIEnvironment
     let readiness: ClusterAssignedLiveReadiness
 
-    init(store: SQLiteStateStore, environment: CLIEnvironment) {
+    private let pressureProbe: any HostPressureProbe
+
+    init(store: SQLiteStateStore, environment: CLIEnvironment,
+         pressureProbe: any HostPressureProbe = SchedulerMacOSHostPressureProbe()) {
+        self.pressureProbe = pressureProbe
         self.store = store
         self.environment = environment
         readiness = ClusterAssignedLiveReadiness(store: store)
@@ -193,7 +198,10 @@ struct DaemonWorkerLifecycleExecution: Sendable {
             },
             refresh: {
                 let now = Date()
-                let report = try sampler.measure(nodeID: target, now: now)
+                let pressure = SchedulerPressureAuthorityCoordinator(
+                    probe: pressureProbe, repository: store.schedulerAdmissions, clock: { now }
+                )
+                let report = try sampler.measure(nodeID: target, now: now, pressure: pressure)
                 let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
                 let profileDigest = SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined()
                 return LifecycleSchedulerHostSnapshot(

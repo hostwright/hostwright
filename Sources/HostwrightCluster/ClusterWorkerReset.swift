@@ -192,7 +192,9 @@ package struct ClusterWorkerReset: @unchecked Sendable {
                     runInventory = after
                     continue
                 }
-                guard try Self.isRunning(target, in: await adapter.inventory(), mode: runtimeMode) else { continue }
+                guard try Self.isRunning(target, in: await adapter.inventory(), mode: runtimeMode, confirmStopped: {
+                    try repository.confirmsRecordedStop(target, reset: reset, stoppedFence: $0)
+                }) else { continue }
                 let ownership = target.ownership
                 let context = RuntimeMutationContext(
                     providerID: provider, capabilitySHA256: capabilities.canonicalSHA256,
@@ -260,7 +262,8 @@ package struct ClusterWorkerReset: @unchecked Sendable {
     }
 
     static func isRunning(
-        _ target: ClusterWorkerResetRepository.Target, in inventory: RuntimeInventory, mode: RuntimeMode = .production
+        _ target: ClusterWorkerResetRepository.Target, in inventory: RuntimeInventory, mode: RuntimeMode = .production,
+        confirmStopped: (String) throws -> Bool = { _ in false }
     ) throws -> Bool {
         let provider = target.ownership.providerID
         let authorized = switch inventory.authority {
@@ -277,9 +280,27 @@ package struct ClusterWorkerReset: @unchecked Sendable {
                 || $0.runtimeID == target.resourceIdentifier
         }
         guard let container = matches.first else { return false }
-        guard matches.count == 1, container.ownership == target.ownership,
+        guard matches.count == 1, let observed = container.ownership,
               container.name == target.resourceIdentifier || container.runtimeID == target.resourceIdentifier else {
             throw ClusterWorkerResetError.cleanupIncomplete
+        }
+        if observed != target.ownership {
+            // Recording replaces the owner fence on Down. This exception can
+            // prove inactivity only and must never authorize a runtime mutation.
+            #if HOSTWRIGHT_TEST_RUNTIME
+            let owner = target.ownership
+            guard mode.allowsRecordingInventory, inventory.authority == .testRecordingRuntimeLedger,
+                  container.lifecycle == .stopped,
+                  observed == RuntimeInventoryOwnershipEvidence(
+                    resourceUUID: owner.resourceUUID, projectUUID: owner.projectUUID,
+                    resourceGeneration: owner.resourceGeneration, projectGeneration: owner.projectGeneration,
+                    providerID: owner.providerID, providerGeneration: owner.providerGeneration,
+                    fencingToken: observed.fencingToken),
+                  try confirmStopped(observed.fencingToken) else { throw ClusterWorkerResetError.cleanupIncomplete }
+            return false
+            #else
+            throw ClusterWorkerResetError.cleanupIncomplete
+            #endif
         }
         switch container.lifecycle {
         case .running: return true

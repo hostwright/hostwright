@@ -89,7 +89,7 @@
       "version": "v0.6.0"
     },
     {
-      "commit": "b6b8557e8e2974925aec7a136ba0e323eedc5f43",
+      "commit": "705e4ffdf943cc1b235b125c5665d767d9e58a57",
       "identity": "go-golang-org-x-sys",
       "licenses": [
         "LICENSE"
@@ -101,7 +101,7 @@
       ],
       "repository": "https://go.googlesource.com/sys",
       "spdx": "BSD-3-Clause",
-      "version": "v0.49.0"
+      "version": "v0.51.0"
     }
   ]
 }

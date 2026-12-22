@@ -32,7 +32,7 @@ public enum ContainerizationRuntimeAssetContract {
     public static let kernelSize: Int64 = 16_151_040
 
     public static let guestNetworkPolicyLoaderSHA256 =
-        "eec0f5c4528f87cf89724474c48dc69fa1bec1511f42e06b3ad9e400b19a2fda"
+        "8fc99d0b99f5b34d765196c49c57d13239ff8d6af7dee7bc243000baff77de3b"
     public static let guestNetworkPolicyLoaderSize: Int64 = 2_949_246
 
     public static let installationRelativeRoot = "share/hostwright/containerization"

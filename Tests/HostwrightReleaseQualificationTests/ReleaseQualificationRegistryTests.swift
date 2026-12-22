@@ -274,9 +274,9 @@ func makeLicensePolicySnapshotFixture() throws -> (
         ),
         (
             "swift-certificates",
-            "1.19.3",
+            "1.21.2",
             "https://github.com/apple/swift-certificates.git",
-            "89fbc3714264cce8db8e4ec51b64e01c3e28c6c5"
+            "ac5e08be49ab662815859ef1029b757fa857ae2c"
         ),
         (
             "swift-crypto",
@@ -1109,8 +1109,8 @@ final class ReleaseQualificationRegistryTests: XCTestCase {
             .package(url: "https://invalid.example/containerization.git", exact: "0.35.0"),
             .package(url: "https://github.com/jpsim/Yams.git", from: "6.2.2"),
             .package(url: "https://invalid.example/Yams.git", exact: "6.2.2"),
-            .package(url: "https://github.com/apple/swift-certificates.git", from: "1.19.3"),
-            .package(url: "https://invalid.example/swift-certificates.git", exact: "1.19.3"),
+            .package(url: "https://github.com/apple/swift-certificates.git", from: "1.21.2"),
+            .package(url: "https://invalid.example/swift-certificates.git", exact: "1.21.2"),
             .package(url: "https://github.com/swiftwasm/WasmKit.git", from: "0.3.1"),
             .package(url: "https://invalid.example/WasmKit.git", exact: "0.3.1")
         ])
@@ -1155,7 +1155,7 @@ final class ReleaseQualificationRegistryTests: XCTestCase {
             ), */
             .package(url: "https://github.com/apple/containerization.git", from: "0.35.0"),
             .package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2"),
-            .package(url: "https://github.com/apple/swift-certificates.git", exact: "1.19.3"),
+            .package(url: "https://github.com/apple/swift-certificates.git", exact: "1.21.2"),
             .package(url: "https://github.com/swiftwasm/WasmKit.git", exact: "0.3.1")
         ])
         """
@@ -1180,7 +1180,7 @@ final class ReleaseQualificationRegistryTests: XCTestCase {
         let package = Package(name: "adversarial", dependencies: [
             .package(url: "https://github.com/apple/containerization.git", exact: "0.35.0"),
             .package(url: "https://github.com/jpsim/Yams.git", exact: "6.2.2"),
-            .package(url: "https://github.com/apple/swift-certificates.git", exact: "1.19.3"),
+            .package(url: "https://github.com/apple/swift-certificates.git", exact: "1.21.2"),
             .package(url: "https://github.com/swiftwasm/WasmKit.git", exact: "0.3.1"),
             .package(url: "https://malicious.invalid/extra.git", branch: "main")
         ])
@@ -1207,8 +1207,11 @@ final class ReleaseQualificationRegistryTests: XCTestCase {
             contentsOf: source.appendingPathComponent("Package.resolved"),
             encoding: .utf8
         )
+        let lock = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(resolved.utf8)) as? [String: Any])
+        let origin = try XCTUnwrap(lock["originHash"] as? String)
+        XCTAssertEqual(origin.count, 64)
         let alternateOrigin = resolved.replacingOccurrences(
-            of: "a9fe88d21d915412c23448357e6989143a521ccecf99c87e4034fdf3bae6c046",
+            of: origin,
             with: String(repeating: "f", count: 64)
         )
         let structurallyValid = try dependencyLaneExecution(
@@ -1219,7 +1222,7 @@ final class ReleaseQualificationRegistryTests: XCTestCase {
         XCTAssertTrue(structurallyValid.failures.isEmpty)
 
         let malformedOrigin = resolved.replacingOccurrences(
-            of: "a9fe88d21d915412c23448357e6989143a521ccecf99c87e4034fdf3bae6c046",
+            of: origin,
             with: String(repeating: "f", count: 63)
         )
         let malformed = try dependencyLaneExecution(

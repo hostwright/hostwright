@@ -2085,9 +2085,9 @@ public struct ReleaseQualificationSafeCheckRunner: Sendable {
             ),
             (
                 "swift-certificates",
-                "1.19.3",
+                "1.21.2",
                 "https://github.com/apple/swift-certificates.git",
-                "89fbc3714264cce8db8e4ec51b64e01c3e28c6c5",
+                "ac5e08be49ab662815859ef1029b757fa857ae2c",
                 false
             ),
             (

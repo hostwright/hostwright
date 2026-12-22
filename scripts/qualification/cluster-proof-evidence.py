@@ -299,30 +299,64 @@ def command_output(arguments, *, timeout, label, exit_codes=(0,)):
     return command_result(arguments, timeout=timeout, label=label, exit_codes=exit_codes)[1]
 
 
+# Never include raw CLI diagnostics in a recording. Messages may contain private paths or secret references.
+DIAGNOSTIC_LIMIT = 8192
+COMMAND_FAILURES = {
+    "HW-STORAGE-003": "storage conflict",
+    "HW-DAEMON-102": "daemon unavailable",
+    "HW-DAEMON-103": "daemon conflict",
+    "HW-DAEMON-106": "partial effect",
+    "HW-SECRET-005": "secret denied",
+}
+
+
+def command_failure(label, status, diagnostic):
+    summary = f"{label} did not pass (exit {status})"
+    if not diagnostic or len(diagnostic) > DIAGNOSTIC_LIMIT:
+        return summary
+    try:
+        error = decode(diagnostic)
+    except (ValueError, RecursionError):
+        return summary
+    code = error.get("code")
+    if (error.get("kind") == "error" and type(error.get("exitCode")) is int and error["exitCode"] == status
+            and isinstance(code, str) and code in COMMAND_FAILURES):
+        return f"{summary}: {code} ({COMMAND_FAILURES[code]})"
+    return summary
+
+
 def command_result(arguments, *, timeout, label, exit_codes, standard_error=False, stdin=subprocess.DEVNULL, output_limit=None):
     if output_limit is None:
         output_limit = TEXT_LIMIT
     deadline = time.monotonic() + timeout
     data = bytearray()
+    diagnostic = bytearray()
     try:
         with subprocess.Popen(
             arguments, stdin=stdin, start_new_session=True,
-            stdout=subprocess.DEVNULL if standard_error else subprocess.PIPE,
-            stderr=subprocess.PIPE if standard_error else subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL if standard_error else subprocess.PIPE, stderr=subprocess.PIPE,
         ) as process:
             try:
-                stream = process.stderr if standard_error else process.stdout
                 with selectors.DefaultSelector() as selector:
-                    selector.register(stream, selectors.EVENT_READ)
-                    while True:
+                    if not standard_error:
+                        selector.register(process.stdout, selectors.EVENT_READ, data)
+                    selector.register(process.stderr, selectors.EVENT_READ, data if standard_error else diagnostic)
+                    while selector.get_map():
                         remaining = deadline - time.monotonic()
-                        if remaining <= 0 or not selector.select(remaining):
+                        ready = selector.select(remaining) if remaining > 0 else []
+                        if not ready:
                             raise subprocess.TimeoutExpired(arguments, timeout)
-                        chunk = os.read(stream.fileno(), min(CHUNK, output_limit + 1 - len(data)))
-                        if not chunk:
-                            break
-                        data.extend(chunk)
-                        require(len(data) <= output_limit, f"{label} output has an invalid size")
+                        for key, _ in ready:
+                            size = min(CHUNK, output_limit + 1 - len(data)) if key.data is data else CHUNK
+                            chunk = os.read(key.fd, size)
+                            if not chunk:
+                                selector.unregister(key.fd)
+                            elif key.data is data:
+                                data.extend(chunk)
+                                require(len(data) <= output_limit, f"{label} output has an invalid size")
+                            else:
+                                # Drain even after the limit so a noisy child cannot block stdout.
+                                diagnostic.extend(chunk[:DIAGNOSTIC_LIMIT + 1 - len(diagnostic)])
                 status = process.wait(timeout=max(0, deadline - time.monotonic()))
             except BaseException:
                 try:
@@ -332,7 +366,8 @@ def command_result(arguments, *, timeout, label, exit_codes, standard_error=Fals
                 raise
     except (OSError, subprocess.TimeoutExpired) as error:
         raise Rejected(f"could not run {label}") from error
-    require(status in exit_codes, f"{label} did not pass")
+    if status not in exit_codes or (status and not data):
+        raise Rejected(command_failure(label, status, diagnostic))
     require(data, f"{label} output has an invalid size")
     return status, bytes(data)
 
@@ -990,7 +1025,48 @@ def require_distinct_cleanup_identities(workloads):
         operations.update(operation_ids)
 
 
-def verify_cleanup(capture, rollout_capture, config):
+def check_local_cleanup_inventory(workloads):
+    """Only the local Apple container context is observable. Never return its raw configuration."""
+    projects = {reported_uuid(item["projectUUID"]): scenario for scenario, item in workloads.items()}
+    require(projects and None not in projects and len(projects) == len(workloads), "cleanup needs distinct project UUIDs")
+    started = time.time_ns() // 1_000_000
+    for kind, command in (("container", ["container", "list", "--all"]),
+                          ("network", ["container", "network", "list"])):
+        data = command_output([*command, "--format", "json"], timeout=15, label=f"Apple {kind} inventory")
+        try:
+            rows = json.loads(data, object_pairs_hook=unique_fields, parse_constant=reject_constant)
+        except (ValueError, RecursionError) as error:
+            raise Rejected(f"invalid Apple {kind} inventory") from error
+        require(isinstance(rows, list), f"invalid Apple {kind} inventory")
+        seen = set()
+        for row in rows:
+            identifier = row.get("id") if isinstance(row, dict) else None
+            configuration = row.get("configuration") if isinstance(row, dict) else None
+            labels = configuration.get("labels") if isinstance(configuration, dict) else None
+            require(isinstance(identifier, str) and identifier and identifier not in seen and isinstance(labels, dict)
+                    and configuration.get("id" if kind == "container" else "name") == identifier,
+                    f"missing or ambiguous Apple {kind} identity")
+            seen.add(identifier)
+            if not any(key.startswith("dev.hostwright.") for key in labels):
+                # An exact generated ID without labels blocks proof but never authorizes deletion.
+                # Mirror RuntimeManagedResourceIdentity.isCurrentIdentifier and RuntimeNetworkIdentity.
+                segment = r"[a-z0-9](?:[a-z0-9-]{0,5}[a-z0-9])?"
+                pattern = (rf"hostwright-v2-{segment}-{segment}-[a-f0-9]{{32}}"
+                           if kind == "container" else r"hw-[a-f0-9]{32}")
+                require(not re.fullmatch(pattern, identifier), f"unattributed Hostwright {kind} in local inventory")
+                continue
+            try:
+                project = reported_uuid(labels.get("dev.hostwright.project-uuid"))
+            except ValueError as error:
+                raise Rejected(f"invalid Hostwright {kind} project UUID") from error
+            require(project, f"unattributed Hostwright {kind} in local inventory")
+            if project in projects:
+                raise Rejected(f"{projects[project]} still owns a local Apple {kind} after removal")
+    return {"scope": "local-apple-container", "startedAtMilliseconds": started,
+            "finishedAtMilliseconds": time.time_ns() // 1_000_000, "matchingContainers": 0, "matchingNetworks": 0}
+
+
+def verify_cleanup(capture, rollout_capture, config, *, check_local_inventory=False):
     require(capture.is_dir() and not capture.is_symlink(), "cleanup capture must be a real directory")
     require(rollout_capture.is_dir() and not rollout_capture.is_symlink(), "S8 needs its real raw deployment directory")
     scopes = {
@@ -1018,7 +1094,10 @@ def verify_cleanup(capture, rollout_capture, config):
         workloads[scenario] = {**workload_cleanup_identity(deployment, down, removal), "manifestSHA256": pin,
                                "completedNodes": removal["completedNodes"]}
     require_distinct_cleanup_identities(workloads.items())
-    return {"schemaVersion": 1, "kind": "hostwright-cluster-cleanup-verification", "receiptBinding": config, "workloads": workloads}
+    report = {"schemaVersion": 1, "kind": "hostwright-cluster-cleanup-verification", "receiptBinding": config, "workloads": workloads}
+    if check_local_inventory:
+        report["localInventory"] = check_local_cleanup_inventory(workloads)
+    return report
 
 
 def open_regular(path, *, buffering=-1):
@@ -2837,6 +2916,44 @@ def require_s8_placement(plan):
             "S8 requires two web replicas on distinct enrolled nodes")
 
 
+def s8_target(preview):
+    wave = preview.get("wave")
+    workers = wave.get("workers") if isinstance(wave, dict) else None
+    require(isinstance(workers, list) and len(workers) == 1 and isinstance(workers[0], dict) and wave.get("status") == "planned",
+            "S8 each wave must target exactly one node")
+    targets = workers[0].get("replicas")
+    require(isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict),
+            "S8 each wave must target exactly one replica")
+    target = targets[0]
+    return workers, target
+
+
+def confirm_s8_wave(arguments, preview, plan, placement_id):
+    # The daemon returns both held and expired approvals on stdout with exit 72.
+    code, output = command_result(arguments, timeout=315, label="S8 wave confirmation", exit_codes=(0, 72))
+    invalid = "S8 wave confirmation did not match the approved wave"
+    try:
+        result = decode(output)
+        require(result.get("kind") == "cluster.update.wave-result"
+                and reported_uuid(result.get("projectUUID")) == plan["projectUUID"]
+                and reported_uuid(result.get("baseOperationUUID")) == plan["operationUUID"]
+                and result.get("confirmationPlanSHA256") == preview["confirmationPlanSHA256"], invalid)
+        completed, pending = result.get("completedPlacementIDs"), result.get("pendingPlacementIDs")
+        require(isinstance(completed, list) and isinstance(pending, list) and len(completed) + len(pending) <= 1, invalid)
+        done = [reported_uuid(value) for value in completed]
+        remaining = [reported_uuid(value) for value in pending]
+    except (ValueError, RecursionError):
+        raise Rejected(invalid) from None
+    if code == 72:
+        if result.get("status") == "held" and not done and remaining == [placement_id]:
+            raise Rejected("S8 wave held (exit 72). Preserve the approval and inspect the pending replica before recovery.")
+        if result.get("status") == "expiredUnopened" and not done and not remaining:
+            raise Rejected("S8 approval expired before execution (exit 72). Review a fresh wave preview.")
+        raise Rejected(invalid)
+    require(result.get("status") == "completed" and done == [placement_id] and not remaining, invalid)
+    return result
+
+
 def validate_rolling_update(receipt, report, config):
     checks = receipt.get("checks")
     require(isinstance(checks, dict) and checks == dict.fromkeys(CHECKS["S8"], S8_ROLLOUT) and isinstance(report, dict),
@@ -2895,14 +3012,7 @@ def validate_rolling_update(receipt, report, config):
         approvals.add(approval)
         desired = manifest
 
-        wave = preview.get("wave")
-        workers = wave.get("workers") if isinstance(wave, dict) else None
-        require(isinstance(workers, list) and len(workers) == 1 and isinstance(workers[0], dict) and wave.get("status") == "planned",
-                "S8 each wave must target exactly one node")
-        targets = workers[0].get("replicas")
-        require(isinstance(targets, list) and len(targets) == 1 and isinstance(targets[0], dict),
-                "S8 each wave must target exactly one replica")
-        target = targets[0]
+        workers, target = s8_target(preview)
         reported_floor = target.get("minimumAvailable")
         require(type(reported_floor) is int and 1 <= reported_floor <= len(placements)
                 and (minimum_available is None or reported_floor == minimum_available),
@@ -3000,6 +3110,21 @@ def capture_s8_wave(hostwright, manifest, capture, config, approval, approved_ma
             and preview.get("confirmationPlanSHA256") == approval,
             "S8 live preview differs from the approved wave or captured deployment")
 
+    workers, target = s8_target(preview)
+    placement = target.get("placement")
+    require(isinstance(placement, dict) and type(placement.get("replicaIndex")) is int
+            and type(placement.get("epoch")) is int and placement.get("serviceName") == "web",
+            "S8 preview needs an exact web placement")
+    node = reported_uuid(placement.get("nodeUUID"))
+    index = placement["replicaIndex"]
+    require(node == reported_uuid(workers[0].get("nodeUUID"))
+            and any(r["service"] == "web" and r["replicaIndex"] == index and r["nodeUUID"] == node
+                    and r["epoch"] == placement["epoch"] for r in plan["replicas"]),
+            "S8 preview differs from the deployed placement")
+    placement_id = s2_placement_id(plan["projectUUID"], "web", index, node, placement["epoch"])
+    require(reported_uuid(target.get("observedResourceUUID")) == placement_id,
+            "S8 preview differs from the deployed predecessor")
+
     def status():
         page = read_project_status(hostwright, plan["projectUUID"], 0)
         require(matches_deployment_status(page, plan) and page.get("nextReplicaOffset") is None,
@@ -3009,7 +3134,7 @@ def capture_s8_wave(hostwright, manifest, capture, config, approval, approved_ma
     def confirm():
         verified_control_cli(hostwright, config)
         manifest_digest(manifest, "S8 rollout", approved_manifest)
-        return command_output([*update, "--confirm-plan", approval], timeout=315, label="S8 wave confirmation")
+        return confirm_s8_wave([*update, "--confirm-plan", approval], preview, plan, placement_id)
 
     samples = []
     with ThreadPoolExecutor(max_workers=1) as executor:
@@ -3025,13 +3150,7 @@ def capture_s8_wave(hostwright, manifest, capture, config, approval, approved_ma
                 break
             samples.append(page)
             time.sleep(0.1)
-        confirmation = decode(result.result())
-    require(confirmation.get("kind") == "cluster.update.wave-result"
-            and reported_uuid(confirmation.get("projectUUID")) == plan["projectUUID"]
-            and reported_uuid(confirmation.get("baseOperationUUID")) == plan["operationUUID"]
-            and confirmation.get("confirmationPlanSHA256") == approval
-            and confirmation.get("status") == "completed" and confirmation.get("pendingPlacementIDs") == [],
-            "S8 wave confirmation did not complete the approved wave")
+        confirmation = result.result()
     require(samples, "S8 wave completed without an in-flight status sample")
     after = status()
     verified_control_cli(hostwright, config)
@@ -3726,6 +3845,8 @@ def rehearsal_log_pair(path, config, bundles, canaries):
     left, right = (recorded.get(bundle) for bundle in bundles)
     require(left is not None and right is not None and left["outcome"] == right["outcome"] == "passed"
             and left["attempt"] + 1 == right["attempt"], "the verified bundles must be consecutive passing attempts in run order")
+    require(all(entry["outcome"] == "passed" for entry in attempts[right["attempt"]:]),
+            "a later failed or incomplete attempt resets the passing streak")
     return {"sha256": proof["sha256"], "attempts": [left["attempt"], right["attempt"]],
             "attemptWindows": [{key: entry[key] for key in ("startedAtMilliseconds", "finishedAtMilliseconds")}
                                for entry in (left, right)]}
@@ -4076,6 +4197,8 @@ def main():
     parser.add_argument("--second-network-manifest-sha256", help="approved S14 probe manifest for the second clean rehearsal")
     parser.add_argument("--rehearsal-log", type=Path, help="chronological run log of all attempts for the candidate and tier")
     parser.add_argument("--capture", type=Path)
+    parser.add_argument("--check-local-inventory", action="store_true",
+                        help="also reject remaining proof containers and networks in this Mac's Apple container inventory")
     parser.add_argument("--s8-raw-capture", type=Path, help="original S8 deployment receipt directory for verify-cleanup")
     parser.add_argument("--prompt-canary", action="store_true", help="scan for the disposable S5 canary during partial rehearsal checks")
     parser.add_argument("--probe", action="store_true", help="collect a signed-release-bound readiness observation on the control Mac")
@@ -4172,6 +4295,8 @@ def main():
                        "capture-s8-wave", "assemble-s8", "teardown", "remove", "verify-cleanup"}
     if (args.action in capture_actions and args.capture is None) or (args.capture is not None and not local_report and args.action not in capture_actions):
         parser.error("provide --capture for sealing, observation, S8 capture and assembly, teardown, removal, cleanup verification, preflight or rehearsal")
+    if args.check_local_inventory and args.action != "verify-cleanup":
+        parser.error("--check-local-inventory is only valid for verify-cleanup")
     if (args.action == "verify-cleanup") != (args.s8_raw_capture is not None):
         parser.error("provide --s8-raw-capture only for verify-cleanup")
     if (args.action in ("observe-s3-conflict", "observe-s5-denial", "observe-s6-denial", "capture-s8-wave")) != (args.manifest_sha256 is not None):
@@ -4284,7 +4409,8 @@ def main():
             return 0
         config = configuration(args)
         if args.action == "verify-cleanup":
-            sys.stdout.buffer.write(encoded(verify_cleanup(args.capture, args.s8_raw_capture, config)))
+            sys.stdout.buffer.write(encoded(verify_cleanup(
+                args.capture, args.s8_raw_capture, config, check_local_inventory=args.check_local_inventory)))
             return 0
         if args.action == "capture-s8-wave":
             sys.stdout.buffer.write(capture_s8_wave(args.hostwright, args.manifest, args.capture, config,

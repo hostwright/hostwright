@@ -1,0 +1,130 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: One independent Hostwright Mac teardown guard per approved allocation
+Parameters:
+  AlertTopic:
+    Type: String
+    Description: Existing confirmed SNS topic ARN in this account and region
+    AllowedPattern: 'arn:aws:sns:[a-z0-9-]+:[0-9]{12}:[A-Za-z0-9_-]+'
+  TotalEstimateCents:
+    Type: Number
+    Description: Entire proof including prior spend, all hosts, delayed release, services and tax
+    MinValue: 1
+    MaxValue: 7000
+Resources:
+  Receipt:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: Id, AttributeType: S}
+      KeySchema:
+        - {AttributeName: Id, KeyType: HASH}
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: ProofTeardown
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [ec2:DescribeHosts, ec2:DescribeInstances]
+                Resource: '*'
+                Condition:
+                  StringEquals:
+                    aws:RequestedRegion: !Ref AWS::Region
+              - Effect: Allow
+                Action: [ec2:TerminateInstances, ec2:ReleaseHosts]
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:instance/*'
+                  - !Sub 'arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:dedicated-host/*'
+                Condition:
+                  StringEquals:
+                    ec2:ResourceTag/HostwrightProofRun: !Select [2, !Split ['/', !Ref AWS::StackId]]
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt Receipt.Arn
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt Logs.Arn
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      RetentionInDays: 3
+  Guard:
+    Type: AWS::Lambda::Function
+    Properties:
+      Runtime: python3.13
+      Handler: index.handler
+      Timeout: 50
+      MemorySize: 128
+      Role: !GetAtt Role.Arn
+      LoggingConfig:
+        LogGroup: !Ref Logs
+      Environment:
+        Variables:
+          OWNER: !Ref AWS::AccountId
+          TABLE: !Ref Receipt
+          RUN_ID: !Select [2, !Split ['/', !Ref AWS::StackId]]
+      Code:
+        ZipFile: |
+          # INSERT_GUARD
+  Timer:
+    Type: AWS::Events::Rule
+    Properties:
+      ScheduleExpression: rate(2 minutes)
+      State: ENABLED
+      Targets:
+        - Id: Teardown
+          Arn: !GetAtt Guard.Arn
+          RetryPolicy: {MaximumRetryAttempts: 0}
+  Invoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Guard
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt Timer.Arn
+  Failed:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Inspect Mac teardown failures and the bound host immediately
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - {Name: FunctionName, Value: !Ref Guard}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlertTopic]
+  Missing:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: Mac teardown timer stopped invoking the guard
+      Namespace: AWS/Lambda
+      MetricName: Invocations
+      Dimensions:
+        - {Name: FunctionName, Value: !Ref Guard}
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 2
+      Threshold: 1
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlertTopic]
+Outputs:
+  HostwrightProofRun:
+    Value: !Select [2, !Split ['/', !Ref AWS::StackId]]
+  ReceiptTable:
+    Value: !Ref Receipt
+  ApprovedEstimateCents:
+    Value: !Ref TotalEstimateCents

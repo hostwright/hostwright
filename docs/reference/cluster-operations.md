@@ -39,6 +39,40 @@ delivery and cross-Mac service streams wait for the exact matching release.
 Wait for a fresh capacity report and `Ready` before returning the worker to
 service. [Upgrade sequence](cluster.md#upgrade-the-control-mac-and-workers)
 
+## Verify cleanup after cluster removal
+
+On the control Mac, keep the original manifest, its approved SHA-256 and the
+project UUID. Preview Down, review the placements, then confirm that plan.
+Only after every node has stopped its replicas should you preview removal.
+
+```bash
+hostwright down "$MANIFEST" --cluster --manifest-sha256 "$PIN" --dry-run --json
+hostwright down "$MANIFEST" --cluster --manifest-sha256 "$PIN" --confirm-plan "$DOWN_SHA256" --json
+hostwright rm "$MANIFEST" --cluster --manifest-sha256 "$PIN" --dry-run --json
+hostwright rm "$MANIFEST" --cluster --manifest-sha256 "$PIN" --confirm-plan "$REMOVE_SHA256" --json
+```
+
+Use each preview's own `clusterPlanSHA256`. Check that the removal preview's
+`projectUUID`, `downOperationUUID` and `downPlanSHA256` match the completed
+Down. Compare `completedNodes` with the full set of planned nodes. If a node
+is missing, keep the same confirmation and retry when it is reachable.
+
+A completed removal covers assigned replicas. A project DNS container and
+its network can remain active. On each node using the Apple CLI provider,
+run these read-only checks as the account that owns the runtime.
+
+```bash
+container list --all --format json
+container network list --format json
+```
+
+Match `dev.hostwright.project-uuid` to the saved UUID and inspect
+`dev.hostwright.resource-kind` for `project-dns` and `network`. Compare the
+resource UUIDs and runtime IDs with the pre-run inventory. If resources
+remain, keep the receipts and flag the residual resources before reusing the
+node. An unavailable inventory leaves cleanup unverified. Never delete by
+name prefix or prune shared networks. Preserve named volumes and their data.
+
 ## Drain or remove a worker
 
 Review the exact worker and project before changing placement. Cordon blocks

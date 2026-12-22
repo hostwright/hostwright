@@ -30,6 +30,15 @@ extension TestRuntimeFlavorTests {
         XCTAssertTrue(RecordingGateway.privateAddress("192.168.64.15"))
         XCTAssertTrue(RecordingGateway.privateAddress("172.16.0.1"))
         XCTAssertFalse(RecordingGateway.privateAddress("172.32.0.1"))
+        let pinned = RecordingGateway.Entry(projectUUID: project, service: "api", port: 8081, destinationNodeUUID: UUID())
+        try write([pinned])
+        XCTAssertEqual(try RecordingServiceMap.load(home: home, outbound: true).approved, [pinned])
+        try FileManager.default.copyItem(at: file, to: home.appendingPathComponent(RecordingServiceMap.filename))
+        let malformed = [["projectUUID": project.uuidString, "service": "api", "port": 8081,
+                          "destinationNodeUUID": NSNull()]] as [[String: Any]]
+        try JSONSerialization.data(withJSONObject: malformed).write(to: file)
+        XCTAssertThrowsError(try RecordingServiceMap.load(home: home, outbound: true))
+        XCTAssertThrowsError(try RecordingServiceMap.load(home: home))
         try write([.init(projectUUID: project, service: "api", port: 8081, localPort: 18081)])
         XCTAssertThrowsError(try RecordingServiceMap.load(home: home, outbound: true))
         try write([.init(projectUUID: project, service: "api", port: 8081),
@@ -57,6 +66,11 @@ extension TestRuntimeFlavorTests {
         let gateway = DaemonClusterWorkerGateway(store: store)
         let entry = try XCTUnwrap(outbound.entries.first)
         let placement = try XCTUnwrap(UUID(uuidString: remote.placementID(projectUUID: binding.projectUUID)))
+        let assignment = try XCTUnwrap(ClusterWorkerAssignmentJournal(store: store).current(project: binding.projectUUID))
+        let split = ClusterPlacementMap(projectUUID: binding.projectUUID, replicas: [
+            remote, .init(serviceName: remote.serviceName, replicaIndex: 1, nodeUUID: UUID(), epoch: 1),
+        ])
+        XCTAssertNil(entry.approvedDestination(for: assignment, in: split))
         try await enrolled.withTransport(workerStore: store, gatewayReadiness: { update, link, _, authorize in
             try gateway.updateReadiness(update, on: link, authorize: authorize)
         }, registerWorkerRelay: { link, _, authorize in
@@ -67,7 +81,7 @@ extension TestRuntimeFlavorTests {
                     on: stream, requiresTrace: session.requiresTracedOperations, authorize: session.requireUnfenced)
                 XCTAssertEqual(request.operationUUID, operation)
                 XCTAssertEqual(request.sourceAssignmentUUID, binding.assignmentUUID)
-                XCTAssertEqual(request.destinationNodeUUID, enrolled.authority.controlNodeUUID)
+                XCTAssertEqual(request.destinationNodeUUID, remote.nodeUUID)
                 XCTAssertEqual(request.placementID, placement)
                 XCTAssertEqual(request.service, entry.service)
                 XCTAssertEqual(request.port, entry.port)
@@ -92,6 +106,16 @@ extension TestRuntimeFlavorTests {
             XCTAssertThrowsError(try gateway.recordingRoute(entry))
             try await session.publishGatewayReadiness(update(1, [placement]), timeout: timeout, authorize: {})
             let route = try gateway.recordingRoute(entry)
+            if remote.nodeUUID != enrolled.authority.controlNodeUUID {
+                var unpinned = entry
+                unpinned.destinationNodeUUID = nil
+                XCTAssertThrowsError(try gateway.recordingRoute(unpinned))
+            }
+            for wrong in [UUID(), enrolled.workerID] {
+                var redirected = entry
+                redirected.destinationNodeUUID = wrong
+                XCTAssertThrowsError(try gateway.recordingRoute(redirected))
+            }
             XCTAssertThrowsError(try gateway.recordingRoute(.init(projectUUID: UUID(), service: entry.service, port: entry.port)))
             XCTAssertThrowsError(try gateway.recordingRoute(.init(projectUUID: binding.projectUUID, service: entry.service,
                                                                  port: entry.port == 8081 ? 8082 : 8081)))

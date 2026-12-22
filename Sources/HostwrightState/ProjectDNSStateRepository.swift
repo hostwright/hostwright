@@ -15,6 +15,14 @@ public struct ProjectDNSStateRepository: Sendable {
         replacing expected: NetworkStateExpectedVersion? = nil,
         authority: NetworkStateMutationAuthority
     ) throws -> ProjectDNSStateRecord {
+        try saveRefresh(record, replacing: expected, authority: authority, after: nil)
+    }
+
+    @discardableResult
+    package func saveRefresh(
+        _ record: ProjectDNSStateRecord, replacing expected: NetworkStateExpectedVersion?,
+        authority: NetworkStateMutationAuthority, after publication: ProjectDNSRefreshPublication?
+    ) throws -> ProjectDNSStateRecord {
         try Self.validate(record)
         try Self.validate(authority)
         guard authority.providerID == record.providerID,
@@ -48,11 +56,9 @@ public struct ProjectDNSStateRepository: Sendable {
                     id: record.id,
                     on: connection
                 ) {
-                    try Self.validateReplacement(
-                        existing: existing,
-                        incoming: record,
-                        expected: expected
-                    )
+                    try publication?.validate(from: existing, to: record, capability: authority.currentCapabilitySHA256, on: connection)
+                    try Self.validateReplacement(existing: existing, incoming: record, expected: expected,
+                                                 predecessor: publication?.version.generation ?? existing.generation)
                     try connection.run(
                         """
                         UPDATE network_dns_instances
@@ -83,7 +89,7 @@ public struct ProjectDNSStateRepository: Sendable {
                         ]
                     )
                 } else {
-                    guard expected == nil,
+                    guard publication == nil, expected == nil,
                           record.lifecycleState == .creating,
                           record.finalizerState == .pending,
                           record.observedSHA256 == nil,
@@ -475,12 +481,12 @@ public struct ProjectDNSStateRepository: Sendable {
     private static func validateReplacement(
         existing: ProjectDNSStateRecord,
         incoming: ProjectDNSStateRecord,
-        expected: NetworkStateExpectedVersion?
+        expected: NetworkStateExpectedVersion?, predecessor: Int64
     ) throws {
         guard let expected,
               expected.generation == existing.generation,
               expected.fencingToken == existing.fencingToken,
-              incoming.generation == existing.generation + 1,
+              predecessor < Int64.max, incoming.generation == predecessor + 1,
               incoming.id == existing.id,
               incoming.projectUUID == existing.projectUUID,
               incoming.providerID == existing.providerID,
@@ -802,20 +808,6 @@ public struct ProjectDNSStateRepository: Sendable {
         case exactOwned
         case conflicting
     }
-}
-
-private struct ProjectDNSRecreateOperationIntent: Decodable {
-    let schemaVersion: Int
-    let action: String
-    let projectUUID: String
-    let dnsUUID: String
-    let stateGeneration: Int64
-    let providerID: String
-    let providerGeneration: Int
-    let capabilitySHA256: String
-    let desiredSHA256: String
-    let priorStateGeneration: Int64?
-    let priorFence: String?
 }
 
 public extension SQLiteStateStore {

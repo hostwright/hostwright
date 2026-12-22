@@ -147,7 +147,8 @@ extension TestRuntimeFlavorTests {
         try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subject, timestamp: timestamp)
         let run = LifecycleCLIOptions(command: .up, stateDatabasePath: store.path, confirmationPlanSHA256: plan.planSHA256,
             dryRun: false, runtimeProvider: .containerization, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
-        let executor = DaemonWorkerLifecycleExecution(store: store, environment: node.environment)
+        let executor = DaemonWorkerLifecycleExecution(store: store, environment: node.environment,
+            pressureProbe: NominalWorkerPressure())
         let result = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
             requireLiveSession: {})
         XCTAssertEqual(result.status, .succeeded)
@@ -208,7 +209,8 @@ extension TestRuntimeFlavorTests {
         let observed = try XCTUnwrap(observedStop)
         XCTAssertGreaterThanOrEqual(observed.duration(to: .now), .seconds(1))
         let reopened = try HostwrightTestRuntimeCommand.node(arguments: arguments)
-        let recovered = DaemonWorkerLifecycleExecution(store: SQLiteStateStore(configuration: store.configuration), environment: reopened.environment)
+        let recovered = DaemonWorkerLifecycleExecution(store: SQLiteStateStore(configuration: store.configuration),
+            environment: reopened.environment, pressureProbe: NominalWorkerPressure())
         let resume = try ClusterWorkerRollingUpdateExecuteRequest(authorization, intent: .resumeOpened)
         let completed = try await recovered.executeRollingUpdate(resume, authority: authority, requireLiveSession: {})
         XCTAssertEqual(completed.status, .completed)

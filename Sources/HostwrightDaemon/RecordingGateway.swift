@@ -10,6 +10,16 @@ import HostwrightReconciler
 import HostwrightState
 import Synchronization
 
+extension RecordingServiceMap.Entry {
+    func approvedDestination(for assignment: ClusterAcceptedAssignment, in placement: ClusterPlacementMap) -> UUID? {
+        let node = destinationNodeUUID ?? assignment.controlNodeUUID
+        let replicas = placement.replicas.filter { $0.serviceName == service }
+        guard projectUUID == assignment.binding.projectUUID, node != assignment.nodeUUID,
+              !replicas.isEmpty, replicas.allSatisfy({ $0.nodeUUID == node }) else { return nil }
+        return node
+    }
+}
+
 extension HostwrightTestRecordingRuntime: RecordingGatewayProviding {
     nonisolated func approvesOutbound(
         assignment: ClusterAcceptedAssignment, manifest: HostwrightManifest, services: Set<String>
@@ -18,10 +28,8 @@ extension HostwrightTestRecordingRuntime: RecordingGatewayProviding {
               let placement = try? ClusterSupersededStopPlan.placementMap(assignment.inputs, project: assignment.binding.projectUUID)
         else { return false }
         let entries = outbound.entries
-        guard entries.allSatisfy({ $0.projectUUID == assignment.binding.projectUUID }),
-              Set(entries.map(\.service)) == services,
-              placement.replicas.allSatisfy({ !services.contains($0.serviceName) || $0.nodeUUID == assignment.controlNodeUUID })
-        else { return false }
+        guard entries.allSatisfy({ $0.approvedDestination(for: assignment, in: placement) != nil }),
+              Set(entries.map(\.service)) == services else { return false }
         for service in manifest.services where services.contains(service.name) {
             let ranges = ClusterGatewayPlacementValidation.gatewayTCPPortRanges(for: service)
             guard let ports = ClusterGatewayPlacementValidation.gatewayTCPPorts(in: ranges, upTo: entries.count),

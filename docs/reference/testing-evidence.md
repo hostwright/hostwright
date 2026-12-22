@@ -467,6 +467,28 @@ requires the same roster authorization state and the same worker and
 revocation timestamp as the S12 removal receipt. The operator reviews the
 cause of each refusal against the transcript and recording.
 
+#### Interrupted DNS publication during teardown
+
+A worker gateway refresh can reach the network helper before the controller
+commits its DNS record. Keep the operation journal and helper state together.
+Replay the same confirmed command after checking the node outcomes. The
+controller checks which interrupted refresh owns the active helper generation.
+An exact replay keeps that fence. A withdrawal advances from the active
+generation even if the saved SQLite records already show the service absent.
+An unknown fence, a broken sequence of receipts or quarantined helper state
+requires investigation. Preserve the state for diagnosis and keep the
+teardown receipt incomplete.
+
+#### Reset after a recorded Down
+
+If a recording worker was revoked after Down, keep its original home,
+assignment journal and reset confirmation together. The stopped replica can
+carry the Down fence while the ownership record retains the Up fence. Reset
+accepts that difference only for an already stopped recording with the same
+owner and a verified successor Down containing the exact successful stop.
+A running replica or an unrelated fence still blocks cleanup. Preserve the
+receipts on failure. Do not edit the recording ledger to force a match.
+
 #### T3 worker gateway for S2 and S3
 
 In the dedicated VM, use the recording worker with a private IPv4 cluster
@@ -495,6 +517,13 @@ Use `stand-in-gateway.json` for the two control destinations.
   {"projectUUID":"11111111-1111-4111-8111-111111111111","service":"db","port":8082}
 ]
 ```
+
+For a three-node relay rehearsal, add `destinationNodeUUID` to each outbound
+row for a service placed on another worker. Use that worker's enrolled UUID.
+Omitting the field pins the service to control. All replicas of a service
+must be on the pinned remote node. The source opens its stream to control,
+which relays it to the destination worker. Inbound rows reject this field.
+This test runtime exercise alone cannot establish physical S15 evidence.
 
 The gateway permits up to eight TCP ports for one project. It checks port
 availability at startup. A listener opens only after verified Up and a fresh
@@ -772,6 +801,52 @@ image set before starting the daemon. If the helper already initialized the
 data root, prepare a fresh disposable installation. Never overwrite an
 existing store to make the seed command pass.
 
+### Transfer native proof inputs and bind the live roster
+
+Run the following from the reviewed checkout. Use the approved SHA-256 of
+the rehearsal input directory's `SHA256SUMS`. The supplemental archive carries
+the baseline, rollout and network OCI archives plus the proof tools from
+this checkout. It excludes the recording worker. Record the printed digest
+independently before transferring the archive alongside the signed release,
+manifest directory and S6 trust fixtures. Keep these files private.
+
+```sh
+python3 scripts/qualification/proof_staging.py pack \
+  --inputs "$rehearsal_inputs" --inputs-sha256 "$input_inventory_sha256" \
+  --output extra.tar
+```
+
+On the destination, verify the archive against that recorded digest before
+extracting it into a fresh private directory. Verify the extracted checksums.
+Import the OCI images separately for Apple Container when needed. This
+archive does not initialize the native SDK store.
+
+After enrollment, use the actual node UUIDs from the roster. Supply the
+reviewed digests of the source manifest `SHA256SUMS`, trust `SHA256SUMS`
+and original `binding.json`. The source contains `manifest-index/` and
+`binding.json` with the previous control and worker UUIDs under `nodes`
+and scenario file names and digests under `pins`. Use the final location
+of the trust directory on the Mac running the proof.
+
+```sh
+printf '%s  extra.tar\n' "$archive_sha256" | shasum -a 256 -c - || exit 1
+tar xf extra.tar || exit 1
+shasum -a 256 -c extra.sha256 || exit 1
+python3 scripts/qualification/proof_staging.py bind \
+  --source "$manifest_directory" --trust "$trust_directory" \
+  --manifest-sha256 "$manifest_inventory_sha256" --trust-sha256 "$trust_inventory_sha256" \
+  --binding-sha256 "$binding_sha256" --control "$control_uuid" --worker "$worker_uuid" \
+  --output bound-t4
+```
+
+Check the returned digest of `bound-t4/SHA256SUMS` and review the new S14
+probe argument, both S6 trust paths and the unchanged workload pins.
+Approve the exact bytes before using `bound-t4/approved-index.json` and
+`bound-t4/manifest-index/` for T4 preflight. The tool refuses an existing
+output directory. Neither staging nor preflight counts as live evidence.
+
+### S6 image trust
+
 For S6, use one service and the same image trust policy for both digests. Pin
 the platform-specific image manifest in each case and pre-stage both images
 on the worker. On T4, use `--runtime-provider containerization` for the signed
@@ -937,6 +1012,14 @@ python3 scripts/qualification/cluster-proof-evidence.py capture-s8-wave \
   --restart-manifest-sha256 "$restart_manifest_sha256" \
   --rollout-base-manifest-sha256 "$s8_base_manifest_sha256" > "$raw_s8/wave-1.json"
 ```
+
+If confirmation exits 72, capture fails without emitting a successful wave.
+A held wave has a pending placement. Keep its preview and approval, inspect
+the project status and the surviving replica, and resolve the hold before
+continuing. An approval that expired before execution requires a fresh
+preview and review. An unmatched receipt cannot establish either outcome.
+Do not infer a stopped predecessor from a failed command or replace missing
+in-flight samples with later status reads.
 
 Preview again for the second wave and use its approval and `wave-2.json`.
 After both confirmations, preview the same desired manifest again and save
@@ -1207,6 +1290,22 @@ outcomes before it authorizes Down. If a reply was lost, replay the saved Up
 confirmation to recover it and then preview Down. Preserve available receipts
 when cleanup itself is interrupted.
 
+On each Mac using Apple `container`, add `--check-local-inventory` to
+`verify-cleanup` and run it as the account that operated the workload.
+After checking the receipts, the command checks all local containers
+(including stopped ones) and networks against the proof project UUIDs.
+A residual workload, DNS container or network fails verification. So does
+an unavailable inventory or a Hostwright resource with no usable project UUID.
+If all Hostwright labels are missing but the identifier exactly matches a
+generated v2 container or network ID, verification stops for investigation.
+A name alone never authorizes deletion. Check the original project and
+ownership records before taking action.
+Only the local scope, timestamps and zero match counts are added to the
+report. This check cannot attest another account, another Mac or a different
+runtime. Keep a separate [provider inventory check](cluster-operations.md#verify-cleanup-after-cluster-removal)
+for those contexts. Record manual cleanup separately and keep raw inventories
+outside the bundle.
+
 Use `rehearse --capture` to check partial captures, `seal --capture --bundle` to
 write the archive, and `verify --bundle` to recheck it on the control Mac. Pass
 the same tier, release, and topology inputs to each command. Sealing and
@@ -1254,6 +1353,8 @@ and record `tier`, `artifactSHA256`, `sourceCommit`, `proofManifestSHA256`,
 also include the approved `recordingWorkerDaemonSHA256` carried by both bundles.
 Record every attempt
 in the `attempts` array in order, including failed or interrupted attempts.
+A failed or incomplete attempt invalidates earlier pairs for readiness.
+Keep the full log and verify two consecutive passes after the last interruption or failure.
 Each entry has a sequential `attempt` starting at 1, Unix
 `startedAtMilliseconds` and `finishedAtMilliseconds`, `outcome` of
 `passed`, `failed`, or `incomplete`, and the sealed `bundleSHA256`

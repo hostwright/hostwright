@@ -9,7 +9,8 @@ import HostwrightControlPlane
 import HostwrightScheduler
 import HostwrightCore
 import HostwrightDaemonCore
-import HostwrightCluster
+@testable import HostwrightCluster
+import HostwrightHealth
 import HostwrightManifest
 import HostwrightPolicy
 import HostwrightReconciler
@@ -200,9 +201,30 @@ final class TestRuntimeFlavorTests: XCTestCase {
         try await exerciseRecordingNetwork(remoteEndpoint: true, gatewayPort: port)
     }
 
+    func testRecordingGatewayRelaysPinnedWorkerThroughControl() async throws {
+        let port = try LoopbackService().port
+        try await exerciseRecordingNetwork(remoteEndpoint: true, gatewayPort: port, relayWorker: UUID())
+    }
+
+    func testRecordingGatewayCannotRedirectControlApprovalToWorker() async throws {
+        let port = try LoopbackService().port
+        try await exerciseRecordingNetwork(remoteEndpoint: true, gatewayPort: port, relayWorker: UUID(), omitPin: true)
+    }
+
+    private struct CriticalDiskPressure: HostPressureProbe {
+        func sample(at observationTime: Date) -> HostPressureSample {
+            HostPressureSample(diskPressure: HostDiskPressureSnapshot(level: .critical), observedAt: observationTime)
+        }
+    }
+
+    func testRecordingWorkerRefusesContainerStartUnderCriticalDiskPressure() async throws {
+        try await exerciseRecordingNetwork(remoteEndpoint: false, criticalDisk: true)
+    }
+
     private func exerciseRecordingNetwork(
         remoteEndpoint: Bool, replaceFence: Bool = false, probePort: UInt16? = nil,
-        gatewayPort: UInt16? = nil, foreign: Bool = false, altered: Bool = false
+        gatewayPort: UInt16? = nil, relayWorker: UUID? = nil, omitPin: Bool = false,
+        foreign: Bool = false, altered: Bool = false, criticalDisk: Bool = false
     ) async throws {
         let home = try makeNodeHome()
         defer { try? FileManager.default.removeItem(at: home) }
@@ -228,7 +250,8 @@ final class TestRuntimeFlavorTests: XCTestCase {
         }
         if let gatewayPort {
             let file = home.appendingPathComponent("stand-in-gateway.json")
-            let route = RecordingServiceMap.Entry(projectUUID: project, service: "control-anchor", port: gatewayPort)
+            let route = RecordingServiceMap.Entry(projectUUID: project, service: relayWorker == nil ? "control-anchor" : "peer",
+                                                  port: gatewayPort, destinationNodeUUID: omitPin ? nil : relayWorker)
             try JSONEncoder().encode([route]).write(to: file)
             try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
         }
@@ -264,6 +287,13 @@ final class TestRuntimeFlavorTests: XCTestCase {
             expiresAt: Date().addingTimeInterval(60))
         let image = "registry.invalid/web@sha256:" + String(repeating: "a", count: 64)
         let extraPort = remoteEndpoint ? "\n    ports: [{target: \(gatewayPort ?? 8081), protocol: tcp}]" : ""
+        let remotePorts = relayWorker == nil ? extraPort : """
+
+              peer:
+                image: \(image)
+                networks: [proof]
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}\(extraPort)
+            """
         let ingress = gatewayPort == nil ? """
             ingress:
               proof:
@@ -280,7 +310,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
               control-anchor:
                 image: \(image)
                 networks: [proof]
-                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}\(extraPort)
+                resources: {requests: {cpus: 1, memory: 256MiB}, limits: {cpus: 1, memory: 256MiB}}\(remotePorts)
               web:
                 image: \(image)
                 networks: [proof]
@@ -291,10 +321,17 @@ final class TestRuntimeFlavorTests: XCTestCase {
             .init(try NodePlacementSnapshot(nodeID: id, capacity: ResourceVector(["cpu": 2]), allocation: .zero,
                 architecture: "arm64", runtime: "linux-vm", provider: "apple-container-cli", labels: ["hostwright.io/node": name]))
         }
-        let placements = try ClusterPlacementMap(projectUUID: project, replicas: [
+        var replicas: [ClusterReplicaPlacement] = [
             .init(serviceName: "control-anchor", replicaIndex: 0, nodeUUID: control, epoch: 1),
             .init(serviceName: "web", replicaIndex: 0, nodeUUID: worker, epoch: 1),
-        ], nodeMetadata: [metadata(control, "control"), metadata(worker, "proof-worker")])
+        ]
+        var nodes = try [metadata(control, "control"), metadata(worker, "proof-worker")]
+        if let relayWorker {
+            replicas.append(.init(serviceName: "peer", replicaIndex: 0, nodeUUID: relayWorker, epoch: 1))
+            nodes.append(try metadata(relayWorker, "peer-worker"))
+        }
+        let placements = ClusterPlacementMap(projectUUID: project, replicas: replicas, nodeMetadata: nodes)
+        let initial = Dictionary(uniqueKeysWithValues: replicas.map { ($0.nodeUUID, Int64(1)) })
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
         let inputs = try ClusterAssignmentRecoveryInputs(canonicalManifest: manifest,
@@ -302,7 +339,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let offer = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 1,
             fencingToken: UUID(), inputs: inputs)
         let request = try ClusterWorkerPlanSliceRequest(targetNodeUUID: worker, operationUUID: operation, offer: offer,
-                command: .up, timeoutSeconds: 20, parallelism: 1, assignmentGenerations: [worker: 1, control: 1])
+                command: .up, timeoutSeconds: 20, parallelism: 1, assignmentGenerations: initial)
         let preview = LifecycleCLIOptions(command: .up, stateDatabasePath: store.path, dryRun: true,
                                           timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
         let plan = try ClusterWorkerLifecyclePlanning(environment: node.environment).preview(options: preview, offer: offer,
@@ -317,7 +354,8 @@ final class TestRuntimeFlavorTests: XCTestCase {
         try store.rbac.bootstrapDefaultRolesAndOwner(subjectID: subject, timestamp: timestamp)
         let run = LifecycleCLIOptions(command: .up, stateDatabasePath: store.path, confirmationPlanSHA256: plan.planSHA256,
             dryRun: false, timeoutSeconds: request.timeoutSeconds, parallelism: request.parallelism)
-        let executor = DaemonWorkerLifecycleExecution(store: store, environment: node.environment)
+        let probe: any HostPressureProbe = criticalDisk ? CriticalDiskPressure() : NominalWorkerPressure()
+        let executor = DaemonWorkerLifecycleExecution(store: store, environment: node.environment, pressureProbe: probe)
         if foreign || altered {
             do {
                 _ = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
@@ -329,11 +367,11 @@ final class TestRuntimeFlavorTests: XCTestCase {
             }
             return
         }
-        if remoteEndpoint && gatewayPort == nil {
+        if remoteEndpoint && (gatewayPort == nil || omitPin) {
             do {
                 _ = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
                     requireLiveSession: {})
-                XCTFail("A recording worker cannot provide an outbound DNS gateway.")
+                XCTFail("An unapproved remote destination must fail before provisioning.")
             } catch RuntimeAdapterError.mutationUnavailableByPolicy(let message) {
                 XCTAssertTrue(message.contains("outbound DNS gateway"))
             }
@@ -343,12 +381,24 @@ final class TestRuntimeFlavorTests: XCTestCase {
             XCTAssertTrue(try store.networks.listNetworks(projectUUID: project.uuidString.lowercased()).isEmpty)
             return
         }
+        if criticalDisk {
+            do {
+                _ = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
+                    requireLiveSession: {})
+                XCTFail("Critical disk pressure must block worker startup.")
+            } catch RuntimeAdapterError.mutationUnavailableByPolicy(let message) {
+                XCTAssertTrue(message.contains("disk-critical"), message)
+            }
+            let inventory = try await node.runtime.inventory()
+            XCTAssertTrue(inventory.containers.isEmpty)
+            return
+        }
         let result = try await executor.execute(request, confirmation: plan.planSHA256, options: run, authority: authority,
             requireLiveSession: {})
         XCTAssertEqual(result.status, .succeeded)
         if let enrolled {
             let outbound = try XCTUnwrap(node.runtime.outbound)
-            let placement = try XCTUnwrap(placements.replicas.first { $0.nodeUUID == control })
+            let placement = try XCTUnwrap(placements.replicas.first { $0.nodeUUID == (relayWorker ?? control) })
             try await verifyRecordingRelay(outbound, store: store, enrolled: enrolled,
                 remote: placement, binding: offer.confirmed(nodePlanSHA256: plan.planSHA256), operation: operation)
         }
@@ -394,7 +444,7 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let down = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 2,
             fencingToken: UUID(), inputs: inputs)
         let downID = UUID()
-        let generations: [UUID: Int64] = [worker: 2, control: 2]
+        let generations: [UUID: Int64] = initial.mapValues { $0 + 1 }
         let stopPlan = try planner.previewDown(options: options(.down), offer: down, operationUUID: downID,
             assignmentGenerations: generations, predecessor: up, previousOperation: operation,
             scheduleSHA256: schedule, authority: authority)
@@ -404,11 +454,33 @@ final class TestRuntimeFlavorTests: XCTestCase {
         let stopped = try await executor.execute(stopRequest, confirmation: stopPlan.planSHA256,
             options: options(.down, stopPlan.planSHA256), authority: authority, requireLiveSession: {})
         XCTAssertEqual(stopped.status, .succeeded)
+        let stoppedInventory = try await node.runtime.inventory()
+        let target = ClusterWorkerResetRepository.Target(
+            projectName: "network-rehearsal", serviceName: "web", instanceName: nil,
+            resourceIdentifier: container.name, ownership: owner,
+            placementID: try XCTUnwrap(placements.replicas.first { $0.nodeUUID == worker }).placementID(projectUUID: project),
+            placementEpoch: 1)
+        XCTAssertThrowsError(try ClusterWorkerReset.isRunning(target, in: stoppedInventory, mode: .isolatedRecording))
+        XCTAssertThrowsError(try ClusterWorkerReset.isRunning(target, in: stoppedInventory, mode: .production,
+                                                              confirmStopped: { _ in true }))
+        XCTAssertFalse(try ClusterWorkerReset.isRunning(target, in: stoppedInventory, mode: .isolatedRecording,
+            confirmStopped: { $0 == down.fencingToken.uuidString.lowercased() }))
+        try store.withValidatedConnection(readOnly: true) { connection in
+            let journal = ClusterWorkerAssignmentJournal(store: store)
+            func verified(_ fence: UUID, owner expectedOwner: String? = nil, resource: String? = nil) throws -> Bool {
+                try journal.verifiedRecordedStop(project: project, cluster: cluster, node: worker, ownerFence: expectedOwner ?? owner.fencingToken,
+                    stoppedFence: fence.uuidString.lowercased(), resource: resource ?? container.name, on: connection)
+            }
+            XCTAssertTrue(try verified(down.fencingToken))
+            XCTAssertFalse(try verified(UUID()))
+            XCTAssertFalse(try verified(down.fencingToken, owner: UUID().uuidString.lowercased()))
+            XCTAssertFalse(try verified(down.fencingToken, resource: "unrelated"))
+        }
         let stoppedBinding = try down.confirmed(nodePlanSHA256: stopPlan.planSHA256)
         let removeID = UUID()
         let removal = try ClusterAssignmentOffer(assignmentUUID: UUID(), projectUUID: project, generation: 3,
             fencingToken: UUID(), inputs: inputs)
-        let next: [UUID: Int64] = [worker: 3, control: 3]
+        let next: [UUID: Int64] = initial.mapValues { $0 + 2 }
         if replaceFence {
             let path = home.appendingPathComponent(HostwrightTestRecordingRuntime.stateFile)
             let ledger = try String(contentsOf: path, encoding: .utf8)

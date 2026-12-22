@@ -174,6 +174,20 @@ package struct ClusterWorkerResetRepository: Sendable {
         }
     }
 
+    package func confirmsRecordedStop(_ target: Target, reset: Reset, stoppedFence: String) throws -> Bool {
+        try store.withValidatedConnection(readOnly: true) { connection in
+            try connection.transaction {
+                let plan = try pendingPlan(for: reset, on: connection)
+                guard target.run == nil, plan.targets.contains(target),
+                      let project = UUID(uuidString: target.ownership.projectUUID) else { return false }
+                return try ClusterWorkerAssignmentJournal(store: store).verifiedRecordedStop(
+                    project: project, cluster: reset.clusterUUID, node: reset.nodeUUID,
+                    ownerFence: target.ownership.fencingToken, stoppedFence: stoppedFence,
+                    resource: target.resourceIdentifier, on: connection)
+            }
+        }
+    }
+
     package func recordRunExit(_ target: Target, reset: Reset, inventory: RuntimeInventory, now: Date = Date()) throws {
         try store.withValidatedConnection { connection in
             try connection.transaction {

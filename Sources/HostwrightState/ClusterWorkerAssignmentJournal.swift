@@ -104,6 +104,35 @@ package struct ClusterWorkerAssignmentJournal: Sendable {
         }
     }
 
+    // Reset fences off ordinary assignment access. This read-only check can only
+    // attest a completed stop for the exact successor of the original owner.
+    func verifiedRecordedStop(
+        project: UUID, cluster: UUID, node: UUID, ownerFence: String, stoppedFence: String,
+        resource: String, on connection: SQLiteConnection
+    ) throws -> Bool {
+        guard let binding = try latestBinding(project: project, cluster: cluster, on: connection),
+              binding.fencingToken.uuidString.lowercased() == stoppedFence,
+              let current = try load(binding, on: connection), current.nodeUUID == node,
+              try connection.query("""
+                  SELECT 1 FROM cluster_accepted_assignments prior
+                  JOIN cluster_assignment_recovery_inputs inputs USING (assignment_uuid)
+                  WHERE prior.cluster_uuid = ? AND prior.project_uuid = ? AND prior.generation = ?
+                      AND prior.fencing_token = ? AND prior.placement_map_sha256 = ? AND prior.manifest_sha256 = ?
+                      AND inputs.node_uuid = ? AND inputs.control_node_uuid = ? AND inputs.cluster_uuid = prior.cluster_uuid
+                  LIMIT 2
+                  """, bindings: [.text(cluster.uuidString.lowercased()), .text(project.uuidString.lowercased()),
+                      .int64(binding.generation - 1), .text(ownerFence), .text(binding.placementMapSHA256),
+                      .text(binding.manifestSHA256), .text(node.uuidString.lowercased()),
+                      .text(current.controlNodeUUID.uuidString.lowercased())]) == [["1"]] else { return false }
+        let groups = try Self.predecessorIntents(for: current, command: "down", on: connection)
+        guard groups.count == 1, let group = groups[0][0] else { return false }
+        try Self.requireTeardownReceipt(binding, operation: current.clusterOperationUUID, kind: .down, on: connection)
+        return try connection.query("""
+            SELECT 1 FROM operation_group_steps WHERE group_id = ? AND direction = 'forward'
+                AND planned_action_type = 'stop' AND resource_identifier = ? AND status = 'succeeded' LIMIT 2
+            """, bindings: [.text(group), .text(resource)]) == [["1"]]
+    }
+
     package func acceptSupersededStop(
         _ binding: ClusterAssignmentBinding, replacing previous: ClusterAssignmentBinding, previousOperation: UUID,
         inputs: ClusterAssignmentRecoveryInputs, operationUUID: UUID, authority: ClusterWorkerAssignmentAuthority,

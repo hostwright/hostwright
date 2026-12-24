@@ -5,19 +5,19 @@ public enum ContainerizationRuntimeAssetContract {
     public static let frameworkRevision = "44bec8b9933bc491d0cbf44abac90a1f6aaebf6b"
 
     public static let initImageManifestDigest =
-        "f64df27e6091269672d4ff291cd6d3d00dd03126be314b54a7a14512e102ff7e"
+        "b2147d46589cb9bf6c7ad3c7ee37bf0ffe45c1cdadad4a8e5377c757cbc66471"
     public static let initImageManifestSize: Int64 = 406
     public static let initImageImportedIndexSHA256 =
-        "904af99c040f3faab20f029d4f72cbb6216c362ab859fe2b520dff53df21d5a0"
+        "c0a67c4add8de6e5d733314b9d8dccd38bf733f1b0a882cb4e582b0af227cb6a"
     public static let initImageImportedIndexSize: Int64 = 358
     public static let initImageConfigurationDigest =
-        "50da7faa434de6c2a0c8db78b4c106670b799c1ca517817e10c8b7db357822bd"
+        "708df95d6a0591f38dc4c7b76d6071c55399d8594bb8cdcab6d6d6966b64f984"
     public static let initImageConfigurationSize: Int64 = 151
     public static let initImageLayerDigest =
-        "a29cc64485925deebd0148db20c73b75f442f41f81b5912af9418a69622faf9b"
-    public static let initImageLayerSize: Int64 = 67_299_783
+        "c4decc4afe7648cfbed653adc81316457b893f2a1a50bb773ac25b1463e9f62e"
+    public static let initImageLayerSize: Int64 = 67_299_785
     public static let initImageIndexJSONSHA256 =
-        "b5fcdc8cb6f322ad0546890aef94747744a5e741f717ac1db967690037f4ea8e"
+        "d28370ff24e5ef12d678e4b4d8c12fdbe5715d92d8b95c4237f81f95b2d6c169"
     public static let initImageIndexJSONSize: Int64 = 240
     public static let initImageLayoutSHA256 =
         "18f0797eab35a4597c1e9624aa4f15fd91f6254e5538c1e0d193b2a95dd4acc6"
@@ -28,7 +28,7 @@ public enum ContainerizationRuntimeAssetContract {
 
     public static let kernelFileName = "vmlinux-6.18.55-186"
     public static let kernelSHA256 =
-        "f9f44ee7f47457dce364e494633d1056950f22301aeba1c8f01f665d958f3adf"
+        "1810f32952517be310847f23fd66802f68d8604d0045cb0a690591c1de680493"
     public static let kernelSize: Int64 = 16_151_040
 
     public static let guestNetworkPolicyLoaderSHA256 =

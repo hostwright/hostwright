@@ -83,6 +83,54 @@ class StagingTests(unittest.TestCase):
             with self.assertRaises(ValueError): retention.retain(evidence, root/'tampered-output', expected, 'a'*40, FIXTURE_VERSION)
             self.assertFalse((root/'tampered-output').exists())
 
+    def test_proof_candidate_matches_only_the_rehearsed_stable_stage(self):
+        checker = load_script('proof_candidate', 'proof-candidate.py')
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            bundle = root / 'stage'
+            bundle.mkdir()
+            release_bundle(bundle, FIXTURE_VERSION)
+            scan = runtime_scan_fixture(bundle)
+            inventory = stage.inventory(bundle, 'a'*40, FIXTURE_VERSION, '123', '1', runtime_scan=scan)
+            path = bundle / 'stage-inventory.json'
+            path.write_text(json.dumps(inventory))
+            args = argparse.Namespace(stage=bundle, commit='a'*40, run='123', attempt='1',
+                inventory_sha256=stage.digest(path), pair=root / 'pair.json', artifact=root / 'transfer.zip')
+            shutil.copyfile(bundle / 'release/artifact.zip', args.artifact)
+            pair = dict(kind='hostwright-cluster-rehearsal-pair', schemaVersion=1, tier='T3', status='verified',
+                artifactSHA256=scan['archiveSHA256'], runLog=dict(attempts=[3, 4]),
+                verifiedRelease=dict(sourceCommit=args.commit, packageVersion=FIXTURE_VERSION,
+                    releaseTag='v'+FIXTURE_VERSION, artifactKind='archive', daemonSHA256='c'*64),
+                runs=[dict(bundleSHA256=d*64, controlNodeUUID=f'00000000-0000-0000-0000-0000000000{d}1',
+                           workerNodeUUIDs=[f'00000000-0000-0000-0000-0000000000{d}2']) for d in ('a', 'b')],
+                scenarios={f'S{i}': 'passed' for i in range(1, 15)})
+            pair['scenarios']['S15'] = 'unproved-two-node-topology'
+
+            def pin(value):
+                args.pair.write_text(json.dumps(value))
+                args.pair_sha256 = stage.digest(args.pair)
+
+            pin(pair)
+            self.assertEqual(checker.check(args), scan['archiveSHA256'])
+            reused = copy.deepcopy(pair['runs'])
+            reused[1]['workerNodeUUIDs'] = [reused[0]['controlNodeUUID']]
+            for key, value in [('runs', reused), ('tier', 'T4'), ('status', 'failed'), ('artifactSHA256', 'e'*64),
+                               ('runs', pair['runs'][:1]*2), ('runLog', dict(attempts=[1, 3])),
+                               ('scenarios', dict(pair['scenarios'], S15='passed')),
+                               ('verifiedRelease', dict(pair['verifiedRelease'], packageVersion=FIXTURE_VERSION+'-dev.1')),
+                               ('verifiedRelease', dict(pair['verifiedRelease'], sourceCommit='b'*40)),
+                               ('verifiedRelease', dict(pair['verifiedRelease'], artifactKind='package'))]:
+                pin(dict(pair, **{key: value}))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    checker.check(args)
+            pin(pair)
+            for key in ('inventory_sha256', 'pair_sha256'):
+                with mock.patch.object(args, key, 'f'*64), self.assertRaises(ValueError):
+                    checker.check(args)
+            args.artifact.write_bytes(b'different transfer bytes')
+            with self.assertRaisesRegex(ValueError, 'transfer input'):
+                checker.check(args)
+
     def test_explicit_channel_bounds(self):
         for suffix in ('-dev.1', '-dev.999', '-rc.1', '-rc.99', ''):
             version = FIXTURE_VERSION + suffix

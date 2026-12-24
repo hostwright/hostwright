@@ -79,12 +79,16 @@ final class ContractVersionsTests: XCTestCase {
         }
     }
 
-    func testReleaseGateUsesTheAcceptedSingleMacEvidenceScope() throws {
+    func testReleaseGateRequiresLiveClusterEvidenceForTheTarget() throws {
         let release = try XCTUnwrap(HostwrightCapabilityCatalog.report.capabilities.first {
             $0.identifier == "release.ga"
         })
         XCTAssertEqual(release.state, .unavailable)
-        XCTAssertFalse(release.requiredEvidence.contains(.multiHost))
+        XCTAssertEqual(release.title, "\(HostwrightIdentity.releaseTarget) general availability gate")
+        XCTAssertEqual(release.phase, 7)
+        XCTAssertEqual(release.issue, 560)
+        XCTAssertTrue(release.requiredEvidence.contains(.multiHost))
+        XCTAssertTrue(release.requiredEvidence.contains(.interopConformance))
         for required in [HostwrightEvidenceClass.localIntegration, .liveRuntime,
                          .distributionArtifact, .migrationUpgrade,
                          .securityAssessment, .resilienceChaos, .uxAccessibility] {

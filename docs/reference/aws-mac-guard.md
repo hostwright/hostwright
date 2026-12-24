@@ -10,6 +10,11 @@ The unique run tag is the authorization boundary before the first binding.
 
 ## Allocation hold
 
+Before renting the pair for stable release proof, run the
+[release candidate check](release-promotion.md#before-renting-two-macs-for-the-stable-release).
+Stop if the authenticated stage, T3 pair or transfer file differ. A passing
+development build cannot qualify a new stable artifact.
+
 A passing guard check verifies scheduled observations only. It does not
 authorize spending. If an immediate dollar cutoff is required, **do not
 allocate**. [AWS Budgets](https://docs.aws.amazon.com/cost-management/latest/userguide/budgets-managing-costs.html)

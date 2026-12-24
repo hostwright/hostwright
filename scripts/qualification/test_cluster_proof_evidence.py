@@ -4533,6 +4533,19 @@ class BundleTests(unittest.TestCase):
                 "--team-id", CONFIG["verifiedRelease"]["signerTeamIdentifier"],
                 "--source-commit", CONFIG["verifiedRelease"]["sourceCommit"],
             ]
+            clean_args = [str(args.bundle) if arg == str(leaked_bundle) else arg for arg in arguments]
+            with (
+                patch.object(sys, "argv", clean_args),
+                patch.object(PROOF, "configuration", return_value=CONFIG),
+                patch.object(PROOF.getpass, "getpass", return_value=canary.decode("ascii")),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as result,
+            ):
+                self.assertEqual(PROOF.main(), 1)  # Valid ZIP with failed scenarios.
+                report = json.loads(result.getvalue())
+                self.assertEqual(report["kind"], "hostwright.cluster-verification.v1")
+                self.assertEqual(report["bundleSHA256"], hashlib.sha256(args.bundle.read_bytes()).hexdigest())
+                self.assertEqual(report["scenarios"], expected["scenarios"])
+                self.assertNotIn(canary.decode("ascii"), result.getvalue())
             with (
                 patch.object(sys, "argv", arguments),
                 patch.object(PROOF, "configuration", return_value=CONFIG),

@@ -1319,6 +1319,17 @@ sealing. The script checks evidence files and records outcomes. Operators run th
 review the observations. Synthetic fixtures exercise the verifier and are
 ineligible for rehearsal or live qualification.
 
+For v0.0.3 release acceptance, save stdout from a successful
+`verify --tier T4 --bundle …` as `cluster-verification.json`. Include this
+file and its SHA-256 in the private working-product gate attachments.
+Keep the ZIP with the proof operator and the disposable canary outside
+the export. The protected lane trusts the retained verification report
+for the bundle scan and scenario observations. It checks the report against
+the staged artifact, daemon, commit and version during assembly and acceptance.
+A control Mac and one worker require S1–S14 to pass and S15 to read
+`unproved-two-node-topology`. With two workers all fifteen must pass.
+The promotion receipt records counts, outcomes and digests without node IDs.
+
 For V3-81, seal two consecutive passing T3 runs from clean installs of the same
 signed candidate. Use fresh installation and enrollment identities, S1
 recordings, S5 canaries, and S14 probe processes for each run. The verifier

@@ -1,4 +1,4 @@
-# Staged v0.0.2 release promotion
+# Staged release promotion
 
 Attestation-only retries retain the successful signed build's original attempt in
 the staged inventory. Acceptance and promotion check the complete job history:
@@ -35,6 +35,30 @@ Retain prior successes with their original source/artifact bindings. Reuse requi
 unchanged relevant inputs and an explicit comparison; do not rewrite historical
 receipts or claim a prior run executed the repaired candidate. Execute affected
 artifact checks again after product changes.
+
+## Before renting two Macs for the stable release
+
+Run Proof Day on the same signed bytes that will be promoted. First authenticate
+the protected stage inventory and corresponding source as in the acceptance
+workflow. Record the authenticated inventory digest. Verify two consecutive
+T3 rehearsals with the [proof procedure](testing-evidence.md) and record the
+digest of that verifier's pair receipt. Keep both pins separate from the files
+being checked. A local development build cannot qualify a later stable build.
+
+From the clean release checkout, compare the approved inputs with the file
+that will actually be transferred to both Macs.
+
+```sh
+python3 scripts/release/proof-candidate.py \
+  --stage "$STAGE" --inventory-sha256 "$AUTHENTICATED_INVENTORY_SHA256" \
+  --commit "$RELEASE_COMMIT" --run "$STAGE_RUN" --attempt "$STAGE_ATTEMPT" \
+  --pair "$T3_PAIR" --pair-sha256 "$VERIFIED_PAIR_SHA256" \
+  --artifact "$TRANSFER_ARTIFACT"
+```
+
+Stop before allocation on any failure. This offline comparison prints the matching
+artifact SHA-256. It assumes prior attestation and pair verification. Check the
+same digest after transfer and retain the independent cloud and cost checks.
 
 ## Assemble and retain
 

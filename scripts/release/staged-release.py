@@ -158,6 +158,36 @@ def verified_inventory(root, commit, release_version, run, attempt):
         raise ValueError('retained staged bytes differ from immutable inventory')
     return actual, checksum
 
+def requires_cluster(release_version):
+    line, _ = RELEASE_LINE.shape(release_version)
+    return tuple(map(int, line.split('.'))) >= (0, 0, 3)
+
+
+def validate_cluster_summary(summary, files, manifest=None):
+    if (not isinstance(summary, dict) or set(summary) != {
+            'tier', 'workerCount', 'scenarios', 'artifactKind', 'artifactSHA256',
+            'bundleSHA256', 'verificationSHA256', 'proofManifestSHA256'}
+            or summary['tier'] != 'T4' or type(summary['workerCount']) is not int
+            or summary['workerCount'] not in (1, 2) or summary['artifactKind'] not in ('archive', 'package')):
+        raise ValueError('live cluster topology required')
+    for field in ('artifactSHA256', 'bundleSHA256', 'verificationSHA256', 'proofManifestSHA256'):
+        value = summary[field]
+        if not isinstance(value, str) or not re.fullmatch('[0-9a-f]{64}', value) or value == '0' * 64:
+            raise ValueError('invalid cluster digest: ' + field)
+    expected = {f'S{number}': 'passed' for number in range(1, 16)}
+    if summary['workerCount'] == 1:
+        expected['S15'] = 'unproved-two-node-topology'
+    if summary['scenarios'] != expected:
+        raise ValueError('cluster outcomes differ from required live topology')
+    if manifest is not None:
+        artifact = manifest[summary['artifactKind']]
+        if (artifact['sha256'] != summary['artifactSHA256']
+                or files.get('release/' + artifact['fileName']) != summary['artifactSHA256']):
+            raise ValueError('cluster evidence differs from staged artifact')
+    elif not any(path.startswith('release/') and sha == summary['artifactSHA256'] for path, sha in files.items()):
+        raise ValueError('cluster artifact absent from accepted release')
+
+
 def verify_published(receipt, release, tag_ref, tag_object, commit, release_version, qualification_run):
     RELEASE_LINE.shape(release_version)
     tag = 'v' + release_version
@@ -170,6 +200,8 @@ def verify_published(receipt, release, tag_ref, tag_object, commit, release_vers
     if any(receipt.get(key) != value for key, value in binding.items()):
         raise ValueError('accepted inventory does not match the selected release')
 
+    if requires_cluster(release_version):
+        validate_cluster_summary(receipt.get('clusterProof'), receipt['files'])
     ref = tag_ref['object']
     target = tag_object['object']
     if (tag_ref['ref'] != 'refs/tags/' + tag or ref['type'] != 'tag'
@@ -261,6 +293,9 @@ def main():
                         inventorySHA256=inventory_sha256, files=actual['files'], correspondingSource=actual['correspondingSource'])
         if any(receipt.get(key) != value for key, value in expected.items()):
             raise ValueError('aggregate receipt binding mismatch')
+        if requires_cluster(args.version):
+            manifest = load(args.root / 'release/release-manifest.json', actual['files']['release/release-manifest.json'])
+            validate_cluster_summary(receipt.get('clusterProof'), actual['files'], manifest)
         gates = receipt.get('gates', {})
         if set(gates) != REQUIRED_GATES:
             raise ValueError('aggregate receipt has missing or unexpected gates')

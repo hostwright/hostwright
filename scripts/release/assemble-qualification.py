@@ -53,6 +53,8 @@ def assemble(a):
         gate['attachments'] = rebased
         acceptance.validate_gate(name, gate, a.input_root, a.commit, a.version,
                                  inventory_hash, source_binding)
+        if name == 'working-product' and staged.requires_cluster(a.version):
+            acceptance.cluster_proof(gate, a.input_root, a.stage, actual)
         for path, expected in rebased.items():
             target = 'raw/' + path
             if target in files and files[target] != expected:

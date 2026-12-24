@@ -61,6 +61,16 @@ class AssemblyTests(unittest.TestCase):
             raw_hash = stage.digest(lane / 'raw.log')
             self.review_hash = raw_hash
             gate = fixtures.gate_fixture(name, raw_hash, inventory_hash, self.binding)
+            if name == 'working-product':
+                self.proof = dict(kind='hostwright.cluster-verification.v1', tier='T4', mode='live',
+                    controlNodeUUID='11111111-1111-1111-1111-111111111111',
+                    workerNodeUUIDs=['22222222-2222-2222-2222-222222222222'],
+                    verifiedRelease=dict(artifactKind='archive', packageVersion=FIXTURE_VERSION,
+                        releaseTag='v'+FIXTURE_VERSION, sourceCommit='a'*40, daemonSHA256='c'*64),
+                    artifactSHA256=manifest['archive']['sha256'], bundleSHA256='d'*64,
+                    proofManifestSHA256='e'*64, scenarios={f'S{i}': 'passed' for i in range(1, 15)})
+                self.proof['scenarios']['S15'] = 'unproved-two-node-topology'
+                self.write_proof(self.proof, gate)
             path = lane / 'complete.json'
             path.write_text(json.dumps(gate))
             self.reports[name] = gate
@@ -70,6 +80,44 @@ class AssemblyTests(unittest.TestCase):
         self.args = argparse.Namespace(commit='a'*40, version=FIXTURE_VERSION, run='123', attempt='1',
             stage=self.bundle,
             input_root=self.raw, inputs='qualification-inputs.json', output=self.root / 'export')
+
+    def write_proof(self, proof, gate):
+        path = self.raw / 'working-product/cluster-verification.json'
+        path.write_text(json.dumps(proof))
+        gate['attachments'][path.name] = stage.digest(path)
+        (path.parent / 'complete.json').write_text(json.dumps(gate))
+
+    def test_live_proof_refusals_even_when_attachment_hash_matches(self):
+        gate = copy.deepcopy(self.reports['working-product'])
+        del gate['attachments']['cluster-verification.json']
+        (self.raw / 'working-product/complete.json').write_text(json.dumps(gate))
+        with self.assertRaisesRegex(ValueError, 'cluster-verification'):
+            self.assemble()
+        for key, value in [('kind', None), ('tier', 'T3'), ('mode', 'rehearsal'),
+                           ('workerNodeUUIDs', [self.proof['controlNodeUUID']]),
+                           ('workerNodeUUIDs', []), ('controlNodeUUID', 'bad'),
+                           ('recordingWorkerDaemonSHA256', 'f'*64), ('bundleSHA256', None),
+                           ('artifactSHA256', 'a'*64), ('proofManifestSHA256', '0'*64),
+                           ('verifiedRelease', dict(self.proof['verifiedRelease'], sourceCommit='b'*40)),
+                           ('verifiedRelease', dict(self.proof['verifiedRelease'], artifactKind='package')),
+                           ('verifiedRelease', dict(self.proof['verifiedRelease'], daemonSHA256='b'*64)),
+                           ('scenarios', {}), ('scenarios', dict(self.proof['scenarios'], S15='passed')),
+                           ('scenarios', dict(self.proof['scenarios'], S9='failed')),
+                           ('scenarios', dict(self.proof['scenarios'], S16='passed'))]:
+            changed = dict(self.proof, **{key: value})
+            self.write_proof(changed, gate)
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.assemble()
+            self.assertFalse(self.args.output.exists())
+
+    def test_three_nodes_must_prove_relay(self):
+        self.proof['workerNodeUUIDs'].append('33333333-3333-3333-3333-333333333333')
+        self.write_proof(self.proof, self.reports['working-product'])
+        with self.assertRaisesRegex(ValueError, 'outcomes'):
+            self.assemble()
+        self.proof['scenarios']['S15'] = 'passed'
+        self.write_proof(self.proof, self.reports['working-product'])
+        self.assemble()
 
     def assemble(self):
         with mock.patch.object(stage.source_stage, 'verify_contract', return_value=self.binding):
@@ -93,7 +141,10 @@ class AssemblyTests(unittest.TestCase):
                    'receipt', '--root', str(self.bundle), '--commit', 'a'*40, '--version', FIXTURE_VERSION,
                    '--run', '123', '--attempt', '1', '--receipt', str(args.output)]
         self.assertEqual(subprocess.run(command, capture_output=True).returncode, 0)
-        for field, value in [('gates', {}), ('qualificationPolicy', 'old'), ('inventorySHA256', 'f'*64)]:
+        self.assertEqual(receipt['clusterProof']['scenarios'], self.proof['scenarios'])
+        self.assertEqual(receipt['clusterProof']['workerCount'], 1)
+        self.assertNotIn(self.proof['controlNodeUUID'], args.output.read_text())
+        for field, value in [('clusterProof', None), ('gates', {}), ('qualificationPolicy', 'old'), ('inventorySHA256', 'f'*64)]:
             changed = copy.deepcopy(receipt); changed[field] = value
             args.output.write_text(json.dumps(changed))
             with self.subTest(field=field):

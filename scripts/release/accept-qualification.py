@@ -5,6 +5,7 @@ import importlib.util
 import json
 import pathlib
 import re
+import uuid
 
 spec = importlib.util.spec_from_file_location('staged', pathlib.Path(__file__).with_name('staged-release.py'))
 staged = importlib.util.module_from_spec(spec)
@@ -77,6 +78,41 @@ def validate_gate(name, gate, evidence, commit, version, inventory_sha256, sourc
             raise ValueError('clean exact website checks required')
 
 
+def cluster_proof(gate, evidence, stage, inventory):
+    # The protected lane retains the verifier output. Never export the S5 canary.
+    reports = [(path, sha) for path, sha in gate['attachments'].items()
+               if pathlib.PurePosixPath(path).name == 'cluster-verification.json']
+    if len(reports) != 1:
+        raise ValueError('working-product requires one cluster-verification.json attachment')
+    path, sha = reports[0]
+    if staged.contained_digest(evidence, path) != sha:
+        raise ValueError('cluster verification attachment changed')
+    report = staged.load(evidence / path, expected_sha256=sha)
+    if (not isinstance(report, dict) or report.get('kind') != 'hostwright.cluster-verification.v1'
+            or report.get('mode') != 'live' or 'recordingWorkerDaemonSHA256' in report):
+        raise ValueError('live cluster verification required')
+    release = report.get('verifiedRelease')
+    if (not isinstance(release, dict) or release.get('sourceCommit') != inventory['sourceCommit']
+            or release.get('packageVersion') != inventory['version']
+            or release.get('releaseTag') != 'v' + inventory['version']
+            or release.get('daemonSHA256') != inventory['recordingRuntimeScan']['daemonSHA256']):
+        raise ValueError('cluster verification differs from staged release')
+    workers = report.get('workerNodeUUIDs')
+    if not isinstance(workers, list) or len(workers) not in (1, 2):
+        raise ValueError('cluster verification requires one or two workers')
+    nodes = [report.get('controlNodeUUID'), *workers]
+    if (any(not isinstance(node, str) or str(uuid.UUID(node)) != node or not uuid.UUID(node).int
+            for node in nodes) or len(set(nodes)) != len(nodes)):
+        raise ValueError('distinct canonical cluster identities required')
+    summary = {key: report.get(key) for key in
+               ('tier', 'scenarios', 'artifactSHA256', 'bundleSHA256', 'proofManifestSHA256')}
+    summary.update(workerCount=len(workers), artifactKind=release.get('artifactKind'), verificationSHA256=sha)
+    files = inventory['files']
+    manifest = staged.load(stage / 'release/release-manifest.json', files['release/release-manifest.json'])
+    staged.validate_cluster_summary(summary, files, manifest)
+    return summary
+
+
 def arguments():
     p = argparse.ArgumentParser()
     for name in ('commit', 'version', 'run', 'attempt', 'producer', 'acceptance-run'):
@@ -93,12 +129,15 @@ def accept(a):
     if independently_verified_source!=actual['correspondingSource']:
         raise ValueError('independent source verification differs from staged inventory')
     gates = {}
+    cluster = None
     for name in sorted(staged.REQUIRED_GATES):
         path = a.evidence / (name + '.json')
         receipt_hash = staged.contained_digest(a.evidence, path.name)
         gate = staged.load(path, expected_sha256=receipt_hash)
         validate_gate(name, gate, a.evidence, a.commit, a.version, inventory_hash,
                       independently_verified_source)
+        if name == 'working-product' and staged.requires_cluster(a.version):
+            cluster = cluster_proof(gate, a.evidence, a.stage, actual)
         if staged.contained_digest(a.evidence, path.name) != receipt_hash:
             raise ValueError('gate receipt changed during acceptance: ' + name)
         gates[name] = dict(status='passed', sourceCommit=a.commit, version=a.version, receiptSHA256=receipt_hash)
@@ -107,6 +146,8 @@ def accept(a):
     receipt = dict(kind='hostwright.promotion-receipt.v3', qualificationPolicy=staged.QUALIFICATION_POLICY, sourceCommit=a.commit, version=a.version,
                    buildRunID=a.run, buildRunAttempt=a.attempt, inventorySHA256=inventory_hash,
                    files=actual['files'], correspondingSource=independently_verified_source, gates=gates, acceptanceActor=a.producer, producer=a.producer, acceptanceRunID=a.acceptance_run)
+    if cluster is not None:
+        receipt['clusterProof'] = cluster
     with a.output.open('x') as handle:
         json.dump(receipt, handle, sort_keys=True, separators=(',', ':'))
         handle.write('\n')

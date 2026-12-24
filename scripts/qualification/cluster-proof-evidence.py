@@ -4484,9 +4484,13 @@ def main():
             sys.stdout.buffer.write(encoded(report))
             return 1 if report["disposition"] == "incomplete" else 0
         canaries = canary_values(True)
-        evidence_operation = seal if args.action == "seal" else verify
-        index = evidence_operation(args, config, canaries, audit_tool=args.dist_tool)
-        print(json.dumps({**config, "scenarios": index["scenarios"]}, sort_keys=True))
+        result = dict(config)
+        if args.action == "seal":
+            index = seal(args, config, canaries, audit_tool=args.dist_tool)
+        else:
+            index, checksum = verify_bundle(args.bundle, config, canaries, audit_tool=args.dist_tool)
+            result.update(kind="hostwright.cluster-verification.v1", bundleSHA256=checksum)
+        print(json.dumps({**result, "scenarios": index["scenarios"]}, sort_keys=True))
         return 1 if "failed" in index["scenarios"].values() else 0
     except Rejected as error:
         print(f"cluster-proof-evidence: {error}", file=sys.stderr)

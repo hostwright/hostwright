@@ -238,6 +238,11 @@ def published_fixture(version, prerelease, commit='a'*40, run='42'):
     files = {f'release/asset-{index}.bin': f'{index:064x}' for index in range(16)}
     receipt = dict(kind='hostwright.promotion-receipt.v3', qualificationPolicy=stage.QUALIFICATION_POLICY,
                    acceptanceRunID=run, sourceCommit=commit, version=version, files=files)
+    if stage.requires_cluster(version):
+        receipt['clusterProof'] = dict(tier='T4', workerCount=2, artifactKind='archive',
+            artifactSHA256=files['release/asset-1.bin'], bundleSHA256='b'*64,
+            proofManifestSHA256='c'*64, verificationSHA256='d'*64,
+            scenarios={f'S{i}': 'passed' for i in range(1, 16)})
     tag = 'v' + version
     release = dict(tag_name=tag, target_commitish=commit, draft=False, published_at='2026-11-23T00:00:00Z',
                    prerelease=prerelease,

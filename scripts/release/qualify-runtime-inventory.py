@@ -362,6 +362,10 @@ def kernel_tool_versions(manifest, config, fetch):
             key, value = line.split("=", 1)
             V.require(key not in options, "duplicate kernel configuration option")
             options[key] = value
+    compiler = V.substantive(compilers[0]["version"], fetch).decode("utf-8").strip()
+    banner = compiler.partition("\n")[0]
+    V.require(banner and options.get("CONFIG_CC_VERSION_TEXT") == json.dumps(banner, ensure_ascii=False),
+              "kernel compiler version evidence differs from embedded configuration")
     families = [family for family in ("BFD", "LLD") if options.get("CONFIG_LD_IS_" + family) == "y"]
     V.require(len(families) == 1, "missing or ambiguous kernel linker family")
     family = families[0]
@@ -381,8 +385,7 @@ def kernel_tool_versions(manifest, config, fetch):
                          zip(match.groups(), (10000, 100, 1))) == int(encoded_version):
             linkers.append(version)
     V.require(len(linkers) == 1, "missing or ambiguous kernel linker version evidence")
-    return dict(compiler=V.substantive(compilers[0]["version"], fetch).decode("utf-8").strip(),
-                linker=linkers[0])
+    return dict(compiler=compiler, linker=linkers[0])
 
 
 def remove_generated_runtime_documents(notices, records):

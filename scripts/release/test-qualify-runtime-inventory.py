@@ -255,16 +255,22 @@ class RuntimeInventoryQualificationTests(unittest.TestCase):
             return dict(identity=identity, executablePath=path, executable=dict(sha256=identity),
                         version=dict(path=identity, sha256=Q.sha(data), sizeBytes=len(data)))
 
-        compiler = tool("kernel-compiler", "/usr/bin/gcc", "gcc 13.3.0")
+        banner = "gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+        version = banner + "\nCopyright GNU"
+        compiler = tool("kernel-compiler", "/usr/bin/gcc", version)
+        cc = f'CONFIG_CC_VERSION_TEXT="{banner}"\n'.encode()
         bfd = tool("native-ld", "/usr/bin/ld", "GNU ld (GNU Binutils for Ubuntu) 2.42\nCopyright GNU\n")
         lld = tool("linker", "/swift/usr/bin/ld.lld", "LLD 21.0.0 (compatible with GNU linkers)")
         manifest = dict(kernel=dict(compiler=compiler["executable"]), toolchain=[compiler, lld, bfd])
-        config = b"CONFIG_LD_IS_BFD=y\nCONFIG_LD_VERSION=24200\nCONFIG_LLD_VERSION=0\n"
+        config = cc + b"CONFIG_LD_IS_BFD=y\nCONFIG_LD_VERSION=24200\nCONFIG_LLD_VERSION=0\n"
         self.assertEqual(Q.kernel_tool_versions(manifest, config, records.__getitem__),
-                         dict(compiler="gcc 13.3.0", linker=records["native-ld"].decode().strip()))
-        llvm_config = b"CONFIG_LD_IS_LLD=y\nCONFIG_LD_VERSION=0\nCONFIG_LLD_VERSION=210000\n"
+                         dict(compiler=version, linker=records["native-ld"].decode().strip()))
+        llvm_config = cc + b"CONFIG_LD_IS_LLD=y\nCONFIG_LD_VERSION=0\nCONFIG_LLD_VERSION=210000\n"
         self.assertEqual(Q.kernel_tool_versions(manifest, llvm_config, records.__getitem__)["linker"],
                          records["linker"].decode())
+        for invalid in (config.removeprefix(cc), config.replace(b"24.04.2", b"24.04.1")):
+            with self.subTest(config=invalid), self.assertRaisesRegex(ValueError, "kernel compiler version"):
+                Q.kernel_tool_versions(manifest, invalid, records.__getitem__)
         for invalid in (b"", config.replace(b"24200", b"24300"), config + b"CONFIG_LD_IS_LLD=y\n",
                         config + b"CONFIG_LD_VERSION=24200\n"):
             with self.subTest(config=invalid), self.assertRaises(ValueError):
@@ -443,6 +449,13 @@ class CommittedRuntimePinTests(unittest.TestCase):
         source_configs = [row for row in documents if row["path"] == Q.SOURCE_CONFIG_PATH]
         self.assertEqual(len(source_configs), 1)
         self.assertEqual(source_configs[0]["url"], expected)
+        evidence = self.inventory["kernelSourceEvidence"]
+        self.assertEqual((evidence["actualConfigurationSHA256"], evidence["actualConfigurationSizeBytes"]),
+                         (hashlib.sha256(config).hexdigest(), len(config)))
+        self.assertEqual((source_configs[0]["sha256"], source_configs[0]["sizeBytes"]),
+                         (hashlib.sha256(config).hexdigest(), len(config)))
+        self.assertEqual(re.findall(r'^CONFIG_CC_VERSION_TEXT=(.*)$', config.decode(), re.M),
+                         [json.dumps(evidence["compiler"].splitlines()[0], ensure_ascii=False)])
 
     def test_imported_index_is_derived_from_current_manifest(self):
         manifest = dict(digest="sha256:" + self.swift["initImageManifestDigest"],

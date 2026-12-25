@@ -568,7 +568,7 @@ public actor ContainerizationHelperDispatcher {
                     )
                 }
             )
-        case .create:
+        case .create, .createWithVolumes:
             return try await execute(
                 payload: payload,
                 operation: operation,
@@ -579,7 +579,7 @@ public actor ContainerizationHelperDispatcher {
                     guard context.projectResourceUUID == request.payload.projectUUID else {
                         throw ContainerizationHelperServiceError.mutationIdentityMismatch
                     }
-                    try Self.validateCreate(request.payload)
+                    try Self.validateCreate(request.payload, operation: operation)
                     if let deadline = request.payload.runDispatchDeadlineMilliseconds {
                         guard deadline > nowUnixMilliseconds else {
                             throw ContainerizationHelperServiceError.invalidPayload
@@ -832,44 +832,6 @@ public actor ContainerizationHelperDispatcher {
             throw ContainerizationHelperServiceError.mutationIdentityMismatch
         }
         return context
-    }
-
-    private static func validateCreate(_ payload: ContainerizationHelperCreatePayload) throws {
-        guard ContainerizationHelperResourceAllocation.isValid(
-            cpuCount: payload.cpuCount, memoryBytes: payload.memoryBytes
-        ) else {
-            throw ContainerizationHelperServiceError.invalidPayload
-        }
-        try requireText(payload.resourceIdentifier)
-        try requireText(payload.image.reference)
-        guard HostwrightResourceUUID.isValid(payload.resourceUUID),
-              HostwrightResourceUUID.isValid(payload.projectUUID),
-              payload.command.count <= RuntimeInventoryLimits.maximumArgumentsPerContainer,
-              payload.environment.count <= RuntimeInventoryLimits.maximumEnvironmentEntriesPerContainer,
-              payload.labels.count <= RuntimeInventoryLimits.maximumLabelsPerResource,
-              payload.networks.count <= RuntimeInventoryLimits.maximumNetworksPerContainer else {
-            throw ContainerizationHelperServiceError.invalidPayload
-        }
-        for item in payload.command {
-            try requireText(item)
-        }
-        for entry in payload.environment {
-            try requireText(entry.name)
-            try requireText(entry.value)
-        }
-        for label in payload.labels {
-            try requireText(label.key)
-            try requireText(label.value)
-        }
-        var networkIdentifiers = Set<String>()
-        for network in payload.networks {
-            guard RuntimeNetworkIdentity.isRuntimeIdentifier(
-                network.networkRuntimeIdentifier
-            ),
-            networkIdentifiers.insert(network.networkRuntimeIdentifier).inserted else {
-                throw ContainerizationHelperServiceError.invalidPayload
-            }
-        }
     }
 
     static func requireVerifiedResult(

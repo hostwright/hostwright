@@ -264,6 +264,7 @@ let package = Package(
             name: "HostwrightContainerizationHelper",
             dependencies: [
                 "HostwrightCore",
+                "HostwrightStorage",
                 "HostwrightNetworking",
                 "HostwrightRuntime",
                 .product(name: "Containerization", package: "containerization"),

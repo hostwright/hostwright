@@ -1059,6 +1059,20 @@ placement in the deployment preview. A run with two enrolled workers can place
 one web replica on each worker. Record both confirmed waves and their native
 observations on the topology being qualified.
 
+For live S9 and S10, use the built-in local storage provider and a named
+volume mounted beneath `/var/lib/` on the queue, for example
+`/var/lib/hostwright-proof`. The native helper checks the project,
+workload, target, access mode and attached directory before starting the VM.
+A host bind path cannot substitute for this volume. Keep the same volume and
+queue instance through the drill. An older helper that cannot perform a
+volume-backed create must refuse the operation. Check the worker installation
+before proceeding if that happens.
+
+For S10 on Containerization, use the image's verified default process or
+supply the complete executable and argument list in `command`. A separate
+`entrypoint` override is unsupported. Pin the resulting manifest before
+previewing the deployment.
+
 For S10, start with one `web` replica and one stateful `queue` replica on the
 worker under test. Use a digest-pinned manifest with a new nonsecret HTTP
 challenge for each rehearsal. Keep the queue on the source with a named

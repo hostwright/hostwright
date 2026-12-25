@@ -157,7 +157,7 @@ jobs:
         with:
           subject-path: ${{ runner.temp }}/swift-sdk-checkpoint/checkpoint.json
       - name: Retain the authenticated SDK build checkpoint
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.checkpoint.outputs.artifact-name }}
           path: ${{ runner.temp }}/swift-sdk-checkpoint/
@@ -167,7 +167,7 @@ jobs:
           if-no-files-found: error
       - name: Retain failed Swift SDK build diagnostics
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-swift-sdk-failure-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           compression-level: 1
@@ -311,7 +311,7 @@ jobs:
             ${{ runner.temp }}/sdk-native-subset/checksums.sha256
       - name: Retain the explicitly partial SDK source evidence
         if: steps.checkpoint.outputs.artifact-kind == 'native-sdk-carrier'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.sdk-carrier.outputs.artifact-name }}
           path: ${{ runner.temp }}/sdk-native-subset/
@@ -375,7 +375,7 @@ jobs:
             /workspace/records/checksums.sha256
       - name: Retain the signed SDK and build records
         if: steps.checkpoint.outputs.artifact-kind == 'checkpoint'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.sdk-artifact.outputs.artifact-name }}
           compression-level: 1
@@ -661,7 +661,7 @@ jobs:
           echo "artifact-name=runtime-build-ingredients-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "producer-attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Retain rebuilt ingredients for the reviewed pin update
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.native-artifact.outputs.artifact-name }}
           include-hidden-files: true
@@ -674,7 +674,7 @@ jobs:
           if-no-files-found: error
       - name: Retain failed native build diagnostics
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-build-ingredients-failure-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -795,7 +795,7 @@ jobs:
           echo "artifact-name=runtime-native-reuse-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "producer-attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Retain original native bytes and explicit reuse proof
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.native-reuse-artifact.outputs.artifact-name }}
           path: ${{ runner.temp }}/native-checkpoint/carrier/
@@ -898,7 +898,7 @@ jobs:
           echo "artifact-name=runtime-guest-loader-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
           echo "producer-attempt=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
       - name: Retain the attested loader and build inputs
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.loader-artifact.outputs.artifact-name }}
           path: |
@@ -1042,7 +1042,7 @@ jobs:
             --source-commit "$GITHUB_SHA" \
             --expected-archive-sha256 "$(sha256sum "$RUNNER_TEMP/runtime-final/runtime-provenance.tar.gz" | awk '{print $1}')"
       - name: Retain the authenticated runtime provenance archive
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: runtime-provenance-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/runtime-final/runtime-provenance.tar.gz

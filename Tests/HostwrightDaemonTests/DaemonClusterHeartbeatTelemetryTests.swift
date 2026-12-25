@@ -160,6 +160,13 @@ extension MeasuredWorkerLink {
             XCTAssertEqual(liveMetrics.first { $0.name == ClusterMetric.transferredBytes }?.value, expectedBytes.reduce(0, +))
             let report = try await receive(at: 61)
             let remainingBytes = UInt64(traceBytes + (try ControlPlaneCanonicalJSON.encode(report)).count)
+            // The worker records the event after finishSending returns. Receiving the
+            // reply does not guarantee the worker has finished that callback.
+            let deadline = ContinuousClock.now.advanced(by: timeout)
+            while try workerStore.events.loadAll().filter({ $0.type == ClusterEventKind.linkHeartbeat.rawValue }).count < 4,
+                  ContinuousClock.now < deadline {
+                try await Task.sleep(for: .milliseconds(10))
+            }
             link.cancel()
             await link.waitForShutdown()
             links.discard(entry)

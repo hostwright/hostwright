@@ -974,7 +974,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         _ payload: ContainerizationHelperCreatePayload,
         context: RuntimeMutationContext
     ) async throws -> ContainerizationHelperMutationResult {
-        try await mutation(.create, payload: payload, context: context)
+        try await mutation(payload.createOperation, payload: payload, context: context)
     }
 
     public func start(
@@ -1203,7 +1203,7 @@ public actor ContainerizationHelperClient: RuntimeNetworkProvider {
         return try await withTaskCancellationHandler {
             let response = try await exchangeLaunchingIfNeeded(
                 frame: frame, deadline: deadline,
-                requiresActivationAuthority: [.create, .start, .restart, .stopExact, .startExact, .startToExit, .deleteExact].contains(operation) ||
+                requiresActivationAuthority: [.create, .createWithVolumes, .start, .restart, .stopExact, .startExact, .startToExit, .deleteExact].contains(operation) ||
                     (payload as? ContainerizationHelperMutationPayload)?.stopWitness != nil
             )
             return try decode(

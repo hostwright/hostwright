@@ -2284,8 +2284,28 @@ struct LifecycleCommandRunnerTests {
         "\(phase)-\(service.identity.managedResourceIdentifier)"
     }
 
+    @Test
+    func managedVolumeKindSurvivesNativePlanningOnly() throws {
+        let service = DesiredRuntimeService(
+            identity: RuntimeServiceIdentity(projectName: "demo", serviceName: "queue"),
+            image: "example.local/queue:latest", cpuCount: 1, memoryBytes: 268_435_456,
+            mounts: [.init(source: "/managed/data", target: "/var/lib/queue", kind: .volume, access: .readWrite)]
+        )
+        for provider in [RuntimeProviderID.appleContainerization, .appleContainerCLI] {
+            let compiled = try LifecycleCommandPlanCompiler().compile(
+                options: options(command: .up, dryRun: true),
+                preparation: preparation(desired: [service], provider: provider)
+            )
+            let created = try #require(compiled.desiredServicesByNodeKey.values.first)
+            let mount = try #require(created.mounts.first)
+            #expect(mount.kind == (provider == .appleContainerization ? .volume : .bind))
+            #expect(mount.source == "/managed/data")
+            #expect(mount.target == "/var/lib/queue")
+        }
+    }
+
     private func preparation(
-        desired: [DesiredRuntimeService],
+        desired: [DesiredRuntimeService], provider: RuntimeProviderID = .appleContainerCLI,
         networks: [DesiredRuntimeNetwork] = [],
         previous: DesiredRuntimeState? = nil,
         observed: [ObservedRuntimeService] = [],
@@ -2307,7 +2327,7 @@ struct LifecycleCommandRunnerTests {
                 projectName: "demo",
                 services: observed,
                 adapterMetadata: RuntimeAdapterMetadata(
-                    providerID: .appleContainerCLI,
+                    providerID: provider,
                     adapterName: "test-apple-cli",
                     adapterVersion: "1",
                     runtimeName: "container",
@@ -2324,7 +2344,7 @@ struct LifecycleCommandRunnerTests {
                 identifier: "project-demo"
             ),
             projectGeneration: 1,
-            providerID: .appleContainerCLI,
+            providerID: provider,
             providerGeneration: 1,
             capabilitySHA256: capability,
             planFencingToken: HostwrightResourceUUID.legacy(

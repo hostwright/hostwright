@@ -52,7 +52,7 @@ final class ContainerizationHelperProtocolTests: XCTestCase {
                 "negotiate", "observe", "observePassive", "observeAfterRunCreateDeadline", "localImageEvidence", "resourceUsage", "logs", "probeExec",
                 "networkCapabilities", "networkInspect", "networkCreate",
                 "networkAttach", "networkDetach", "networkDelete",
-                "create", "start", "startExact", "startToExit", "stop", "stopExact", "restart", "delete", "deleteExact", "cancel", "shutdown"
+                "create", "createWithVolumes", "start", "startExact", "startToExit", "stop", "stopExact", "restart", "delete", "deleteExact", "cancel", "shutdown"
             ]
         )
     }

@@ -24,6 +24,24 @@ struct ClusterControlCapacitySampler: Sendable {
         try roster.recordLocalControlReport(report, identity: identity, now: now)
     }
 
+    // Heartbeats and worker admission can race to publish local host pressure.
+    // Retry only the measurement, never the assignment or a runtime effect.
+    static func sampleWorker(
+        store: SQLiteStateStore, measure: () throws -> ClusterNodeCapacityReport
+    ) throws -> ClusterNodeCapacityReport {
+        try StateUpgradeService(store: store).withBoundedStateAccessWait(lockWaitMilliseconds: 1_000) {
+            try Task.checkCancellation()
+            do {
+                return try measure()
+            } catch SchedulerPressureAuthorityError.staleGeneration {
+                // A concurrent heartbeat or admission can advance pressure after the sampler reads it.
+                // Measure again once, including the new generation and observation time.
+                try Task.checkCancellation()
+                return try measure()
+            }
+        }
+    }
+
     func measure(
         nodeID: UUID, now: Date = Date(), pressure: SchedulerPressureAuthorityCoordinator? = nil
     ) throws -> ClusterNodeCapacityReport {

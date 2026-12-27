@@ -8,6 +8,7 @@ import Foundation
 import HostwrightCore
 import HostwrightNetworking
 import HostwrightRuntime
+import HostwrightStorage
 import vmnet
 
 actor ContainerizationFrameworkBackend: ContainerizationHelperBackend {
@@ -911,6 +912,7 @@ extension ContainerizationFrameworkBackend {
             throw ContainerizationHelperBackendError.conflict("create authority changed during resolution")
         }
         var record = ContainerizationHelperPersistedRecord(request: request, context: context)
+        try record.bindVolumes()
         record.command = resolved.command
         record.environment = resolved.environment
         record.workingDirectory = resolved.workingDirectory
@@ -1675,7 +1677,7 @@ extension ContainerizationFrameworkBackend {
                 terminal: false
             ),
             ports: [],
-            mounts: [],
+            mounts: record.volumeMounts ?? [],
             networks: networkAttachments,
             allocation: allocation,
             usage: usage,
@@ -2099,6 +2101,7 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         guard containers[record.resourceIdentifier] == nil else {
             throw ContainerizationHelperBackendError.conflict("resource already has a live VM")
         }
+        let lease = try record.volumeLease()
         let container = try await makeContainer(
             record,
             useExistingRootfs: false,
@@ -2106,7 +2109,9 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         )
         do {
             try Task.checkCancellation()
+            try lease?.revalidate()
             try await container.create()
+            try lease?.revalidate()
             try Task.checkCancellation()
             containers[record.resourceIdentifier] = container
             policyRecords[record.resourceIdentifier] = record
@@ -2124,6 +2129,7 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         }
         inFlightDriverMutations += 1
         defer { inFlightDriverMutations -= 1 }
+        let lease = try record.volumeLease()
         let container: LinuxContainer
         if let current = containers[record.resourceIdentifier] {
             container = current
@@ -2134,13 +2140,23 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
                 useExistingRootfs: true,
                 networkAttachments: attachments
             )
-            try await container.create()
-            containers[record.resourceIdentifier] = container
-            desiredNetworkAttachments[record.resourceIdentifier] = attachments
+            do {
+                try lease?.revalidate()
+                try await container.create()
+                try lease?.revalidate()
+                containers[record.resourceIdentifier] = container
+                desiredNetworkAttachments[record.resourceIdentifier] = attachments
+            } catch {
+                try? await container.stop()
+                try? releaseNetworkInterfaces(resourceIdentifier: record.resourceIdentifier)
+                throw error
+            }
         }
         do {
             try Task.checkCancellation()
+            try lease?.revalidate()
             try await container.start()
+            try lease?.revalidate()
             try Task.checkCancellation()
             if record.networkPolicy != nil {
                 runningPolicyResources.insert(
@@ -2162,6 +2178,8 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
         }
         inFlightDriverMutations += 1
         defer { inFlightDriverMutations -= 1 }
+        let lease = try record.volumeLease()
+        try lease?.revalidate()
         guard let current = containers.removeValue(forKey: record.resourceIdentifier) else {
             throw ContainerizationHelperBackendError.conflict("resource has no live VM")
         }
@@ -2176,9 +2194,12 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
             networkAttachments: attachments
         )
         do {
+            try lease?.revalidate()
             try await replacement.create()
             try Task.checkCancellation()
+            try lease?.revalidate()
             try await replacement.start()
+            try lease?.revalidate()
             try Task.checkCancellation()
             containers[record.resourceIdentifier] = replacement
             if record.networkPolicy != nil {
@@ -2432,9 +2453,8 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
                 rootfs: rootfs,
                 networking: false
             ) { process in
-                Self.configure(
+                record.configure(
                     &process,
-                    record: record,
                     resources: resources,
                     writer: writer,
                     guestPolicyShare: guestPolicyShare
@@ -2451,9 +2471,8 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
                 rootfsSizeInBytes: configuration.rootfsSizeBytes,
                 networking: false
             ) { process in
-                Self.configure(
+                record.configure(
                     &process,
-                    record: record,
                     resources: resources,
                     writer: writer,
                     guestPolicyShare: guestPolicyShare
@@ -2552,56 +2571,6 @@ private actor AppleContainerizationRuntimeDriver: ContainerizationHelperRuntimeD
             networks[observation.networkID] = managed
         }
         observedNetworkAttachments.removeValue(forKey: resourceIdentifier)
-    }
-
-    private static func configure(
-        _ configuration: inout LinuxContainer.Configuration,
-        record: ContainerizationHelperPersistedRecord,
-        resources: LinuxContainer.Configuration,
-        writer: any Writer,
-        guestPolicyShare: URL?
-    ) {
-        configuration.cpus = resources.cpus
-        configuration.memoryInBytes = resources.memoryInBytes
-        configuration.process.environmentVariables = record.environment.map { "\($0.name)=\($0.value)" }
-        if let guestPolicyShare {
-            configuration.mounts.append(
-                .share(
-                    source: guestPolicyShare.path,
-                    destination:
-                        ContainerizationGuestPolicyAsset
-                        .guestDirectoryPath,
-                    options: ["ro", "nodev", "nosuid"]
-                )
-            )
-            configuration.process.arguments = [
-                ContainerizationGuestPolicyAsset.guestLoaderPath,
-                "--bootstrap",
-                ContainerizationGuestPolicyAsset
-                    .guestBootstrapRequestPath,
-                "--"
-            ] + record.command
-            configuration.process.workingDirectory = "/"
-            configuration.process.user = User(uid: 0, gid: 0)
-            configuration.process.noNewPrivileges = false
-            configuration.process.capabilities = LinuxCapabilities(
-                capabilities: [
-                    .netAdmin,
-                    .setgid,
-                    .setpcap,
-                    .setuid
-                ]
-            )
-        } else {
-            configuration.process.arguments = record.command
-            configuration.process.workingDirectory =
-                record.workingDirectory ?? "/"
-            if let user = record.user {
-                configuration.process.user = User(username: user)
-            }
-        }
-        configuration.process.stdout = writer
-        configuration.process.stderr = writer
     }
 
     private static func configureNetwork(

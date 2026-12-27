@@ -929,6 +929,59 @@ final class ContainerizationHelperClientTests: XCTestCase {
         XCTAssertNil(payload)
     }
 
+    func testNamedVolumeCreateRequiresDistinctWireOperation() async throws {
+        let fixture = try ClientFixture()
+        let helper = ScriptedHelper(snapshot: snapshot())
+        let client = directClient(fixture: fixture, helper: helper)
+        let adapter = AppleContainerizationRuntimeAdapter(client: client)
+        let negotiated = try await adapter.capabilitySnapshot()
+        let identity = RuntimeServiceIdentity(projectName: "demo", serviceName: "api")
+        let context = mutationContext(digest: negotiated.canonicalSHA256)
+        let network = try RuntimeNetworkIdentity(
+            logicalName: "backend",
+            projectUUID: projectUUID
+        )
+        let attachment = try RuntimeDesiredNetworkAttachment(
+            network: network,
+            aliases: ["api"]
+        )
+        let service = DesiredRuntimeService(
+            identity: identity,
+            image: "example.local/demo:latest",
+            cpuCount: 2,
+            memoryBytes: 805_306_368,
+            command: ["/bin/demo"],
+            environment: [RuntimeEnvironmentValue(name: "MODE", value: "test")],
+            networks: [attachment],
+            mounts: [.init(source: "/managed/data", target: "/var/lib/q", kind: .volume, access: .readWrite)]
+        )
+        let createAction = PlannedRuntimeAction(
+            kind: .create,
+            identity: identity,
+            resourceIdentifier: identity.managedResourceIdentifier,
+            isDestructive: false,
+            summary: "create",
+            desiredService: service
+        )
+        let confirmation = RuntimeMutationConfirmation(
+            confirmed: true,
+            reason: "test",
+            planHash: String(repeating: "a", count: 64),
+            context: context
+        )
+
+        _ = try await adapter.execute(createAction, confirmation: confirmation)
+        let recordedCreatePayload = await helper.lastCreatePayload()
+        let createPayload = try XCTUnwrap(recordedCreatePayload)
+        XCTAssertEqual(createPayload.volumeMounts, [.init(source: "/managed/data", target: "/var/lib/q",
+                                                         kind: .volume, access: .readWrite)])
+        let operations = await helper.operations()
+        XCTAssertEqual(operations.last, .createWithVolumes)
+        XCTAssertFalse(operations.contains(.create))
+        XCTAssertThrowsError(try ContainerizationHelperDispatcher.validateCreate(createPayload, operation: .create))
+        try ContainerizationHelperDispatcher.validateCreate(createPayload, operation: .createWithVolumes)
+    }
+
     func testRuntimeAdapterBuildsExactOwnedCreateRequestAndSupportsManagedStop() async throws {
         let fixture = try ClientFixture()
         let helper = ScriptedHelper(snapshot: snapshot())
@@ -1297,7 +1350,7 @@ final class ContainerizationHelperClientTests: XCTestCase {
             guard case RuntimeAdapterError.mutationUnavailableByPolicy(let message) = error else {
                 return XCTFail("Expected mutationUnavailableByPolicy, got \(error).")
             }
-            XCTAssertTrue(message.contains("does not execute mounts"))
+            XCTAssertTrue(message.contains("managed named volumes"))
         }
 
         let operations = await helper.operations()
@@ -1888,7 +1941,7 @@ private actor ScriptedHelper {
                 peerPID: peerProcessID,
                 responseID: responseRequestID
             )
-        case .create:
+        case .create, .createWithVolumes:
             let request = try request(ContainerizationHelperCreatePayload.self, payload)
             createPayloads.append(request.payload)
             return try await respond(

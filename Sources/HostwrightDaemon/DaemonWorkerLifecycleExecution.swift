@@ -197,11 +197,13 @@ struct DaemonWorkerLifecycleExecution: Sendable {
                 }
             },
             refresh: {
-                let now = Date()
-                let pressure = SchedulerPressureAuthorityCoordinator(
-                    probe: pressureProbe, repository: store.schedulerAdmissions, clock: { now }
-                )
-                let report = try sampler.measure(nodeID: target, now: now, pressure: pressure)
+                let report = try ClusterControlCapacitySampler.sampleWorker(store: store) {
+                    let now = Date()
+                    let pressure = SchedulerPressureAuthorityCoordinator(
+                        probe: pressureProbe, repository: store.schedulerAdmissions, clock: { now }
+                    )
+                    return try sampler.measure(nodeID: target, now: now, pressure: pressure)
+                }
                 let profiles = try ControlPlaneCanonicalJSON.encode(store.workloadProfiles.listProfiles())
                 let profileDigest = SHA256.hash(data: profiles).map { String(format: "%02x", $0) }.joined()
                 return LifecycleSchedulerHostSnapshot(

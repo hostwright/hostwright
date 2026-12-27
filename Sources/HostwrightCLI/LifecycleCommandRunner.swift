@@ -922,11 +922,10 @@ public struct LifecycleCommandPlanCompiler: Sendable {
         }
 
         let normalizedDesired = try normalizeMounts(
-            in: preparation.desiredState,
-            baseDirectory: preparation.manifestBaseDirectory
+            in: preparation.desiredState, preparation: preparation
         )
         let normalizedPrevious = try preparation.previousDesiredState.map {
-            try normalizeMounts(in: $0, baseDirectory: preparation.manifestBaseDirectory)
+            try normalizeMounts(in: $0, preparation: preparation)
         }
         let desiredWithOwnership = try addOwnershipHints(
             to: normalizedDesired,
@@ -1459,9 +1458,9 @@ public struct LifecycleCommandPlanCompiler: Sendable {
     }
 
     private func normalizeMounts(
-        in state: DesiredRuntimeState,
-        baseDirectory: String
+        in state: DesiredRuntimeState, preparation: LifecycleCommandPreparation
     ) throws -> DesiredRuntimeState {
+        let baseDirectory = preparation.manifestBaseDirectory
         guard baseDirectory.hasPrefix("/") else {
             throw LifecycleCommandRunnerError.invalidInput(
                 "Manifest base directory must be an absolute path."
@@ -1507,7 +1506,7 @@ public struct LifecycleCommandPlanCompiler: Sendable {
                     return RuntimeMountReference(
                         source: source,
                         target: mount.target,
-                        kind: .bind,
+                        kind: preparation.providerID == .appleContainerization ? mount.kind : .bind,
                         access: mount.access == .unknown ? .readWrite : mount.access
                     )
                 }

@@ -33,7 +33,7 @@ final class ClusterHeartbeatSamplingTests: XCTestCase {
             XCTAssertNil(failure.withLock { $0 })
         }
         guard entered.wait(timeout: .now() + 5) == .success else { return XCTFail("Missing state fence") }
-        let after = try DaemonClusterHeartbeats.sampleWorkerCapacity(store: store) {
+        let after = try ClusterControlCapacitySampler.sampleWorker(store: store) {
             try sampler.measure(nodeID: id)
         }
         XCTAssertEqual(after.capacity, before.capacity)
@@ -50,7 +50,7 @@ final class ClusterHeartbeatSamplingTests: XCTestCase {
         let sampler = ClusterControlCapacitySampler(store: store)
         let id = UUID()
         var calls = 0
-        let report = try DaemonClusterHeartbeats.sampleWorkerCapacity(store: store) {
+        let report = try ClusterControlCapacitySampler.sampleWorker(store: store) {
             calls += 1
             let sample = try sampler.measure(nodeID: id)
             if calls == 1 { throw SchedulerPressureAuthorityError.staleGeneration }
@@ -65,7 +65,7 @@ final class ClusterHeartbeatSamplingTests: XCTestCase {
         let store = SQLiteStateStore(path: "/unused")
         for error in [SchedulerPressureAuthorityError.staleGeneration, .invalidPolicyState, .persistenceFailed] {
             var calls = 0
-            XCTAssertThrowsError(try DaemonClusterHeartbeats.sampleWorkerCapacity(store: store) {
+            XCTAssertThrowsError(try ClusterControlCapacitySampler.sampleWorker(store: store) {
                 calls += 1
                 throw error
             }) { caught in
@@ -73,5 +73,21 @@ final class ClusterHeartbeatSamplingTests: XCTestCase {
             }
             XCTAssertEqual(calls, error == .staleGeneration ? 2 : 1)
         }
+    }
+
+    func testWorkerSamplingDoesNotRetryStaleAdmissionInputs() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("worker-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite").path)
+        try store.migrate()
+        var calls = 0
+        XCTAssertThrowsError(try ClusterControlCapacitySampler.sampleWorker(store: store) {
+            calls += 1
+            throw SchedulerAdmissionError.staleInput(field: "apply-authority")
+        }) { error in
+            XCTAssertEqual((error as? SchedulerAdmissionError)?.stableKey, "stale-input:apply-authority")
+        }
+        XCTAssertEqual(calls, 1)
     }
 }

@@ -3,6 +3,7 @@ import Foundation
 import HostwrightCore
 import HostwrightManifest
 import HostwrightReconciler
+import HostwrightRuntime
 @testable import HostwrightState
 import HostwrightStorage
 import XCTest
@@ -120,6 +121,40 @@ extension StorageLifecycleCoordinatorTests {
         XCTAssertEqual(try state.loadVolumes(projectID: first.preparation.projectID), [volume])
         XCTAssertEqual(try state.loadAttachments(volumeID: volume.id), attachments)
         XCTAssertEqual(try Data(contentsOf: retained), contents)
+    }
+
+    func testNativeHelperRecognizesOnlyTheCoordinatorsAttachedVolume() async throws {
+        let root = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".native-storage-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false,
+                                                attributes: [.posixPermissions: 0o700])
+        defer { try? FileManager.default.removeItem(at: root) }
+        let providerRoot = root.appendingPathComponent("provider", isDirectory: true)
+        let provider = try LocalStorageProvider(rootURL: providerRoot)
+        let store = SQLiteStateStore(path: root.appendingPathComponent("state.sqlite3").path)
+        let control = try enrollStorageControl(store: store)
+        let first = try fixture(capacity: "1MiB", command: .up, providerRoot: providerRoot)
+        let plan = first.compiled.plan
+        let node = try XCTUnwrap(plan.nodes.first)
+        let context = RuntimeMutationContext(
+            providerID: .appleContainerization, capabilitySHA256: plan.capabilitySHA256,
+            operationID: UUID().uuidString.lowercased(), resourceUUID: node.resourceUUID,
+            resourceGeneration: node.resourceGeneration, projectResourceUUID: plan.projectResourceUUID,
+            projectGeneration: plan.projectGeneration, providerGeneration: plan.providerGeneration,
+            fencingToken: node.fencingToken, clusterNodeUUID: control
+        )
+        let service = try XCTUnwrap(first.compiled.desiredServicesByNodeKey[node.key])
+        let mount = try XCTUnwrap(service.mounts.first)
+        let request = RuntimeInventoryMount(source: mount.source, target: mount.target, kind: .volume, access: .readWrite)
+        XCTAssertThrowsError(try ContainerVolumeLease(mounts: [request], context: context, root: providerRoot))
+        let result = try await StorageLifecycleCoordinator.reconcileNamedVolumes(
+            manifest: first.manifest, preparation: first.preparation, compiled: first.compiled,
+            planSHA256: plan.planSHA256, timeoutSeconds: 30, store: store,
+            environment: testEnvironment(provider: provider, providerRoot: providerRoot)
+        )
+        XCTAssertEqual(result.newlyAttachedIDs.count, 1)
+        let lease = try ContainerVolumeLease(mounts: [request], context: context, root: providerRoot)
+        try lease.revalidate()
+        XCTAssertEqual(lease.bindings.count, 1)
     }
 
     func testClusterStorageCreatesAndAttachesUsingTheControlNodeUUID() async throws {

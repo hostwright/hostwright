@@ -20,6 +20,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
     public let command: [String]
     public let environment: [RuntimeInventoryEnvironmentEntry]
     public let labels: [RuntimeInventoryLabel]
+    public let volumeMounts: [RuntimeInventoryMount]
     public let networks: [RuntimeDesiredNetworkAttachment]
     public let cpuCount: Int?
     public let memoryBytes: UInt64?
@@ -35,6 +36,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         command: [String],
         environment: [RuntimeInventoryEnvironmentEntry],
         labels: [RuntimeInventoryLabel],
+        volumeMounts: [RuntimeInventoryMount] = [],
         networks: [RuntimeDesiredNetworkAttachment] = [],
         cpuCount: Int? = nil,
         memoryBytes: UInt64? = nil,
@@ -49,6 +51,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         self.command = command
         self.environment = environment
         self.labels = labels
+        self.volumeMounts = volumeMounts
         self.networks = networks
         self.cpuCount = cpuCount
         self.memoryBytes = memoryBytes
@@ -65,6 +68,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         case command
         case environment
         case labels
+        case volumeMounts
         case networks
         case cpuCount
         case memoryBytes
@@ -97,6 +101,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
                 forKey: .environment
             ),
             labels: try values.decode([RuntimeInventoryLabel].self, forKey: .labels),
+            volumeMounts: try values.decodeIfPresent([RuntimeInventoryMount].self, forKey: .volumeMounts) ?? [],
             networks: try values.decodeIfPresent(
                 [RuntimeDesiredNetworkAttachment].self,
                 forKey: .networks
@@ -123,6 +128,7 @@ public struct ContainerizationHelperCreatePayload: Codable, Equatable, Sendable 
         try values.encode(labels, forKey: .labels)
         try values.encodeIfPresent(cpuCount, forKey: .cpuCount)
         try values.encodeIfPresent(memoryBytes, forKey: .memoryBytes)
+        if !volumeMounts.isEmpty { try values.encode(volumeMounts, forKey: .volumeMounts) }
         if !networks.isEmpty {
             try values.encode(networks, forKey: .networks)
         }

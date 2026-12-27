@@ -4,6 +4,7 @@ import Darwin
 import Foundation
 import HostwrightNetworking
 import HostwrightRuntime
+import HostwrightStorage
 
 struct ContainerizationHelperLogSlice: Equatable, Sendable {
     let data: Data
@@ -48,6 +49,8 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
     var labels: [RuntimeInventoryLabel]
     var workingDirectory: String?
     var user: String?
+    var volumeBindings: [ContainerVolumeLease.Binding]?
+    let volumeMounts: [RuntimeInventoryMount]?
     let desiredNetworks: [RuntimeDesiredNetworkAttachment]?
     var networkPolicy: HostwrightServiceNetworkPolicy?
     var networkPolicyGeneration: Int?
@@ -71,6 +74,7 @@ struct ContainerizationHelperPersistedRecord: Codable, Sendable {
         resourceUUID = request.resourceUUID.lowercased()
         projectUUID = request.projectUUID.lowercased()
         logicalServiceName = request.logicalServiceName
+        volumeMounts = request.volumeMounts.isEmpty ? nil : request.volumeMounts
         image = request.image
         cpuCount = request.cpuCount
         memoryBytes = request.memoryBytes
@@ -143,6 +147,7 @@ final class ContainerizationHelperStateStore: @unchecked Sendable {
 
     private static func validMutationHistory(_ record: ContainerizationHelperPersistedRecord) -> Bool {
         guard record.mutationContext.validationIssue == nil,
+              record.volumeMounts?.count == record.volumeBindings?.count,
               record.startOperationID.map(RuntimeInventoryInitExit.isValidOperationID) ?? true else { return false }
         if let timeout = record.runTimeoutSeconds {
             guard ContainerizationHelperRunPayload.timeoutRange.contains(timeout), record.hasStartedInstance == true else {

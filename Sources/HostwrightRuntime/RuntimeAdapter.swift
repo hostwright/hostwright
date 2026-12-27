@@ -335,7 +335,7 @@ public enum RuntimeCreateSubsetPolicy {
             guard kind != .liveness, let probe = service.probes[kind], case .exec(let action) = probe.action else { return false }
             return ContainerizationHelperExecProbeRequest.validCommand(action.command, timeoutSeconds: probe.timeoutSeconds)
         }
-        guard service.mounts.isEmpty,
+        guard service.mounts.allSatisfy(\.isManagedVolumeRequest),
               service.ports.isEmpty,
               service.publishedSockets.isEmpty,
               service.healthCheck == nil,

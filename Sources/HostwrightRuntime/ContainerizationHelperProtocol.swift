@@ -74,6 +74,7 @@ public enum ContainerizationHelperOperation: String, Codable, CaseIterable, Equa
     case networkDetach
     case networkDelete
     case create
+    case createWithVolumes
     case start
     case startExact
     case startToExit

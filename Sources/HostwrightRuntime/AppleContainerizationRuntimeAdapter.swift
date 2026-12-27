@@ -201,10 +201,12 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                     "Containerization create requires the supported local-image lifecycle subset."
                 )
             }
-            guard service.mounts.isEmpty else {
-                throw RuntimeAdapterError.mutationUnavailableByPolicy(
-                    "Containerization 0.35.0 create does not execute mounts; remove mounts or select the Apple CLI provider before mutation."
-                )
+            let volumeMounts = try service.mounts.map { mount -> RuntimeInventoryMount in
+                guard mount.isManagedVolumeRequest, runDispatchDeadlineMilliseconds == nil else {
+                    throw RuntimeAdapterError.mutationUnavailableByPolicy("Containerization requires managed named volumes.")
+                }
+                return .init(source: mount.source, target: mount.target, kind: .volume,
+                             access: mount.access == .readOnly ? .readOnly : .readWrite)
             }
             guard ContainerizationHelperResourceAllocation.isValid(cpuCount: service.cpuCount, memoryBytes: service.memoryBytes) else {
                 throw RuntimeAdapterError.commandRejected(classification: .mutating,
@@ -251,6 +253,7 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                             RuntimeInventoryEnvironmentEntry(name: $0.name, value: $0.value)
                         },
                         labels: labels,
+                        volumeMounts: volumeMounts,
                         networks: service.networks,
                         cpuCount: service.cpuCount,
                         memoryBytes: service.memoryBytes,
@@ -437,6 +440,7 @@ public struct AppleContainerizationRuntimeAdapter: RuntimeAdapter {
                     RuntimeMountReference(
                         source: $0.source,
                         target: $0.target,
+                        kind: $0.kind == .volume ? .volume : .bind,
                         access: $0.access == .readOnly ? .readOnly : .readWrite
                     )
                 },

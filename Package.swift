@@ -179,7 +179,7 @@ let package = Package(
         ),
         .package(
             url: "https://github.com/jpsim/Yams.git",
-            exact: "6.2.2"
+            exact: "6.4.1"
         ),
         .package(
             url: "https://github.com/apple/swift-certificates.git",
